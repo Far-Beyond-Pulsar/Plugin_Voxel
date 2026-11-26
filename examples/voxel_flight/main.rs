@@ -11,7 +11,9 @@
 //!   and holds it for `HELIO_VOXEL_FLIGHT_HOLD_SECONDS`: drawn by
 //!   `ChunkWorld` alone (`CHUNKHOLD`: its GPU stages), or with
 //!   `HELIO_VOXEL_CHUNKS_ENGINE=1` by the renderer's chunk pass
-//!   (`CHUNKENGINE`: the frame as a host draws it). With
+//!   (`CHUNKENGINE`: the frame as a host draws it; `_HOLD_FRAMES=n` holds
+//!   `n` frames at a fixed step and saves the last `_BURST`, for captures
+//!   that compare). With
 //!   `HELIO_VOXEL_CHUNKS_DIG=n` the view is dug and undone, with
 //!   `HELIO_VOXEL_CHUNKS_BLAST=r` blasted by one ball `r` m across.
 //!   `HELIO_VOXEL_GEN_BENCH=rounds` then generates its tiles again that many
@@ -1655,7 +1657,21 @@ fn chunk_dig(
 /// A view drawn by the renderer with the chunk pass: settle, hold
 /// (`HELIO_VOXEL_FLIGHT_HOLD_SECONDS`), report the chunk draw's GPU time and
 /// save the final frame (`<out>/chunks_<view>.png`).
+///
+/// `HELIO_VOXEL_FLIGHT_HOLD_FRAMES=<n>`: hold `n` frames instead, every
+/// frame a fixed step of 1/60 s, the frame clock (clouds, wind) still while
+/// the view settles and running from the hold's first frame: two runs render
+/// the same frames (the render regression suite's captures). The hold's last
+/// `HELIO_VOXEL_FLIGHT_BURST` frames (default 1) are saved as
+/// `chunks_<view>_<k>.png`.
 fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3) {
+    let env_u32 = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<u32>().ok());
+    let hold_frames = env_u32("HELIO_VOXEL_FLIGHT_HOLD_FRAMES");
+    let burst = env_u32("HELIO_VOXEL_FLIGHT_BURST").unwrap_or(1).max(1);
+    if hold_frames.is_some() {
+        flight.renderer.set_frame_delta_override(Some(1.0 / 60.0));
+        flight.renderer.set_frame_clock_delta(Some(0.0));
+    }
     let started = Instant::now();
     let mut frames = 0;
     // The graph's GPU time by pass while the view settles.
@@ -1728,12 +1744,20 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
         .and_then(|v| v.parse().ok())
         .unwrap_or(10.0);
     let held = Instant::now();
+    if hold_frames.is_some() {
+        flight.renderer.set_frame_clock_delta(None);
+    }
     // The graph's GPU time by pass, over the hold.
     let mut passes: std::collections::BTreeMap<&'static str, (f64, u32)> = Default::default();
     let mut graph = Vec::new();
     let mut seen = 0;
-    while held.elapsed().as_secs_f64() < seconds {
+    let mut held_frames = 0;
+    while hold_frames.map_or(held.elapsed().as_secs_f64() < seconds, |n| held_frames < n) {
         flight.draw(eye, forward);
+        held_frames += 1;
+        if let Some(n) = hold_frames.filter(|&n| held_frames + burst > n) {
+            flight.capture_async(&format!("chunks_{view}_{:02}", held_frames + burst - n - 1));
+        }
         let snapshot = flight.renderer.timing_snapshot();
         if snapshot.generation != seen {
             seen = snapshot.generation;
@@ -1747,6 +1771,7 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
             }
         }
     }
+    flight.finish_captures();
     let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
     std::thread::sleep(std::time::Duration::from_millis(50));
     let timings = flight

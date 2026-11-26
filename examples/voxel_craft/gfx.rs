@@ -533,6 +533,12 @@ impl Gfx {
             color: [0.45, 0.58, 0.8],
             intensity: 0.35,
         });
+        // The screenshot tour renders at a fixed step of 1/60 s: its
+        // temporal filters advance by the frame, not by wall time, so two
+        // runs shoot the same frames (the render regression suite's).
+        if std::env::var_os("VOXEL_CRAFT_SHOTS").is_some() {
+            renderer.set_frame_delta_override(Some(1.0 / 60.0));
+        }
         // `VOXEL_CRAFT_DEBUG=<mode>`: one of the renderer's debug views.
         if let Some(mode) = std::env::var("VOXEL_CRAFT_DEBUG")
             .ok()
