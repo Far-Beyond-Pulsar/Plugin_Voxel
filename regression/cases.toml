@@ -171,7 +171,9 @@ project's plugins and settings, the level's pipeline, idle and settling
 rules), with the toolbar's Realtime off and a fixed step (`still`), from 60 m
 over the ground pitched 5 degrees down: lit, and indirect diffuse (view 23).
 The view that showed r3's glowing discs (the reservoir's receiver packed at
-16:16 bits: past tens of metres its error passed GI's ray offset); a fault in
+16:16 bits: past tens of metres its error passed GI's ray offset) and r4's
+(a reservoir's grazing sample read against other bits than its W was taken
+with, multiplied by the reuse after the camera's placement); a fault in
 the editor's own wiring (its pipeline, settings, plugins) that the examples do
 not share."""
 exe = "voxel_editor_harness"
