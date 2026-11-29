@@ -83,9 +83,15 @@ pub fn frame_terrain(
     >(world, object)
     .first()
     .map(|(instance, _)| *instance)?;
+    let transform = match voxel_component::world::terrain_transform(world, terrain) {
+        Ok(t) => t,
+        Err(error) => return Some(Err(error)),
+    };
     Some(
         voxel_component::world::terrain_world(world, terrain)
-            .map(|planet| voxel_component::world::frame_view(&planet, eye, forward, 30.0))
+            .map(|planet| {
+                voxel_component::world::frame_view_in(&planet, transform, eye, forward, 30.0)
+            })
             .map_err(|error| error.to_string()),
     )
 }

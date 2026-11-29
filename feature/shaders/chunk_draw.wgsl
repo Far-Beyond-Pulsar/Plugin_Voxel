@@ -97,6 +97,12 @@ struct DrawParams {
     // x: the most local lights of a screen tile walked (32 at most: a hit
     // holds a bit a light).
     lights: vec4<u32>,
+    // This volume's slice of `drawn_slots`: start offset (x) and chunk
+    // count (y).
+    cull: vec4<u32>,
+    // Optional camera clip plane in this volume's eye-relative frame
+    // (`xyz` unit normal, `w` signed offset; zero `xyz` disables clipping).
+    clip_plane: vec4<f32>,
 }
 
 // A chunk's frame, written when it is generated: M's columns and M^-1's
@@ -313,7 +319,8 @@ struct Cull {
     cursor: array<atomic<u32>, 65>,
 }
 
-// The drawn chunks' slots (`params.table.z` of them).
+// The drawn chunks' slots (`params.table.z` of them, bucketed by volume;
+// this volume's slice is `[params.cull.x, params.cull.x + params.cull.y)`).
 @group(1) @binding(17) var<storage, read> drawn_slots: array<u32>;
 @group(1) @binding(18) var<storage, read_write> cull: Cull;
 // Each drawn chunk's bin (NONE: out of view).
@@ -322,18 +329,13 @@ struct Cull {
 // The seed's indirect draws: boxes holding the eye, then the others.
 @group(1) @binding(21) var<storage, read_write> seed_args: array<u32, 8>;
 
-// Bin of drawn chunk `id.x`: the frustum against its bounding sphere (the
-// box under its tilted top), the eye (with the near plane around it) in
-// its box, else its distance.
+// Bin of drawn chunk `id.x` of this volume's slice: the frustum against
+// its bounding sphere (the box under its tilted top), the eye (with the
+// near plane around it) in its box, else its distance.
 @compute @workgroup_size(64)
 fn cull_bin(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= params.table.z { return; }
-    let slot = drawn_slots[id.x];
-    // Another volume's chunk: its own pass draws it.
-    if !ours(slot) {
-        cull_bins[id.x] = NONE;
-        return;
-    }
+    if id.x >= params.cull.y { return; }
+    let slot = drawn_slots[params.cull.x + id.x];
     let c = chunk_frame(slot);
     let top = chunk_meta[slot].top;
     let reach = statics[slot].m0.w;
@@ -355,6 +357,9 @@ fn cull_bin(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var i = 0u; i < 5u; i++) {
         let p = planes[i] / length(planes[i].xyz);
         if dot(p.xyz, centre) + p.w < -radius { seen = false; }
+    }
+    if seen && !ortho_view() && dot(params.clip_plane.xyz, params.clip_plane.xyz) > 0.0 {
+        if dot(params.clip_plane.xyz, centre) + params.clip_plane.w < -radius { seen = false; }
     }
     if seen {
         let distance = ray_distance(centre);
@@ -387,10 +392,10 @@ fn cull_offsets() {
 
 @compute @workgroup_size(64)
 fn cull_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= params.table.z { return; }
+    if id.x >= params.cull.y { return; }
     let bin = cull_bins[id.x];
     if bin == NONE { return; }
-    draw_out[atomicAdd(&cull.cursor[bin], 1u)] = drawn_slots[id.x];
+    draw_out[atomicAdd(&cull.cursor[bin], 1u)] = drawn_slots[params.cull.x + id.x];
 }
 
 // ---- 1. Seed ----
@@ -442,8 +447,10 @@ fn seed_box(slot: u32, v: u32, inside: bool) -> VOut {
     let grow = reach + SEED_REACH;
     var x = f32(corner & 1u) * (64.0 + 2.0 * grow) - grow;
     // Mirroring x maps the box onto itself and reverses its winding: a
-    // left-handed frame, or a box drawn from inside (its back faces).
-    let mirrored = (bitcast<u32>(c.box.w) & 1u) != 0u;
+    // left-handed frame, a box drawn from inside (its back faces), or a
+    // mirrored capture view (bit 13 of `debug.x`).
+    let view_mirrored = (params.debug.x & 8192u) != 0u;
+    let mirrored = ((bitcast<u32>(c.box.w) & 1u) != 0u) != view_mirrored;
     if mirrored != inside { x = 64.0 - x; }
     // The box's top lies on its chunk's plane over the solid cells (never
     // below its bottom): raising a corner keeps the faces over the cells.
@@ -1706,6 +1713,21 @@ fn trace_ortho(@builtin(global_invocation_id) gid: vec3<u32>) {
     trace_pixel(id, true);
 }
 
+// Ray parameter interval `[t_min, t_max]` kept by `params.clip_plane`
+// (points with `dot(p, cp.xyz) + cp.w >= 0` are kept).
+fn clip_interval(dir: vec3<f32>) -> vec2<f32> {
+    let cp = params.clip_plane;
+    if dot(cp.xyz, cp.xyz) == 0.0 { return vec2<f32>(0.0, 1e30); }
+    let a = dot(dir, cp.xyz);
+    let b = cp.w;
+    if abs(a) <= 1e-6 {
+        return select(vec2<f32>(1e30, 0.0), vec2<f32>(0.0, 1e30), b >= 0.0);
+    }
+    let t = -b / a;
+    if a > 0.0 { return vec2<f32>(max(t, 0.0), 1e30); }
+    return vec2<f32>(0.0, t);
+}
+
 // Pixel `id.xy`'s round of the trace (`ortho`: an orthographic view).
 fn trace_pixel(id: vec3<u32>, ortho: bool) {
     let size = textureDimensions(seed);
@@ -1719,6 +1741,11 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
         if plain_colour() { textureStore(out_colour, p, vec4<f32>(0.0)); }
     }
     let dir = pixel_ray(id.xy, size);
+    let clip = clip_interval(dir);
+    if !ortho && clip.x >= clip.y {
+        textureStore(out_exits, p, vec4<f32>(-1.0));
+        return;
+    }
     // A later volume's pass: only a hit nearer than an earlier volume's.
     var limit = 1e30;
     if params.volume.y > 0u {
@@ -1729,14 +1756,14 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
     // itself: the chunks around it may be air or hold it under their
     // occupied layers, and the rock beside them has no box, so a ray seeded
     // by the boxes would start past them. Rock at the eye: the boxes.
-    if exit == 0.0 && params.cut.z != NONE && !ortho {
-        let from_eye = point_walk(id.xy, vec3<f32>(0.0), vec2<u32>(params.cut.z, 0u), dir, limit, true);
+    if exit == 0.0 && params.cut.z != NONE && !ortho && clip.x <= 0.0 {
+        let from_eye = point_walk(id.xy, vec3<f32>(0.0), vec2<u32>(params.cut.z, 0u), dir, min(limit, clip.y), true);
         if from_eye.hit && from_eye.slot != NONE {
             store_hit(p, from_eye, dir, id.xy);
             return;
         }
         if !from_eye.hit {
-            textureStore(out_exits, p, vec4<f32>(select(from_eye.t + 1e-4, -1.0, from_eye.t < 0.0 || from_eye.t >= limit)));
+            textureStore(out_exits, p, vec4<f32>(select(from_eye.t + 1e-4, -1.0, from_eye.t < 0.0 || from_eye.t >= min(limit, clip.y))));
             return;
         }
     }
@@ -1759,12 +1786,16 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
     box &= ~INSIDE_SEED;
     COUNT(0)
     let org = select(vec3<f32>(0.0), pixel_origin(id.xy, size), ortho);
-    var t_prev = max(exit, params.sun.w);
-    // Past the pixel's mesh nothing is seen: its ray ends there.
-    var t_end = 1e30;
+    var t_prev = max(max(exit, params.sun.w), select(0.0, clip.x, !ortho));
+    // Past the pixel's mesh or clip plane nothing is seen: its ray ends there.
+    var t_end = select(1e30, clip.y, !ortho);
     if !ortho {
         let mesh = mesh_point(id.xy, size);
-        if mesh.w > 0.0 { t_end = length(mesh.xyz) * MESH_MARGIN; }
+        if mesh.w > 0.0 { t_end = min(t_end, length(mesh.xyz) * MESH_MARGIN); }
+    }
+    if t_prev >= min(limit, t_end) {
+        textureStore(out_exits, p, vec4<f32>(-1.0));
+        return;
     }
     // The chunk whose frame the ray is in (its last), and the box it is
     // crossing in that frame's cells: the chunk itself, or air.
@@ -1948,111 +1979,233 @@ fn solid_near(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     return solid_in(find_entry(vec4<i32>(key.x, at >> vec3<u32>(6u))), at & vec3<i32>(63));
 }
 
-struct Look {
+struct MaterialSample {
     albedo: vec3<f32>,
-    ao: f32,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+    transmitted: vec3<f32>,
 }
 
-// The colour and occlusion of hit cell `cell` of chunk `slot` (its face:
-// `axis`, `sign` 1 the positive side) of `material`, at eye-relative
-// `position`, for a pixel `pixel_m` wide: the material's patches and the
-// cell's pigment, corner occlusion from the cells around the air in front
-// of the face, and its edges darkened while it spans several pixels. Each
-// fades as the cell shrinks towards a pixel (TSR averages the rest).
-fn surface_look(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, hit_material: u32, position: vec3<f32>, pixel_m: f32, pixel: vec2<u32>) -> Look {
-    let c = cell_frame(slot, cell);
-    let key = chunk_keys[slot];
-    let projected = length(c.m0.xyz) / max(pixel_m, 1e-6);
-    // Material boundaries filtered where cells are a pixel or less: a
-    // leaf's one surface and one subsurface material (coarse leaves draw
-    // one of their columns' tops, `vote_top`) would show as blocks of four
-    // pixels. A face takes the material at a point jittered up to a leaf's
-    // width across it each frame: the material a cell there shows on the
-    // same side (solid, the cell beyond it open), of the stored leaf there
-    // (TSR averages the frames into a filtered boundary, and a coarse
-    // level's leaves into the mixture its finer levels' cells show). Top
-    // faces alone left the risers of coarse slopes blocky.
-    var material = hit_material;
-    let filtered = 1.0 - smoothstep(1.0, 3.0, projected);
-    if filtered > 0.0 {
-        let r = vec2<f32>(f32(fade_dither(pixel)), f32(fade_dither(pixel + vec2<u32>(37u, 11u)))) / 1024.0;
-        let local = vec3<f32>(c.i0.w, c.i1.w, c.i2.w) + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
-        // The face's two axes across it (u, v), the cell's along it.
-        let across_u = select(select(0u, 2u, axis == 1u), 1u, axis == 0u);
-        let across_v = select(select(1u, 0u, axis == 1u), 2u, axis == 0u);
-        var there = cell;
-        there[across_u] = i32(floor(local[across_u] + (r.x - 0.5) * 4.0 * filtered));
-        there[across_v] = i32(floor(local[across_v] + (r.y - 0.5) * 4.0 * filtered));
-        var out = vec3<i32>(0);
-        out[axis] = select(-1, 1, sign == 1u);
-        let top = axis == 2u && sign == 1u;
-        // A cell there showing that side: its leaf holds a face of it.
-        if any((there >> vec3<u32>(2u)) != (cell >> vec3<u32>(2u))) && solid_at(slot, there) && !solid_near(slot, key, there + out) {
-            let index = stored_leaf(slot, there);
-            if index != NONE {
-                var own = 0u;
-                if slot_details[slot] != 0u { own = leaf_detail(index, there); }
-                let pair = leaf_pair(index);
-                let shown = select((pair >> 8u) & 0xffu, pair & 0xffu, top || !solid_over(slot, there));
-                if own != 0u {
-                    material = min(own, 31u);
-                } else if shown != 0u {
-                    material = min(shown, 31u);
-                }
-            }
-        }
-    }
-    let smooth_ground = 1.0 - under_refined(key, projected);
-    // A smooth world fades the voxels' own look: their per-voxel pigment
-    // and darkened edges.
-    let smoothing = voxel_materials.shape.x;
-    let mosaic = mosaic_weight(projected) * smooth_ground * (1.0 - 0.6 * smoothing);
-    // The cell centre's noise-domain point: the same pigment from every
-    // face of it.
-    let centre = vec3<f32>(c.m0.w, c.m1.w, c.m2.w) + mat3x3<f32>(c.m0.xyz, c.m1.xyz, c.m2.xyz) * (vec3<f32>(cell) + 0.5);
+struct LeafBlend {
+    filtered: f32,
+    weights: array<f32, 4>,
+    mats: array<u32, 4>,
+    w_self: f32,
+    any_other: bool,
+}
+
+struct SurfaceDetail {
+    ao: f32,
+    bevel: vec2<f32>,
+}
+
+struct NoiseParams {
+    p: vec3<i32>,
+    mosaic: f32,
+    pigment: f32,
+    hue: f32,
+}
+
+fn eval_material_sample(
+    m: u32,
+    p: vec3<i32>,
+    hue: f32,
+    pixel_m: f32,
+    mosaic: f32,
+    pigment: f32,
+) -> MaterialSample {
+    let albedo = material_albedo(m, p, hue, pixel_m, mosaic) * pigment;
+    let row = slot_material(m);
+    let base = row.base_color.rgb;
+    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
+    return MaterialSample(
+        albedo,
+        row.roughness_metallic.x,
+        clamp(row.roughness_metallic.y, 0.0, 1.0),
+        emissive,
+        material_transmitted(row, albedo),
+    );
+}
+
+fn voxel_noise_params(cell: vec3<i32>, c: ChunkDraw, projected: f32, smooth_ground: f32, smoothing: f32) -> NoiseParams {
+    // The cell centre's noise-domain point: the same pigment from every face of it.
+    let centre = vec3<f32>(c.m0.w, c.m1.w, c.m2.w)
+        + mat3x3<f32>(c.m0.xyz, c.m1.xyz, c.m2.xyz) * (vec3<f32>(cell) + 0.5);
     let p = params.eye_domain.xyz + vec3<i32>(floor(params.eye_domain_frac.xyz + centre / DOMAIN_UNIT));
-    // Each voxel's own brightness and hue, as much shared with the voxels
-    // around (0.4 m clumps) as its own: a hash a voxel alone read as a
-    // checkerboard wherever light alone shapes nothing (shade, overcast).
+    // Each voxel's own brightness and hue, shared with 0.4 m clumps around it.
     let clump = f32(noise(p, 5u, 0x3a1f9e27u)) / f32(NOISE_ONE);
-    let hv = hash3(p.x, p.y, p.z, 0x68bc21ebu);
-    let shade = 0.6 * (f32(hv & 255u) / 255.0 - 0.5) + 0.4 * clump;
+    let mosaic = mosaic_weight(projected) * smooth_ground * (1.0 - 0.6 * smoothing);
+    let shade = 0.6 * (f32(hash3(p.x, p.y, p.z, 0x68bc21ebu) & 255u) / 255.0 - 0.5) + 0.4 * clump;
     let pigment = 1.0 + voxel_materials.detail.y * shade * mosaic;
     let hue = 0.6 * (f32(hash3(p.x, p.y, p.z, 0x1b873593u) & 255u) / 255.0 - 0.5) + 0.4 * clump;
-    let albedo = material_albedo(material, p, hue, pixel_m, mosaic) * pigment;
-    // Occlusion: around the air cell in front of the face, where voxels
-    // (not cells: the same at every level, as `hit_face`'s slope) are a
-    // few pixels wide; under that the sky samples hold the occlusion and
-    // the eight lookups would only add sub-pixel noise.
+    return NoiseParams(p, mosaic, pigment, hue);
+}
+
+// Surface material of stored leaf `(leaf_u, leaf_v)` along face axes
+// `(across_u, across_v)` near `cell[axis]` (checking +/-1 leaf along `out`
+// to follow slopes across leaves; 0 when empty or out of the chunk).
+fn leaf_face_material(
+    slot: u32,
+    leaf_u: i32,
+    leaf_v: i32,
+    cell: vec3<i32>,
+    across_u: u32,
+    across_v: u32,
+    top: bool,
+    out: vec3<i32>,
+) -> u32 {
+    if leaf_u < 0 || leaf_u > 15 || leaf_v < 0 || leaf_v > 15 { return 0u; }
+    var nb = cell;
+    nb[across_u] = leaf_u * 4 + 2;
+    nb[across_v] = leaf_v * 4 + 2;
+    var idx = stored_leaf(slot, nb);
+    if idx == NONE {
+        let up = nb + out * 4;
+        if all(up >= vec3<i32>(0)) && all(up <= vec3<i32>(63)) {
+            let u_idx = stored_leaf(slot, up);
+            if u_idx != NONE { nb = up; idx = u_idx; }
+        }
+    }
+    if idx == NONE {
+        let dn = nb - out * 4;
+        if all(dn >= vec3<i32>(0)) && all(dn <= vec3<i32>(63)) {
+            let d_idx = stored_leaf(slot, dn);
+            if d_idx != NONE { nb = dn; idx = d_idx; }
+        }
+    }
+    if idx == NONE { return 0u; }
+    if slot_details[slot] != 0u {
+        let own = leaf_detail(idx, nb);
+        if own != 0u { return min(own, 31u); }
+    }
+    let pair = leaf_pair(idx);
+    let shown = select((pair >> 8u) & 0xffu, pair & 0xffu, top || !solid_over(slot, nb));
+    return select(0u, min(shown, 31u), shown != 0u);
+}
+
+// Spatial 2x2 bilinear material filter weights across neighboring leaves once
+// cells shrink below ~3 pixels, shared by both untextured and textured voxels.
+fn compute_leaf_blend(
+    slot: u32,
+    cell: vec3<i32>,
+    axis: u32,
+    sign: u32,
+    local: vec3<f32>,
+    base_mat: u32,
+    projected: f32,
+) -> LeafBlend {
+    let filtered = 1.0 - smoothstep(1.0, 3.0, projected);
+    var blend = LeafBlend(
+        filtered,
+        array<f32, 4>(0.0, 0.0, 0.0, 0.0),
+        array<u32, 4>(0u, 0u, 0u, 0u),
+        1.0,
+        false,
+    );
+    if filtered <= 0.0 {
+        return blend;
+    }
+    let across_u = select(select(0u, 2u, axis == 1u), 1u, axis == 0u);
+    let across_v = select(select(1u, 0u, axis == 1u), 2u, axis == 0u);
+    var out = vec3<i32>(0);
+    out[axis] = select(-1, 1, sign == 1u);
+    let top = axis == 2u && sign == 1u;
+    let leaf_pos = (vec2<f32>(local[across_u], local[across_v]) - 2.0) * 0.25;
+    let base_leaf = vec2<i32>(floor(leaf_pos));
+    let f = clamp(leaf_pos - vec2<f32>(base_leaf), vec2<f32>(0.0), vec2<f32>(1.0));
+    let my_leaf = vec2<i32>(cell[across_u] >> 2u, cell[across_v] >> 2u);
+    blend.weights = array<f32, 4>(
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y,
+    );
+    var w_sum = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let off = vec2<i32>(i32(k & 1u), i32(k >> 1u));
+        let lc = base_leaf + off;
+        let m = select(
+            leaf_face_material(slot, lc.x, lc.y, cell, across_u, across_v, top, out),
+            base_mat,
+            all(lc == my_leaf),
+        );
+        blend.mats[k] = m;
+        if m == 0u {
+            blend.weights[k] = 0.0;
+        } else {
+            w_sum += blend.weights[k];
+            blend.any_other |= (m != base_mat);
+        }
+    }
+    if blend.any_other && w_sum > 1e-5 {
+        let norm = filtered / w_sum;
+        var w_self = 1.0 - filtered;
+        for (var k = 0u; k < 4u; k++) {
+            blend.weights[k] *= norm;
+            if blend.mats[k] == base_mat {
+                w_self += blend.weights[k];
+                blend.weights[k] = 0.0;
+            }
+        }
+        blend.w_self = w_self;
+    }
+    return blend;
+}
+
+// Close-up corner ambient occlusion, edge darkening, and exposed convex micro-bevel
+// for voxels resolved to several pixels on screen.
+fn surface_detail(
+    slot: u32,
+    key: vec4<i32>,
+    cell: vec3<i32>,
+    axis: u32,
+    sign: u32,
+    local: vec3<f32>,
+    pixel_m: f32,
+    projected: f32,
+    smooth_ground: f32,
+    smoothing: f32,
+) -> SurfaceDetail {
     let voxel_px = params.planet.y / max(pixel_m, 1e-6);
     let ao_weight = smoothstep(1.0, 3.0, voxel_px) * smoothstep(0.75, 1.25, projected) * smooth_ground;
-    var ao = 1.0;
-    if ao_weight > 0.0 {
-        let out_dir = select(-1, 1, sign == 1u);
-        let along = vec3<i32>(select(0, out_dir, axis == 0u), select(0, out_dir, axis == 1u), select(0, out_dir, axis == 2u));
-        let du = vec3<i32>(select(1, 0, axis == 0u), select(0, 1, axis == 0u), 0);
-        let dv = vec3<i32>(0, select(0, 1, axis == 2u), select(1, 0, axis == 2u));
-        let f = cell + along;
-        let s0 = solid_near(slot, key, f - du);
-        let s1 = solid_near(slot, key, f + du);
-        let s2 = solid_near(slot, key, f - dv);
-        let s3 = solid_near(slot, key, f + dv);
-        let c00 = corner_ao(s0, s2, solid_near(slot, key, f - du - dv));
-        let c10 = corner_ao(s1, s2, solid_near(slot, key, f + du - dv));
-        let c01 = corner_ao(s0, s3, solid_near(slot, key, f - du + dv));
-        let c11 = corner_ao(s1, s3, solid_near(slot, key, f + du + dv));
-        // Where in the face the hit is.
-        let local = vec3<f32>(c.i0.w, c.i1.w, c.i2.w) + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
-        let in_cell = clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
-        let uv = vec2<f32>(dot(in_cell, vec3<f32>(du)), dot(in_cell, vec3<f32>(dv)));
-        let a = mix(mix(c00, c10, uv.x), mix(c01, c11, uv.x), uv.y) / 3.0;
-        ao = mix(1.0, mix(0.42, 1.0, a), ao_weight);
-        // Crisp voxel edges while a cell spans several pixels.
-        let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-        let fade = clamp((projected - 3.0) / 6.0, 0.0, 1.0);
-        ao *= 1.0 - voxel_materials.detail.z * (1.0 - smoothing) * fade * ao_weight * (1.0 - smoothstep(0.0, 0.12, edge));
+    if ao_weight <= 0.0 {
+        return SurfaceDetail(1.0, vec2<f32>(0.0));
     }
-    return Look(albedo, ao);
+    let out_dir = select(-1, 1, sign == 1u);
+    let along = vec3<i32>(select(0, out_dir, axis == 0u), select(0, out_dir, axis == 1u), select(0, out_dir, axis == 2u));
+    let du = vec3<i32>(select(1, 0, axis == 0u), select(0, 1, axis == 0u), 0);
+    let dv = vec3<i32>(0, select(0, 1, axis == 2u), select(1, 0, axis == 2u));
+    let f = cell + along;
+    let s0 = solid_near(slot, key, f - du);
+    let s1 = solid_near(slot, key, f + du);
+    let s2 = solid_near(slot, key, f - dv);
+    let s3 = solid_near(slot, key, f + dv);
+    let c00 = corner_ao(s0, s2, solid_near(slot, key, f - du - dv));
+    let c10 = corner_ao(s1, s2, solid_near(slot, key, f + du - dv));
+    let c01 = corner_ao(s0, s3, solid_near(slot, key, f - du + dv));
+    let c11 = corner_ao(s1, s3, solid_near(slot, key, f + du + dv));
+    let in_cell = clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
+    let uv = vec2<f32>(dot(in_cell, vec3<f32>(du)), dot(in_cell, vec3<f32>(dv)));
+    let a = mix(mix(c00, c10, uv.x), mix(c01, c11, uv.x), uv.y) / 3.0;
+    var ao = mix(1.0, mix(0.42, 1.0, a), ao_weight);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let fade = clamp((projected - 3.0) / 6.0, 0.0, 1.0);
+    ao *= 1.0 - voxel_materials.detail.z * (1.0 - smoothing) * fade * ao_weight * (1.0 - smoothstep(0.0, 0.12, edge));
+    var bevel = vec2<f32>(0.0);
+    if projected > 3.0 && smoothing < 1.0 {
+        // Expose-bevel only when both front and side neighbor cells are open air.
+        let ex_u0 = !s0 && !solid_near(slot, key, cell - du);
+        let ex_u1 = !s1 && !solid_near(slot, key, cell + du);
+        let ex_v0 = !s2 && !solid_near(slot, key, cell - dv);
+        let ex_v1 = !s3 && !solid_near(slot, key, cell + dv);
+        let bu = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.x)), ex_u0)
+               + select(0.0, 1.0 - smoothstep(0.0, 0.10, 1.0 - uv.x), ex_u1);
+        let bv = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.y)), ex_v0)
+               + select(0.0, 1.0 - smoothstep(0.0, 0.10, 1.0 - uv.y), ex_v1);
+        bevel = vec2<f32>(bu, bv) * (0.25 * (1.0 - smoothing) * fade * ao_weight);
+    }
+    return SurfaceDetail(ao, bevel);
 }
 
 // Renderer-wide debug mode (`params.debug.x` & 0xff): 32 the voxel trace's
@@ -2163,6 +2316,7 @@ fn voxel_in_cell(c: ChunkDraw, cell: vec3<i32>, position: vec3<f32>) -> vec3<f32
 struct VoxelSceneSurface {
     albedo: vec3<f32>,
     roughness: f32,
+    metallic: f32,
     emissive: vec3<f32>,
     // In the face's texture frame (x along u, y against v, z out).
     normal: vec3<f32>,
@@ -2199,41 +2353,120 @@ fn textured_normal(n: vec3<f32>, t: vec3<f32>, c: ChunkDraw, axis: u32) -> vec3<
 // positive side) of hit cell `cell` of chunk `slot`, of `material` (the
 // material shown there), at eye-relative `position` (volume frame) seen
 // along unit `view`, lit with unit normal `shading` (volume frame: the
-// face rule's, `face_rule`/`face_lit`), by a footprint `pixel_m` wide;
-// `pixel` keys the material boundaries' jitter (`surface_look`). The one
-// shading of a terrain face: the G-buffer's publish writes it at a pixel's
-// footprint, the ray streams' `Full` surfaces at a ray's. The materials'
-// colour and its patches, the cell's pigment, corner occlusion and edges
-// (`surface_look`), the host's scene materials (textures, normal maps,
-// occlusion: `voxel_scene_surface`), the shore's swash; not metallic, a
-// dielectric's reflectance; what it emits (the row's emission, varied as
-// its colour); a material that lets light through is a thin two-sided
-// surface letting its share through, tinted by its colour. The occlusion
-// of the sky (the publish's screen samples) is the caller's.
-fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32, position: vec3<f32>, view: vec3<f32>, shading: vec3<f32>, pixel_m: f32, pixel: vec2<u32>) -> SurfaceData {
-    let c = chunk_frame(slot);
-    let look = surface_look(slot, cell, axis, sign, material, position, pixel_m, pixel);
-    var albedo = look.albedo;
-    let row = slot_material(material);
-    var roughness = row.roughness_metallic.x;
-    // The row's emission (its colour times its strength), varied voxel by
-    // voxel as its colour is.
-    let base = row.base_color.rgb;
-    var emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
-    let level = u32(key_level(chunk_keys[slot].x)) & 31u;
+// face rule's, `face_rule`/`face_lit`), by a footprint `pixel_m` wide.
+// The one shading of a terrain face: the G-buffer's publish writes it at a
+// pixel's footprint, the ray streams' `Full` surfaces at a ray's. The
+// materials' colour and patches, the cell's pigment, corner occlusion,
+// edges and bilinear leaf filtering (`surface_look`), the host's scene
+// materials (textures, normal maps, occlusion: `voxel_scene_surface`), the
+// shore's swash, full metallic workflow, emission and two-sided foliage
+// transmission. The occlusion of the sky (the publish's screen samples) is
+// the caller's.
+fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32, position: vec3<f32>, view: vec3<f32>, shading: vec3<f32>, pixel_m: f32) -> SurfaceData {
+    let cf = chunk_frame(slot);
+    let c = cell_frame(slot, cell);
+    let key = chunk_keys[slot];
+    let projected = length(c.m0.xyz) / max(pixel_m, 1e-6);
+    let local = vec3<f32>(c.i0.w, c.i1.w, c.i2.w)
+        + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
+    let smooth_ground = 1.0 - under_refined(key, projected);
+    let smoothing = voxel_materials.shape.x;
+    let voxel_px = params.planet.y / max(pixel_m, 1e-6);
+    let detail = surface_detail(slot, key, cell, axis, sign, local, pixel_m, projected, smooth_ground, smoothing);
+    let base_mat = min(material, 31u);
+    let leaf_blend = compute_leaf_blend(slot, cell, axis, sign, local, base_mat, projected);
+    let level = u32(key_level(key.x)) & 31u;
     // A footprint along the face over its width (the view's slant).
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
     let world_xz_from_eye = to_world(position).xz;
-    let scene = voxel_scene_surface(material, axis, sign, level, chunk_keys[slot].yzw * 64 + cell, voxel_in_cell(c, cell, position), pixel_m, slant, world_xz_from_eye);
+    let base_cell = key.yzw * 64 + cell;
+    let in_cell = voxel_in_cell(cf, cell, position);
+    let scene = voxel_scene_surface(base_mat, axis, sign, level, base_cell, in_cell, pixel_m, slant, world_xz_from_eye);
+
+    var albedo = vec3<f32>(0.0);
+    var roughness = 0.0;
+    var metallic = 0.0;
+    var emissive = vec3<f32>(0.0);
+    var transmitted = vec3<f32>(0.0);
     var occlusion = 1.0;
     var normal = shading;
+    var noise_ready = false;
+    var np = NoiseParams(vec3<i32>(0), 0.0, 1.0, 0.0);
+
     if scene.valid {
-        albedo = scene.albedo;
-        roughness = scene.roughness;
-        emissive = scene.emissive;
-        occlusion = scene.occlusion;
-        normal = textured_normal(normal, scene.normal, c, axis);
+        albedo = scene.albedo * leaf_blend.w_self;
+        roughness = scene.roughness * leaf_blend.w_self;
+        metallic = scene.metallic * leaf_blend.w_self;
+        emissive = scene.emissive * leaf_blend.w_self;
+        occlusion = scene.occlusion * leaf_blend.w_self;
+        normal = textured_normal(normal, scene.normal, cf, axis);
+        transmitted = material_transmitted(slot_material(base_mat), scene.albedo) * leaf_blend.w_self;
+        if leaf_blend.filtered > 0.0 && leaf_blend.any_other {
+            for (var k = 0u; k < 4u; k++) {
+                let wk = leaf_blend.weights[k];
+                if wk > 0.0 {
+                    let nb_mat = leaf_blend.mats[k];
+                    let nb_scene = voxel_scene_surface(nb_mat, axis, sign, level, base_cell, in_cell, pixel_m, slant, world_xz_from_eye);
+                    if nb_scene.valid {
+                        albedo += nb_scene.albedo * wk;
+                        roughness += nb_scene.roughness * wk;
+                        metallic += nb_scene.metallic * wk;
+                        emissive += nb_scene.emissive * wk;
+                        occlusion += nb_scene.occlusion * wk;
+                        transmitted += material_transmitted(slot_material(nb_mat), nb_scene.albedo) * wk;
+                    } else {
+                        if !noise_ready {
+                            np = voxel_noise_params(cell, c, projected, smooth_ground, smoothing);
+                            noise_ready = true;
+                        }
+                        let s = eval_material_sample(nb_mat, np.p, np.hue, pixel_m, np.mosaic, np.pigment);
+                        albedo += s.albedo * wk;
+                        roughness += s.roughness * wk;
+                        metallic += s.metallic * wk;
+                        emissive += s.emissive * wk;
+                        occlusion += wk;
+                        transmitted += s.transmitted * wk;
+                    }
+                }
+            }
+        }
+    } else {
+        np = voxel_noise_params(cell, c, projected, smooth_ground, smoothing);
+        let self_sample = eval_material_sample(base_mat, np.p, np.hue, pixel_m, np.mosaic, np.pigment);
+        albedo = self_sample.albedo * leaf_blend.w_self;
+        roughness = self_sample.roughness * leaf_blend.w_self;
+        metallic = self_sample.metallic * leaf_blend.w_self;
+        emissive = self_sample.emissive * leaf_blend.w_self;
+        transmitted = self_sample.transmitted * leaf_blend.w_self;
+        if leaf_blend.filtered > 0.0 && leaf_blend.any_other {
+            for (var k = 0u; k < 4u; k++) {
+                let wk = leaf_blend.weights[k];
+                if wk > 0.0 {
+                    let s = eval_material_sample(leaf_blend.mats[k], np.p, np.hue, pixel_m, np.mosaic, np.pigment);
+                    albedo += s.albedo * wk;
+                    roughness += s.roughness * wk;
+                    metallic += s.metallic * wk;
+                    emissive += s.emissive * wk;
+                    transmitted += s.transmitted * wk;
+                }
+            }
+        }
     }
+
+    if dot(detail.bevel, detail.bevel) > 0.0 {
+        let u_dir = normalize(select(c.m0.xyz, c.m1.xyz, axis == 0u));
+        let v_dir = normalize(select(c.m2.xyz, c.m1.xyz, axis == 2u));
+        normal = normalize(normal + u_dir * detail.bevel.x + v_dir * detail.bevel.y);
+    }
+
+    // Micro-staircase specular anti-aliasing across coarse LOD transitions.
+    let axis_world = select(select(c.m2.xyz, c.m1.xyz, axis == 1u), c.m0.xyz, axis == 0u);
+    let face_n = normalize(axis_world) * select(-1.0, 1.0, sign == 1u);
+    let coarse_blend = max(under_refined(key, projected), 1.0 - smoothstep(1.0, 3.0, voxel_px));
+    let cos_step = dot(face_n, shading);
+    let step_sin2 = max(1.0 - cos_step * cos_step, 0.0);
+    roughness = sqrt(clamp(roughness * roughness + 0.35 * step_sin2 * (1.0 - smoothing) * coarse_blend, 0.0, 1.0));
+
     // The land-side half of Ultra-Water's shared shore phase: an advancing
     // bore darkens and smooths the sand, with a narrow foam edge and a drying
     // wet line. The optional scene-material shader evaluates the shared field.
@@ -2245,13 +2478,14 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
         albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.84), edge_foam * 0.72);
         roughness = mix(roughness, 0.09, max(film, wetness * 0.8));
     }
-    var surface = surface_data(albedo, to_world(normal), clamp(roughness, 0.04, 1.0), 0.0, emissive);
-    surface.specular_f0 = vec3<f32>(0.03);
-    surface.ao = look.ao * occlusion;
+    let m = clamp(metallic, 0.0, 1.0);
+    var surface = surface_data(albedo, to_world(normal), clamp(roughness, 0.04, 1.0), m, emissive);
+    surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, m), vec3<f32>(0.0), vec3<f32>(0.999));
+    surface.ao = detail.ao * occlusion;
     // Materials that let light through are two-sided foliage: the light
     // behind comes through tinted by their colour, their share of it (what
     // lies between the light and the leaf is the light's visibility).
-    return surface_with_transmission(surface, material_transmitted(row, albedo));
+    return surface_with_transmission(surface, transmitted);
 }
 
 // `GBufferDepthOutput`: the frame's G-buffer targets and the depth
@@ -2284,7 +2518,7 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
     // The face's surface at the pixel's width there (`voxel_surface`, as a
     // ray's `Full` surface takes it at the ray's footprint), lit with the
     // shading pass's normal (in the volume's frame: the cell's axes).
-    var surface = voxel_surface(v.x, cell, axis, sign, material, position, normalize(position), to_local(shading.xyz), pixel_width(vec2<u32>(pixel.xy), size, t), vec2<u32>(pixel.xy));
+    var surface = voxel_surface(v.x, cell, axis, sign, material, position, normalize(position), to_local(shading.xyz), pixel_width(vec2<u32>(pixel.xy), size, t));
     // And the sky's share (the screen's samples, denoised).
     surface.ao *= textureLoad(hit_sky, p, 0).r;
     // Diagnostics: the colour, and what the face lets through with it.
@@ -5361,8 +5595,8 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
 // patches at the footprint, varied from the cell's centre (rock: the hit),
 // no voxel pigment, corner occlusion or textures (cells under the
 // footprint: GI's rays are a probe ray's square wide, decimetres to metres,
-// where the publish fades those out too); the row's roughness, not
-// metallic; its emission and the share it lets through, as `voxel_surface`.
+// where the publish fades those out too); the row's roughness and metallic;
+// its emission and the share it lets through, as `voxel_surface`.
 fn diffuse_surface(f: StreamFace) -> SurfaceData {
     var at = f.position;
     if f.slot != NONE {
@@ -5374,8 +5608,9 @@ fn diffuse_surface(f: StreamFace) -> SurfaceData {
     let row = slot_material(f.material);
     let base = row.base_color.rgb;
     let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
-    var surface = surface_data(albedo, to_world(f.shading), clamp(row.roughness_metallic.x, 0.04, 1.0), 0.0, emissive);
-    surface.specular_f0 = vec3<f32>(0.03);
+    let metallic = clamp(row.roughness_metallic.y, 0.0, 1.0);
+    var surface = surface_data(albedo, to_world(f.shading), clamp(row.roughness_metallic.x, 0.04, 1.0), metallic, emissive);
+    surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, metallic), vec3<f32>(0.0), vec3<f32>(0.999));
     return surface_with_transmission(surface, material_transmitted(row, albedo));
 }
 
@@ -5397,9 +5632,8 @@ fn ray_surface(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The surfaces of a `Full` stream's hits this volume found: each shaded as
 // the G-buffer's publish shades the face (`voxel_surface`), at the ray's
-// footprint, its material boundaries jittered by the ray's row as a
-// pixel's are by the pixel; a hit in rock, or from inside, the diffuse
-// surface (no face to shade).
+// footprint; a hit in rock, or from inside, the diffuse surface (no face
+// to shade).
 @compute @workgroup_size(64)
 fn ray_surface_full(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= ray_header.count { return; }
@@ -5408,7 +5642,7 @@ fn ray_surface_full(@builtin(global_invocation_id) id: vec3<u32>) {
     let f = stream_face(stream_rays[id.x], hit);
     var surface = diffuse_surface(f);
     if f.slot != NONE && !scene_hit_inside(hit) {
-        surface = voxel_surface(f.slot, f.cell, f.axis, f.sign, f.material, f.position, f.dir, f.shading, f.footprint, vec2<u32>(id.x & 63u, id.x >> 6u));
+        surface = voxel_surface(f.slot, f.cell, f.axis, f.sign, f.material, f.position, f.dir, f.shading, f.footprint);
     }
     stream_surfaces[id.x] = scene_surface_pack(surface, to_world(f.normal));
 }

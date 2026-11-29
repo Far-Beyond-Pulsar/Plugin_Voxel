@@ -28,7 +28,9 @@ pub(super) struct GenPipelines {
     pub tile_slopes: wgpu::ComputePipeline,
     pub feature_block_quads: wgpu::ComputePipeline,
     pub feature_block_nodes: wgpu::ComputePipeline,
+    pub feature_block_anchors: wgpu::ComputePipeline,
     pub feature_block_candidates: wgpu::ComputePipeline,
+    pub feature_block_relief: wgpu::ComputePipeline,
     pub tile_features: wgpu::ComputePipeline,
     pub chunk_columns: wgpu::ComputePipeline,
     pub chunk_cells: wgpu::ComputePipeline,
@@ -73,8 +75,12 @@ impl GenPipelines {
         let tile_slopes = kernels.add(|| compute(gen_layout, "tile_slopes_main"));
         let feature_block_quads = kernels.add(|| compute(gen_layout, "feature_block_quads_main"));
         let feature_block_nodes = kernels.add(|| compute(gen_layout, "feature_block_nodes_main"));
+        let feature_block_anchors =
+            kernels.add(|| compute(gen_layout, "feature_block_anchors_main"));
         let feature_block_candidates =
             kernels.add(|| compute(gen_layout, "feature_block_candidates_main"));
+        let feature_block_relief =
+            kernels.add(|| compute(gen_layout, "feature_block_relief_main"));
         let tile_features = kernels.add(|| compute(gen_layout, "tile_features_main"));
         let chunk_columns = kernels.add(|| compute(gen_layout, "chunk_columns_main"));
         let chunk_cells = kernels.add(|| compute(gen_layout, "chunk_cells_main"));
@@ -93,7 +99,9 @@ impl GenPipelines {
             tile_slopes: tile_slopes.take(),
             feature_block_quads: feature_block_quads.take(),
             feature_block_nodes: feature_block_nodes.take(),
+            feature_block_anchors: feature_block_anchors.take(),
             feature_block_candidates: feature_block_candidates.take(),
+            feature_block_relief: feature_block_relief.take(),
             tile_features: tile_features.take(),
             chunk_columns: chunk_columns.take(),
             chunk_cells: chunk_cells.take(),
@@ -161,7 +169,7 @@ pub(super) struct Volume {
     /// Its terrain program's tables (`terrain_tables`: its planet's maps)
     /// and regions (`terrain_regions`: its streams), kept resident for the
     /// footprints it generates, and each footprint's region keys.
-    pub terrain_tables: wgpu::Buffer,
+    pub terrain_tables: std::sync::Arc<wgpu::Buffer>,
     pub regions: crate::engine::RegionPool,
     pub region_key_cache: FxHashMap<Footprint, std::sync::Arc<[[u32; 2]]>>,
     /// Its planet's volume layer (whose cave networks read ground columns
@@ -651,6 +659,35 @@ impl Volume {
         self.pool.grow(size);
         self.pool_measured.resize(size, None);
     }
+
+    /// Shrinks the footprint pool back down to the initial lazy slab size once
+    /// the volume has gone idle with no queued generation work.
+    pub fn shrink_footprints(&mut self, device: &wgpu::Device) {
+        let size = self.pool_max.min(super::FOOTPRINT_POOL_START).max(1);
+        if self.pool.len() <= size {
+            return;
+        }
+        let n = size as u64;
+        let buffer = |label: &str, bytes: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        self.tile_data = buffer("chunk footprint columns", n * TILE_COLUMNS * 16);
+        self.tile_cave_data = buffer("chunk footprint caves", n * CAVE_SLOT_BYTES);
+        self.tile_slope_data = buffer("chunk footprint slopes", n * SLOPE_STRIDE * 4);
+        self.tile_placements = buffer(
+            "chunk footprint placements",
+            (n * self.placement_stride).max(8),
+        );
+        self.pool = super::SlotPool::new(size);
+        self.pool_measured = vec![None; size];
+    }
 }
 
 /// Drawing's pipelines for one world form (`draw_source`: spheres and
@@ -699,8 +736,10 @@ pub(super) struct DrawPipelines {
     /// Opens rects of an orthographic view's exits (`trace_view`'s `open`).
     pub exits_open: wgpu::RenderPipeline,
     /// The publish with the host's scene materials (devices with texture
-    /// binding arrays: `SceneState`'s layout).
+    /// binding arrays: `SceneState`'s layout), and its compiled shader module
+    /// shared with `RayKernel::SurfaceFull`.
     pub publish_scene: Option<wgpu::RenderPipeline>,
+    pub scene_module: Option<wgpu::ShaderModule>,
 }
 
 impl DrawPipelines {
@@ -900,7 +939,7 @@ impl DrawPipelines {
                         ],
                         immediate_size: 0,
                     });
-                helio_core::shader::create_render_pipeline(
+                let pipeline = helio_core::shader::create_render_pipeline(
                     device,
                     wgpu::RenderPipelineDescriptor {
                         label: Some("chunk gbuffer (scene materials)"),
@@ -923,7 +962,8 @@ impl DrawPipelines {
                         multiview_mask: None,
                         cache: None,
                     },
-                )
+                );
+                (pipeline, module)
             })
         });
         let seed_outside = kernels.add(|| seed("seed_vertex", "seed_fragment"));
@@ -1047,6 +1087,7 @@ impl DrawPipelines {
         let feedback =
             kernels.add(|| tiled("chunk feedback", &layout(&layouts.feedback), "feedback"));
         kernels.compile();
+        let (publish_scene, scene_module) = publish_scene.take().unzip();
         Self {
             seed_outside: seed_outside.take(),
             seed_inside: seed_inside.take(),
@@ -1076,7 +1117,8 @@ impl DrawPipelines {
             feedback: feedback.take(),
             publish: publish.take(),
             exits_open: exits_open.take(),
-            publish_scene: publish_scene.take(),
+            publish_scene,
+            scene_module,
             module,
         }
     }
@@ -1286,14 +1328,14 @@ impl ChunkWorld {
         let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let features = planet.features();
         let placement_stride = features.stride as u64 * 8;
-        // A pool of two batches' footprints, growing up to the capacity's
-        // (at least two batches'), no more than the world has.
+        // A lazy pool starting small and doubling up to the capacity's limit,
+        // no more than the world has.
         let pool_max = (self.capacity.footprints as u64)
             .min(binding / (TILE_COLUMNS * 16))
             .min(binding / placement_stride.max(1))
-            .max(2 * TILE_BATCH as u64)
-            .min(footprints_of(&grid).max(1)) as usize;
-        let pool_size = pool_max.min(2 * TILE_BATCH);
+            .min(footprints_of(&grid).max(1))
+            .max(1) as usize;
+        let pool_size = pool_max.min(FOOTPRINT_POOL_START);
         let g = s | wgpu::BufferUsages::COPY_SRC;
         // Brushes kept analytic: the large ones, then the recent ones.
         let edits = planet.edits();
@@ -1344,6 +1386,7 @@ impl ChunkWorld {
             self.tile_node_data =
                 buffer("chunk tile nodes", node_bytes, wgpu::BufferUsages::STORAGE);
         }
+        let terrain_tables = self.shared_terrain_tables(&program);
         // Its planner from the next update (with that update's settings).
         self.unplanned.push(index16);
         self.motion_version += 1;
@@ -1376,7 +1419,7 @@ impl ChunkWorld {
                 contents: &terrain_bytes(&program),
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
-            terrain_tables: crate::engine::tables_buffer(&device, &program),
+            terrain_tables,
             regions: crate::engine::RegionPool::new(&device, &program, REGION_CAPACITY),
             region_key_cache: Default::default(),
             volume_layer: planet.volumes().cloned(),
@@ -1598,6 +1641,29 @@ impl ChunkWorld {
         if current.is_none_or(|c| nearest < 0.5 * c) {
             self.primary = Some(best);
         }
+    }
+
+    fn shared_terrain_tables(
+        &mut self,
+        program: &crate::terrain::TerrainProgram,
+    ) -> std::sync::Arc<wgpu::Buffer> {
+        self.terrain_tables
+            .retain(|entry| entry.source.strong_count() > 0 && entry.buffer.strong_count() > 0);
+        let ptr = std::sync::Arc::as_ptr(&program.tables);
+        if let Some(buffer) = self
+            .terrain_tables
+            .iter()
+            .find(|entry| std::ptr::eq(entry.source.as_ptr(), ptr))
+            .and_then(|entry| entry.buffer.upgrade())
+        {
+            return buffer;
+        }
+        let buffer = std::sync::Arc::new(crate::engine::tables_buffer(&self.device, program));
+        self.terrain_tables.push(super::SharedTable {
+            source: std::sync::Arc::downgrade(&program.tables),
+            buffer: std::sync::Arc::downgrade(&buffer),
+        });
+        buffer
     }
 
     pub(super) fn volume(&self, id: VolumeId) -> Option<&Volume> {

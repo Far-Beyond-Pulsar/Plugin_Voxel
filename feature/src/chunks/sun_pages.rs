@@ -897,6 +897,8 @@ pub(super) struct Planned {
 /// which the requests' own latency (read back a frame or two late) already
 /// covers. The render thread keeps what only it knows: each physical page's
 /// near plane, set where it records the trace ([`Self::traced`]).
+const MAX_SUN_PLANNER_RESTARTS: u32 = 3;
+
 pub(super) struct SunPlanner {
     pub finest: f64,
     jobs: std::sync::mpsc::Sender<PlanJob>,
@@ -904,6 +906,8 @@ pub(super) struct SunPlanner {
     /// Whether a job is on the thread (its plan not taken yet), and the
     /// inputs gathered for the next one while it is.
     in_flight: bool,
+    restarts: u32,
+    stopped: bool,
     next: Option<PlanJob>,
     /// The epochs of the plan taken last (current first).
     pub epochs: Vec<EpochGrid>,
@@ -919,9 +923,13 @@ pub(super) struct SunPlanner {
 }
 
 impl SunPlanner {
-    /// A planner for a world whose finest voxel is `voxel` m
-    /// ([`SunPages::new`]), its thread started.
-    pub fn spawn(voxel: f64) -> Self {
+    fn spawn_worker(
+        voxel: f64,
+    ) -> (
+        f64,
+        std::sync::mpsc::Sender<PlanJob>,
+        std::sync::mpsc::Receiver<Planned>,
+    ) {
         let (jobs, inbox) = std::sync::mpsc::channel::<PlanJob>();
         let (outbox, plans) = std::sync::mpsc::channel();
         let pages = SunPages::new(voxel);
@@ -959,11 +967,20 @@ impl SunPlanner {
             },
         )
         .expect("the sun pages planner thread starts");
+        (finest, jobs, plans)
+    }
+
+    /// A planner for a world whose finest voxel is `voxel` m
+    /// ([`SunPages::new`]), its thread started.
+    pub fn spawn(voxel: f64) -> Self {
+        let (finest, jobs, plans) = Self::spawn_worker(voxel);
         Self {
             finest,
             jobs,
             plans: std::sync::Mutex::new(plans),
             in_flight: false,
+            restarts: 0,
+            stopped: false,
             next: None,
             epochs: Vec::new(),
             nears: vec![(u64::MAX, 0.0); SUN_OCCLUSION_PHYSICAL as usize],
@@ -973,11 +990,41 @@ impl SunPlanner {
         }
     }
 
+    fn handle_disconnect(&mut self, pending: Option<PlanJob>) {
+        self.in_flight = false;
+        if self.restarts < MAX_SUN_PLANNER_RESTARTS {
+            self.restarts += 1;
+            eprintln!(
+                "VOXEL error: the sun pages planner stopped; restarting ({}/{})",
+                self.restarts, MAX_SUN_PLANNER_RESTARTS
+            );
+            let (_, jobs, plans) = Self::spawn_worker(self.finest);
+            self.jobs = jobs;
+            self.plans = std::sync::Mutex::new(plans);
+            self.nears.fill((u64::MAX, 0.0));
+            if let Some(job) = pending.or_else(|| self.next.take()) {
+                if self.jobs.send(job).is_ok() {
+                    self.in_flight = true;
+                } else {
+                    self.stopped = true;
+                    eprintln!("VOXEL error: the sun pages planner stopped permanently");
+                }
+            }
+        } else if !self.stopped {
+            self.stopped = true;
+            self.next = None;
+            eprintln!("VOXEL error: the sun pages planner stopped permanently");
+        }
+    }
+
     /// A frame's inputs for the next plan: on the planner's thread at once
     /// when it is free, else with the frames' after it when it is (their
     /// requests and boxes together, the latest frame's eye, sun and
     /// settling).
     pub fn queue(&mut self, job: PlanJob) {
+        if self.stopped {
+            return;
+        }
         let next = match self.next.take() {
             Some(mut next) => {
                 next.asked.extend(job.asked);
@@ -994,8 +1041,9 @@ impl SunPlanner {
         };
         if self.in_flight {
             self.next = Some(next);
+        } else if let Err(err) = self.jobs.send(next) {
+            self.handle_disconnect(Some(err.0));
         } else {
-            self.jobs.send(next).expect("the sun pages planner runs");
             self.in_flight = true;
         }
     }
@@ -1022,7 +1070,8 @@ impl SunPlanner {
             Ok(planned) => planned,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                panic!("the sun pages planner stopped")
+                self.handle_disconnect(None);
+                return None;
             }
         };
         self.in_flight = false;

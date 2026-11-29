@@ -233,6 +233,8 @@ pub struct DrawnSet {
     /// Entries: key then value.
     table: Vec<[i32; 4]>,
     mask: u32,
+    max_entries: usize,
+    rebuilt: bool,
     /// Entries changed since the last upload.
     dirty: Vec<u32>,
     /// Bumped whenever `list` changes (its slots are uploaded then).
@@ -257,10 +259,22 @@ impl DrawnSet {
             top_levels: Vec::new(),
             table: vec![EMPTY; 2 * entries],
             mask: entries as u32 - 1,
+            max_entries: (1 << 20).max(entries),
+            rebuilt: false,
             dirty: Vec::new(),
             version: 0,
             rocks: FxHashMap::default(),
         }
+    }
+
+    /// Cap automatic open-addressed table growth (`max_entries` is a power of two).
+    pub fn set_max_table_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(self.table.len() / 2);
+    }
+
+    /// Whether the backing table was reallocated and rehashed since the last call.
+    pub fn take_table_rebuilt(&mut self) -> bool {
+        std::mem::take(&mut self.rebuilt)
     }
 
     /// What Solid or Buried node `key`, added by the next update, shows
@@ -278,15 +292,37 @@ impl DrawnSet {
         if entries <= self.table.len() / 2 {
             return false;
         }
+        self.rehash_table(entries);
+        true
+    }
+
+    /// Whether the open-addressed table is at or above a 50% load factor.
+    pub fn needs_table_growth(&self) -> bool {
+        self.entries.len() * 2 >= self.table.len() / 2
+    }
+
+    /// Double the open-addressed table up to `max_entries` (a power of two),
+    /// returning whether it grew (its entries placed again: upload it whole).
+    pub fn grow_table(&mut self, max_entries: usize) -> bool {
+        let cap = self.table.len() / 2;
+        let next = (cap * 2).min(max_entries);
+        if !next.is_power_of_two() || next <= cap {
+            return false;
+        }
+        self.rehash_table(next);
+        true
+    }
+
+    fn rehash_table(&mut self, entries: usize) {
         let old = std::mem::replace(&mut self.table, vec![EMPTY; 2 * entries]);
         self.mask = entries as u32 - 1;
         for pair in old.chunks_exact(2) {
             if pair[0][0] != -1 {
-                self.put(pair[0], pair[1]);
+                self.insert_slot(pair[0], pair[1]);
             }
         }
         self.dirty.clear();
-        true
+        self.rebuilt = true;
     }
 
     pub fn mask(&self) -> u32 {
@@ -677,24 +713,47 @@ impl DrawnSet {
 
     /// Set entry `key`'s value, adding the entry if absent.
     fn put(&mut self, key: [i32; 4], value: [i32; 4]) {
+        while self.needs_table_growth() && self.grow_table(self.max_entries) {}
+        let i = self.insert_slot(key, value);
+        if !self.rebuilt {
+            self.dirty.push(i);
+        }
+    }
+
+    fn insert_slot(&mut self, key: [i32; 4], value: [i32; 4]) -> u32 {
+        let cap = self.mask as usize + 1;
         let mut i = key_hash(key) & self.mask;
-        while self.table[2 * i as usize][0] != -1 && self.table[2 * i as usize] != key {
+        for _ in 0..cap {
+            let cur = self.table[2 * i as usize];
+            if cur[0] == -1 || cur == key {
+                self.table[2 * i as usize] = key;
+                self.table[2 * i as usize + 1] = value;
+                return i;
+            }
             i = (i + 1) & self.mask;
         }
-        self.table[2 * i as usize] = key;
-        self.table[2 * i as usize + 1] = value;
-        self.dirty.push(i);
+        panic!("chunk_table saturated ({} entries)", self.entries.len());
     }
 
     /// Remove entry `key` (present).
     fn take(&mut self, key: [i32; 4]) {
         // Find the entry, then shift the run after it back.
+        let cap = self.mask as usize + 1;
         let mut i = key_hash(key) & self.mask;
-        while self.table[2 * i as usize] != key {
+        let mut found = false;
+        for _ in 0..cap {
+            if self.table[2 * i as usize] == key {
+                found = true;
+                break;
+            }
+            if self.table[2 * i as usize][0] == -1 {
+                break;
+            }
             i = (i + 1) & self.mask;
         }
+        assert!(found, "chunk_table missing key {key:?}");
         let mut j = i;
-        loop {
+        for _ in 0..cap {
             j = (j + 1) & self.mask;
             let k = self.table[2 * j as usize];
             if k[0] == -1 {
@@ -1095,6 +1154,19 @@ mod tests {
                     assert_eq!(set.find(at(n).table_key()), None);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn table_grows_independently_when_uniform_nodes_pass_half_load() {
+        let mut set = DrawnSet::new(64, 64);
+        set.set_top_level(0, 6);
+        let drawn: Vec<(NodeKey, Kind)> = (0..40).map(|n| (node(0, n, 0, 0), Kind::Solid)).collect();
+        set.update(&drawn, &[], &Default::default(), 1, |_| None);
+        assert!(set.take_table_rebuilt());
+        assert!(!set.needs_table_growth());
+        for (k, _) in &drawn {
+            assert_eq!(set.find(k.table_key()).map(|v| v[1]), Some(1));
         }
     }
 }

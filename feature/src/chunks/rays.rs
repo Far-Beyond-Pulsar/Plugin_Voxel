@@ -195,22 +195,31 @@ impl RayKernels {
 }
 
 /// A form's ray kernels, each compiling off the frame on its own
-/// ([`RayKernel`]): those asked for so far.
+/// ([`RayKernel`]): those asked for so far, plus the scene-textured `Full`
+/// surface kernel when scene materials are active.
 #[derive(Clone, Default)]
 pub struct FormRayKernels {
     kernels: [Option<Arc<Compiling<wgpu::ComputePipeline>>>; 6],
+    scene_full: Option<Arc<Compiling<wgpu::ComputePipeline>>>,
 }
 
 impl FormRayKernels {
     /// Starts compiling the kernels of `wanted` not started yet over the
     /// form's draw `module`, in their order (`RayKernel::order`): a later
     /// order once every kernel of the earlier ones it started has finished.
+    /// When `scene` is provided (`scene_module`, textures layout, shore layout),
+    /// also compiles the scene-textured `ray_surface_full` pipeline.
     pub(super) fn start(
         &mut self,
         device: &wgpu::Device,
         layouts: &DrawLayouts,
         module: &wgpu::ShaderModule,
         wanted: RayKernels,
+        scene: Option<(
+            &wgpu::ShaderModule,
+            &wgpu::BindGroupLayout,
+            &wgpu::BindGroupLayout,
+        )>,
     ) {
         for order in 0..2 {
             let mut started = false;
@@ -225,6 +234,45 @@ impl FormRayKernels {
                     )));
                 }
                 started = true;
+            }
+            if order == 1 && wanted.contains(RayKernel::SurfaceFull) && self.scene_full.is_none() {
+                if let Some((scene_module, textures, shore_params)) = scene {
+                    let (layouts, scene_module, textures, shore_params) = (
+                        layouts.clone(),
+                        scene_module.clone(),
+                        textures.clone(),
+                        shore_params.clone(),
+                    );
+                    self.scene_full = Some(Arc::new(Compiling::start(
+                        device,
+                        "voxel ray surfaces (scene full)",
+                        move |device| {
+                            let layout =
+                                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                    label: None,
+                                    bind_group_layouts: &[
+                                        Some(&layouts.draw),
+                                        Some(&layouts.ray_surfaces),
+                                        Some(&textures),
+                                        Some(&shore_params),
+                                    ],
+                                    immediate_size: 0,
+                                });
+                            helio_core::shader::create_compute_pipeline(
+                                device,
+                                wgpu::ComputePipelineDescriptor {
+                                    label: Some("voxel ray surfaces (scene full)"),
+                                    layout: Some(&layout),
+                                    module: &scene_module,
+                                    entry_point: Some("ray_surface_full"),
+                                    compilation_options: Default::default(),
+                                    cache: None,
+                                },
+                            )
+                        },
+                    )));
+                    started = true;
+                }
             }
             let pending = wanted.iter().filter(|k| k.order() == order).any(|k| {
                 self.kernels[k as usize]
@@ -244,6 +292,11 @@ impl FormRayKernels {
             .and_then(|c| c.ready())
     }
 
+    /// Scene-textured `ray_surface_full` pipeline, once compiled.
+    pub fn ready_scene_full(&self) -> Option<&wgpu::ComputePipeline> {
+        self.scene_full.as_ref().and_then(|c| c.ready())
+    }
+
     /// Kernel `kernel`'s pipeline, of a form whose kernels a stream checked
     /// ready ([`RayCut::kernels`]).
     fn get(&self, kernel: RayKernel) -> &wgpu::ComputePipeline {
@@ -258,7 +311,7 @@ impl FormRayKernels {
     /// Blocks until every kernel started has finished compiling, or one
     /// failed: for tests and offline tools.
     pub(super) fn wait(&self) -> Result<(), String> {
-        for c in self.kernels.iter().flatten() {
+        for c in self.kernels.iter().flatten().chain(&self.scene_full) {
             c.wait().map_err(str::to_owned)?;
         }
         Ok(())
@@ -288,6 +341,9 @@ pub struct RayCut {
     /// The sun's occlusion pages, which answer occlusion rays along the sun
     /// past their first texels (chunk_draw.wgsl `paged_occlusion`).
     pub(super) sun: SunPages,
+    /// Optional scene material textures and water shore parameters for
+    /// scene-textured `SurfaceDetail::Full` rays.
+    pub(super) scene: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
 }
 
 /// What occlusion rays read of the sun's occlusion pages
@@ -638,8 +694,19 @@ impl StreamTracer {
             let Some(kernels) = cut.kernels(v.plane, self.kernels()) else {
                 continue;
             };
-            pass.set_pipeline(kernels.get(surface));
             pass.set_bind_group(0, &v.group, &[]);
+            if self.detail == SurfaceDetail::Full {
+                if let (Some((textures, shore_params)), Some(pipe)) =
+                    (&cut.scene, kernels.ready_scene_full())
+                {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(2, textures, &[]);
+                    pass.set_bind_group(3, shore_params, &[]);
+                    pass.dispatch_workgroups_indirect(stream.header, 0);
+                    continue;
+                }
+            }
+            pass.set_pipeline(kernels.get(surface));
             pass.dispatch_workgroups_indirect(stream.header, 0);
         }
     }

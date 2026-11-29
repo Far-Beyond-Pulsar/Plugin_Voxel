@@ -11,20 +11,31 @@
 //! through the cut in a compute pass (shaders/chunk_draw.wgsl), and reports
 //! what rays met so detail goes where it is seen.
 
+mod brick_cache;
 mod candidates;
 pub mod classify;
 mod drawn;
+mod kept;
 mod kernels;
 mod sun_pages;
+mod targets;
 mod volumes;
+use brick_cache::{BrickCache, BRICK_BYTES};
+use kept::{Kept, PackReadback, KEPT_FORMAT};
+pub use kept::KeptChunks;
 pub use sun_pages::SunPageStats;
+use targets::{
+    params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
+    OCCLUSION_PARAMS_STRIDE, OCCLUSION_VIEW, SEED_FORMAT, SUN_REQUEST_BYTES,
+};
+pub use targets::{CaptureState, CaptureView, LocalTargets, SceneLights, Targets};
 pub mod ground;
 pub mod pass;
 pub mod rays;
 pub mod residency;
 pub mod scene;
 
-use crate::edit_store::{Brick, ColumnKey, EditStore};
+use crate::edit_store::{ColumnKey, EditStore};
 use crate::edits::FaceBrush;
 use crate::engine::{terrain_bytes, terrain_source, WorldGpu};
 use crate::grid::Grid;
@@ -82,14 +93,7 @@ const PACK_WORDS: u64 = 1 << 19;
 const MAX_PACKS: usize = 64;
 /// Bytes a kept chunk counts besides its pack (its entry).
 const KEPT_OVERHEAD: usize = 64;
-/// Kept chunks' bytes (`KeptChunks::to_bytes`): magic, and the pack format
-/// (bump with `pack_main`'s layout).
-const KEPT_MAGIC: [u8; 4] = *b"HVPK";
-const KEPT_FORMAT: u16 = 2;
-
-/// A uniform brick's table entry flag (`UNIFORM_BRICK` of
-/// chunk_generate.wgsl): its cells' one edit in the low 16 bits.
-const UNIFORM_BRICK: u32 = 0x4000_0000;
+/// Kept chunks' bytes (`KeptChunks::to_bytes`): see `kept.rs`.
 /// Words a chunk job's column bits take (`FEATURE_JOB_WORDS` of
 /// chunk_generate.wgsl).
 const FEATURE_JOB_WORDS: u64 = 128;
@@ -152,11 +156,13 @@ struct TileJob {
 
 /// Footprints a volume's pool holds at most by default: their columns, cave
 /// primitives and material slopes (70 KB each), within what the device
-/// binds. A pool
-/// starts at two batches' and doubles when it would reuse a slot used in
-/// the last `FOOTPRINT_RECENT` frames (`Volume::grow_footprints`).
+/// binds. A pool starts at `FOOTPRINT_POOL_START` and doubles when it would
+/// reuse a slot used in the last `FOOTPRINT_RECENT` frames
+/// (`Volume::grow_footprints`).
 const FOOTPRINT_POOL: usize = 2048;
+const FOOTPRINT_POOL_START: usize = 128;
 const FOOTPRINT_RECENT: u64 = 120;
+const FOOTPRINT_IDLE_SHRINK: u64 = 600;
 /// A footprint's cave primitives' bytes.
 const CAVE_SLOT_BYTES: u64 = crate::volumes::CAVE_SLOT_WORDS as u64 * 4;
 /// Material slope words a footprint (`SLOPE_STRIDE` of chunk_generate.wgsl:
@@ -311,6 +317,8 @@ struct SlotPool<K> {
     used: Vec<u64>,
     referenced: Vec<bool>,
     hand: usize,
+    /// Frame when a slot was last requested via [`Self::take`].
+    last_used: u64,
     /// Whether a slot used in the last `FOOTPRINT_RECENT` frames was reused
     /// (or none was free) since the pool last grew.
     pressed: bool,
@@ -324,12 +332,17 @@ impl<K: Copy + Eq + std::hash::Hash> SlotPool<K> {
             used: vec![u64::MAX; size],
             referenced: vec![false; size],
             hand: 0,
+            last_used: 0,
             pressed: false,
         }
     }
 
     fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    fn idle_for(&self, frame: u64, threshold: u64) -> bool {
+        frame.saturating_sub(self.last_used) >= threshold
     }
 
     /// `size` slots (no fewer than before), the new ones free.
@@ -343,6 +356,7 @@ impl<K: Copy + Eq + std::hash::Hash> SlotPool<K> {
     /// `key`'s slot at `frame`, and whether its data is there already;
     /// none when every slot serves this frame.
     fn take(&mut self, key: K, frame: u64) -> Option<(u32, bool)> {
+        self.last_used = frame;
         if let Some(&slot) = self.slots.get(&key) {
             self.used[slot as usize] = frame;
             self.referenced[slot as usize] = true;
@@ -509,6 +523,11 @@ struct DrawParams {
     lighting: [u32; 4],
     /// x: [`LightingConfig::local_lights`].
     lights: [u32; 4],
+    /// This volume's slice of `drawn_slots`: start offset (x) and chunk
+    /// count (y).
+    cull: [u32; 4],
+    /// Optional camera clip plane in this volume's eye-relative frame.
+    clip_plane: [f32; 4],
 }
 
 /// A pass rectangle's origin's alignment (pixels): whole workgroups of
@@ -644,6 +663,35 @@ struct ViewInput {
     drawn: u32,
     light_eye: Option<Vec3>,
     ortho: Option<(Vec3, f32)>,
+    mirrored: bool,
+    /// Eye-relative world clip plane `[nx, ny, nz, d_eye]`; zero `xyz` disables clipping.
+    clip_plane: [f32; 4],
+    space: Option<u32>,
+}
+
+/// Convert a frame-space clip plane `(n_world, d_frame)` (`dot(n, p) + d >= 0`
+/// kept) to an eye-relative world unit-normal clip plane, or `[0.0; 4]`.
+fn eye_relative_clip_plane(clip_frame: [f32; 4], eye_frame: Vec3) -> [f32; 4] {
+    let n = Vec3::from_slice(&clip_frame[..3]);
+    let len = n.length();
+    if !len.is_finite() || len <= 1e-12 {
+        return [0.0; 4];
+    }
+    let unit = n / len;
+    let d = clip_frame[3] / len;
+    [unit.x, unit.y, unit.z, unit.dot(eye_frame) + d]
+}
+
+/// Transform a frame-space clip plane into a volume's local eye-relative frame.
+#[cfg_attr(not(test), allow(dead_code))]
+fn local_clip_plane(clip_frame: [f32; 4], eye_frame: Vec3, rotation: glam::DQuat) -> [f32; 4] {
+    let eye_rel = eye_relative_clip_plane(clip_frame, eye_frame);
+    let n = Vec3::from_slice(&eye_rel[..3]);
+    if n == Vec3::ZERO {
+        return [0.0; 4];
+    }
+    let local_n = (rotation.inverse() * n.as_dvec3()).as_vec3();
+    [local_n.x, local_n.y, local_n.z, eye_rel[3]]
 }
 
 /// Where a volume's points were at the last frame, as a matrix of their
@@ -699,256 +747,6 @@ fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
 /// Frames the sun's occlusion pages may take to converge after the
 /// residency settles before `ChunkWorld::settled` stops waiting for them.
 const PAGES_SETTLE_FRAMES: u64 = 180;
-
-/// A sun occlusion trace view's side in texels (`sun_pages::VIEW_PAGES`
-/// pages).
-const OCCLUSION_VIEW: u32 = sun_pages::VIEW_PAGES as u32 * helio_light_api::SUN_OCCLUSION_PAGE;
-/// Bytes of the pages a frame's shadow pass asks for: a bit a window page
-/// of every level.
-const SUN_REQUEST_BYTES: u64 = (sun_pages::LEVELS as u64
-    * helio_light_api::SUN_OCCLUSION_WINDOW as u64
-    * helio_light_api::SUN_OCCLUSION_WINDOW as u64)
-    / 8;
-/// Bytes of a trace view's parameters in the ring (aligned for copies).
-const OCCLUSION_PARAMS_STRIDE: u64 =
-    (std::mem::size_of::<DrawParams>() as u64).next_multiple_of(256);
-
-/// A frame's page requests on their way back, and what they were asked
-/// against.
-struct RequestSlot {
-    slot: ReachSlot,
-    asking: Option<sun_pages::Asking>,
-}
-
-/// The sun's occlusion by the terrain (`ChunkWorld::draw_sun_occlusion`,
-/// `helio_light_api::sun_occlusion`): the trace views' own buffers
-/// (their volumes' parameters a pass each in a ring, copied in order into
-/// each volume's sun view; the ring's room in passes) and targets,
-/// the atlas of physical pages, the page tables and near planes, the frame,
-/// the pages the shadow pass asks for and their copies back, and the pages
-/// planned on the CPU.
-struct SunOcclusion {
-    params_ring: wgpu::Buffer,
-    ring_passes: u64,
-    cull_state: wgpu::Buffer,
-    cull_bins: wgpu::Buffer,
-    draw_list: wgpu::Buffer,
-    seed_args: wgpu::Buffer,
-    buried: wgpu::Buffer,
-    counters: wgpu::Buffer,
-    targets: OrthoTargets,
-    atlas: wgpu::Texture,
-    atlas_view: wgpu::TextureView,
-    pages_buffer: wgpu::Buffer,
-    frame: wgpu::Buffer,
-    requests: wgpu::Buffer,
-    request_slots: Vec<RequestSlot>,
-    /// What this frame's shadow pass asks against (`draw_sun_occlusion`).
-    asking: Option<sun_pages::Asking>,
-    /// A page of zeros: pages with no terrain under them.
-    empty: wgpu::Buffer,
-    /// The pages' planner, on its own thread a frame ahead.
-    pages: sun_pages::SunPlanner,
-    /// Each volume's placement when last seen (a move changes the
-    /// occluders where it was and is).
-    placed: FxHashMap<u16, crate::volume::VolumeTransform>,
-    /// The last frame drawn, and the frame since which the residency has
-    /// been settled (`ChunkWorld::settled`).
-    drawn_frame: u64,
-    settled_since: Option<u64>,
-}
-
-impl SunOcclusion {
-    fn new(device: &wgpu::Device, voxel: f64) -> Self {
-        use helio_light_api as so;
-        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let s = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let max_chunks = (device.limits().max_storage_buffer_binding_size / 4).min(1 << 20) as u64;
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("chunk sun occlusion atlas"),
-            size: wgpu::Extent3d {
-                width: so::SUN_OCCLUSION_ATLAS_SIDE,
-                height: so::SUN_OCCLUSION_ATLAS_SIDE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: so::SUN_OCCLUSION_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        Self {
-            params_ring: params_ring(device, sun_pages::MAX_VIEWS as u64),
-            ring_passes: sun_pages::MAX_VIEWS as u64,
-            cull_state: buffer("chunk sun cull", CULL_BYTES, s),
-            cull_bins: buffer("chunk sun cull bins", max_chunks * 4, s),
-            draw_list: buffer("chunk sun draw list", max_chunks * 4, s),
-            seed_args: buffer("chunk sun seed draws", 32, s | wgpu::BufferUsages::INDIRECT),
-            buried: buffer("chunk sun buried hits", BURIED_BYTES, s),
-            counters: buffer("chunk sun counters", 1024, s),
-            targets: OrthoTargets::new(device, [OCCLUSION_VIEW; 2]),
-            atlas_view: view(&atlas),
-            atlas,
-            pages_buffer: buffer(
-                "chunk sun occlusion pages",
-                so::SUN_OCCLUSION_PAGES_BYTES,
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            ),
-            frame: buffer(
-                "chunk sun occlusion frame",
-                so::SUN_OCCLUSION_FRAME_BYTES,
-                wgpu::BufferUsages::UNIFORM
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            ),
-            requests: buffer(
-                "chunk sun occlusion requests",
-                SUN_REQUEST_BYTES,
-                s | wgpu::BufferUsages::COPY_SRC,
-            ),
-            request_slots: (0..3)
-                .map(|_| RequestSlot {
-                    slot: ReachSlot {
-                        buffer: buffer(
-                            "chunk sun occlusion requests read",
-                            SUN_REQUEST_BYTES,
-                            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                        ),
-                        state: ReachState::Free,
-                        bytes: SUN_REQUEST_BYTES,
-                    },
-                    asking: None,
-                })
-                .collect(),
-            asking: None,
-            empty: buffer(
-                "chunk sun occlusion empty page",
-                u64::from(so::SUN_OCCLUSION_PAGE * so::SUN_OCCLUSION_PAGE * 4),
-                wgpu::BufferUsages::COPY_SRC,
-            ),
-            pages: sun_pages::SunPlanner::spawn(voxel),
-            placed: FxHashMap::default(),
-            drawn_frame: 0,
-            settled_since: None,
-        }
-    }
-}
-
-/// A ring of trace views' parameters for `passes` passes.
-fn params_ring(device: &wgpu::Device, passes: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("chunk sun params ring"),
-        size: OCCLUSION_PARAMS_STRIDE * passes,
-        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-/// The targets of an orthographic trace view (`trace_view`): seed, its
-/// depth, visibility, colour, distance and exits.
-struct OrthoTargets {
-    seed: wgpu::Texture,
-    depth: wgpu::Texture,
-    visibility: wgpu::Texture,
-    colour: wgpu::Texture,
-    distance: wgpu::Texture,
-    exits: wgpu::Texture,
-}
-
-impl OrthoTargets {
-    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let texture = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: usage | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            })
-        };
-        let a = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let s = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        Self {
-            seed: texture("chunk sun seed", SEED_FORMAT, a),
-            depth: texture("chunk sun depth", DEPTH_FORMAT, a),
-            visibility: texture("chunk sun visibility", wgpu::TextureFormat::Rg32Uint, s),
-            colour: texture("chunk sun colour", wgpu::TextureFormat::Rgba8Unorm, s),
-            distance: texture("chunk sun distance", wgpu::TextureFormat::R32Float, s),
-            exits: texture(
-                "chunk sun exits",
-                wgpu::TextureFormat::R32Float,
-                s | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ),
-        }
-    }
-
-    fn trace(&self) -> TraceTextures<'_> {
-        TraceTextures {
-            seed: &self.seed,
-            depth: &self.depth,
-            visibility: &self.visibility,
-            colour: &self.colour,
-            distance: &self.distance,
-            exits: &self.exits,
-        }
-    }
-}
-
-/// The textures a view's trace draws into (`trace_view`): the camera's
-/// [`Targets`], or an [`OrthoTargets`].
-#[derive(Clone, Copy)]
-struct TraceTextures<'a> {
-    seed: &'a wgpu::Texture,
-    depth: &'a wgpu::Texture,
-    visibility: &'a wgpu::Texture,
-    colour: &'a wgpu::Texture,
-    distance: &'a wgpu::Texture,
-    exits: &'a wgpu::Texture,
-}
-
-/// What one view's trace binds of its own (`ChunkWorld::trace_view`): its
-/// parameters, cull state, bins and draw list, seed draws, the Buried nodes
-/// its rays met and its counters.
-#[derive(Clone, Copy)]
-struct ViewBuffers<'a> {
-    params: &'a wgpu::Buffer,
-    cull_state: &'a wgpu::Buffer,
-    cull_bins: &'a wgpu::Buffer,
-    draw_list: &'a wgpu::Buffer,
-    seed_args: &'a wgpu::Buffer,
-    buried: &'a wgpu::Buffer,
-    counters: &'a wgpu::Buffer,
-}
-
-/// A frame's scene lights, for the terrain's shadows of them
-/// (`local_visibility`): Helio's lights (`GpuLight`, 128 bytes each), its
-/// tile light lists and counts (16 px tiles, 64 lights a tile), and the
-/// eye in the lights' coordinates.
-pub struct SceneLights<'a> {
-    pub lights: &'a wgpu::Buffer,
-    pub tile_lists: &'a wgpu::Buffer,
-    pub tile_counts: &'a wgpu::Buffer,
-    pub eye: Vec3,
-}
 
 /// `VoxelMaterials` of chunk_draw.wgsl: each voxel material id's material
 /// row and the voxel's variation of it (`engine::material_table`).
@@ -1378,183 +1176,6 @@ impl GenBatch {
     }
 }
 
-/// Baked bricks on the GPU across batches (`baked_cells`), 256 words a
-/// slot: a brick is uploaded once while it stays in use, so regenerating
-/// chunks under heavily edited ground costs their tables, not their bricks
-/// again (a seal's regenerated chunks sent 5.5 MB of bricks a frame). Keyed
-/// by the brick's address; the cache holds the brick, so the address names
-/// it while cached. A brick of one edit (a large dig's inside) is its table
-/// entry (`UNIFORM_BRICK`), no slot. Slots not used this frame are reused
-/// least recently used first once `limit` are taken (the buffer grows to
-/// them, and past them when one frame wants more).
-struct BrickCache {
-    entries: FxHashMap<usize, (u32, std::sync::Arc<Brick>, u64)>,
-    free: Vec<u32>,
-    /// Slots handed out; the buffer holds `buffer_slots`.
-    slots: u32,
-    limit: u32,
-    buffer: wgpu::Buffer,
-    buffer_slots: u32,
-    /// Bricks given slots since the last upload.
-    pending: Vec<(u32, std::sync::Arc<Brick>)>,
-}
-
-/// Bytes a cached brick takes.
-const BRICK_BYTES: u64 = 1024;
-
-impl BrickCache {
-    fn new(device: &wgpu::Device, limit: u32) -> Self {
-        let buffer_slots = 4096.min(limit.max(1));
-        Self {
-            entries: FxHashMap::default(),
-            free: Vec::new(),
-            slots: 0,
-            limit,
-            buffer: Self::buffer(device, buffer_slots),
-            buffer_slots,
-            pending: Vec::new(),
-        }
-    }
-
-    fn buffer(device: &wgpu::Device, slots: u32) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("chunk baked bricks"),
-            size: u64::from(slots) * BRICK_BYTES,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// `brick`'s table entry for `frame`: its slot (uploaded at the next
-    /// [`Self::upload`] when new), or its uniform edit.
-    fn entry(&mut self, brick: &std::sync::Arc<Brick>, frame: u64) -> u32 {
-        let key = std::sync::Arc::as_ptr(brick) as usize;
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.2 = frame;
-            return entry.0;
-        }
-        let entry = if brick.cells.iter().all(|c| *c == brick.cells[0]) {
-            UNIFORM_BRICK | u32::from(brick.cells[0].0)
-        } else {
-            let slot = self
-                .free
-                .pop()
-                .or_else(|| {
-                    (self.slots >= self.limit)
-                        .then(|| self.evict(frame))
-                        .flatten()
-                })
-                .unwrap_or_else(|| {
-                    self.slots += 1;
-                    self.slots - 1
-                });
-            self.pending.push((slot, brick.clone()));
-            slot
-        };
-        self.entries.insert(key, (entry, brick.clone(), frame));
-        entry
-    }
-
-    /// The least recently used quarter of the entries not used this frame
-    /// dropped; one of the slots they free.
-    fn evict(&mut self, frame: u64) -> Option<u32> {
-        let mut old: Vec<(u64, usize)> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.2 < frame)
-            .map(|(k, e)| (e.2, *k))
-            .collect();
-        if old.is_empty() {
-            return None;
-        }
-        old.sort_unstable();
-        for &(_, key) in &old[..(old.len() / 4).max(1)] {
-            if let Some((entry, ..)) = self.entries.remove(&key) {
-                if entry & UNIFORM_BRICK == 0 {
-                    self.free.push(entry);
-                }
-            }
-        }
-        self.free.pop()
-    }
-
-    /// The new bricks written, after growing the buffer to every slot
-    /// handed out (its old contents copied first, then the new bricks
-    /// copied over them in the same order).
-    fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut helio_core::CommandRecorder<'_>,
-    ) {
-        let words = |brick: &Brick| {
-            brick
-                .cells
-                .chunks(2)
-                .map(|p| u32::from(p[0].0) | (u32::from(p[1].0) << 16))
-                .collect::<Vec<u32>>()
-        };
-        if self.slots <= self.buffer_slots {
-            // Runs of consecutive slots in one write each.
-            self.pending.sort_unstable_by_key(|(slot, _)| *slot);
-            let mut at = 0;
-            while at < self.pending.len() {
-                let first = self.pending[at].0;
-                let run = self.pending[at..]
-                    .iter()
-                    .enumerate()
-                    .take_while(|(n, (slot, _))| *slot == first + *n as u32)
-                    .count();
-                let data: Vec<u32> = self.pending[at..at + run]
-                    .iter()
-                    .flat_map(|(_, brick)| words(brick))
-                    .collect();
-                queue.write_buffer(
-                    &self.buffer,
-                    u64::from(first) * BRICK_BYTES,
-                    bytemuck::cast_slice(&data),
-                );
-                at += run;
-            }
-            self.pending.clear();
-            return;
-        }
-        let slots = self.slots.next_power_of_two();
-        let buffer = Self::buffer(device, slots);
-        encoder.copy_buffer_to_buffer(
-            &self.buffer,
-            0,
-            &buffer,
-            0,
-            u64::from(self.buffer_slots) * BRICK_BYTES,
-        );
-        if !self.pending.is_empty() {
-            let data: Vec<u32> = self
-                .pending
-                .iter()
-                .flat_map(|(_, brick)| words(brick))
-                .collect();
-            let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("chunk baked bricks upload"),
-                contents: bytemuck::cast_slice(&data),
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
-            for (n, (slot, _)) in self.pending.drain(..).enumerate() {
-                encoder.copy_buffer_to_buffer(
-                    &staging,
-                    n as u64 * BRICK_BYTES,
-                    &buffer,
-                    u64::from(slot) * BRICK_BYTES,
-                    BRICK_BYTES,
-                );
-            }
-        }
-        self.buffer = buffer;
-        self.buffer_slots = slots;
-    }
-}
 
 /// The edits of `planet` as classification and generation read them;
 /// `bricks`, the index of its baked store when that is unchanged.
@@ -1685,165 +1306,6 @@ struct Resident {
     measured: Option<Quarters>,
 }
 
-/// An edited chunk kept across eviction: its packed tree (`pack_main`; none:
-/// it is empty), its job result's flags, its footprint's measurement, the
-/// frame it was last restored or kept.
-struct Kept {
-    pack: std::sync::Arc<[u32]>,
-    flags: i32,
-    measured: Option<Quarters>,
-    used: u64,
-}
-
-/// Kept chunks out of a world ([`ChunkWorld::kept_chunks`]) for the edits
-/// that made them: what a save stores ([`Self::to_bytes`]) and a new world
-/// for those edits restores ([`ChunkWorld::load_kept`]).
-#[derive(Clone, Debug)]
-pub struct KeptChunks {
-    /// Of the generation shaders, terrain and world (`ChunkWorld`'s).
-    fingerprint: u64,
-    /// The history's length and hash.
-    history: (u64, u64),
-    /// Each node, its result flags, its footprint's measurement and its
-    /// pack, in node order.
-    chunks: Vec<(NodeKey, i32, Option<Quarters>, std::sync::Arc<[u32]>)>,
-}
-
-impl KeptChunks {
-    /// Chunks held.
-    pub fn len(&self) -> usize {
-        self.chunks.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-
-    /// As bytes: a header (magic, format, fingerprint, the history's length
-    /// and hash, the chunk count), then each chunk (node, result flags, its
-    /// pack's length; its footprint's measured quarters: a byte of those
-    /// present, bit 4 for any, then 16 words; its pack's words) deflated,
-    /// then a checksum of it all.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&KEPT_MAGIC);
-        out.extend_from_slice(&KEPT_FORMAT.to_le_bytes());
-        for v in [
-            self.fingerprint,
-            self.history.0,
-            self.history.1,
-            self.chunks.len() as u64,
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        let mut body = Vec::new();
-        for (key, flags, measured, pack) in &self.chunks {
-            body.push(key.face);
-            body.push(key.level as u8);
-            for v in [key.cx, key.cy, key.cz, *flags, pack.len() as i32] {
-                body.extend_from_slice(&v.to_le_bytes());
-            }
-            let quarters = measured.unwrap_or_default();
-            body.push(
-                quarters
-                    .iter()
-                    .enumerate()
-                    .fold(u8::from(measured.is_some()) << 4, |m, (q, r)| {
-                        m | (u8::from(r.is_some()) << q)
-                    }),
-            );
-            for r in quarters {
-                let r = r.unwrap_or(Ranges {
-                    volume: (0, 0),
-                    surface: (0, 0),
-                });
-                for v in [r.volume.0, r.volume.1, r.surface.0, r.surface.1] {
-                    body.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            body.extend_from_slice(bytemuck::cast_slice(pack));
-        }
-        out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&body, 6));
-        let sum = crate::record::fnv64(&out);
-        out.extend_from_slice(&sum.to_le_bytes());
-        out
-    }
-
-    /// From [`Self::to_bytes`]; refused when they are not kept chunks of
-    /// this pack format, or damaged.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 46 || bytes[..4] != KEPT_MAGIC {
-            return Err("not kept chunks".into());
-        }
-        let (body, sum) = bytes.split_at(bytes.len() - 8);
-        if crate::record::fnv64(body) != u64::from_le_bytes(sum.try_into().unwrap()) {
-            return Err("kept chunks: checksum".into());
-        }
-        let format = u16::from_le_bytes(body[4..6].try_into().unwrap());
-        if format != KEPT_FORMAT {
-            return Err(format!("kept chunks of pack format {format}"));
-        }
-        let u64_at = |n: usize| u64::from_le_bytes(body[6 + 8 * n..14 + 8 * n].try_into().unwrap());
-        let (fingerprint, history, count) = (u64_at(0), (u64_at(1), u64_at(2)), u64_at(3));
-        let body = miniz_oxide::inflate::decompress_to_vec(&body[38..])
-            .map_err(|e| format!("kept chunks: {e:?}"))?;
-        let mut at = 0;
-        let mut take = |n: usize| -> Result<&[u8], String> {
-            let out = body.get(at..at + n).ok_or("kept chunks: cut short")?;
-            at += n;
-            Ok(out)
-        };
-        let mut chunks = Vec::with_capacity(count.min(1 << 20) as usize);
-        for _ in 0..count {
-            let head = take(22)?;
-            let i32_at =
-                |n: usize| i32::from_le_bytes(head[2 + 4 * n..6 + 4 * n].try_into().unwrap());
-            let key = NodeKey {
-                volume: 0,
-                face: head[0],
-                level: u32::from(head[1]),
-                cx: i32_at(0),
-                cy: i32_at(1),
-                cz: i32_at(2),
-            };
-            let (flags, len) = (i32_at(3), i32_at(4).max(0) as usize);
-            let present = take(1)?[0];
-            let words = take(64)?;
-            let word = |n: usize| i32::from_le_bytes(words[4 * n..4 * n + 4].try_into().unwrap());
-            let quarters: Quarters = std::array::from_fn(|q| {
-                (present >> q & 1 != 0).then(|| Ranges {
-                    volume: (word(4 * q), word(4 * q + 1)),
-                    surface: (word(4 * q + 2), word(4 * q + 3)),
-                })
-            });
-            let measured = (present & 16 != 0).then_some(quarters);
-            let pack: std::sync::Arc<[u32]> = take(len * 4)?
-                .chunks(4)
-                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-                .collect();
-            chunks.push((key, flags, measured, pack));
-        }
-        if at != body.len() {
-            return Err("kept chunks: trailing data".into());
-        }
-        Ok(Self {
-            fingerprint,
-            history,
-            chunks,
-        })
-    }
-}
-
-/// A frame's packs on their way back: each node's slot in the directory
-/// and its result flags.
-struct PackReadback {
-    buffer: helio_core::gpu_cache::PooledBuffer,
-    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Each node, its result flags, its footprint's measurement, and its
-    /// serial when packed resident.
-    nodes: Vec<(NodeKey, i32, Option<Quarters>, Option<u64>)>,
-}
-
 /// What the traces did (counting builds).
 #[derive(Clone, Copy, Debug)]
 pub struct TraceCounts {
@@ -1937,9 +1399,11 @@ const MAX_PICKS: usize = 8;
 /// visibility (8) then distance (at 16).
 struct PickSlot {
     buffer: wgpu::Buffer,
-    /// Request ids, the inbox they are answered into, and the state as
-    /// for `Buried`.
+    /// Request ids, the inbox they are answered into, snapshots of the chunk
+    /// slots/volumes taken at copy time, and the state as for `Buried`.
     requests: Vec<u64>,
+    slot_keys: Vec<[i32; 4]>,
+    volume_tags: Vec<Option<u64>>,
     sink: Option<std::sync::Arc<crate::engine::VolumeAnswers>>,
     state: ReachState,
 }
@@ -2245,6 +1709,14 @@ fn every_setting_reaches_the_configuration() {
     }
 }
 
+struct CachedSceneGroup {
+    version: (u64, u64),
+    shore_fields: Option<wgpu::TextureView>,
+    shore_params: Option<wgpu::Buffer>,
+    materials: wgpu::BindGroup,
+    shore: wgpu::BindGroup,
+}
+
 /// Publishing with the host's scene materials (`scene`; each form's
 /// pipeline is its `DrawPipelines::publish_scene`).
 struct SceneState {
@@ -2259,8 +1731,8 @@ struct SceneState {
     swash_fallback_params: wgpu::Buffer,
     /// The map the buffer holds.
     map_written: Option<scene::VoxelMaterialMap>,
-    /// The bind group of the inputs' version.
-    group: std::sync::Mutex<Option<((u64, u64, bool), wgpu::BindGroup, wgpu::BindGroup)>>,
+    /// The bind group of the inputs' version and bound shore resources.
+    group: std::sync::Mutex<Option<CachedSceneGroup>>,
 }
 
 /// What [`ChunkWorld::sync_edits`] did with a volume's edits.
@@ -2270,6 +1742,67 @@ pub enum EditSync {
     Followed,
     /// Another history: every resident node generated again in place.
     Resynced,
+}
+
+/// Shared GPU buffer for a world's static `terrain_tables` (`Arc<Vec<u32>>`),
+/// reused across volumes built from the same baked maps.
+struct SharedTable {
+    source: std::sync::Weak<[u32]>,
+    buffer: std::sync::Weak<wgpu::Buffer>,
+}
+
+/// Frames in a row the primary volume takes generation priority while other
+/// volumes also have queued work (`pick_generating_volume`).
+const PRIMARY_GEN_QUOTA: u8 = 2;
+
+/// Pick the next volume to generate this frame, giving `primary` up to
+/// `PRIMARY_GEN_QUOTA` consecutive turns before stepping round-robin through
+/// the remaining volumes so background planets never starve.
+fn pick_generating_volume(
+    indices: &[u16],
+    primary: Option<u16>,
+    gen_turn: usize,
+    primary_streak: u8,
+    has_urgent: impl Fn(u16) -> bool,
+    wants_gen: impl Fn(u16) -> bool,
+) -> Option<(u16, usize, u8)> {
+    if indices.is_empty() {
+        return None;
+    }
+    let start = gen_turn % indices.len();
+    let rotation: Vec<u16> = (0..indices.len())
+        .map(|n| indices[(start + n) % indices.len()])
+        .collect();
+    let next_after = |v: u16| {
+        indices
+            .iter()
+            .position(|&i| i == v)
+            .map_or(0, |pos| pos + 1)
+    };
+    let pick_tier = |pred: &dyn Fn(u16) -> bool| -> Option<(u16, usize, u8)> {
+        let primary_wants = primary.filter(|&p| indices.contains(&p) && pred(p));
+        let other = rotation
+            .iter()
+            .copied()
+            .find(|&i| Some(i) != primary && pred(i));
+        if let Some(p) = primary_wants {
+            if primary_streak < PRIMARY_GEN_QUOTA || other.is_none() {
+                let next_streak = if other.is_some() {
+                    primary_streak + 1
+                } else {
+                    0
+                };
+                return Some((p, gen_turn, next_streak));
+            }
+        }
+        other.map(|v| (v, next_after(v), 0))
+    };
+
+    if let Some(choice) = pick_tier(&has_urgent).or_else(|| pick_tier(&wants_gen)) {
+        return Some(choice);
+    }
+    let fallback = rotation[0];
+    Some((fallback, next_after(fallback), 0))
 }
 
 /// Chunk trees of a scene's voxel volumes (`volumes`): one chunk pool, one
@@ -2517,8 +2050,15 @@ pub struct ChunkWorld {
     worker: residency::Worker,
     /// Times the planner was started again after its thread ended.
     planner_restarts: u32,
-    /// The volume generating next: volumes with work take turns.
+    /// Shared static terrain tables reused across volumes of the same maps.
+    terrain_tables: Vec<SharedTable>,
+    /// The volume generating next: primary gets priority turns with fair
+    /// rotation through background volumes.
     gen_turn: usize,
+    primary_gen_streak: u8,
+    /// Bumped whenever per-volume footprint pools grow or shrink so secondary
+    /// captures drop cached bind groups over old buffers.
+    footprint_epoch: u64,
     /// What the latest plans were made for (structural events and frames of
     /// ray reports they saw), the frame they were made for and the worker's
     /// milliseconds on them.
@@ -2547,6 +2087,8 @@ pub struct ChunkWorld {
     changed_nodes: FxHashSet<NodeKey>,
     /// The drawn set's version whose slots `drawn_slots` holds.
     slots_version: Option<u64>,
+    /// Each volume's `(offset, count)` slice in `drawn_slots` for `slots_version`.
+    volume_slot_ranges: Vec<(u32, u32)>,
     /// Results recorded by the last update, mapped once submitted.
     pending: Option<Readback>,
     /// GPU cost of generation: measured (moving averages) from
@@ -2670,292 +2212,6 @@ impl CostLine {
         }
         Some((fixed, per))
     }
-}
-
-/// The draw's targets: the seed (each pixel's nearest box) and the trace's
-/// outputs.
-pub struct Targets {
-    pub size: [u32; 2],
-    seed: wgpu::Texture,
-    /// The seed's box entries (Depth32Float, reversed: `seed_box`).
-    pub depth: wgpu::Texture,
-    /// Chunk slot (u32::MAX: none) and cell, face (Rg32Uint).
-    pub visibility: wgpu::Texture,
-    /// Plain colour (Rgba8Unorm).
-    pub colour: wgpu::Texture,
-    /// Distance from the eye to the hit, 0 for none (R32Float).
-    pub distance: wgpu::Texture,
-    /// Where each ray left its last box without a hit (R32Float).
-    exits: wgpu::Texture,
-    /// The sun's visibility at each hit, denoised, and the sun's direction
-    /// (Rgba16Float, Helio's `directional_visibility`), and its view.
-    pub sun: wgpu::Texture,
-    sun_view: wgpu::TextureView,
-    /// The share of each pixel's light its sun samples give stochastically
-    /// (helio-pass-tsr's `tsr_stochastic`; r, the rest unused). The view
-    /// keeps its texture alive.
-    stochastic_view: wgpu::TextureView,
-    /// Each pixel's sun as the walks found it, 0 or 1; whether it is its
-    /// own walk's (1) or a neighbour's (0); whether a terrain hit is shown
-    /// (bytes of a word a pixel, rows of the frame).
-    pub sun_walked: wgpu::Buffer,
-    /// The sky's visibility at each hit, denoised, for the gbuffer
-    /// (R32Float).
-    pub sky: wgpu::Texture,
-    /// The local lights each pixel's walks see past the terrain: two words
-    /// a pixel, row by row: bit i the tile list's light i; 1 where they are
-    /// its own walks', 0 a neighbour's.
-    local_seen: wgpu::Buffer,
-    /// The denoised local lights (`LocalTargets`), made with the first
-    /// draw that has lights.
-    local: Option<LocalTargets>,
-    /// A local lights' sample a 2x2 block: word, distance.
-    local_samples: wgpu::Buffer,
-    /// The normal each hit is lit with and its sky sample (Rgba16Float;
-    /// zero where no terrain hit is shown).
-    pub normal: wgpu::Texture,
-    /// The denoiser's history, this frame's and the last in turn
-    /// (`denoised`'s parity), two words a pixel (rows of the frame): the
-    /// sun's mean, the sky's mean and second moment, the sky's frames
-    /// accumulated; the short histories, the sun's samples' weight
-    /// accumulated (halves); the hits they are for: view depth, packed
-    /// normal.
-    history: [wgpu::Buffer; 2],
-    history_short: [wgpu::Buffer; 2],
-    geometry: [wgpu::Buffer; 2],
-    right_history: Option<[wgpu::Buffer; 2]>,
-    right_history_short: Option<[wgpu::Buffer; 2]>,
-    right_geometry: Option<[wgpu::Buffer; 2]>,
-    /// The filters' sun and sky and their variance (halves), in turn: the
-    /// history's, the first pass's, the second's.
-    filtered: [wgpu::Buffer; 2],
-    /// Frames denoised into these targets.
-    denoised: [u64; 2],
-    /// A sun sample a 2x2 block: flags, distance, slope (Rgba32Uint).
-    sun_samples: wgpu::Texture,
-    /// A sky visibility sample a 4x4 block: visibility, distance
-    /// (Rg32Float).
-    sky_samples: wgpu::Texture,
-    /// Hits no sample serves: count, pixels; their indirect workgroups.
-    fallbacks: wgpu::Buffer,
-    fallback_groups: wgpu::Buffer,
-}
-
-/// The denoised local lights: Helio's `local_visibility` (three words a
-/// pixel: the tracked lights' tile slots, their visibility, a byte each;
-/// the other slots' bits) and the tracked lights' history, this frame's
-/// and the last in turn (four words a pixel).
-pub struct LocalTargets {
-    pub visibility: wgpu::Buffer,
-    history: [wgpu::Buffer; 2],
-    right_history: Option<[wgpu::Buffer; 2]>,
-    /// The local lights' passes' indirect dispatch, and whether the scene
-    /// had local lights this frame and the last (`local_gate`).
-    dispatch: wgpu::Buffer,
-}
-
-impl LocalTargets {
-    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let buffer = |label: &str, bytes: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: pixels * bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        let history = [
-            buffer("chunk local light history", 16),
-            buffer("chunk local light history", 16),
-        ];
-        let dispatch = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("chunk local light dispatch"),
-            size: 20,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
-            mapped_at_creation: false,
-        });
-        Self {
-            visibility: buffer("chunk local lights", 12),
-            history,
-            right_history: None,
-            dispatch,
-        }
-    }
-
-    fn ensure_right_history(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        if self.right_history.is_some() {
-            return;
-        }
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let buffer = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: pixels * 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        self.right_history = Some([
-            buffer("chunk local light history right"),
-            buffer("chunk local light history right"),
-        ]);
-    }
-}
-
-const SEED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-
-impl Targets {
-    fn trace(&self) -> TraceTextures<'_> {
-        TraceTextures {
-            seed: &self.seed,
-            depth: &self.depth,
-            visibility: &self.visibility,
-            colour: &self.colour,
-            distance: &self.distance,
-            exits: &self.exits,
-        }
-    }
-
-    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let texture = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: usage | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            })
-        };
-        let a = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let s = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let sun = texture("chunk sun", wgpu::TextureFormat::Rgba16Float, s);
-        let stochastic = texture("chunk stochastic sun", wgpu::TextureFormat::Rgba8Unorm, s);
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let buffer = |label: &str, bytes: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: pixels * bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        let pair = |label: &str| [buffer(label, 8), buffer(label, 8)];
-        Self {
-            size,
-            seed: texture("chunk seed", SEED_FORMAT, a),
-            depth: texture("chunk depth", DEPTH_FORMAT, a),
-            visibility: texture("chunk visibility", wgpu::TextureFormat::Rg32Uint, s),
-            colour: texture("chunk colour", wgpu::TextureFormat::Rgba8Unorm, s),
-            distance: texture("chunk distance", wgpu::TextureFormat::R32Float, s),
-            exits: texture(
-                "chunk exits",
-                wgpu::TextureFormat::R32Float,
-                s | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ),
-            sun_view: view(&sun),
-            sun,
-            stochastic_view: view(&stochastic),
-            sun_walked: buffer("chunk walked sun", 4),
-            sky: texture("chunk sky", wgpu::TextureFormat::R32Float, s),
-            local_seen: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk local lights walked"),
-                size: u64::from(size[0]) * u64::from(size[1]) * 8,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            local: None,
-            history: pair("chunk shadow history"),
-            history_short: pair("chunk shadow short history"),
-            geometry: pair("chunk shadow history hits"),
-            right_history: None,
-            right_history_short: None,
-            right_geometry: None,
-            filtered: pair("chunk shadow filtered"),
-            denoised: [0; 2],
-            local_samples: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk local light samples"),
-                size: u64::from(size[0].div_ceil(2)) * u64::from(size[1].div_ceil(2)) * 8,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
-            normal: texture("chunk normal", wgpu::TextureFormat::Rgba16Float, s),
-            sun_samples: device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("chunk sun samples"),
-                size: wgpu::Extent3d {
-                    width: size[0].div_ceil(2),
-                    height: size[1].div_ceil(2),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Uint,
-                usage: s,
-                view_formats: &[],
-            }),
-            sky_samples: device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("chunk sky samples"),
-                size: wgpu::Extent3d {
-                    width: size[0].div_ceil(4),
-                    height: size[1].div_ceil(4),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg32Float,
-                usage: s,
-                view_formats: &[],
-            }),
-            fallbacks: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk sun fallbacks"),
-                size: 4 + 4 * u64::from(size[0]) * u64::from(size[1]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            fallback_groups: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk sun fallback workgroups"),
-                size: 12,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::INDIRECT
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-        }
-    }
-
-    fn ensure_right_history(&mut self, device: &wgpu::Device) {
-        if self.right_history.is_some() {
-            return;
-        }
-        let pixels = u64::from(self.size[0]) * u64::from(self.size[1]);
-        let pair = |label: &str| {
-            std::array::from_fn(|_| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: pixels * 8,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                })
-            })
-        };
-        self.right_history = Some(pair("chunk shadow history right"));
-        self.right_history_short = Some(pair("chunk shadow short history right"));
-        self.right_geometry = Some(pair("chunk shadow history hits right"));
-    }
-}
-
-fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
-    texture.create_view(&Default::default())
 }
 
 /// The entries of a chunk table for `slots` chunk slots: a power of two,
@@ -3558,7 +2814,8 @@ impl ChunkWorld {
                 ready: None,
             })
             .collect();
-        let drawn_set = drawn::DrawnSet::new(slots, table_slots);
+        let mut drawn_set = drawn::DrawnSet::new(slots, table_slots);
+        drawn_set.set_max_table_entries(((binding / 32).next_power_of_two() as usize / 2).max(table_slots));
         let chunk_table = buffer("chunk table", (table_slots * 32) as u64, s);
         let pool_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk pool"),
@@ -3742,6 +2999,8 @@ impl ChunkWorld {
                         wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     ),
                     requests: Vec::new(),
+                    slot_keys: Vec::new(),
+                    volume_tags: Vec::new(),
                     sink: None,
                     state: ReachState::Free,
                 })
@@ -3837,7 +3096,10 @@ impl ChunkWorld {
             removed_drawn: Vec::new(),
             worker: residency::Worker::spawn(),
             planner_restarts: 0,
+            terrain_tables: Vec::new(),
             gen_turn: 0,
+            primary_gen_streak: 0,
+            footprint_epoch: 0,
             planned: None,
             plan_made: (0, 0.0, [0.0; 3], 0),
             frame_now: 0,
@@ -3853,6 +3115,7 @@ impl ChunkWorld {
             drawn_set,
             changed_nodes: Default::default(),
             slots_version: None,
+            volume_slot_ranges: Vec::new(),
             pending: None,
             cost: GenCost::PRIOR,
             last_generated: (0, 0),
@@ -3935,17 +3198,8 @@ impl ChunkWorld {
         let limits = device.limits();
         let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         if self.drawn_set.grow(slots, table_entries(slots, binding)) {
-            self.chunk_table = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk table"),
-                size: (self.drawn_set.table().len() * 16) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(
-                &self.chunk_table,
-                0,
-                bytemuck::cast_slice(self.drawn_set.table()),
-            );
+            self.drawn_set.take_table_rebuilt();
+            self.upload_chunk_table();
         }
         // The old free slots taken first.
         let mut free: Vec<u32> = (old as u32..slots as u32).rev().collect();
@@ -4067,9 +3321,10 @@ impl ChunkWorld {
             self.detail_capacity * DETAIL_WORDS * 4,
         );
         encoder.copy_buffer_to_buffer(&self.detail_free, 0, &free, 0, self.detail_capacity * 4);
-        self.queue
-            .write_buffer(&self.detail_alloc, 4, bytemuck::bytes_of(&0i32));
-        self.queue.write_buffer(
+        self.uploads
+            .write(encoder, &self.detail_alloc, 4, bytemuck::bytes_of(&0i32));
+        self.uploads.write(
+            encoder,
             &self.detail_alloc,
             12,
             bytemuck::bytes_of(&(capacity as i32)),
@@ -4077,6 +3332,36 @@ impl ChunkWorld {
         self.detail_cells = cells;
         self.detail_free = free;
         self.detail_capacity = capacity;
+    }
+
+    fn upload_chunk_table(&mut self) {
+        self.gpu_cache.clear();
+        self.chunk_table = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk table"),
+            size: (self.drawn_set.table().len() * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(
+            &self.chunk_table,
+            0,
+            bytemuck::cast_slice(self.drawn_set.table()),
+        );
+    }
+
+    fn sync_chunk_table_capacity(&mut self) {
+        if self.drawn_set.take_table_rebuilt() {
+            self.upload_chunk_table();
+        } else if self.drawn_set.needs_table_growth() {
+            let limits = self.device.limits();
+            let binding =
+                u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+            let max_entries = ((binding / 32).next_power_of_two() as usize / 2).max(1);
+            if self.drawn_set.grow_table(max_entries) {
+                self.drawn_set.take_table_rebuilt();
+                self.upload_chunk_table();
+            }
+        }
     }
 
     fn gen_group(
@@ -5326,10 +4611,24 @@ impl ChunkWorld {
         {
             self.grow_leaves();
         }
+        let frame_now = self.frame_now;
+        let mut changed_footprint_pool = false;
         for vol in self.volumes.iter_mut().flatten() {
             if vol.pool.pressed && vol.pool.len() < vol.pool_max {
                 vol.grow_footprints(&self.device, &self.queue);
+                changed_footprint_pool = true;
+            } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
+                && !vol.wants_generation()
+                && vol.urgent.is_empty()
+                && vol.pool.idle_for(frame_now, FOOTPRINT_IDLE_SHRINK)
+            {
+                vol.shrink_footprints(&self.device);
+                changed_footprint_pool = true;
             }
+        }
+        if changed_footprint_pool {
+            self.gpu_cache.clear();
+            self.footprint_epoch += 1;
         }
         stats.grow_ms = grow_clock.elapsed().as_secs_f64() * 1e3;
         drop(grow_scope);
@@ -5436,41 +4735,34 @@ impl ChunkWorld {
             }
         }
 
-        // 3. Generate a volume's nodes: those edits changed, then its plan's
-        // most wanted. Volumes with work take turns, those edits changed
-        // first; a frame without any still runs the evictions and packs
+        // 3. Generate a volume's nodes: urgent edits first, then planned
+        // work, prioritizing the primary volume while cycling fairly through
+        // background volumes; a frame without work still runs evictions/packs
         // (with any volume's pipelines: they touch the shared pool only).
         let indices = self.volume_indices();
-        let turn = self.gen_turn;
-        let rotation: Vec<u16> = (0..indices.len())
-            .map(|n| indices[(turn + n) % indices.len().max(1)])
-            .collect();
-        let generating = rotation
-            .iter()
-            .find(|&&i| {
+        let Some((generating, next_turn, next_streak)) = pick_generating_volume(
+            &indices,
+            self.primary,
+            self.gen_turn,
+            self.primary_gen_streak,
+            |i| {
                 self.volumes[usize::from(i)]
                     .as_ref()
                     .is_some_and(|v| !v.urgent.is_empty())
-            })
-            .or_else(|| {
-                rotation.iter().find(|&&i| {
-                    self.volumes[usize::from(i)]
-                        .as_ref()
-                        .is_some_and(volumes::Volume::wants_generation)
-                })
-            })
-            .or(rotation.first())
-            .copied();
-        let Some(generating) = generating else {
+            },
+            |i| {
+                self.volumes[usize::from(i)]
+                    .as_ref()
+                    .is_some_and(volumes::Volume::wants_generation)
+            },
+        ) else {
             // No volume: evictions wait for one.
             self.dropped = evictions;
             lap(&mut stats, 3);
             return self.finish_update(encoder, stats, added, removed, frame, unseen);
         };
-        self.gen_turn = indices
-            .iter()
-            .position(|&i| i == generating)
-            .map_or(0, |p| p + 1);
+        self.gen_turn = next_turn;
+        self.primary_gen_streak = next_streak;
         let mut vol = self.take_volume(generating).unwrap();
         let grid = vol.grid;
         let local_eye = Eye::new(&grid, vol.local_eye(eye));
@@ -5901,7 +5193,11 @@ impl ChunkWorld {
                     block_jobs,
                     1,
                 );
+                pass.set_pipeline(&gen.feature_block_anchors);
+                pass.dispatch_workgroups(block_jobs, 1, 1);
                 pass.set_pipeline(&gen.feature_block_candidates);
+                pass.dispatch_workgroups(block_jobs, 1, 1);
+                pass.set_pipeline(&gen.feature_block_relief);
                 pass.dispatch_workgroups(block_jobs, 1, 1);
             }
             if computed_count > 0 && vol.has_features {
@@ -6158,6 +5454,7 @@ impl ChunkWorld {
         }
         self.drawn_set
             .update(&added, &removed, &self.changed_nodes, frame, chunk_of);
+        self.sync_chunk_table_capacity();
         for (key, _) in &added {
             if let Some(c) = self.nodes.get_mut(key) {
                 stats.shown_chunks += usize::from(!c.shown);
@@ -6327,6 +5624,8 @@ impl ChunkWorld {
         let Some(targets) = &self.targets else {
             return 0;
         };
+        let size = targets.size;
+        let volume_tags = self.volume_tags();
         let Some(slot) = self
             .pick_slots
             .iter_mut()
@@ -6338,7 +5637,6 @@ impl ChunkWorld {
         if requests.is_empty() {
             return 0;
         }
-        let size = targets.size;
         for (n, (_, uv)) in requests.iter().enumerate() {
             let x = ((uv[0].clamp(0.0, 1.0) * size[0] as f32) as u32).min(size[0].max(1) - 1);
             let y = ((uv[1].clamp(0.0, 1.0) * size[1] as f32) as u32).min(size[1].max(1) - 1);
@@ -6367,9 +5665,18 @@ impl ChunkWorld {
             }
         }
         slot.requests = requests.iter().map(|(id, _)| *id).collect();
+        slot.slot_keys = self.slot_keys.clone();
+        slot.volume_tags = volume_tags;
         slot.sink = Some(answers.clone());
         slot.state = ReachState::Copied;
         requests.len()
+    }
+
+    fn volume_tags(&self) -> Vec<Option<u64>> {
+        self.volumes
+            .iter()
+            .map(|v| v.as_ref().map(|v| v.tag))
+            .collect()
     }
 
     /// Whether picks are on their way back.
@@ -6379,20 +5686,27 @@ impl ChunkWorld {
             .any(|s| !matches!(s.state, ReachState::Free))
     }
 
-    /// The hit of a pixel's visibility (slot, cell) and distance.
-    fn pick_hit(&self, [slot, cell]: [u32; 2], t: f32) -> Option<crate::engine::PickHit> {
-        let key = *self.slot_keys.get(slot as usize)?;
+    /// The hit of a pixel's visibility `(slot, cell)` and distance against
+    /// snapshots of `slot_keys` and `volume_tags` captured when the readback
+    /// was copied.
+    fn resolve_pick_hit(
+        slot_keys: &[[i32; 4]],
+        volume_tags: &[Option<u64>],
+        [slot, cell]: [u32; 2],
+        t: f32,
+    ) -> Option<crate::engine::PickHit> {
+        let key = *slot_keys.get(slot as usize)?;
         if key[0] < 0 || !(t > 0.0) {
             return None;
         }
         let node = NodeKey::from_table_key(key);
-        let volume = self.volumes.get(usize::from(node.volume))?.as_ref()?;
+        let volume = volume_tags.get(usize::from(node.volume)).copied().flatten()?;
         let local = [cell & 63, (cell >> 6) & 63, (cell >> 12) & 63].map(|c| c as i32);
         let axis = (cell >> 18) & 3;
         // Visibility's side: 1 when the ray stepped down the axis.
         let down = (cell >> 20) & 1 == 1;
         Some(crate::engine::PickHit {
-            volume: volume.tag,
+            volume,
             distance: f64::from(t),
             cell: crate::grid::Cell::new(
                 node.face,
@@ -6445,19 +5759,22 @@ impl ChunkWorld {
                 }
                 ReachState::Mapping(ready) if ready.load(std::sync::atomic::Ordering::Acquire) => {
                     let results: Vec<crate::engine::PickResult> = {
-                        let data = self.pick_slots[n]
+                        let pick_slot = &self.pick_slots[n];
+                        let data = pick_slot
                             .buffer
                             .slice(..)
                             .get_mapped_range()
                             .unwrap();
                         let words: &[u32] = bytemuck::cast_slice(&data);
-                        self.pick_slots[n]
+                        pick_slot
                             .requests
                             .iter()
                             .enumerate()
                             .map(|(i, &id)| crate::engine::PickResult {
                                 id,
-                                hit: self.pick_hit(
+                                hit: Self::resolve_pick_hit(
+                                    &pick_slot.slot_keys,
+                                    &pick_slot.volume_tags,
                                     [words[i * 64], words[i * 64 + 1]],
                                     f32::from_bits(words[i * 64 + 4]),
                                 ),
@@ -6472,6 +5789,8 @@ impl ChunkWorld {
                         }
                     }
                     slot.requests.clear();
+                    slot.slot_keys.clear();
+                    slot.volume_tags.clear();
                     slot.state = ReachState::Free;
                 }
                 _ => {}
@@ -6781,13 +6100,16 @@ impl ChunkWorld {
             out
         };
         let (visibility, distance) = (read(&targets.visibility, 8), read(&targets.distance, 4));
+        let volume_tags = self.volume_tags();
         let word =
             |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
         (0..h)
             .flat_map(|y| (0..w).map(move |x| (x, y)))
             .map(|(x, y)| {
                 let v = (y * rows(8) + x * 8) as usize;
-                self.pick_hit(
+                Self::resolve_pick_hit(
+                    &self.slot_keys,
+                    &volume_tags,
                     [word(&visibility, v), word(&visibility, v + 4)],
                     f32::from_bits(word(&distance, (y * rows(4) + x * 4) as usize)),
                 )
@@ -6907,8 +6229,9 @@ impl ChunkWorld {
             sun: sun.normalize().extend(near).to_array(),
             debug: [
                 self.debug_mode
-                    | (u32::from(self.plain_colour) << 8)
-                    | (u32::from(self.steady_shadows) << 12),
+                    | (u32::from(self.plain_colour && v.ortho.is_none() && !v.mirrored && v.clip_plane[..3] == [0.0; 3]) << 8)
+                    | (u32::from(self.steady_shadows) << 12)
+                    | (u32::from(v.mirrored && v.ortho.is_none()) << 13),
                 u32::from(self.counting),
                 self.debug_pixel.map_or(u32::MAX, |p| p[0]),
                 self.debug_pixel.map_or(u32::MAX, |p| p[1]),
@@ -7029,15 +6352,46 @@ impl ChunkWorld {
             },
             lighting: self.lighting.gpu().0,
             lights: self.lighting.gpu().1,
+            cull: match vol {
+                Some((vol, _)) => {
+                    let (offset, count) = self
+                        .volume_slot_ranges
+                        .get(usize::from(vol.index))
+                        .copied()
+                        .unwrap_or((0, 0));
+                    [offset, count, 0, 0]
+                }
+                None => [0; 4],
+            },
+            clip_plane: if v.ortho.is_some() {
+                [0.0; 4]
+            } else {
+                let n = Vec3::from_slice(&v.clip_plane[..3]);
+                if n == Vec3::ZERO {
+                    [0.0; 4]
+                } else {
+                    let local_n = match vol {
+                        Some((vol, _)) => vol.transform.dir_to_local(n.as_dvec3()).as_vec3(),
+                        None => n,
+                    };
+                    [local_n.x, local_n.y, local_n.z, v.clip_plane[3]]
+                }
+            },
         }
     }
 
     /// The volumes a view traces, nearest first (by their bounds; those
     /// holding the eye first): those with drawn chunks whose bounds the view
     /// can see (`view_proj`, eye-relative in the world; an orthographic view
-    /// sees along `ortho`), and the primary one always (the first pass writes
-    /// the pixels no volume hits, and the primary's probes trace it).
-    fn traced_volumes(&self, eye: DVec3, view_proj: Mat4, drawn_in: &FxHashSet<u16>) -> Vec<u16> {
+    /// sees along `ortho`), restricted to coordinate slot `space` when set,
+    /// and the primary one always when in `space`.
+    fn traced_volumes(
+        &self,
+        eye: DVec3,
+        view_proj: Mat4,
+        drawn_in: &FxHashSet<u16>,
+        space: Option<u32>,
+    ) -> Vec<u16> {
         let rows = [
             view_proj.row(3) + view_proj.row(0),
             view_proj.row(3) - view_proj.row(0),
@@ -7050,6 +6404,9 @@ impl ChunkWorld {
             .iter()
             .flatten()
             .filter(|vol| {
+                if space.is_some_and(|s| vol.space != s) {
+                    return false;
+                }
                 if Some(vol.index) == self.primary {
                     return true;
                 }
@@ -7163,11 +6520,15 @@ impl ChunkWorld {
                 else {
                     continue;
                 };
+                let scene = draw.scene_module.as_ref().zip(self.scene.as_ref()).map(
+                    |(module, state)| (module, &state.layout, &state.shore_params_layout),
+                );
                 self.ray_pipelines[form].start(
                     &self.device,
                     &self.layouts,
                     &draw.module,
                     self.rays_wanted,
+                    scene,
                 );
             }
         }
@@ -7224,11 +6585,39 @@ impl ChunkWorld {
         (0..2).all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
     }
 
+    /// Groups `drawn_set`'s chunk slots by volume into `drawn_slots` and
+    /// caches each volume's `(offset, count)` slice when the drawn set
+    /// changes.
+    fn sync_drawn_slots(&mut self, encoder: &mut helio_core::CommandRecorder<'_>) {
+        if self.slots_version == Some(self.drawn_set.version()) {
+            return;
+        }
+        let (slots, ranges) = bucket_drawn_slots(
+            self.drawn_set.list.iter().map(|c| c.slot),
+            &self.slot_keys,
+            self.volumes.len(),
+        );
+        self.volume_slot_ranges = ranges;
+        if !slots.is_empty() {
+            self.uploads
+                .write(encoder, &self.drawn_slots, 0, bytemuck::cast_slice(&slots));
+        }
+        self.slots_version = Some(self.drawn_set.version());
+    }
+
     /// The volumes with chunks in the drawn cut.
     fn volumes_drawn(&self) -> FxHashSet<u16> {
         let mut out = FxHashSet::default();
         if self.volumes.iter().flatten().count() <= 1 {
             out.extend(self.volumes.iter().flatten().map(|v| v.index));
+            return out;
+        }
+        if self.slots_version == Some(self.drawn_set.version()) {
+            for (vol, &(_, count)) in self.volume_slot_ranges.iter().enumerate() {
+                if count > 0 {
+                    out.insert(vol as u16);
+                }
+            }
             return out;
         }
         for c in &self.drawn_set.list {
@@ -7351,13 +6740,22 @@ impl ChunkWorld {
         } else {
             RAY_PAGES_MIXED
         };
-        let mut volumes = Vec::new();
-        for vol in self
+        let mut ordered: Vec<(f64, u16)> = self
             .volumes
             .iter()
             .flatten()
             .filter(|w| drawn_in.contains(&w.index))
-        {
+            .map(|w| {
+                let gap = w.bounds.map_or(0.0, |r| {
+                    ((w.transform.position - v.eye).length() - r).max(0.0)
+                });
+                (gap, w.index)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut volumes = Vec::with_capacity(ordered.len());
+        for (_, index) in ordered {
+            let vol = self.volumes[usize::from(index)].as_ref().unwrap();
             let last = prev
                 .iter()
                 .find(|(i, _)| *i == vol.index)
@@ -7375,7 +6773,7 @@ impl ChunkWorld {
                 .write(encoder, &vol.views.rays, 0, bytemuck::bytes_of(&params));
             volumes.push(rays::RayVolume {
                 plane: vol.grid.is_plane(),
-                group: self.draw_group(&vol.views.rays, vol, self.camera_view(vol)),
+                group: self.draw_group(&self.gpu_cache, &vol.views.rays, vol, self.camera_view(vol)),
             });
         }
         // The sun's occlusion pages: occlusion rays along the sun read them
@@ -7398,6 +6796,7 @@ impl ChunkWorld {
                 atlas: o.atlas_view.clone(),
                 pages: o.pages_buffer.clone(),
             },
+            scene: None,
         }));
     }
 
@@ -7408,23 +6807,29 @@ impl ChunkWorld {
     /// those foliage's probes may meet, but the primary (whose own passes
     /// walk them); with their parameters for it (the camera's, placed by `prev`
     /// a frame ago, over the shadow's rectangle) and bind group.
-    fn cross_volumes(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn cross_volumes<'a>(
+        &'a self,
+        cache: &helio_core::gpu_cache::GpuCache,
+        encoder: &mut helio_core::CommandRecorder<'_>,
         v: &ViewInput,
         order: &[u16],
         drawn_in: &FxHashSet<u16>,
         prev: &[(u16, crate::volume::VolumeTransform)],
+        cross_param: impl Fn(usize, &'a volumes::Volume) -> &'a wgpu::Buffer,
+        vb_for: impl Fn(usize, &'a volumes::Volume) -> ViewBuffers<'a>,
     ) -> Vec<CrossVolume> {
         let mut out = Vec::new();
         if self.volumes.iter().flatten().count() < 2 {
             return out;
         }
         let sun = v.sun.as_dvec3().normalize_or_zero();
+        let mut pending = Vec::new();
         for vol in self
             .volumes
             .iter()
             .flatten()
-            .filter(|w| drawn_in.contains(&w.index))
+            .filter(|w| drawn_in.contains(&w.index) && v.space.is_none_or(|s| w.space == s))
         {
             let within = |reach: f64| {
                 vol.bounds
@@ -7456,11 +6861,17 @@ impl ChunkWorld {
             if casts {
                 params.rect = shadow_rect(v, vol);
             }
-            self.queue
-                .write_buffer(&vol.views.cross, 0, bytemuck::bytes_of(&params));
+            pending.push((vol.index, params, casts, ground));
+        }
+        for (index, params, casts, ground) in pending {
+            let slot_idx = usize::from(index);
+            let vol = self.volumes[slot_idx].as_ref().unwrap();
+            let param_buf = cross_param(slot_idx, vol);
+            self.uploads
+                .write(encoder, param_buf, 0, bytemuck::bytes_of(&params));
             out.push(CrossVolume {
-                index: vol.index,
-                group: self.draw_group(&vol.views.cross, vol, self.camera_view(vol)),
+                index,
+                group: self.draw_group(cache, param_buf, vol, vb_for(slot_idx, vol)),
                 shadow: casts.then_some(params.rect),
                 ground,
             });
@@ -7474,6 +6885,7 @@ impl ChunkWorld {
     /// for the next draw of eye `eye_index`.
     fn volume_motions(
         &mut self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
         v: &ViewInput,
         eye_index: usize,
     ) -> (bool, Vec<(u16, crate::volume::VolumeTransform)>) {
@@ -7491,7 +6903,8 @@ impl ChunkWorld {
             for &(index, last) in &prev {
                 let vol = self.volumes[usize::from(index)].as_ref().unwrap();
                 let motion = v.prev_view_proj * world_moved_from(&vol.transform, &last, v.eye);
-                self.queue.write_buffer(
+                self.uploads.write(
+                    encoder,
                     &self.motions,
                     u64::from(index) * 64,
                     bytemuck::cast_slice(&motion.to_cols_array()),
@@ -7632,6 +7045,7 @@ impl ChunkWorld {
             o.ring_passes = passes.next_power_of_two();
             o.params_ring = params_ring(&self.device, o.ring_passes);
         }
+        self.sync_drawn_slots(encoder);
         let drawn_in = self.volumes_drawn();
         let mut at = 0;
         for window in &windows {
@@ -7844,6 +7258,9 @@ impl ChunkWorld {
             drawn,
             light_eye: None,
             ortho: Some((forward.as_vec3(), rel.dot(forward.as_vec3()))),
+            mirrored: false,
+            clip_plane: [0.0; 4],
+            space: None,
         };
         let rects: Vec<[u32; 4]> = window
             .pages
@@ -7859,7 +7276,7 @@ impl ChunkWorld {
             .fold([u32::MAX, u32::MAX, 0, 0], |r, &[x, y, w, h]| {
                 [r[0].min(x), r[1].min(y), r[2].max(x + w), r[3].max(y + h)]
             });
-        let order = self.traced_volumes(eye, view_proj, drawn_in);
+        let order = self.traced_volumes(eye, view_proj, drawn_in, None);
         for (pass, &index) in order.iter().enumerate() {
             let vol = self.volumes[usize::from(index)].as_ref().unwrap();
             let mut params = self.draw_params(
@@ -7875,6 +7292,7 @@ impl ChunkWorld {
             self.uploads
                 .write(encoder, &o.params_ring, offset, bytemuck::bytes_of(&params));
             self.trace_view(
+                &self.gpu_cache,
                 encoder,
                 ViewBuffers {
                     params: &vol.views.sun,
@@ -7884,12 +7302,12 @@ impl ChunkWorld {
                     seed_args: &o.seed_args,
                     buried: &o.buried,
                     counters: &o.counters,
+                    motions: &self.motions,
                 },
                 vol,
                 &params,
                 Some((&o.params_ring, offset)),
                 o.targets.trace(),
-                drawn,
                 self.rounds,
                 &self.no_scene_depth,
                 None,
@@ -7987,6 +7405,7 @@ impl ChunkWorld {
             seed_args: &self.seed_args,
             buried: &self.buried,
             counters: &self.counters,
+            motions: &self.motions,
         }
     }
 
@@ -7994,11 +7413,12 @@ impl ChunkWorld {
     /// materials (the chunk storage, table and motions shared).
     fn draw_group(
         &self,
+        cache: &helio_core::gpu_cache::GpuCache,
         params: &wgpu::Buffer,
         vol: &volumes::Volume,
         vb: ViewBuffers<'_>,
     ) -> wgpu::BindGroup {
-        self.gpu_cache.bind_group(
+        cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk draw"),
@@ -8023,7 +7443,7 @@ impl ChunkWorld {
                     entry(16, &self.detail_pages),
                     entry(17, &self.detail_cells),
                     entry(18, &self.slot_details),
-                    entry(19, &self.motions),
+                    entry(19, vb.motions),
                 ],
             },
         )
@@ -8032,9 +7452,9 @@ impl ChunkWorld {
     /// Records volume `vol`'s pass of one view's primary visibility
     /// (`params`: its parameters, uploaded into `view`'s, or copied there in
     /// order from `params_from`'s buffer and offset holding them): its
-    /// drawn chunks culled and binned, then `rounds` of seed and trace into
-    /// `targets` (over `DrawParams::rect`; `drawn` chunks), timed as
-    /// `timing` says; with `open`, only the pixels in those rects (x, y,
+    /// drawn chunks culled and binned (from `params.cull`), then `rounds`
+    /// of seed and trace into `targets` (over `DrawParams::rect`), timed
+    /// as `timing` says; with `open`, only the pixels in those rects (x, y,
     /// width, height). Its pass (`DrawParams::volume`) keeps the hits of the
     /// volumes traced before it that are nearer than its own; the rays end
     /// at the meshes' `scene_depth`. Its draw bind group, for the stages
@@ -8042,13 +7462,13 @@ impl ChunkWorld {
     #[allow(clippy::too_many_arguments)]
     fn trace_view(
         &self,
+        cache: &helio_core::gpu_cache::GpuCache,
         encoder: &mut helio_core::CommandRecorder<'_>,
         vb: ViewBuffers<'_>,
         vol: &volumes::Volume,
         params: &DrawParams,
         params_from: Option<(&wgpu::Buffer, u64)>,
         targets: TraceTextures<'_>,
-        drawn: u32,
         rounds: u32,
         scene_depth: &wgpu::TextureView,
         timing: Option<(&wgpu::QuerySet, u32)>,
@@ -8083,12 +7503,12 @@ impl ChunkWorld {
         if pass_index == 0 {
             encoder.clear_buffer(vb.buried, 0, Some(16));
         }
-        let group = self.draw_group(vb.params, vol, vb);
+        let group = self.draw_group(cache, vb.params, vol, vb);
         let (depth, seed, exits, distance) = (
-            self.gpu_cache.view(&targets.depth),
-            self.gpu_cache.view(&targets.seed),
-            self.gpu_cache.view(&targets.exits),
-            self.gpu_cache.view(&targets.distance),
+            cache.view(targets.depth),
+            cache.view(targets.seed),
+            cache.view(targets.exits),
+            cache.view(targets.distance),
         );
         // Every ray starts unresolved (0); with `open`, those outside its
         // rects resolved (-1).
@@ -8125,7 +7545,7 @@ impl ChunkWorld {
             }
         }
         drop(pass);
-        let seed_group = self.gpu_cache.bind_group(
+        let seed_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk seed exits"),
@@ -8141,7 +7561,7 @@ impl ChunkWorld {
         {
             // 0. The draw list: the volume's drawn chunks in view, binned,
             // ordered.
-            let frames = self.gpu_cache.bind_group(
+            let frames = cache.bind_group(
                 &self.device,
                 &wgpu::BindGroupDescriptor {
                     label: Some("chunk cull frames"),
@@ -8154,7 +7574,7 @@ impl ChunkWorld {
                     ],
                 },
             );
-            let lists = self.gpu_cache.bind_group(
+            let lists = cache.bind_group(
                 &self.device,
                 &wgpu::BindGroupDescriptor {
                     label: Some("chunk cull"),
@@ -8168,28 +7588,33 @@ impl ChunkWorld {
                     ],
                 },
             );
+            let vol_drawn = params.cull[1];
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("chunk cull"),
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &frames, &[]);
             pass.set_bind_group(1, &lists, &[]);
-            pass.set_pipeline(&pipelines.cull_bin);
-            pass.dispatch_workgroups(drawn.div_ceil(64), 1, 1);
+            if vol_drawn > 0 {
+                pass.set_pipeline(&pipelines.cull_bin);
+                pass.dispatch_workgroups(vol_drawn.div_ceil(64), 1, 1);
+            }
             pass.set_pipeline(&pipelines.cull_offsets);
             pass.dispatch_workgroups(1, 1, 1);
-            pass.set_pipeline(&pipelines.cull_scatter);
-            pass.dispatch_workgroups(drawn.div_ceil(64), 1, 1);
+            if vol_drawn > 0 {
+                pass.set_pipeline(&pipelines.cull_scatter);
+                pass.dispatch_workgroups(vol_drawn.div_ceil(64), 1, 1);
+            }
         }
-        let trace_group = self.gpu_cache.bind_group(
+        let trace_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk trace"),
                 layout: &self.layouts.trace,
                 entries: &[
                     view_entry(0, &seed),
-                    view_entry(1, &self.gpu_cache.view(&targets.visibility)),
-                    view_entry(2, &self.gpu_cache.view(&targets.colour)),
+                    view_entry(1, &cache.view(targets.visibility)),
+                    view_entry(2, &cache.view(targets.colour)),
                     view_entry(3, &distance),
                     view_entry(6, &exits),
                     view_entry(25, &self.uv_grid_view),
@@ -8318,6 +7743,432 @@ impl ChunkWorld {
             scene_depth,
             lights,
             0,
+            None,
+        );
+    }
+
+    /// Render a secondary capture view (planar reflection, clipped mirror, or
+    /// coordinate-space view) against this shared `ChunkWorld`'s chunk cut
+    /// without mutating primary draw targets, history, ray cut, or stats.
+    pub fn draw_capture(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        capture: &mut CaptureState,
+        view: &CaptureView<'_>,
+    ) {
+        if !self.drawable || self.sun_occlusion.is_none() || self.primary.is_none() {
+            capture.last_groups.clear();
+            return;
+        }
+        let size = [view.size[0].max(1), view.size[1].max(1)];
+        capture.resize(&self.device, size);
+        capture.ensure_buffers(
+            &self.device,
+            self.slot_capacity,
+            (
+                self.slot_capacity,
+                self.leaf_growths,
+                self.detail_capacity,
+                self.footprint_epoch,
+            ),
+            self.volumes.len(),
+        );
+        if view.lights.is_some() && capture.targets.local.is_none() {
+            capture.targets.local = Some(LocalTargets::new(&self.device, size));
+            capture.gpu_cache.clear();
+        }
+        let drawn_in = self.volumes_drawn();
+        let order = self.traced_volumes(view.eye, view.view_proj, &drawn_in, view.space);
+        if order.is_empty() {
+            capture.last_groups.clear();
+            return;
+        }
+        capture.targets.denoised[0] += 1;
+
+        let drawn = self.drawn_set.list.len() as u32;
+        let input = ViewInput {
+            frame: view.frame,
+            eye: view.eye,
+            view_proj: view.view_proj,
+            prev_view_proj: view.prev_view_proj,
+            jitter: view.jitter,
+            size,
+            near: view.near,
+            sun: view.sun,
+            drawn,
+            light_eye: view.lights.map(|l| l.eye),
+            ortho: None,
+            mirrored: view.mirrored,
+            clip_plane: eye_relative_clip_plane(view.clip_plane, view.eye_frame),
+            space: view.space,
+        };
+
+        let mut prev = Vec::with_capacity(self.volumes.len());
+        let mut moved = false;
+        for vol in self.volumes.iter().flatten() {
+            let idx = usize::from(vol.index);
+            let last = capture.drawn_transform[idx].unwrap_or(vol.transform);
+            moved |= last != vol.transform;
+            prev.push((vol.index, last));
+            capture.drawn_transform[idx] = Some(vol.transform);
+        }
+        if moved {
+            for &(index, last) in &prev {
+                let vol = self.volumes[usize::from(index)].as_ref().unwrap();
+                let motion =
+                    view.prev_view_proj * world_moved_from(&vol.transform, &last, view.eye);
+                self.uploads.write(
+                    encoder,
+                    &capture.motions,
+                    u64::from(index) * 64,
+                    bytemuck::cast_slice(&motion.to_cols_array()),
+                );
+            }
+        }
+        let traced = order.len() as u32;
+        let prev_of = |index: u16| {
+            prev.iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, t)| *t)
+                .unwrap()
+        };
+
+        let camera = self.draw_params(&input, None, 0, traced, u32::from(moved));
+        self.uploads
+            .write(encoder, &capture.params, 0, bytemuck::bytes_of(&camera));
+        if let Some(frame) = &self.atmosphere_frame {
+            encoder.copy_buffer_to_buffer(
+                frame,
+                ATMOSPHERE_SUN_DISK,
+                &capture.params,
+                std::mem::offset_of!(DrawParams, sky) as u64 + 8,
+                4,
+            );
+        }
+
+        let form_index = order[0];
+        let form_vol = self.volumes[usize::from(form_index)].as_ref().unwrap();
+        fn make_vb<'a>(
+            capture: &'a CaptureState,
+            counters: &'a wgpu::Buffer,
+            params: &'a wgpu::Buffer,
+        ) -> ViewBuffers<'a> {
+            ViewBuffers {
+                params,
+                cull_state: &capture.cull_state,
+                cull_bins: &capture.cull_bins,
+                draw_list: &capture.draw_list,
+                seed_args: &capture.seed_args,
+                buried: &capture.buried,
+                counters,
+                motions: &capture.motions,
+            }
+        }
+        let camera_group = self.draw_group(
+            &capture.gpu_cache,
+            &capture.params,
+            form_vol,
+            make_vb(capture, &self.counters, &capture.params),
+        );
+        let scene_depth = view.scene_depth.unwrap_or(&self.no_scene_depth);
+        let mut groups = Vec::with_capacity(order.len());
+        for (pass, &index) in order.iter().enumerate() {
+            let slot_idx = usize::from(index);
+            let vol = self.volumes[slot_idx].as_ref().unwrap();
+            let last = prev_of(index);
+            let flags = u32::from(moved) | (u32::from(last != vol.transform) << 1);
+            let params = self.draw_params(&input, Some((vol, last)), pass as u32, traced, flags);
+            let vb = make_vb(capture, &self.counters, &capture.vol_params[slot_idx]);
+            let group = self.trace_view(
+                &capture.gpu_cache,
+                encoder,
+                vb,
+                vol,
+                &params,
+                None,
+                capture.targets.trace(),
+                self.rounds,
+                scene_depth,
+                None,
+                None,
+            );
+            groups.push((index, group, params.rect));
+        }
+        let capture_ro: &CaptureState = capture;
+        let cross = self.cross_volumes(
+            &capture_ro.gpu_cache,
+            encoder,
+            &input,
+            &order,
+            &drawn_in,
+            &prev,
+            |slot_idx, _| &capture_ro.cross_params[slot_idx],
+            |slot_idx, _| make_vb(capture_ro, &self.counters, &capture_ro.cross_params[slot_idx]),
+        );
+        self.shade_and_denoise(
+            encoder,
+            &capture.gpu_cache,
+            &capture.targets,
+            &capture.sun_requests,
+            &camera_group,
+            &groups,
+            &cross,
+            form_index,
+            size,
+            scene_depth,
+            view.lights,
+            0,
+            None,
+        );
+        capture.last_groups = groups;
+        self.uploads.flush();
+    }
+
+    /// Publish a secondary view's traced hits into its G-buffer attachments.
+    pub fn publish_capture(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        capture: &CaptureState,
+        gbuffer: [&wgpu::TextureView; 8],
+        depth: &wgpu::TextureView,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+    ) {
+        if !self.drawable || capture.last_groups.is_empty() {
+            return;
+        }
+        self.publish_with_targets(
+            encoder,
+            &capture.gpu_cache,
+            &capture.targets,
+            &capture.last_groups,
+            gbuffer,
+            depth,
+            inputs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shade_and_denoise(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        cache: &helio_core::gpu_cache::GpuCache,
+        targets: &Targets,
+        sun_requests: &wgpu::Buffer,
+        camera_group: &wgpu::BindGroup,
+        groups: &[(u16, wgpu::BindGroup, [u32; 4])],
+        cross: &[CrossVolume],
+        form_index: u16,
+        size: [u32; 2],
+        scene_depth: &wgpu::TextureView,
+        lights: Option<&SceneLights<'_>>,
+        eye_index: usize,
+        timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
+    ) {
+        let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: shadows");
+        let occlusion = self.sun_occlusion.as_ref().unwrap();
+        let (distance, visibility, samples, normal, sky) = (
+            cache.view(&targets.distance),
+            cache.view(&targets.visibility),
+            cache.view(&targets.sun_samples),
+            cache.view(&targets.normal),
+            cache.view(&targets.sky_samples),
+        );
+        let sample_group = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk sun samples"),
+                layout: &self.layouts.shadow_sample,
+                entries: &[
+                    view_entry(4, &distance),
+                    view_entry(7, &visibility),
+                    view_entry(9, &samples),
+                ],
+            },
+        );
+        let shadow_group = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk shadow"),
+                layout: &self.layouts.shadow,
+                entries: &[
+                    view_entry(4, &distance),
+                    view_entry(7, &visibility),
+                    entry(41, &targets.sun_walked),
+                    view_entry(10, &samples),
+                    entry(11, &targets.fallbacks),
+                    entry(12, &targets.fallback_groups),
+                    view_entry(13, &normal),
+                    view_entry(16, &sky),
+                    view_entry(27, scene_depth),
+                    entry(62, &occlusion.frame),
+                    view_entry(63, &occlusion.atlas_view),
+                    view_entry(64, &targets.stochastic_view),
+                    entry(65, &occlusion.pages_buffer),
+                    entry(66, sun_requests),
+                ],
+            },
+        );
+        let sky_group = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk sky samples"),
+                layout: &self.layouts.sky_sample,
+                entries: &[
+                    view_entry(4, &distance),
+                    view_entry(7, &visibility),
+                    view_entry(15, &sky),
+                ],
+            },
+        );
+        let fallback_group = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk shadow fallbacks"),
+                layout: &self.layouts.shadow_fallback,
+                entries: &[
+                    view_entry(4, &distance),
+                    view_entry(7, &visibility),
+                    entry(41, &targets.sun_walked),
+                    entry(11, &targets.fallbacks),
+                    view_entry(27, scene_depth),
+                ],
+            },
+        );
+        self.uploads.write(
+            encoder,
+            &targets.fallbacks,
+            0,
+            bytemuck::cast_slice(&[0u32]),
+        );
+        self.uploads.write(
+            encoder,
+            &targets.fallback_groups,
+            0,
+            bytemuck::cast_slice(&[0u32, 1, 1]),
+        );
+        let end = |index: u32| {
+            timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
+                query_set: set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(QUERIES * ring + index),
+            })
+        };
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("chunk sun samples"),
+                timestamp_writes: end(12),
+            });
+            pass.set_bind_group(1, &sample_group, &[]);
+            for (index, group, rect) in groups {
+                let p = self.pipelines_of(*index);
+                pass.set_bind_group(0, group, &[]);
+                for pipeline in [&p.shadow_sample, &p.shadow_sample_far] {
+                    pass.set_pipeline(pipeline);
+                    let (x, y) = rect_groups(*rect, 16);
+                    pass.dispatch_workgroups(x, y, 1);
+                }
+            }
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("chunk sky samples"),
+                timestamp_writes: end(13),
+            });
+            pass.set_bind_group(1, &sky_group, &[]);
+            for (index, group, rect) in groups {
+                let p = self.pipelines_of(*index);
+                pass.set_bind_group(0, group, &[]);
+                for pipeline in [&p.sky_sample, &p.sky_sample_far] {
+                    pass.set_pipeline(pipeline);
+                    let (x, y) = rect_groups(*rect, 32);
+                    pass.dispatch_workgroups(x, y, 1);
+                }
+            }
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk shadow"),
+            timestamp_writes: end(17),
+        });
+        pass.set_bind_group(1, &shadow_group, &[]);
+        for (index, group, rect) in groups {
+            pass.set_pipeline(&self.pipelines_of(*index).shadow);
+            pass.set_bind_group(0, group, &[]);
+            let (x, y) = rect_groups(*rect, 8);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        drop(pass);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk shadow fallbacks"),
+            timestamp_writes: end(14),
+        });
+        pass.set_bind_group(1, &fallback_group, &[]);
+        for (index, group, _) in groups {
+            pass.set_pipeline(&self.pipelines_of(*index).shadow_fallback);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups_indirect(&targets.fallback_groups, 0);
+        }
+        for c in cross {
+            let Some(rect) = c.shadow else { continue };
+            pass.set_pipeline(&self.cross_pipelines(c.index).shadow);
+            pass.set_bind_group(0, &c.group, &[]);
+            let (x, y) = rect_groups(rect, 8);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        drop(pass);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk local shadows"),
+            timestamp_writes: end(7),
+        });
+        let local_group = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk local shadows"),
+                layout: &self.layouts.local,
+                entries: &[
+                    view_entry(4, &distance),
+                    view_entry(7, &visibility),
+                    view_entry(27, scene_depth),
+                    view_entry(29, &normal),
+                    entry(30, &targets.local_seen),
+                    entry(31, lights.map_or(&self.no_lights, |l| l.lights)),
+                    entry(32, lights.map_or(&self.no_lights, |l| l.tile_lists)),
+                    entry(33, lights.map_or(&self.no_lights, |l| l.tile_counts)),
+                    entry(34, &targets.local_samples),
+                ],
+            },
+        );
+        pass.set_bind_group(1, &local_group, &[]);
+        for (index, group, rect) in groups {
+            let p = self.pipelines_of(*index);
+            pass.set_bind_group(0, group, &[]);
+            for pipeline in [&p.local_sample, &p.local_sample_far] {
+                pass.set_pipeline(pipeline);
+                let (x, y) = rect_groups(*rect, 16);
+                pass.dispatch_workgroups(x, y, 1);
+            }
+        }
+        for (index, group, rect) in groups {
+            let p = self.pipelines_of(*index);
+            pass.set_bind_group(0, group, &[]);
+            for pipeline in [&p.local_shadow, &p.local_shadow_far] {
+                pass.set_pipeline(pipeline);
+                let (x, y) = rect_groups(*rect, 8);
+                pass.dispatch_workgroups(x, y, 1);
+            }
+        }
+        drop(pass);
+        drop(lighting_scope);
+        helio_core::cpu_scope!("VoxelChunks: draw: denoise");
+        self.denoise(
+            cache,
+            targets,
+            encoder,
+            camera_group,
+            self.pipelines_of(form_index),
+            size,
+            lights,
+            eye_index,
+            timing,
         );
     }
 
@@ -8338,6 +8189,7 @@ impl ChunkWorld {
         scene_depth: Option<&wgpu::TextureView>,
         lights: Option<&SceneLights<'_>>,
         eye_index: usize,
+        space: Option<u32>,
     ) {
         if !self.drawable {
             return;
@@ -8355,6 +8207,7 @@ impl ChunkWorld {
             scene_depth,
             lights,
             eye_index,
+            space,
         );
         helio_core::cpu_scope!("VoxelChunks: draw: upload flush");
         self.uploads.flush();
@@ -8375,15 +8228,17 @@ impl ChunkWorld {
         scene_depth: Option<&wgpu::TextureView>,
         lights: Option<&SceneLights<'_>>,
         eye_index: usize,
+        space: Option<u32>,
     ) {
         let Some(primary) = self.primary else {
+            self.last_groups = None;
             return;
         };
         // The stages' CPU cost (recording, not GPU time), so a profile names
         // the part of the draw that costs.
         let setup_scope = helio_core::CpuScope::new("VoxelChunks: draw: setup");
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            self.targets = Some(Targets::new(&self.device, size));
+            self.targets = Some(Targets::new(&self.device, size, self.plain_colour));
             // What was bound over the old targets goes with them.
             self.gpu_cache.clear();
         }
@@ -8396,6 +8251,9 @@ impl ChunkWorld {
             self.sun_occlusion = Some(SunOcclusion::new(&self.device, voxel));
         }
         let targets = self.targets.as_mut().unwrap();
+        if targets.sync_plain_colour(&self.device, self.plain_colour) {
+            self.gpu_cache.clear();
+        }
         if lights.is_some() && targets.local.is_none() {
             targets.local = Some(LocalTargets::new(&self.device, size));
             self.gpu_cache.clear();
@@ -8411,17 +8269,10 @@ impl ChunkWorld {
         if self.timing_now.is_none() {
             self.claim_timing(frame);
         }
-        // The drawn chunks' slots, when they changed; the GPU culls them
-        // (`cull_bin`) into each volume's seed draw list.
+        // The drawn chunks' slots, bucketed by volume when they changed; the GPU
+        // culls each volume's slice (`cull_bin`) into its seed draw list.
         let drawn = self.drawn_set.list.len() as u32;
-        if self.slots_version != Some(self.drawn_set.version()) {
-            let slots: Vec<u32> = self.drawn_set.list.iter().map(|c| c.slot).collect();
-            if !slots.is_empty() {
-                self.uploads
-                    .write(encoder, &self.drawn_slots, 0, bytemuck::cast_slice(&slots));
-            }
-            self.slots_version = Some(self.drawn_set.version());
-        }
+        self.sync_drawn_slots(encoder);
         let input = ViewInput {
             frame,
             eye,
@@ -8434,21 +8285,24 @@ impl ChunkWorld {
             drawn,
             light_eye: lights.map(|l| l.eye),
             ortho: None,
+            mirrored: false,
+            clip_plane: [0.0; 4],
+            space,
         };
         self.place_anchors(eye);
-        let (moved, prev) = self.volume_motions(&input, eye_index);
-        let timing = self
-            .queries
-            .as_ref()
-            .zip(
-                self.timing_now
-                    .filter(|&r| r == (frame % TIMING_RING) as usize),
-            )
-            .map(|((set, resolve), ring)| (set, resolve, ring as u32));
+        let (moved, prev) = self.volume_motions(encoder, &input, eye_index);
+        let timing_ring = self
+            .timing_now
+            .filter(|&r| r == (frame % TIMING_RING) as usize)
+            .map(|r| r as u32);
         // The volumes in view, nearest first; their motion since the last
         // draw (the denoiser reprojects by it).
         let drawn_in = self.volumes_drawn();
-        let order = self.traced_volumes(eye, view_proj, &drawn_in);
+        let order = self.traced_volumes(eye, view_proj, &drawn_in, space);
+        if order.is_empty() {
+            self.last_groups = None;
+            return;
+        }
         let traced = order.len() as u32;
         let prev_of = |index: u16| {
             prev.iter()
@@ -8471,10 +8325,11 @@ impl ChunkWorld {
         }
         // The meshes' depth (the frame's size): the rays end there, and
         // meshes in front of the terrain walk to the sun from it.
-        let scene_depth = scene_depth.unwrap_or(&self.no_scene_depth);
-        let primary_vol = self.volumes[usize::from(primary)].as_ref().unwrap();
+        let scene_depth_in = scene_depth;
+        let form_index = order[0];
+        let form_vol = self.volumes[usize::from(form_index)].as_ref().unwrap();
         let camera_group =
-            self.draw_group(&self.params, primary_vol, self.camera_view(primary_vol));
+            self.draw_group(&self.gpu_cache, &self.params, form_vol, self.camera_view(form_vol));
         drop(setup_scope);
         let trace_scope = helio_core::CpuScope::new("VoxelChunks: draw: trace");
         let mut groups: Vec<(u16, wgpu::BindGroup, [u32; 4])> = Vec::with_capacity(order.len());
@@ -8488,16 +8343,19 @@ impl ChunkWorld {
             };
             helio_core::cpu_scope!("VoxelChunks: draw: trace: record");
             let group = self.trace_view(
+                &self.gpu_cache,
                 encoder,
                 self.camera_view(vol),
                 vol,
                 &params,
                 None,
                 self.targets.as_ref().unwrap().trace(),
-                drawn,
                 self.rounds,
-                scene_depth,
-                timing.map(|(set, _, ring)| (set, ring)),
+                scene_depth_in.unwrap_or(&self.no_scene_depth),
+                self.queries
+                    .as_ref()
+                    .zip(timing_ring)
+                    .map(|((set, _), ring)| (set, ring)),
                 None,
             );
             groups.push((index, group, params.rect));
@@ -8505,223 +8363,40 @@ impl ChunkWorld {
         drop(trace_scope);
         let cross = {
             helio_core::cpu_scope!("VoxelChunks: draw: cross volumes");
-            self.cross_volumes(&input, &order, &drawn_in, &prev)
+            self.cross_volumes(
+                &self.gpu_cache,
+                encoder,
+                &input,
+                &order,
+                &drawn_in,
+                &prev,
+                |_, vol| &vol.views.cross,
+                |_, vol| self.camera_view(vol),
+            )
         };
+        let scene_depth = scene_depth_in.unwrap_or(&self.no_scene_depth);
+        let timing = self
+            .queries
+            .as_ref()
+            .zip(timing_ring)
+            .map(|((set, resolve), ring)| (set, resolve, ring));
         let targets = self.targets.as_ref().unwrap();
-        {
-            let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: shadows");
-            // 4. Sun shadows: samples, then every hit, and meshes before
-            // their hits; each volume's hits by its own pass.
-            let occlusion = self.sun_occlusion.as_ref().unwrap();
-            let (distance, visibility, samples, normal, sky) = (
-                self.gpu_cache.view(&targets.distance),
-                self.gpu_cache.view(&targets.visibility),
-                self.gpu_cache.view(&targets.sun_samples),
-                self.gpu_cache.view(&targets.normal),
-                self.gpu_cache.view(&targets.sky_samples),
-            );
-            let sample_group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk sun samples"),
-                    layout: &self.layouts.shadow_sample,
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        view_entry(9, &samples),
-                    ],
-                },
-            );
-            let shadow_group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk shadow"),
-                    layout: &self.layouts.shadow,
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        entry(41, &targets.sun_walked),
-                        view_entry(10, &samples),
-                        entry(11, &targets.fallbacks),
-                        entry(12, &targets.fallback_groups),
-                        view_entry(13, &normal),
-                        view_entry(16, &sky),
-                        view_entry(27, scene_depth),
-                        entry(62, &occlusion.frame),
-                        view_entry(63, &occlusion.atlas_view),
-                        view_entry(64, &targets.stochastic_view),
-                        entry(65, &occlusion.pages_buffer),
-                        entry(66, &occlusion.requests),
-                    ],
-                },
-            );
-            let sky_group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk sky samples"),
-                    layout: &self.layouts.sky_sample,
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        view_entry(15, &sky),
-                    ],
-                },
-            );
-            let fallback_group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk shadow fallbacks"),
-                    layout: &self.layouts.shadow_fallback,
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        entry(41, &targets.sun_walked),
-                        entry(11, &targets.fallbacks),
-                        view_entry(27, scene_depth),
-                    ],
-                },
-            );
-            // No fallbacks yet.
-            self.uploads.write(
-                encoder,
-                &targets.fallbacks,
-                0,
-                bytemuck::cast_slice(&[0u32]),
-            );
-            self.uploads.write(
-                encoder,
-                &targets.fallback_groups,
-                0,
-                bytemuck::cast_slice(&[0u32, 1, 1]),
-            );
-            // Each part its own pass, its end timestamped (`shadow_stages`);
-            // in it, each volume's hits by its own dispatches.
-            let end = |index: u32| {
-                timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
-                    query_set: set,
-                    beginning_of_pass_write_index: None,
-                    end_of_pass_write_index: Some(QUERIES * ring + index),
-                })
-            };
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("chunk sun samples"),
-                    timestamp_writes: end(12),
-                });
-                pass.set_bind_group(1, &sample_group, &[]);
-                for (index, group, rect) in &groups {
-                    let p = self.pipelines_of(*index);
-                    pass.set_bind_group(0, group, &[]);
-                    for pipeline in [&p.shadow_sample, &p.shadow_sample_far] {
-                        pass.set_pipeline(pipeline);
-                        let (x, y) = rect_groups(*rect, 16);
-                        pass.dispatch_workgroups(x, y, 1);
-                    }
-                }
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("chunk sky samples"),
-                    timestamp_writes: end(13),
-                });
-                pass.set_bind_group(1, &sky_group, &[]);
-                for (index, group, rect) in &groups {
-                    let p = self.pipelines_of(*index);
-                    pass.set_bind_group(0, group, &[]);
-                    for pipeline in [&p.sky_sample, &p.sky_sample_far] {
-                        pass.set_pipeline(pipeline);
-                        let (x, y) = rect_groups(*rect, 32);
-                        pass.dispatch_workgroups(x, y, 1);
-                    }
-                }
-            }
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("chunk shadow"),
-                timestamp_writes: end(17),
-            });
-            pass.set_bind_group(1, &shadow_group, &[]);
-            for (index, group, rect) in &groups {
-                pass.set_pipeline(&self.pipelines_of(*index).shadow);
-                pass.set_bind_group(0, group, &[]);
-                let (x, y) = rect_groups(*rect, 8);
-                pass.dispatch_workgroups(x, y, 1);
-            }
-            drop(pass);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("chunk shadow fallbacks"),
-                timestamp_writes: end(14),
-            });
-            pass.set_bind_group(1, &fallback_group, &[]);
-            for (index, group, _) in &groups {
-                pass.set_pipeline(&self.pipelines_of(*index).shadow_fallback);
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups_indirect(&targets.fallback_groups, 0);
-            }
-            // 4b. Each volume's shadow on the others' hits and the meshes,
-            // over the rectangle it can fall in, once all have their own.
-            for c in &cross {
-                let Some(rect) = c.shadow else { continue };
-                pass.set_pipeline(&self.cross_pipelines(c.index).shadow);
-                pass.set_bind_group(0, &c.group, &[]);
-                let (x, y) = rect_groups(rect, 8);
-                pass.dispatch_workgroups(x, y, 1);
-            }
-            drop(pass);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("chunk local shadows"),
-                timestamp_writes: end(7),
-            });
-            // 4b. Local lights' terrain shadows, with the hits' normals.
-            let local_group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk local shadows"),
-                    layout: &self.layouts.local,
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        view_entry(27, scene_depth),
-                        view_entry(29, &normal),
-                        entry(30, &targets.local_seen),
-                        entry(31, lights.map_or(&self.no_lights, |l| l.lights)),
-                        entry(32, lights.map_or(&self.no_lights, |l| l.tile_lists)),
-                        entry(33, lights.map_or(&self.no_lights, |l| l.tile_counts)),
-                        entry(34, &targets.local_samples),
-                    ],
-                },
-            );
-            pass.set_bind_group(1, &local_group, &[]);
-            for (index, group, rect) in &groups {
-                let p = self.pipelines_of(*index);
-                pass.set_bind_group(0, group, &[]);
-                for pipeline in [&p.local_sample, &p.local_sample_far] {
-                    pass.set_pipeline(pipeline);
-                    let (x, y) = rect_groups(*rect, 16);
-                    pass.dispatch_workgroups(x, y, 1);
-                }
-            }
-            for (index, group, rect) in &groups {
-                let p = self.pipelines_of(*index);
-                pass.set_bind_group(0, group, &[]);
-                for pipeline in [&p.local_shadow, &p.local_shadow_far] {
-                    pass.set_pipeline(pipeline);
-                    let (x, y) = rect_groups(*rect, 8);
-                    pass.dispatch_workgroups(x, y, 1);
-                }
-            }
-            drop(pass);
-            drop(lighting_scope);
-            helio_core::cpu_scope!("VoxelChunks: draw: denoise");
-            self.denoise(
-                encoder,
-                &camera_group,
-                self.pipelines_of(primary),
-                size,
-                lights,
-                eye_index,
-                timing,
-            );
-        }
+        let sun_requests = &self.sun_occlusion.as_ref().unwrap().requests;
+        self.shade_and_denoise(
+            encoder,
+            &self.gpu_cache,
+            targets,
+            sun_requests,
+            &camera_group,
+            &groups,
+            &cross,
+            form_index,
+            size,
+            scene_depth,
+            lights,
+            eye_index,
+            timing,
+        );
         helio_core::cpu_scope!("VoxelChunks: draw: reports");
         // The sun's occlusion pages this frame's pixels asked for, back
         // without waiting (when a slot is free).
@@ -9115,6 +8790,8 @@ impl ChunkWorld {
     #[allow(clippy::too_many_arguments)]
     fn denoise(
         &self,
+        cache: &helio_core::gpu_cache::GpuCache,
+        targets: &Targets,
         encoder: &mut helio_core::CommandRecorder<'_>,
         group: &wgpu::BindGroup,
         pipelines: &volumes::DrawPipelines,
@@ -9123,16 +8800,15 @@ impl ChunkWorld {
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
-        let targets = self.targets.as_ref().unwrap();
         let eye_index = eye_index.min(1);
         let (now, last) = (
             (targets.denoised[eye_index] & 1) as usize,
             (!targets.denoised[eye_index] & 1) as usize,
         );
         let (distance, visibility, normal, sun_walked) = (
-            self.gpu_cache.view(&targets.distance),
-            self.gpu_cache.view(&targets.visibility),
-            self.gpu_cache.view(&targets.normal),
+            cache.view(&targets.distance),
+            cache.view(&targets.visibility),
+            cache.view(&targets.normal),
             &targets.sun_walked,
         );
         let (history_pair, geometry_pair, short_pair) = if eye_index == 1 {
@@ -9152,7 +8828,7 @@ impl ChunkWorld {
         );
         let (short, short_last) = (&short_pair[now], &short_pair[last]);
         let filtered = &targets.filtered;
-        let temporal = self.gpu_cache.bind_group(
+        let temporal = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk shadow history"),
@@ -9172,7 +8848,7 @@ impl ChunkWorld {
                 ],
             },
         );
-        let first = self.gpu_cache.bind_group(
+        let first = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk shadow filter"),
@@ -9185,7 +8861,7 @@ impl ChunkWorld {
                 ],
             },
         );
-        let second = self.gpu_cache.bind_group(
+        let second = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk shadow filter"),
@@ -9198,7 +8874,7 @@ impl ChunkWorld {
                 ],
             },
         );
-        let resolve = self.gpu_cache.bind_group(
+        let resolve = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk shadow resolve"),
@@ -9210,9 +8886,9 @@ impl ChunkWorld {
                     entry(40, sun_walked),
                     entry(46, &filtered[0]),
                     entry(47, geometry),
-                    view_entry(2, &self.gpu_cache.view(&targets.colour)),
+                    view_entry(2, &cache.view(&targets.colour)),
                     view_entry(8, &targets.sun_view),
-                    view_entry(49, &self.gpu_cache.view(&targets.sky)),
+                    view_entry(49, &cache.view(&targets.sky)),
                 ],
             },
         );
@@ -9237,7 +8913,7 @@ impl ChunkWorld {
             pass.dispatch_workgroups(size[0].div_ceil(16), size[1].div_ceil(16), 1);
         }
         if let (Some(lights), Some(local)) = (lights, &targets.local) {
-            let history = self.gpu_cache.bind_group(
+            let history = cache.bind_group(
                 &self.device,
                 &wgpu::BindGroupDescriptor {
                     label: Some("chunk local light history"),
@@ -9273,7 +8949,7 @@ impl ChunkWorld {
                     ],
                 },
             );
-            let gate = self.gpu_cache.bind_group(
+            let gate = cache.bind_group(
                 &self.device,
                 &wgpu::BindGroupDescriptor {
                     label: Some("chunk local light gate"),
@@ -9289,7 +8965,7 @@ impl ChunkWorld {
             pass.set_pipeline(&pipelines.local_gate);
             pass.set_bind_group(1, &gate, &[]);
             pass.dispatch_workgroups(1, 1, 1);
-            let filter = self.gpu_cache.bind_group(
+            let filter = cache.bind_group(
                 &self.device,
                 &wgpu::BindGroupDescriptor {
                     label: Some("chunk local light filter"),
@@ -9352,6 +9028,98 @@ impl ChunkWorld {
         self.lighting = lighting;
     }
 
+    /// The cut drawn last, enriched with the host's cached scene material
+    /// bind groups when scene materials are set and mapped.
+    pub fn ray_cut_with_scene(
+        &self,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+    ) -> Option<std::sync::Arc<rays::RayCut>> {
+        let cut = self.ray_cut.as_ref()?;
+        let scene = self.scene_bind_groups(inputs);
+        Some(match scene {
+            Some(groups) => std::sync::Arc::new(rays::RayCut {
+                scene: Some(groups),
+                ..(**cut).clone()
+            }),
+            None => cut.clone(),
+        })
+    }
+
+    /// Resolves and caches the scene-material and water-shore bind groups for
+    /// `inputs` when a material map is written and capacity fits.
+    fn scene_bind_groups(
+        &self,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+    ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
+        let (s, i) = self.scene.as_ref().zip(inputs).filter(|(s, i)| {
+            s.map_written.is_some() && i.texture_views.len() <= s.capacity as usize
+        })?;
+        let mut cached = s.group.lock().unwrap();
+        let cache_hit = cached.as_ref().is_some_and(|entry| {
+            entry.version == i.version
+                && entry.shore_fields.as_ref() == i.water_shore_fields
+                && entry.shore_params.as_ref() == i.water_shore_params
+        });
+        if !cache_hit {
+            let group = self.gpu_cache.bind_group(
+                &self.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("chunk scene materials"),
+                    layout: &s.layout,
+                    entries: &{
+                        let mut entries = vec![
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: s.map.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: i.materials.as_entire_binding(),
+                            },
+                        ];
+                        scene::table_binding(s.capacity).append_bind_group_entries(
+                            &mut entries,
+                            2,
+                            i.texture_views,
+                            i.sampler,
+                        );
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(
+                                i.water_shore_fields.unwrap_or(&s.swash_fallback_view),
+                            ),
+                        });
+                        entries
+                    },
+                },
+            );
+            let shore_params = self.gpu_cache.bind_group(
+                &self.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("chunk water shore parameters"),
+                    layout: &s.shore_params_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: i
+                            .water_shore_params
+                            .unwrap_or(&s.swash_fallback_params)
+                            .as_entire_binding(),
+                    }],
+                },
+            );
+            *cached = Some(CachedSceneGroup {
+                version: i.version,
+                shore_fields: i.water_shore_fields.cloned(),
+                shore_params: i.water_shore_params.cloned(),
+                materials: group,
+                shore: shore_params,
+            });
+        }
+        cached
+            .as_ref()
+            .map(|entry| (entry.materials.clone(), entry.shore.clone()))
+    }
+
     /// [`Self::publish`], textured by the host's scene materials where
     /// `inputs` are given, a map is set and the device supports them.
     pub fn publish_scene(
@@ -9368,7 +9136,29 @@ impl ChunkWorld {
         let Some(groups) = &self.last_groups else {
             return;
         };
-        let resolve_group = self.gpu_cache.bind_group(
+        self.publish_with_targets(
+            encoder,
+            &self.gpu_cache,
+            targets,
+            &groups.volumes,
+            gbuffer,
+            depth,
+            inputs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with_targets(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        cache: &helio_core::gpu_cache::GpuCache,
+        targets: &Targets,
+        volumes: &[(u16, wgpu::BindGroup, [u32; 4])],
+        gbuffer: [&wgpu::TextureView; 8],
+        depth: &wgpu::TextureView,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+    ) {
+        let resolve_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk gbuffer"),
@@ -9377,22 +9167,22 @@ impl ChunkWorld {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(
-                            &self.gpu_cache.view(&targets.distance),
+                            &cache.view(&targets.distance),
                         ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
                         resource: wgpu::BindingResource::TextureView(
-                            &self.gpu_cache.view(&targets.visibility),
+                            &cache.view(&targets.visibility),
                         ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 14,
                         resource: wgpu::BindingResource::TextureView(
-                            &self.gpu_cache.view(&targets.normal),
+                            &cache.view(&targets.normal),
                         ),
                     },
-                    view_entry(28, &self.gpu_cache.view(&targets.sky)),
+                    view_entry(28, &cache.view(&targets.sky)),
                     view_entry(25, &self.uv_grid_view),
                     wgpu::BindGroupEntry {
                         binding: 26,
@@ -9417,83 +9207,14 @@ impl ChunkWorld {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        // The host's scene materials, when a map is written and the table is
-        // the length the pipeline was built for.
-        let scene = self.scene.as_ref().zip(inputs).filter(|(s, i)| {
-            s.map_written.is_some() && i.texture_views.len() <= s.capacity as usize
-        });
-        let scene_group = scene.as_ref().map(|(s, i)| {
-            let mut cached = s.group.lock().unwrap();
-            let version = (
-                i.version.0,
-                i.version.1,
-                i.water_shore_fields.is_some() && i.water_shore_params.is_some(),
-            );
-            if cached
-                .as_ref()
-                .map(|(cached_version, _, _)| *cached_version)
-                != Some(version)
-            {
-                let group = self.gpu_cache.bind_group(
-                    &self.device,
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("chunk scene materials"),
-                        layout: &s.layout,
-                        entries: &{
-                            let mut entries = vec![
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: s.map.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: i.materials.as_entire_binding(),
-                                },
-                            ];
-                            scene::table_binding(s.capacity).append_bind_group_entries(
-                                &mut entries,
-                                2,
-                                i.texture_views,
-                                i.sampler,
-                            );
-                            entries.push(wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(
-                                    i.water_shore_fields.unwrap_or(&s.swash_fallback_view),
-                                ),
-                            });
-                            entries
-                        },
-                    },
-                );
-                let shore_params = self.gpu_cache.bind_group(
-                    &self.device,
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("chunk water shore parameters"),
-                        layout: &s.shore_params_layout,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: i
-                                .water_shore_params
-                                .unwrap_or(&s.swash_fallback_params)
-                                .as_entire_binding(),
-                        }],
-                    },
-                );
-                *cached = Some((version, group, shore_params));
-            }
-            cached
-                .as_ref()
-                .map(|(_, materials, shore)| (materials.clone(), shore.clone()))
-                .unwrap()
-        });
+        let scene_group = self.scene_bind_groups(inputs);
         if let Some((textures, shore_params)) = &scene_group {
             pass.set_bind_group(2, textures, &[]);
             pass.set_bind_group(3, shore_params, &[]);
         }
         pass.set_bind_group(1, &resolve_group, &[]);
         // Each volume's hits by its own draw (its frame, its materials).
-        for (index, group, rect) in &groups.volumes {
+        for (index, group, rect) in volumes {
             let plane = self.volumes[usize::from(*index)]
                 .as_ref()
                 .is_some_and(|v| v.grid.is_plane());
@@ -9617,6 +9338,50 @@ impl ChunkWorld {
             &vol.tile_placements,
         )
     }
+}
+
+/// Groups `slots` by volume index (from `slot_keys[slot][0] >> 16`), returning
+/// the packed slot array and each volume's `(offset, count)` slice.
+fn bucket_drawn_slots(
+    slots: impl IntoIterator<Item = u32, IntoIter: Clone>,
+    slot_keys: &[[i32; 4]],
+    volumes: usize,
+) -> (Vec<u32>, Vec<(u32, u32)>) {
+    let iter = slots.into_iter();
+    let mut ranges = vec![(0u32, 0u32); volumes];
+    for slot in iter.clone() {
+        let Some(key) = slot_keys.get(slot as usize) else {
+            continue;
+        };
+        if key[0] < 0 {
+            continue;
+        }
+        let vol = ((key[0] as u32) >> 16) as usize;
+        if let Some(range) = ranges.get_mut(vol) {
+            range.1 += 1;
+        }
+    }
+    let mut cursor = 0u32;
+    for range in &mut ranges {
+        range.0 = cursor;
+        cursor += range.1;
+    }
+    let mut out = vec![0u32; cursor as usize];
+    let mut cursors: Vec<u32> = ranges.iter().map(|&(offset, _)| offset).collect();
+    for slot in iter {
+        let Some(key) = slot_keys.get(slot as usize) else {
+            continue;
+        };
+        if key[0] < 0 {
+            continue;
+        }
+        let vol = ((key[0] as u32) >> 16) as usize;
+        if let Some(at) = cursors.get_mut(vol) {
+            out[*at as usize] = slot;
+            *at += 1;
+        }
+    }
+    (out, ranges)
 }
 
 #[cfg(test)]
@@ -9813,5 +9578,163 @@ mod tests {
                 "{out:?}"
             );
         }
+    }
+
+    #[test]
+    fn bucket_drawn_slots_partitions_by_volume() {
+        // 3 volumes: volume 0 has 2 slots, volume 1 has 0, volume 2 has 3.
+        let mut slot_keys = vec![[-1, 0, 0, 0]; 10];
+        let key_for = |vol: i32| [(vol << 16) | 1, 0, 0, 0];
+        slot_keys[1] = key_for(2);
+        slot_keys[3] = key_for(0);
+        slot_keys[4] = key_for(2);
+        slot_keys[7] = key_for(0);
+        slot_keys[9] = key_for(2);
+
+        let (packed, ranges) = super::bucket_drawn_slots([1, 3, 4, 7, 9], &slot_keys, 3);
+        assert_eq!(ranges, vec![(0, 2), (2, 0), (2, 3)]);
+        assert_eq!(&packed[0..2], &[3, 7]);
+        assert_eq!(&packed[2..5], &[1, 4, 9]);
+    }
+
+    #[test]
+    fn resolve_pick_hit_uses_snapshot_across_slot_eviction() {
+        let key = super::NodeKey {
+            volume: 1,
+            face: 2,
+            level: 3,
+            cx: 4,
+            cy: -5,
+            cz: 6,
+        };
+        let mut live_slot_keys = vec![[-1, 0, 0, 0], key.table_key()];
+        let mut live_volume_tags = vec![Some(10), Some(42)];
+
+        // Snapshot taken at copy_picks time.
+        let snap_keys = live_slot_keys.clone();
+        let snap_tags = live_volume_tags.clone();
+
+        // Simulate eviction/reuse of slot 1 and removal of volume 1 before readback finishes.
+        live_slot_keys[1] = super::NodeKey {
+            volume: 0,
+            face: 0,
+            level: 0,
+            cx: 99,
+            cy: 99,
+            cz: 99,
+        }
+        .table_key();
+        live_volume_tags[1] = None;
+
+        // cell: local=(5, 6, 7), axis=1, down=true, mat=11
+        let cell = 5u32 | (6u32 << 6) | (7u32 << 12) | (1u32 << 18) | (1u32 << 20) | (11u32 << 21);
+        let hit = super::ChunkWorld::resolve_pick_hit(&snap_keys, &snap_tags, [1, cell], 12.5)
+            .expect("snapshot resolves original pick");
+        assert_eq!(hit.volume, 42);
+        assert_eq!(hit.level, 3);
+        assert_eq!(hit.material, 11);
+        assert_eq!(hit.cell, crate::grid::Cell::new(2, 4 * 64 + 5, -5 * 64 + 6, 6 * 64 + 7));
+        assert!(super::ChunkWorld::resolve_pick_hit(&live_slot_keys, &live_volume_tags, [1, cell], 12.5)
+            .is_some_and(|wrong| wrong.volume != 42));
+    }
+
+    #[test]
+    fn pick_generating_volume_prioritizes_primary_without_starving_others() {
+        // 1. Single volume always selects itself.
+        assert_eq!(
+            super::pick_generating_volume(&[5], Some(5), 0, 0, |_| false, |_| true),
+            Some((5, 0, 0))
+        );
+
+        // 2. Primary + 3 background volumes all wanting generation: primary gets 2 of
+        // every 3 turns, while background volumes cycle cleanly in round-robin order.
+        let indices = [0u16, 1, 2, 3];
+        let mut turn = 0usize;
+        let mut streak = 0u8;
+        let mut picked = Vec::new();
+        for _ in 0..9 {
+            let (v, next_turn, next_streak) = super::pick_generating_volume(
+                &indices,
+                Some(0),
+                turn,
+                streak,
+                |_| false,
+                |_| true,
+            )
+            .unwrap();
+            picked.push(v);
+            turn = next_turn;
+            streak = next_streak;
+        }
+        assert_eq!(picked, vec![0, 0, 1, 0, 0, 2, 0, 0, 3]);
+
+        // 3. Urgent edits on a background volume preempt normal primary generation.
+        let (v, _, next_streak) = super::pick_generating_volume(
+            &indices,
+            Some(0),
+            1,
+            0,
+            |i| i == 2,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!((v, next_streak), (2, 0));
+
+        // 4. When primary is idle, background volumes get every turn in round-robin.
+        let mut turn = 0usize;
+        let mut streak = 0u8;
+        let mut bg = Vec::new();
+        for _ in 0..3 {
+            let (v, next_turn, next_streak) = super::pick_generating_volume(
+                &indices,
+                Some(0),
+                turn,
+                streak,
+                |_| false,
+                |i| i != 0,
+            )
+            .unwrap();
+            bg.push(v);
+            turn = next_turn;
+            streak = next_streak;
+        }
+        assert_eq!(bg, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn local_clip_plane_matches_frame_space_signed_distance() {
+        use glam::Vec3;
+
+        let clip_frame = [0.6f32, 0.8, 0.0, -12.0];
+        let eye_frame = Vec3::new(15.0, 22.0, -7.0);
+        let rot = glam::DQuat::from_euler(glam::EulerRot::YXZ, 0.45, -0.3, 0.8);
+        let local = super::local_clip_plane(clip_frame, eye_frame, rot);
+
+        let n_world = Vec3::from_slice(&clip_frame[..3]);
+        let len = n_world.length();
+        for p_local in [
+            Vec3::ZERO,
+            Vec3::new(10.0, -5.0, 3.0),
+            Vec3::new(-4.5, 18.0, 11.2),
+        ] {
+            let p_frame = eye_frame + (rot * p_local.as_dvec3()).as_vec3();
+            let expected = (n_world.dot(p_frame) + clip_frame[3]) / len;
+            let actual = Vec3::from_slice(&local[..3]).dot(p_local) + local[3];
+            assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+        }
+        assert_eq!(
+            super::local_clip_plane([0.0; 4], eye_frame, rot),
+            [0.0; 4]
+        );
+    }
+
+    #[test]
+    fn slot_pool_tracks_idle_frames_for_shrinking() {
+        let mut pool = super::SlotPool::new(4);
+        assert!(pool.idle_for(100, 100));
+        assert!(!pool.idle_for(99, 100));
+        let _ = pool.take(42u32, 150);
+        assert!(!pool.idle_for(150 + 599, 600));
+        assert!(pool.idle_for(150 + 600, 600));
     }
 }

@@ -2,7 +2,7 @@
 //! queries and ray casts.
 use crate::edit_store::{ColumnKey, EditStore, StoreUndo};
 use crate::edits::{apply, center_half, Brush, EditLog, FaceBrush, ALL_LAYERS};
-use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, PlacementCache};
+use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, Placement, PlacementStore};
 use crate::grid::{face_axes, Cell, Grid, Shape};
 use crate::terrain::{self, material, Column, TerrainField, TerrainSource, HEIGHT_ONE};
 use crate::volumes::{q2_center, Primitive, VolumeColumn, VolumeLayer, CLIFF_LEVELS, SITES};
@@ -399,7 +399,7 @@ pub struct Planet {
     /// alone, so every copy of the world (a snapshot) shares them.
     heights: Arc<TerrainCache<(u8, i32, i32, u32), i32>>,
     features: Arc<CompiledFeatures>,
-    placements: Arc<Mutex<PlacementCache>>,
+    placements: Arc<TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>>,
     /// The field's volume layer (`docs/volumes.md`), its regions' cave
     /// networks and the volume columns queries read (functions of the
     /// terrain alone, shared like the caches above).
@@ -443,11 +443,20 @@ impl<K, V> Default for TerrainCache<K, V> {
 }
 
 impl<K: std::hash::Hash + Eq, V: Clone> TerrainCache<K, V> {
-    fn shard(&self, key: &K) -> std::sync::MutexGuard<'_, rustc_hash::FxHashMap<K, V>> {
+    fn shard_index(&self, key: &K) -> usize {
         use std::hash::BuildHasher;
         // Not the bits the map itself spreads its buckets by.
         let hash = rustc_hash::FxBuildHasher.hash_one(key);
-        cached(&self.shards[(hash >> 40) as usize % CACHE_SHARDS])
+        (hash >> 40) as usize % CACHE_SHARDS
+    }
+
+    fn shard(&self, key: &K) -> std::sync::MutexGuard<'_, rustc_hash::FxHashMap<K, V>> {
+        cached(&self.shards[self.shard_index(key)])
+    }
+
+    #[cfg(test)]
+    fn is_shard_poisoned(&self, key: &K) -> bool {
+        self.shards[self.shard_index(key)].is_poisoned()
     }
 
     fn get(&self, key: &K) -> Option<V> {
@@ -466,6 +475,28 @@ impl<K: std::hash::Hash + Eq, V: Clone> TerrainCache<K, V> {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.shards.iter().map(|shard| cached(shard).len()).sum()
+    }
+}
+
+/// Sharded, short-locked view of `Planet::placements` for [`FeatureEval`]:
+/// locks are held only for hash-map lookups/inserts, never across terrain or
+/// candidate evaluation.
+struct ShardedPlacements<'a>(&'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>);
+
+impl PlacementStore for ShardedPlacements<'_> {
+    fn get(&mut self, key: &(u32, u8, i32, i32)) -> Option<(Option<Placement>, Option<bool>)> {
+        self.0.get(key)
+    }
+
+    fn insert(&mut self, key: (u32, u8, i32, i32), value: (Option<Placement>, Option<bool>)) {
+        let mut shard = self.0.shard(&key);
+        if shard.len() >= (1 << 20) / CACHE_SHARDS {
+            shard.clear();
+        }
+        if value.1.is_none() && matches!(shard.get(&key), Some((_, Some(_)))) {
+            return;
+        }
+        shard.insert(key, value);
     }
 }
 
@@ -558,11 +589,8 @@ impl Planet {
             )
         };
         let near = {
-            let mut cache = cached(&self.placements);
-            if cache.len() > 1 << 20 {
-                cache.clear();
-            }
-            FeatureEval::new(&self.features, &self.grid, &*self.field, &top, &mut cache)
+            let mut cache = ShardedPlacements(&self.placements);
+            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
                 .coarse_cell(face, level, i, j, k)
         };
         // Far forms stand in for the spawns a level does not draw; level 0
@@ -629,16 +657,7 @@ impl Planet {
         if self.edits.recent.len() > RECENT_BRUSHES {
             self.seal(SEAL_BATCH)?;
         }
-        // A cube brush reaches sqrt(3) radii from its centre.
-        let reach = brush.radius * 1.7321 + self.grid.voxel_size();
-        let centre = self.grid.radial(DVec3::from_array(brush.center));
-        match brush.op {
-            crate::edits::BrushOp::Add => self.edit_top = self.edit_top.max(centre + reach),
-            crate::edits::BrushOp::Remove => {
-                self.edit_bottom = self.edit_bottom.min(centre - reach)
-            }
-            _ => {}
-        }
+        self.reach(&brush);
         self.revision += 1;
         Ok(id)
     }
@@ -1064,11 +1083,9 @@ impl Planet {
                     self.column_height(f, i, j, 0),
                 )
             };
-            let mut cache = cached(&self.placements);
-            if cache.len() > 1 << 20 {
-                cache.clear();
-            }
-            FeatureEval::new(&self.features, &self.grid, &*self.field, &top, &mut cache).brick(
+            let mut cache = ShardedPlacements(&self.placements);
+            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
+                .brick(
                 face,
                 origin,
                 n,
@@ -1831,7 +1848,7 @@ mod tests {
                 planet.column_height(f, i, j, 0),
             )
         };
-        let mut cache = PlacementCache::default();
+        let mut cache = crate::features::PlacementCache::default();
         let mut eval = FeatureEval::new(&*planet.features, g, planet.field(), &top, &mut cache);
         // A feature's solid cell over the terrain, in the column of its anchor.
         let (cell, ground) = (0..planet.features.spawns.len())
@@ -1895,10 +1912,11 @@ mod tests {
             planet.material(*cell);
         }
         let key = (face, c0, c0, 0u32);
+        let pkey = (0u32, face, c0, c0);
         let panicked = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    let _placements = planet.placements.lock().unwrap();
+                    let _placements = planet.placements.shard(&pkey);
                     let _heights = planet.heights.shard(&key);
                     let _columns = planet.volume_columns.shard(&key);
                     let _networks = planet.networks.shard(&(face, 0, 0));
@@ -1906,7 +1924,7 @@ mod tests {
                 })
                 .join()
         });
-        assert!(panicked.is_err() && planet.placements.is_poisoned());
+        assert!(panicked.is_err() && planet.placements.is_shard_poisoned(&pkey));
         let fresh = Planet::new(recipe).unwrap();
         for cell in &cells {
             assert_eq!(planet.material(*cell), fresh.material(*cell), "{cell:?}");
@@ -2588,5 +2606,40 @@ mod scaling {
                 t.elapsed().as_secs_f64() * 1000.0 / copies as f64
             );
         }
+    }
+
+    #[test]
+    fn tall_box_add_updates_outer_radius_before_sealing() {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: Shape::Plane,
+            plane_size_m: 128.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let before = planet.outer_radius();
+        let ground = planet.surface_point(DVec3::new(0.0, 0.0, 0.0), 0.0);
+        let height = before + 500.0;
+        planet
+            .apply(Brush {
+                center: ground.to_array(),
+                radius: 1.0,
+                shape: BrushShape::Cube,
+                op: BrushOp::Add,
+                material: 1,
+                height,
+            })
+            .unwrap();
+        assert!(
+            planet.outer_radius() >= ground.y + height && planet.outer_radius() > before + 400.0,
+            "outer_radius {} did not grow past {before} for tall box above {}",
+            planet.outer_radius(),
+            ground.y
+        );
+        let hit = planet.raycast(
+            DVec3::new(0.0, ground.y + height + 5.0, 0.0),
+            DVec3::new(0.0, -1.0, 0.0),
+            20.0,
+        );
+        assert!(hit.is_some(), "raycast missed tall box top before sealing");
     }
 }

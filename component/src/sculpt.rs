@@ -233,6 +233,15 @@ fn stamp(
     let Some(planet) = runtime.world() else {
         return Ok(false);
     };
+    let transform = crate::world::terrain_transform(world, entity)?;
+    if let VoxelRayHint::Drawn(pick) = hint
+        && pick.volume != 0
+        && pick.volume != entity.bits()
+    {
+        return Ok(false);
+    }
+    let local_origin = transform.to_local(origin);
+    let local_direction = transform.dir_to_local(direction);
     // Flatten levels every stamp of a stroke to its first stamp's ground.
     let level = match brush.tool {
         VoxelBrushTool::Flatten => runtime
@@ -242,7 +251,15 @@ fn stamp(
             .map(|(_, level)| level),
         _ => None,
     };
-    let Some(commit) = brush_commit(&planet, runtime, origin, direction, hint, brush, level)?
+    let Some(commit) = brush_commit(
+        &planet,
+        runtime,
+        local_origin,
+        local_direction,
+        hint,
+        brush,
+        level,
+    )?
     else {
         return Ok(false);
     };

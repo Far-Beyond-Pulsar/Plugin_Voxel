@@ -30,7 +30,8 @@ pub(crate) const JOBS_AT: usize = BLOCK_POOL * BLOCK_WORDS;
 const COUNTS_AT: usize = JOBS_AT + 4 * BLOCK_JOBS;
 const QUADS_AT: usize = COUNTS_AT + BLOCK_JOBS;
 const READS_AT: usize = QUADS_AT + 2 * BLOCK_JOBS * BLOCK_READS;
-pub(crate) const TILES_AT: usize = READS_AT + BLOCK_JOBS * BLOCK_READS;
+const GROUNDS_AT: usize = READS_AT + BLOCK_JOBS * BLOCK_READS;
+pub(crate) const TILES_AT: usize = GROUNDS_AT + 2 * 64 * BLOCK_JOBS;
 pub(crate) const SLOTS_AT: usize = TILES_AT + 4 * MAX_SPAWNS * TILE_BATCH;
 
 /// `feature_blocks`' words for `features` (a word without features).
@@ -45,7 +46,7 @@ pub(crate) fn words(features: &CompiledFeatures) -> usize {
 /// The WGSL constants of the layout (chunk_generate.wgsl).
 pub(crate) fn wgsl_constants() -> String {
     format!(
-        "const BLOCK_WORDS: u32 = {BLOCK_WORDS}u;\nconst BLOCK_READS: u32 = {BLOCK_READS}u;\nconst FEATURE_JOBS_AT: u32 = {JOBS_AT}u;\nconst FEATURE_COUNTS_AT: u32 = {COUNTS_AT}u;\nconst FEATURE_QUADS_AT: u32 = {QUADS_AT}u;\nconst FEATURE_READS_AT: u32 = {READS_AT}u;\nconst FEATURE_TILES_AT: u32 = {TILES_AT}u;\nconst FEATURE_SLOTS_AT: u32 = {SLOTS_AT}u;\n"
+        "const BLOCK_WORDS: u32 = {BLOCK_WORDS}u;\nconst BLOCK_READS: u32 = {BLOCK_READS}u;\nconst FEATURE_JOBS_AT: u32 = {JOBS_AT}u;\nconst FEATURE_COUNTS_AT: u32 = {COUNTS_AT}u;\nconst FEATURE_QUADS_AT: u32 = {QUADS_AT}u;\nconst FEATURE_READS_AT: u32 = {READS_AT}u;\nconst FEATURE_GROUNDS_AT: u32 = {GROUNDS_AT}u;\nconst FEATURE_TILES_AT: u32 = {TILES_AT}u;\nconst FEATURE_SLOTS_AT: u32 = {SLOTS_AT}u;\n"
     )
 }
 
