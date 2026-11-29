@@ -36,6 +36,12 @@
 //!   the groups are `pulsar_settings::project::rendering::groups`: Helio's
 //!   and the plugins'), applied before the
 //!   first frame wherever the step stands.
+//! - `still`: the viewport as a capture renders it, applied before the
+//!   first frame wherever the step stands: the toolbar's Realtime toggle
+//!   off (wind, clouds and shader time frozen, so a settled view goes idle)
+//!   and a fixed frame step of 1/60 s for the temporal filters
+//!   (`set_frame_delta_override`): two runs capture the same frames (the
+//!   render regression suite's).
 //! - `debug:<mode>`: later views render the renderer's debug view `mode`
 //!   (the toolbar's view mode: 0 lit, 26 the voxel sun's visibility).
 //! - `at:<x>:<y>:<z>`: later views are placed over this direction from the
@@ -599,6 +605,11 @@ fn main() {
     });
     println!("HARNESS pipeline: {pipeline:?}");
     renderer.editor_mailbox().set_render_pipeline(pipeline);
+    if steps.iter().any(|s| s == "still") {
+        renderer.editor_mailbox().set_viewport_realtime(false);
+        renderer.set_frame_delta_override(Some(1.0 / 60.0));
+        println!("HARNESS still: realtime off, a fixed 1/60 s frame step");
+    }
     if let Some(camera) = camera {
         renderer.set_editor_camera_state(EditorCameraState {
             position: camera.position,
@@ -776,7 +787,7 @@ fn main() {
                 h.capture(&format!("drag_{n}"));
             }
             // Applied before the first frame.
-            "set" | "world" => {}
+            "set" | "world" | "still" => {}
             "debug" => {
                 // The renderer's debug view for the views after (the
                 // toolbar's view mode; 0 lit, 26 the voxel sun).

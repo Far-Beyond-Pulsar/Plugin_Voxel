@@ -1,0 +1,78 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_editor_planet"
+build = "Build: Pulsar-Native 8fe6c2c85 +changes; plugins/vendor/voxel 8da7b25. Submodules off their pins: plugins/vendor/blueprint_editor, plugins/vendor/character, plugins/vendor/gameplay, plugins/vendor/input_plugin"
+runs = 3
+
+[[value]]
+name = "lit.mad"
+check = "below"
+reference = 0.0005094499235293266
+noise = 0.0005783069774442582
+tolerance = 0.0017349209323327748
+runs = [
+    0.0005783069774442582,
+    0.00045754230546573074,
+    0.0004925004876779908,
+]
+
+[[value]]
+name = "lit.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.00022264619290512933
+tolerance = 0.002
+runs = [
+    1.0002226461929051,
+    0.999780433865175,
+    0.9999969525326984,
+]
+
+[[value]]
+name = "lit.tile_max"
+check = "below"
+reference = 0.004635232894662578
+noise = 0.004980013451792977
+tolerance = 0.014940040355378933
+runs = [
+    0.004770829070669909,
+    0.004980013451792977,
+    0.0041548561615248475,
+]
+
+[[value]]
+name = "indirect.mad"
+check = "below"
+reference = 0.00043173274338130946
+noise = 0.00047248393754122325
+tolerance = 0.0014174518126236699
+runs = [
+    0.00047248393754122325,
+    0.00040290350268797293,
+    0.0004198107899147322,
+]
+
+[[value]]
+name = "indirect.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.00025167828092631517
+tolerance = 0.002
+runs = [
+    0.9997483217190737,
+    1.0001133828153326,
+    1.0001383273977587,
+]
+
+[[value]]
+name = "indirect.tile_max"
+check = "below"
+reference = 0.0028576311888173227
+noise = 0.003882401661636928
+tolerance = 0.011647204984910784
+runs = [
+    0.003882401661636928,
+    0.0023822666456302013,
+    0.0023082252591848386,
+]
