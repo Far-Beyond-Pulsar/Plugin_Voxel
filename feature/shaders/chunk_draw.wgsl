@@ -5430,11 +5430,11 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     var reach = ray.t_max;
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
     if stream_walk(id.x, ray, start, reach).hit {
-        stream_hits[id.x] = scene_occlusion(vec3<f32>(0.0));
+        stream_hits[id.x] = scene_occlusion(row, vec3<f32>(0.0));
         return;
     }
     if paged.y > 0.0 && paged.x < 1.0 && (params.volume.w & RAY_VOLUME_FIRST) != 0u {
-        stream_hits[id.x] = scene_occlusion(scene_occlusion_through(row) * paged.x);
+        stream_hits[id.x] = scene_occlusion(row, vec3<f32>(paged.x));
     }
 }
 

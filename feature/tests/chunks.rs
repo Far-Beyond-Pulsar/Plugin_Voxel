@@ -7210,6 +7210,147 @@ fn wide_occlusion_rays_leave_the_ground() {
     }
 }
 
+/// Occlusion rows asking about a light for a ray leaving a surface
+/// (`SceneHit::ask`, the ray-stream contract) keep the question (`a`, `c`)
+/// as the consumer seeded it, and the terrain's answer (`t`, `b`) is the
+/// unseeded rows', row for row: from ground points of a forest toward the
+/// sun, walked (zero width) and answered by the sun's pages past their
+/// walked band (a metre wide), from cleared rows, rows another tracer let
+/// half through and rows it blocked.
+#[test]
+fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
+    use helio_frame_api::rays::stream::{unpack_unit, RayClass, MASK_ALL};
+    let Some(gpu) = gpu() else { return };
+    let (planet, dir) = forest_planet();
+    let eye = planet.surface_point(dir, 1.7);
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    let fwd = up.cross(side);
+    let view = View::new(eye, (fwd - up * 0.25).normalize().as_vec3(), [320, 180]);
+    let mut world = ray_world(gpu, &planet);
+    world.sun_occlusion = true;
+    let elevation = 50f64.to_radians();
+    world.sun = (up * elevation.sin() + side * elevation.cos())
+        .normalize()
+        .as_vec3();
+    world.settle(gpu, &planet, &view);
+    world.settle_sun_pages(gpu, &planet, &view);
+    let pages = world.chunks.read_sun_occlusion().expect("drawn");
+    let ep = &pages.frame.epochs[0];
+    let sun = -DVec3::new(
+        f64::from(ep.forward[0]),
+        f64::from(ep.forward[1]),
+        f64::from(ep.forward[2]),
+    );
+    // Ground points under a half-metre grid 20 m about the eye.
+    let starts: Vec<DVec3> = (-40..=40)
+        .flat_map(|a| (-40..=40).map(move |b| (a, b)))
+        .map(|(a, b)| eye + side * (f64::from(a) * 0.5) + fwd * (f64::from(b) * 0.5) + up)
+        .collect();
+    let down: Vec<SceneRay> = starts
+        .iter()
+        .map(|&o| common::scene_ray(eye, o, -up, 20.0, 0.0))
+        .collect();
+    let (hits, surfaces) =
+        common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &down, None, 0);
+    let ground: Vec<DVec3> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &o)| {
+            let (t, inside) = terrain_hit(&hits[k])?;
+            let face = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+            (!inside).then(|| o - up * t + face * 0.012)
+        })
+        .collect();
+    assert!(ground.len() > 1000, "{} ground points", ground.len());
+    let half = SceneHit {
+        b: 512 | (512 << 10) | (512 << 20),
+        ..SceneHit::default()
+    };
+    let blocked = SceneHit {
+        t: 1.0,
+        b: 1023 | (1023 << 10) | (1023 << 20),
+        ..SceneHit::default()
+    };
+    let held: Vec<SceneHit> = (0..ground.len())
+        .map(|k| match k % 8 {
+            6 => half,
+            7 => blocked,
+            _ => SceneHit::default(),
+        })
+        .collect();
+    // The same rows with a question: a light id and an origin word, each
+    // row its own, every bit of both in use somewhere.
+    let seeded: Vec<SceneHit> = held
+        .iter()
+        .enumerate()
+        .map(|(k, row)| {
+            let k = k as u32;
+            let origin = ((k % 15 + 1) << 28) | (SceneHit::PAYLOAD - k);
+            SceneHit {
+                t: row.t,
+                b: row.b,
+                ..SceneHit::ask(0xf000_0000 | (0x0abc_def0 + k), origin)
+            }
+        })
+        .collect();
+    let finest = pages.frame.info[0];
+    assert!(
+        finest > 0.0 && finest <= 1.0,
+        "a metre-wide ray is the pages' (finest texel {finest} m)"
+    );
+    for width in [0.0f32, 1.0] {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&p| {
+                let mut r = common::scene_ray(eye, p, sun, 1e30, 0.0);
+                r.cone = SceneRay::cone(width, 0.0, MASK_ALL);
+                r
+            })
+            .collect();
+        let trace = |rows: &[SceneHit]| {
+            common::trace_stream(
+                gpu,
+                &world.chunks,
+                RayClass::Occlusion,
+                eye,
+                &rays,
+                Some(rows),
+                0,
+            )
+            .0
+        };
+        let (answer, asked) = (trace(&held), trace(&seeded));
+        let (mut stopped, mut partly) = (0, 0);
+        for (k, (row, seed)) in asked.iter().zip(&seeded).enumerate() {
+            assert_eq!(
+                (row.a, row.c),
+                (seed.a, seed.c),
+                "width {width}, ray {k}: the light and origin it asked about"
+            );
+            assert_eq!(
+                (row.t, row.b),
+                (answer[k].t, answer[k].b),
+                "width {width}, ray {k}: the answer"
+            );
+            if k % 8 < 6 {
+                stopped += usize::from(row.t > 0.0);
+                partly += usize::from(row.t == 0.0 && row.b != 0);
+            }
+        }
+        eprintln!(
+            "width {width} m: {stopped} rays stopped, {partly} let partly through of {}",
+            ground.len()
+        );
+        // The terrain answered: walked rays stop under the canopies, and the
+        // pages' filtered reads let some rays partly through.
+        assert!(stopped > 100, "width {width}: {stopped} stopped");
+        if width > 0.0 {
+            assert!(partly > 0, "the pages answered no ray in part");
+        }
+    }
+}
+
 /// What a world costs from nothing to its settled view, as a host that has
 /// just opened a level pays it (Earth with its features, the engine's
 /// capacity and residency settings, 1280x720 from the ground): making the
