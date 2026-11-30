@@ -1,0 +1,210 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_sun_rays_pose0_every_pixel"
+build = "Build: src-r4 d599a8294 +changes; plugins/vendor/voxel 7c3b0fe +changes"
+runs = 3
+
+[[value]]
+name = "traced_visibility"
+check = "near"
+reference = 0.49742333333333333
+noise = 0.00001999999999996449
+tolerance = 0.009948466666666668
+runs = [
+    0.49741,
+    0.49743,
+    0.49743,
+]
+
+[[value]]
+name = "terrain_visibility"
+check = "near"
+reference = 0.5166833333333334
+noise = 0.000025000000000052758
+tolerance = 0.010333666666666668
+runs = [
+    0.5167,
+    0.51668,
+    0.51667,
+]
+
+[[value]]
+name = "mean_abs_difference"
+check = "near"
+reference = 0.05931
+noise = 0.0
+tolerance = 0.0011862
+runs = [
+    0.05931,
+    0.05931,
+    0.05931,
+]
+
+[[value]]
+name = "disagree"
+check = "near"
+reference = 0.03907666666666667
+noise = 0.000019999999999999185
+tolerance = 0.0007815333333333334
+runs = [
+    0.03909,
+    0.03907,
+    0.03907,
+]
+
+[[value]]
+name = "traced_darker"
+check = "near"
+reference = 0.030886666666666663
+noise = 0.00003500000000000378
+tolerance = 0.0006177333333333332
+runs = [
+    0.03091,
+    0.03088,
+    0.03087,
+]
+
+[[value]]
+name = "traced_brighter"
+check = "near"
+reference = 0.012373333333333333
+noise = 0.00002000000000000092
+tolerance = 0.00024746666666666665
+runs = [
+    0.01236,
+    0.01238,
+    0.01238,
+]
+
+[[value]]
+name = "frame_gpu_ms"
+check = "report"
+reference = 25.444000000000003
+noise = 0.064500000000006
+tolerance = 6.361000000000001
+runs = [
+    25.401,
+    25.448,
+    25.483,
+]
+
+[[value]]
+name = "sun_rays_ms"
+check = "report"
+reference = 0.216
+noise = 0.001500000000000029
+tolerance = 0.054
+runs = [
+    0.215,
+    0.216,
+    0.217,
+]
+
+[[value]]
+name = "voxel_rays_ms"
+check = "report"
+reference = 1.483666666666667
+noise = 0.006499999999999728
+tolerance = 0.37091666666666673
+runs = [
+    1.481,
+    1.488,
+    1.482,
+]
+
+[[value]]
+name = "mesh_rays_ms"
+check = "report"
+reference = 0.14733333333333332
+noise = 0.0010000000000000286
+tolerance = 0.03683333333333333
+runs = [
+    0.147,
+    0.148,
+    0.147,
+]
+
+[[value]]
+name = "compare_ms"
+check = "report"
+reference = 0.08900000000000001
+noise = 0.000000000000000013877787807814457
+tolerance = 0.022250000000000002
+runs = [
+    0.089,
+    0.089,
+    0.089,
+]
+
+[[value]]
+name = "terrain_shadow_ms"
+check = "report"
+reference = 1.386
+noise = 0.0030000000000001137
+tolerance = 0.3465
+runs = [
+    1.388,
+    1.384,
+    1.386,
+]
+
+[[value]]
+name = "terrain_sun_samples_ms"
+check = "report"
+reference = 0.4423333333333333
+noise = 0.0025000000000000022
+tolerance = 0.11058333333333333
+runs = [
+    0.444,
+    0.442,
+    0.441,
+]
+
+[[value]]
+name = "terrain_sky_samples_ms"
+check = "report"
+reference = 0.16466666666666666
+noise = 0.0009999999999999731
+tolerance = 0.041166666666666664
+runs = [
+    0.165,
+    0.165,
+    0.164,
+]
+
+[[value]]
+name = "terrain_hits_ms"
+check = "report"
+reference = 0.4963333333333333
+noise = 0.004999999999999949
+tolerance = 0.12408333333333332
+runs = [
+    0.498,
+    0.493,
+    0.498,
+]
+
+[[value]]
+name = "terrain_local_ms"
+check = "report"
+reference = 0.283
+noise = 0.0015000000000000013
+tolerance = 0.07075
+runs = [
+    0.282,
+    0.284,
+    0.283,
+]
+
+[[value]]
+name = "terrain_denoise_ms"
+check = "report"
+reference = 0.4963333333333333
+noise = 0.0025000000000000577
+tolerance = 0.12408333333333332
+runs = [
+    0.495,
+    0.498,
+    0.496,
+]

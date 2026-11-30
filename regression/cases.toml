@@ -195,3 +195,693 @@ frames = "view_2.png"
 type = "image"
 id = "indirect"
 frames = "view_4.png"
+
+[[case]]
+name = "voxel_craft_pose0_reference"
+guards = """
+The reference `voxel_craft_pose0_direct` is measured against: voxel_craft's
+first tour pose with the grass and the clouds off, the reference path tracer
+at one bounce (`max_depth` 1: the sun's sample and its shadow ray through the
+terrain's tracer, no indirect light), its image (debug view 62) after 6000
+settled frames. Refreshed only when the path tracer, the terrain's tracer or
+the world changes."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_WAIT_MAX = "12000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "direct"
+frames = "shots/shot_00.png"
+
+[[case]]
+name = "voxel_craft_pose0_surfaces"
+guards = """
+The masks of `voxel_craft_pose0_direct`'s regions: the same pose and
+settings, the lighting's debug view 15 (what a surface lets through from
+behind): the canopy is where it is green (leaves), the ground where it is
+black (no light through, and not the sky, which the view leaves blue-grey).
+Refreshed with the reference."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+reference_only = true
+runs = 1
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "4", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "15", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "through"
+frames = "shots/shot_00_*.png"
+
+[[case]]
+name = "voxel_craft_pose0_direct"
+guards = """
+voxel_craft's first pose with the grass and the clouds off, the lighting's
+direct light (debug view 22: the sun through the terrain's shadow system),
+16 frames after 5000 settled frames, against the reference path tracer's
+direct light over the whole image, the canopy (leaves) and the ground: r3
+measured the ground at 1.085 of the reference and the canopy at 1.107 by hand;
+these are now gate values. Catches the terrain's shadows (walks, pages, steps'
+prefilter, far visibility, denoiser) moving against the reference."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "path_traced"
+id = "direct_pt"
+frames = "shots/shot_00_*.png"
+reference = "voxel_craft_pose0_reference"
+regions = [{ name = "canopy", mask = "voxel_craft_pose0_surfaces", channel = "g", above = 0.01 }, { name = "ground", mask = "voxel_craft_pose0_surfaces", above = 0.002, outside = true }]
+
+[[case.metric]]
+type = "image"
+id = "direct"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "shots/shot_00_*.png"
+
+[[case]]
+name = "voxel_sun_rays_pose0_every_pixel"
+guards = """
+A measurement, not a gate (rendering.md section 8, step 0): voxel_craft's
+first pose (the spawn's meadow and forest, still) at 1080p with one occlusion ray toward the sun from every pixel through
+the frame's ray streams (`HELIO_SUN_RAYS`, the examples' `sun_rays.rs`): the
+rays' visibility against the terrain's published visibility over the pixels
+facing the sun (checked: a tracer or terrain shadow change moves them), and
+(reported) the rays' passes' GPU time beside the terrain's shadow stage and
+its denoiser, over the last 240 frames. The images of both visibilities and
+their difference are in the run's `sun_rays` folder."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+gate = false
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", HELIO_SUN_RAYS = "1", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "log"
+id = "traced_visibility"
+prefix = "[sun_rays] ray_visibility "
+
+[[case.metric]]
+type = "log"
+id = "terrain_visibility"
+prefix = "[sun_rays] terrain_visibility "
+
+[[case.metric]]
+type = "log"
+id = "mean_abs_difference"
+prefix = "[sun_rays] mean_abs_difference "
+
+[[case.metric]]
+type = "log"
+id = "disagree"
+prefix = "[sun_rays] disagree "
+
+[[case.metric]]
+type = "log"
+id = "traced_darker"
+prefix = "[sun_rays] ray_darker "
+
+[[case.metric]]
+type = "log"
+id = "traced_brighter"
+prefix = "[sun_rays] ray_brighter "
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "sun_rays_ms"
+prefix = "SunRays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "voxel_rays_ms"
+prefix = "VoxelRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "mesh_rays_ms"
+prefix = "MeshRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "compare_ms"
+prefix = "SunRaysCompare "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_shadow_ms"
+prefix = "), shadow "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sun_samples_ms"
+prefix = "(sun samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sky_samples_ms"
+prefix = ", sky samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_hits_ms"
+prefix = ", hits "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_local_ms"
+prefix = ", local "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_denoise_ms"
+prefix = "), denoise "
+report_only = true
+
+[[case]]
+name = "voxel_sun_rays_pose0_quarter"
+guards = """
+A measurement, not a gate (rendering.md section 8, step 0): voxel_craft's
+first pose (the spawn's meadow and forest, still) at 1080p with one occlusion ray toward the sun from one pixel of each 2x2 block through
+the frame's ray streams (`HELIO_SUN_RAYS`, the examples' `sun_rays.rs`): the
+rays' visibility against the terrain's published visibility over the pixels
+facing the sun (checked: a tracer or terrain shadow change moves them), and
+(reported) the rays' passes' GPU time beside the terrain's shadow stage and
+its denoiser, over the last 240 frames. The images of both visibilities and
+their difference are in the run's `sun_rays` folder."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+gate = false
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", HELIO_SUN_RAYS = "4", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "log"
+id = "traced_visibility"
+prefix = "[sun_rays] ray_visibility "
+
+[[case.metric]]
+type = "log"
+id = "terrain_visibility"
+prefix = "[sun_rays] terrain_visibility "
+
+[[case.metric]]
+type = "log"
+id = "mean_abs_difference"
+prefix = "[sun_rays] mean_abs_difference "
+
+[[case.metric]]
+type = "log"
+id = "disagree"
+prefix = "[sun_rays] disagree "
+
+[[case.metric]]
+type = "log"
+id = "traced_darker"
+prefix = "[sun_rays] ray_darker "
+
+[[case.metric]]
+type = "log"
+id = "traced_brighter"
+prefix = "[sun_rays] ray_brighter "
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "sun_rays_ms"
+prefix = "SunRays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "voxel_rays_ms"
+prefix = "VoxelRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "mesh_rays_ms"
+prefix = "MeshRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "compare_ms"
+prefix = "SunRaysCompare "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_shadow_ms"
+prefix = "), shadow "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sun_samples_ms"
+prefix = "(sun samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sky_samples_ms"
+prefix = ", sky samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_hits_ms"
+prefix = ", hits "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_local_ms"
+prefix = ", local "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_denoise_ms"
+prefix = "), denoise "
+report_only = true
+
+[[case]]
+name = "voxel_sun_rays_pose11_every_pixel"
+guards = """
+A measurement, not a gate (rendering.md section 8, step 0): voxel_craft's
+pose 11 (the crowns from the meadow facing the sun, the sun turning) at 1080p with one occlusion ray toward the sun from every pixel through
+the frame's ray streams (`HELIO_SUN_RAYS`, the examples' `sun_rays.rs`): the
+rays' visibility against the terrain's published visibility over the pixels
+facing the sun (checked: a tracer or terrain shadow change moves them), and
+(reported) the rays' passes' GPU time beside the terrain's shadow stage and
+its denoiser, over the last 240 frames. The images of both visibilities and
+their difference are in the run's `sun_rays` folder."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+gate = false
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "11", VOXEL_CRAFT_POSES = "12", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", HELIO_SUN_RAYS = "1", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "log"
+id = "traced_visibility"
+prefix = "[sun_rays] ray_visibility "
+
+[[case.metric]]
+type = "log"
+id = "terrain_visibility"
+prefix = "[sun_rays] terrain_visibility "
+
+[[case.metric]]
+type = "log"
+id = "mean_abs_difference"
+prefix = "[sun_rays] mean_abs_difference "
+
+[[case.metric]]
+type = "log"
+id = "disagree"
+prefix = "[sun_rays] disagree "
+
+[[case.metric]]
+type = "log"
+id = "traced_darker"
+prefix = "[sun_rays] ray_darker "
+
+[[case.metric]]
+type = "log"
+id = "traced_brighter"
+prefix = "[sun_rays] ray_brighter "
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "sun_rays_ms"
+prefix = "SunRays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "voxel_rays_ms"
+prefix = "VoxelRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "mesh_rays_ms"
+prefix = "MeshRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "compare_ms"
+prefix = "SunRaysCompare "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_shadow_ms"
+prefix = "), shadow "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sun_samples_ms"
+prefix = "(sun samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sky_samples_ms"
+prefix = ", sky samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_hits_ms"
+prefix = ", hits "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_local_ms"
+prefix = ", local "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_denoise_ms"
+prefix = "), denoise "
+report_only = true
+
+[[case]]
+name = "voxel_sun_rays_pose11_quarter"
+guards = """
+A measurement, not a gate (rendering.md section 8, step 0): voxel_craft's
+pose 11 (the crowns from the meadow facing the sun, the sun turning) at 1080p with one occlusion ray toward the sun from one pixel of each 2x2 block through
+the frame's ray streams (`HELIO_SUN_RAYS`, the examples' `sun_rays.rs`): the
+rays' visibility against the terrain's published visibility over the pixels
+facing the sun (checked: a tracer or terrain shadow change moves them), and
+(reported) the rays' passes' GPU time beside the terrain's shadow stage and
+its denoiser, over the last 240 frames. The images of both visibilities and
+their difference are in the run's `sun_rays` folder."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+gate = false
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "11", VOXEL_CRAFT_POSES = "12", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", HELIO_SUN_RAYS = "4", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "log"
+id = "traced_visibility"
+prefix = "[sun_rays] ray_visibility "
+
+[[case.metric]]
+type = "log"
+id = "terrain_visibility"
+prefix = "[sun_rays] terrain_visibility "
+
+[[case.metric]]
+type = "log"
+id = "mean_abs_difference"
+prefix = "[sun_rays] mean_abs_difference "
+
+[[case.metric]]
+type = "log"
+id = "disagree"
+prefix = "[sun_rays] disagree "
+
+[[case.metric]]
+type = "log"
+id = "traced_darker"
+prefix = "[sun_rays] ray_darker "
+
+[[case.metric]]
+type = "log"
+id = "traced_brighter"
+prefix = "[sun_rays] ray_brighter "
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "sun_rays_ms"
+prefix = "SunRays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "voxel_rays_ms"
+prefix = "VoxelRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "mesh_rays_ms"
+prefix = "MeshRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "compare_ms"
+prefix = "SunRaysCompare "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_shadow_ms"
+prefix = "), shadow "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sun_samples_ms"
+prefix = "(sun samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_sky_samples_ms"
+prefix = ", sky samples "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_hits_ms"
+prefix = ", hits "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_local_ms"
+prefix = ", local "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_denoise_ms"
+prefix = "), denoise "
+report_only = true
+
+[[case]]
+name = "voxel_sun_rays_earth_every_pixel"
+guards = """
+A measurement, not a gate (rendering.md section 8, step 0): voxel_flight's
+Earth (6371 km, 10 cm voxels) held on the ground at 1600x900 for 4500 frames,
+one occlusion ray toward the sun from every pixel through the frame's ray streams
+(`HELIO_SUN_RAYS`): the rays' visibility against the terrain's (checked), the
+rays' passes' GPU time against the terrain's shadows and their denoiser
+(reported: the passes' means over the hold, the terrain's medians; the
+meshes' tracer of the stream is under the 0.05 ms the flight's log lists)."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+gate = false
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "4", HELIO_SUN_RAYS = "1", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "log"
+id = "traced_visibility"
+prefix = "[sun_rays] ray_visibility "
+
+[[case.metric]]
+type = "log"
+id = "terrain_visibility"
+prefix = "[sun_rays] terrain_visibility "
+
+[[case.metric]]
+type = "log"
+id = "mean_abs_difference"
+prefix = "[sun_rays] mean_abs_difference "
+
+[[case.metric]]
+type = "log"
+id = "disagree"
+prefix = "[sun_rays] disagree "
+
+[[case.metric]]
+type = "log"
+id = "traced_darker"
+prefix = "[sun_rays] ray_darker "
+
+[[case.metric]]
+type = "log"
+id = "traced_brighter"
+prefix = "[sun_rays] ray_brighter "
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "sun_rays_ms"
+prefix = "SunRays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "voxel_rays_ms"
+prefix = "VoxelRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "compare_ms"
+prefix = "SunRaysCompare "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_shadow_ms"
+prefix = "shadows p50 "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_denoise_ms"
+prefix = "their denoiser p50 "
+report_only = true
+
+[[case]]
+name = "voxel_sun_rays_earth_quarter"
+guards = """
+A measurement, not a gate (rendering.md section 8, step 0): voxel_flight's
+Earth (6371 km, 10 cm voxels) held on the ground at 1600x900 for 4500 frames,
+one occlusion ray toward the sun from one pixel of each 2x2 block through the frame's ray streams
+(`HELIO_SUN_RAYS`): the rays' visibility against the terrain's (checked), the
+rays' passes' GPU time against the terrain's shadows and their denoiser
+(reported: the passes' means over the hold, the terrain's medians; the
+meshes' tracer of the stream is under the 0.05 ms the flight's log lists)."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+gate = false
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "4", HELIO_SUN_RAYS = "4", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "log"
+id = "traced_visibility"
+prefix = "[sun_rays] ray_visibility "
+
+[[case.metric]]
+type = "log"
+id = "terrain_visibility"
+prefix = "[sun_rays] terrain_visibility "
+
+[[case.metric]]
+type = "log"
+id = "mean_abs_difference"
+prefix = "[sun_rays] mean_abs_difference "
+
+[[case.metric]]
+type = "log"
+id = "disagree"
+prefix = "[sun_rays] disagree "
+
+[[case.metric]]
+type = "log"
+id = "traced_darker"
+prefix = "[sun_rays] ray_darker "
+
+[[case.metric]]
+type = "log"
+id = "traced_brighter"
+prefix = "[sun_rays] ray_brighter "
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "sun_rays_ms"
+prefix = "SunRays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "voxel_rays_ms"
+prefix = "VoxelRays sun_rays "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "compare_ms"
+prefix = "SunRaysCompare "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_shadow_ms"
+prefix = "shadows p50 "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "terrain_denoise_ms"
+prefix = "their denoiser p50 "
+report_only = true

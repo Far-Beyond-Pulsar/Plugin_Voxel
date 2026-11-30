@@ -487,13 +487,17 @@ impl Gfx {
         // Open ground: GI's finest probes a metre apart (its default is
         // half a metre, for rooms); the pixels' sky rays stop where GI's
         // indirect diffuse resolves occlusion (`indirect_occlusion`).
-        let renderer_config =
-            renderer_config
-                .with_feature(terrain)
-                .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
-                    probe_spacing: Some(1.0),
-                    ..Default::default()
-                }));
+        let renderer_config = renderer_config
+            .with_feature(terrain)
+            .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
+                probe_spacing: Some(1.0),
+                ..Default::default()
+            }))
+            // `HELIO_REFERENCE_<KEY>`: the reference path tracer's
+            // settings for a run (`MAX_DEPTH=1`: direct light only).
+            .with_feature(helio_capture::reference_settings(
+                helio_pass_reference::ReferenceSettings::default(),
+            ));
         let handle = scene_db_handle(&scene);
         let builder = RendererBuilder::new(renderer_config.clone(), handle).with_graph(
             // The voxel world, the leaf kinds (particles, sprites, decals,
@@ -515,7 +519,9 @@ impl Gfx {
                     .with(helio_pass_volumetric_fog::FogFeature)
                     .with(helio_pass_post_volumes::PostVolumesFeature)
                     .with(helio_pass_sky::SkyFeature)
-                    .with(helio_pass_gi::GiFeature),
+                    .with(helio_pass_gi::GiFeature)
+                    // `HELIO_SUN_RAYS`: the sun occlusion rays' measurement.
+                    .extended(&crate::sun_rays::features()),
             ),
         );
         let (mut renderer, xr_input) = graphics

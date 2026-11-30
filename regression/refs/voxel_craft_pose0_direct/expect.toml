@@ -1,0 +1,186 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_craft_pose0_direct"
+build = "Build: src-r4 d599a8294 +changes; plugins/vendor/lights 81e7105 +changes; plugins/vendor/meshes 77db867 +changes; plugins/vendor/gi e904525 +changes; plugins/vendor/voxel 7c3b0fe +changes"
+runs = 3
+
+[[value]]
+name = "direct_pt.ratio"
+check = "near"
+reference = 1.0390898427836066
+noise = 0.00017561877534411074
+tolerance = 0.002
+runs = [
+    1.0391926728565453,
+    1.0391040918942307,
+    1.0389727636000439,
+]
+
+[[value]]
+name = "direct_pt.mre"
+check = "near"
+reference = 0.2201728351005342
+noise = 0.0003514124309267064
+tolerance = 0.002
+runs = [
+    0.21993856014658306,
+    0.22039255131712074,
+    0.22018739383789881,
+]
+
+[[value]]
+name = "direct_pt.canopy.ratio"
+check = "near"
+reference = 1.0231657501761557
+noise = 0.00029247034565549335
+tolerance = 0.002
+runs = [
+    1.0233607304065926,
+    1.023100302489001,
+    1.0230362176328733,
+]
+
+[[value]]
+name = "direct_pt.canopy.mre"
+check = "near"
+reference = 0.27191582556680505
+noise = 0.000717572866195948
+tolerance = 0.002152718598587844
+runs = [
+    0.27143744365600775,
+    0.27228889156252684,
+    0.2720211414818805,
+]
+
+[[value]]
+name = "direct_pt.ground.ratio"
+check = "near"
+reference = 1.0536707785061667
+noise = 0.00028896465643923896
+tolerance = 0.002
+runs = [
+    1.053789148913801,
+    1.0537450512028252,
+    1.0534781354018738,
+]
+
+[[value]]
+name = "direct_pt.ground.mre"
+check = "near"
+reference = 0.2790334276128467
+noise = 0.00029424727944166174
+tolerance = 0.002
+runs = [
+    0.2789180601299598,
+    0.27922959246580786,
+    0.2789526302427726,
+]
+
+[[value]]
+name = "temporal.speckle_px"
+check = "near"
+reference = 7.095238095238095
+noise = 2.928571428571428
+tolerance = 8.785714285714285
+runs = [
+    5.142857142857143,
+    8.214285714285714,
+    7.928571428571429,
+]
+
+[[value]]
+name = "temporal.temporal_sd"
+check = "report"
+reference = 0.00022907989203365967
+noise = 0.0000020888415040134416
+tolerance = 0.00005726997300841492
+runs = [
+    0.00022768733103098403,
+    0.00022973958602570736,
+    0.00022981275904428766,
+]
+
+[[value]]
+name = "temporal.temporal_sd_p99"
+check = "report"
+reference = 0.0020491816103458405
+noise = 0.00000027031637728214264
+tolerance = 0.0005122954025864601
+runs = [
+    0.0020490013994276524,
+    0.0020491897594183683,
+    0.0020493536721915007,
+]
+
+[[value]]
+name = "temporal.mean_dl"
+check = "report"
+reference = 0.00009284416642257394
+noise = 0.00000007642344527633777
+tolerance = 0.000023211041605643486
+runs = [
+    0.0000927932174590564,
+    0.00009285984391333189,
+    0.00009287943789533356,
+]
+
+[[value]]
+name = "temporal.changing_share"
+check = "report"
+reference = 0.000185570987654321
+noise = 0.000008246527777777782
+tolerance = 0.00004639274691358025
+runs = [
+    0.00019106867283950622,
+    0.0001826131687242798,
+    0.00018303112139917698,
+]
+
+[[value]]
+name = "temporal.events"
+check = "near"
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "direct.mad"
+check = "below"
+reference = 0.00022024349382931637
+noise = 0.00030887346169379743
+tolerance = 0.000980392156862745
+runs = [
+    0.00030887346169379743,
+    0.0001739344065991632,
+    0.0001779226131949884,
+]
+
+[[value]]
+name = "direct.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.00018299048835790366
+tolerance = 0.002
+runs = [
+    1.0001743111688255,
+    1.000008699499543,
+    0.9998170095116421,
+]
+
+[[value]]
+name = "direct.tile_max"
+check = "below"
+reference = 0.0010803104101392415
+noise = 0.0016420187518330447
+tolerance = 0.004926056255499134
+runs = [
+    0.0016420187518330447,
+    0.0008010184892555118,
+    0.0007978939893291681,
+]
