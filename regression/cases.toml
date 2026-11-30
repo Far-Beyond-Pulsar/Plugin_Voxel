@@ -182,7 +182,6 @@ example = true
 args = ["{out}/project/scene/default.level", "{out}", "1196", "729", "still", "debug:0", "view:60:-5", "debug:23", "view:60:-5"]
 fresh = [["{repo}/assets/examples/voxel_planet", "{out}/project"]]
 timeout_s = 1500
-env = { HARNESS_SETTLE_FRAMES = "3000" }
 
 [[case.metric]]
 type = "image"
