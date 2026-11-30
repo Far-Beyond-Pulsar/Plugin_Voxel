@@ -352,6 +352,8 @@ pub trait TerrainField: Send + Sync + 'static {
 pub struct MaterialAppearance {
     /// sRGB colour in [0, 1] and perceptual roughness.
     pub colour: [f32; 4],
+    /// Metallicity in [0, 1] (0: dielectric, 1: conductor).
+    pub metallic: f32,
     /// Dry, middle and lush world-space patch colours (sRGB), when the
     /// material varies by patches (turf).
     pub patches: Option<[[f32; 3]; 3]>,
@@ -379,6 +381,7 @@ impl Default for MaterialAppearance {
     fn default() -> Self {
         Self {
             colour: [1.0, 0.0, 1.0, 0.9],
+            metallic: 0.0,
             patches: None,
             lip: None,
             fleck: None,

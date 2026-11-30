@@ -44,7 +44,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 /// Edge of a query brick, in base cells.
@@ -107,7 +107,7 @@ pub struct Brick {
     ground: [u64; WORDS],
     /// Each cell's material as `Planet::sample_kind` gives it (0 on a solid
     /// cell: the terrain's rule), when any is not 0.
-    materials: Option<Box<[u32]>>,
+    materials: Option<Box<[u8]>>,
     /// The query tick it was last read or wanted at (eviction).
     used: AtomicU64,
 }
@@ -149,6 +149,7 @@ impl Brick {
             self.ground[word] & !bit
         };
         if material != 0 || self.materials.is_some() {
+            let material = u8::try_from(material).expect("voxel material id fits in u8");
             self.materials
                 .get_or_insert_with(|| vec![0; CELLS].into_boxed_slice())[index] = material;
         }
@@ -163,7 +164,7 @@ impl Brick {
     }
 
     fn raw_material(&self, index: usize) -> u32 {
-        self.materials.as_ref().map_or(0, |m| m[index])
+        self.materials.as_ref().map_or(0, |m| u32::from(m[index]))
     }
 
     fn copy(&self) -> Self {
@@ -226,8 +227,10 @@ impl Brick {
             1 => {
                 self.all = [!0; WORDS];
                 self.ground = [!0; WORDS];
-                self.materials =
-                    (fb.material() != 0).then(|| vec![fb.material(); CELLS].into_boxed_slice());
+                self.materials = (fb.material() != 0).then(|| {
+                    let mat = u8::try_from(fb.material()).expect("voxel material id fits in u8");
+                    vec![mat; CELLS].into_boxed_slice()
+                });
             }
             _ => (0..CELLS).for_each(|index| self.stamp(index, fb)),
         }
@@ -580,9 +583,84 @@ impl State {
     }
 }
 
+struct PoolWake {
+    seq: Mutex<u64>,
+    cond: Condvar,
+}
+
+impl PoolWake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            seq: Mutex::new(0),
+            cond: Condvar::new(),
+        })
+    }
+
+    fn wake(&self, all: bool) {
+        let mut seq = self.seq.lock().expect("pool wake");
+        *seq = seq.wrapping_add(1);
+        if all {
+            self.cond.notify_all();
+        } else {
+            self.cond.notify_one();
+        }
+    }
+}
+
+struct PoolShared {
+    wake: Arc<PoolWake>,
+    volumes: RwLock<Vec<Arc<Shared>>>,
+    stop: AtomicBool,
+    cursor: AtomicUsize,
+}
+
+struct QueryPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<helio_tasks::Service>,
+}
+
+impl QueryPool {
+    fn new(threads: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            wake: PoolWake::new(),
+            volumes: RwLock::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            cursor: AtomicUsize::new(0),
+        });
+        let workers = (0..threads.max(1))
+            .map(|n| {
+                let shared = shared.clone();
+                helio_tasks::spawn_service(
+                    helio_tasks::ServiceSpec::new(
+                        format!("Voxel volume queries {n}"),
+                        format!("voxel-volume-queries-{n}"),
+                    )
+                    .owner("voxel")
+                    .role(helio_tasks::Role::Compute)
+                    .pool("voxel-queries"),
+                    move |ctx| pool_work(&shared, ctx),
+                )
+                .expect("spawn a voxel volume query worker")
+            })
+            .collect();
+        Self { shared, workers }
+    }
+}
+
+impl Drop for QueryPool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake.wake(true);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
+    pool: Option<Arc<PoolWake>>,
     bricks: RwLock<FxHashMap<BrickKey, Arc<Brick>>>,
     /// `State::planet`, for reads: they never wait for the workers'
     /// bookkeeping.
@@ -590,6 +668,22 @@ struct Shared {
     tick: AtomicU64,
     /// Resident bricks kept at most (about 1 KiB each, 17 with materials).
     budget: usize,
+}
+
+impl Shared {
+    fn notify_one(&self) {
+        match &self.pool {
+            Some(wake) => wake.wake(false),
+            None => self.work.notify_one(),
+        }
+    }
+
+    fn notify_all(&self) {
+        match &self.pool {
+            Some(wake) => wake.wake(true),
+            None => self.work.notify_all(),
+        }
+    }
 }
 
 /// See the module doc.
@@ -602,9 +696,8 @@ pub struct WorldQueries {
 const KEEP_MARGIN: f64 = 1.5;
 
 impl WorldQueries {
-    /// Queries over `planet` on `threads` workers (at least one).
-    pub fn new(planet: Arc<Planet>, threads: usize) -> Self {
-        let shared = Arc::new(Shared {
+    fn new_shared(planet: Arc<Planet>, pool: Option<Arc<PoolWake>>) -> Arc<Shared> {
+        Arc::new(Shared {
             planet: RwLock::new(planet.clone()),
             state: Mutex::new(State {
                 planet,
@@ -628,10 +721,25 @@ impl WorldQueries {
                 stop: false,
             }),
             work: Condvar::new(),
+            pool,
             bricks: RwLock::new(Default::default()),
             tick: AtomicU64::new(1),
             budget: 16_384,
-        });
+        })
+    }
+
+    /// Queries over `planet` served by a shared [`PoolWake`] pool (no
+    /// dedicated worker threads spawned).
+    fn with_pool(planet: Arc<Planet>, pool: Arc<PoolWake>) -> Self {
+        Self {
+            shared: Self::new_shared(planet, Some(pool)),
+            workers: Vec::new(),
+        }
+    }
+
+    /// Queries over `planet` on `threads` workers (at least one).
+    pub fn new(planet: Arc<Planet>, threads: usize) -> Self {
+        let shared = Self::new_shared(planet, None);
         let workers = (0..threads.max(1))
             .map(|n| {
                 let shared = shared.clone();
@@ -676,7 +784,7 @@ impl WorldQueries {
             Some(Change::Publish(waiting)) => *waiting = planet,
             _ => state.changes.push_back(Change::Publish(planet)),
         }
-        self.shared.work.notify_one();
+        self.shared.notify_one();
     }
 
     /// Show `brushes` (ahead of a snapshot that includes them, which then
@@ -688,7 +796,7 @@ impl WorldQueries {
         }
         let mut state = self.shared.state.lock().expect("queries");
         state.changes.push_back(Change::Edit(brushes.to_vec()));
-        self.shared.work.notify_one();
+        self.shared.notify_one();
     }
 
     /// Changes ([`Self::edit`], [`Self::publish`]) reads do not show yet (0:
@@ -722,7 +830,7 @@ impl WorldQueries {
             if state.listing.insert(id) {
                 state.listings += 1;
             }
-            self.shared.work.notify_all();
+            self.shared.notify_all();
         }
     }
 
@@ -845,7 +953,7 @@ impl WorldQueries {
         }
         drop(bricks);
         if added {
-            self.shared.work.notify_one();
+            self.shared.notify_one();
         }
     }
 
@@ -855,7 +963,7 @@ impl WorldQueries {
         let ticket = Ticket(state.next_ticket);
         state.next_ticket += 1;
         state.asks.push_back((ticket, query));
-        self.shared.work.notify_one();
+        self.shared.notify_one();
         ticket
     }
 
@@ -879,7 +987,7 @@ impl WorldQueries {
             None => 1,
         };
         state.watches.insert(id, (query, generation));
-        self.shared.work.notify_one();
+        self.shared.notify_one();
     }
 
     /// Watch `id`'s latest answer and the query it answers (`None` until
@@ -939,9 +1047,11 @@ fn evict(shared: &Shared, state: &State, tick: u64) {
 /// positions: each volume's bricks are its own world's (in its frame); a
 /// point or ray is moved into each volume it can meet by its transform, and
 /// the nearest hit wins. A host keeps it in step with the scene's volumes
-/// ([`Self::set_volume`] every frame a volume moves or is edited).
+/// ([`Self::set_volume`] every frame a volume moves or is edited). All
+/// placed volumes share one fixed pool of worker threads.
 #[derive(Default)]
 pub struct VolumeQueries {
+    pool: Option<QueryPool>,
     volumes: Vec<QueriedVolume>,
     threads: usize,
 }
@@ -954,12 +1064,19 @@ struct QueriedVolume {
 }
 
 impl VolumeQueries {
-    /// Each volume's queries on `threads` workers.
+    /// Volumes' queries served by a shared pool of `threads` workers.
     pub fn new(threads: usize) -> Self {
         Self {
+            pool: None,
             volumes: Vec::new(),
             threads,
         }
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.workers.len())
+            + self.volumes.iter().map(|v| v.queries.workers.len()).sum::<usize>()
     }
 
     /// Volume `id` is `planet` placed by `transform` (published to its
@@ -977,18 +1094,39 @@ impl VolumeQueries {
                 v.bounds = bounds;
                 v.queries.publish(planet);
             }
-            None => self.volumes.push(QueriedVolume {
-                id,
-                transform,
-                bounds,
-                queries: WorldQueries::new(planet, self.threads),
-            }),
+            None => {
+                let pool = self.pool.get_or_insert_with(|| QueryPool::new(self.threads));
+                let queries = WorldQueries::with_pool(planet, pool.shared.wake.clone());
+                pool.shared
+                    .volumes
+                    .write()
+                    .expect("pool volumes")
+                    .push(queries.shared.clone());
+                self.volumes.push(QueriedVolume {
+                    id,
+                    transform,
+                    bounds,
+                    queries,
+                });
+                pool.shared.wake.wake(true);
+            }
         }
     }
 
     /// Stop querying volume `id`.
     pub fn remove_volume(&mut self, id: u64) {
-        self.volumes.retain(|v| v.id != id);
+        let Some(pos) = self.volumes.iter().position(|v| v.id == id) else {
+            return;
+        };
+        let removed = self.volumes.swap_remove(pos);
+        removed.queries.shared.state.lock().expect("queries").stop = true;
+        if let Some(pool) = &self.pool {
+            pool.shared
+                .volumes
+                .write()
+                .expect("pool volumes")
+                .retain(|s| !Arc::ptr_eq(s, &removed.queries.shared));
+        }
     }
 
     /// Volume `id`'s queries (in its own frame) and where it is.
@@ -1106,7 +1244,7 @@ impl VolumeQueries {
 impl Drop for WorldQueries {
     fn drop(&mut self) {
         self.shared.state.lock().expect("queries").stop = true;
-        self.shared.work.notify_all();
+        self.shared.notify_all();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -1140,7 +1278,7 @@ fn listed(shared: &Shared, id: u64, keys: FxHashSet<BrickKey>) {
         state.wanted.resort = true;
     }
     evict(shared, &state, tick);
-    shared.work.notify_all();
+    shared.notify_all();
 }
 
 /// The bricks whose cells come within `radius` of `center`: those of a
@@ -1313,7 +1451,7 @@ fn make_change(shared: &Shared, change: Change, base: Arc<Planet>, pending: Vec<
                         list_focus(&mut state, id);
                     }
                     state.changing = false;
-                    shared.work.notify_all();
+                    shared.notify_all();
                 }
             }
         }
@@ -1418,8 +1556,40 @@ fn rebuild(
         state.stale.extend(resampled.drain(..));
         commit(&mut state);
         state.changing = false;
-        shared.work.notify_all();
+        shared.notify_all();
         return;
+    }
+}
+
+fn execute_job(shared: &Shared, job: Job) {
+    match job {
+        Job::Change(change, base, pending) => make_change(shared, change, base, pending),
+        Job::Watch(id, query, generation, planet) => {
+            let answer = query.answer(&planet);
+            let mut state = shared.state.lock().expect("queries");
+            if state
+                .watches
+                .get(&id)
+                .is_some_and(|(_, g)| *g == generation)
+            {
+                state.watched.insert(id, (query, answer));
+            }
+        }
+        Job::Ask(ticket, query, planet) => {
+            let answer = query.answer(&planet);
+            let mut state = shared.state.lock().expect("queries");
+            state.answers.insert(ticket, answer);
+            if state.answers.len() as u64 > ANSWERS_KEPT {
+                let oldest = ticket.0.saturating_sub(ANSWERS_KEPT);
+                state.answers.retain(|kept, _| kept.0 > oldest);
+            }
+        }
+        Job::List(id, center, radius, planet) => {
+            listed(shared, id, region(&planet, center, radius))
+        }
+        Job::Brick(key, planet, pending, epoch) => {
+            sample(shared, key, &planet, &pending, epoch)
+        }
     }
 }
 
@@ -1437,34 +1607,38 @@ fn work(shared: &Shared, ctx: &helio_tasks::TaskContext) {
                 state = ctx.wait(|| shared.work.wait(state).expect("queries"));
             }
         };
-        match job {
-            Job::Change(change, base, pending) => make_change(shared, change, base, pending),
-            Job::Watch(id, query, generation, planet) => {
-                let answer = query.answer(&planet);
+        execute_job(shared, job);
+    }
+}
+
+fn pool_work(pool: &PoolShared, ctx: &helio_tasks::TaskContext) {
+    loop {
+        let seen = *pool.wake.seq.lock().expect("pool wake");
+        if pool.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let volumes = pool.volumes.read().expect("pool volumes").clone();
+        if !volumes.is_empty() {
+            let start = pool.cursor.fetch_add(1, Ordering::Relaxed) % volumes.len();
+            let mut taken = None;
+            for offset in 0..volumes.len() {
+                let shared = &volumes[(start + offset) % volumes.len()];
                 let mut state = shared.state.lock().expect("queries");
-                if state
-                    .watches
-                    .get(&id)
-                    .is_some_and(|(_, g)| *g == generation)
-                {
-                    state.watched.insert(id, (query, answer));
+                if !state.stop {
+                    if let Some(job) = take(&mut state, shared) {
+                        taken = Some((shared.clone(), job));
+                        break;
+                    }
                 }
             }
-            Job::Ask(ticket, query, planet) => {
-                let answer = query.answer(&planet);
-                let mut state = shared.state.lock().expect("queries");
-                state.answers.insert(ticket, answer);
-                if state.answers.len() as u64 > ANSWERS_KEPT {
-                    let oldest = ticket.0.saturating_sub(ANSWERS_KEPT);
-                    state.answers.retain(|kept, _| kept.0 > oldest);
-                }
+            if let Some((shared, job)) = taken {
+                execute_job(&shared, job);
+                continue;
             }
-            Job::List(id, center, radius, planet) => {
-                listed(shared, id, region(&planet, center, radius))
-            }
-            Job::Brick(key, planet, pending, epoch) => {
-                sample(shared, key, &planet, &pending, epoch)
-            }
+        }
+        let seq = pool.wake.seq.lock().expect("pool wake");
+        if *seq == seen && !pool.stop.load(Ordering::Acquire) {
+            drop(ctx.wait(|| pool.wake.cond.wait(seq).expect("pool wake")));
         }
     }
 }
@@ -2037,5 +2211,54 @@ mod tests {
             height,
             Answer::Height(planet.ground_height_of(higher, Matter::Ground))
         );
+    }
+
+    #[test]
+    fn volume_queries_shares_one_worker_pool_across_volumes() {
+        use crate::volume::VolumeTransform;
+        let slab = Arc::new(
+            Planet::new(PlanetRecipe {
+                shape: crate::grid::Shape::Plane,
+                plane_size_m: 12.8,
+                terrain: TerrainLayers::flat_at(1.0).source(3),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut queries = VolumeQueries::new(2);
+        assert_eq!(queries.worker_count(), 0);
+        for n in 0..6u64 {
+            let pos = DVec3::new((n as f64) * 30.0, 0.0, 0.0);
+            queries.set_volume(n + 1, slab.clone(), VolumeTransform::from_position(pos));
+        }
+        assert_eq!(queries.worker_count(), 2);
+
+        for n in 0..6u64 {
+            let center = DVec3::new((n as f64) * 30.0, 2.0, 0.0);
+            queries.focus(n + 1, center, 4.0);
+        }
+        let started = Instant::now();
+        while queries.loading() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "pooled volumes still loading: {}",
+                queries.loading()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for n in 0..6u64 {
+            let origin = DVec3::new((n as f64) * 30.0, 4.0, 0.0);
+            let hit = ready(|| queries.raycast(origin, DVec3::NEG_Y, 10.0, Matter::All))
+                .expect("slab hit");
+            assert_eq!(hit.id, n + 1);
+        }
+        queries.remove_volume(3);
+        assert_eq!(queries.worker_count(), 2);
+        assert!(queries.volume(3).is_none());
+        let hit = ready(|| {
+            queries.raycast(DVec3::new(150.0, 4.0, 0.0), DVec3::NEG_Y, 10.0, Matter::All)
+        })
+        .expect("remaining slab hit");
+        assert_eq!(hit.id, 6);
     }
 }

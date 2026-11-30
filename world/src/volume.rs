@@ -164,26 +164,44 @@ impl Volumes {
         Self { volumes }
     }
 
-    /// The nearest hit of a ray from world `origin` along `direction`
-    /// within `max_distance`, over every volume it can meet (each cast in
-    /// its own frame: distances are the same in every frame).
-    pub fn raycast(
+    fn raycast_filtered(
         &self,
+        space: Option<u32>,
         origin: DVec3,
         direction: DVec3,
         max_distance: f64,
         matter: Matter,
     ) -> Option<VolumeHit> {
         let dir = direction.normalize();
-        let mut best: Option<VolumeHit> = None;
-        for (index, v) in self.volumes.iter().enumerate() {
-            let limit = best.map_or(max_distance, |b| b.hit.distance);
-            if let Some(radius) = bounding_radius(&v.planet) {
-                match ray_ball(origin, dir, v.transform.position, radius) {
-                    Some((enter, leave)) if leave >= 0.0 && enter <= limit => {}
-                    _ => continue,
+        let mut candidates: Vec<(f64, usize)> = self
+            .volumes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, v)| {
+                if space.is_some_and(|s| v.space != s) {
+                    return None;
                 }
+                let enter = match bounding_radius(&v.planet) {
+                    Some(radius) => match ray_ball(origin, dir, v.transform.position, radius) {
+                        Some((enter, leave)) if leave >= 0.0 && enter <= max_distance => {
+                            enter.max(0.0)
+                        }
+                        _ => return None,
+                    },
+                    None => 0.0,
+                };
+                Some((enter, index))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut best: Option<VolumeHit> = None;
+        for (enter, index) in candidates {
+            let limit = best.map_or(max_distance, |b| b.hit.distance);
+            if enter > limit {
+                break;
             }
+            let v = &self.volumes[index];
             let t = &v.transform;
             if let Some(hit) =
                 v.planet
@@ -202,13 +220,12 @@ impl Volumes {
         best
     }
 
-    /// The volumes whose bounds hold world point `p`, nearest centre first,
-    /// with the point in each one's frame.
-    pub fn locate(&self, p: DVec3) -> Vec<(usize, DVec3)> {
+    fn locate_filtered(&self, space: Option<u32>, p: DVec3) -> Vec<(usize, DVec3)> {
         let mut out: Vec<(f64, usize, DVec3)> = self
             .volumes
             .iter()
             .enumerate()
+            .filter(|(_, v)| space.is_none_or(|s| v.space == s))
             .filter(|(_, v)| {
                 bounding_radius(&v.planet).is_none_or(|r| p.distance(v.transform.position) <= r)
             })
@@ -218,12 +235,59 @@ impl Volumes {
         out.into_iter().map(|(_, i, l)| (i, l)).collect()
     }
 
+    fn solid_filtered(&self, space: Option<u32>, p: DVec3, matter: Matter) -> bool {
+        self.locate_filtered(space, p)
+            .into_iter()
+            .any(|(i, local)| {
+                let planet = &self.volumes[i].planet;
+                planet.solid_of(planet.grid().locate(local).0, matter)
+            })
+    }
+
+    /// The nearest hit of a ray from world `origin` along `direction`
+    /// within `max_distance`, over every volume it can meet (each cast in
+    /// its own frame: distances are the same in every frame).
+    pub fn raycast(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        matter: Matter,
+    ) -> Option<VolumeHit> {
+        self.raycast_filtered(None, origin, direction, max_distance, matter)
+    }
+
+    /// Like [`Self::raycast`], restricted to volumes in coordinate space `space`.
+    pub fn raycast_in_space(
+        &self,
+        space: u32,
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        matter: Matter,
+    ) -> Option<VolumeHit> {
+        self.raycast_filtered(Some(space), origin, direction, max_distance, matter)
+    }
+
+    /// The volumes whose bounds hold world point `p`, nearest centre first,
+    /// with the point in each one's frame.
+    pub fn locate(&self, p: DVec3) -> Vec<(usize, DVec3)> {
+        self.locate_filtered(None, p)
+    }
+
+    /// Like [`Self::locate`], restricted to volumes in coordinate space `space`.
+    pub fn locate_in_space(&self, space: u32, p: DVec3) -> Vec<(usize, DVec3)> {
+        self.locate_filtered(Some(space), p)
+    }
+
     /// Whether world point `p` is in a solid cell of any volume.
     pub fn solid(&self, p: DVec3, matter: Matter) -> bool {
-        self.locate(p).into_iter().any(|(i, local)| {
-            let planet = &self.volumes[i].planet;
-            planet.solid_of(planet.grid().locate(local).0, matter)
-        })
+        self.solid_filtered(None, p, matter)
+    }
+
+    /// Like [`Self::solid`], restricted to volumes in coordinate space `space`.
+    pub fn solid_in_space(&self, space: u32, p: DVec3, matter: Matter) -> bool {
+        self.solid_filtered(Some(space), p, matter)
     }
 }
 
@@ -299,5 +363,66 @@ mod tests {
             t.to_world(local_eye) + t.dir_to_world(local_dir) * 9_000.0,
             Matter::All
         ));
+    }
+
+    #[test]
+    fn raycast_hits_nearer_volume_regardless_of_order() {
+        let near = small_planet(1_000.0);
+        let far = small_planet(1_000.0);
+        let origin = DVec3::new(0.0, 2_000.0, 0.0);
+        let dir = DVec3::new(0.0, -1.0, 0.0);
+
+        let v_near = VoxelVolume::new(1, near, VolumeTransform::IDENTITY);
+        let v_far = VoxelVolume::new(
+            2,
+            far,
+            VolumeTransform::from_position(DVec3::new(0.0, -5_000.0, 0.0)),
+        );
+
+        let forward = Volumes::new(vec![v_near.clone(), v_far.clone()]);
+        let reverse = Volumes::new(vec![v_far, v_near]);
+
+        let h1 = forward.raycast(origin, dir, 20_000.0, Matter::All).unwrap();
+        let h2 = reverse.raycast(origin, dir, 20_000.0, Matter::All).unwrap();
+        assert_eq!(h1.id, 1);
+        assert_eq!(h2.id, 1);
+        assert!((h1.hit.distance - h2.hit.distance).abs() < 1e-6);
+    }
+
+    #[test]
+    fn space_filtered_queries_isolate_spaces() {
+        let p0 = small_planet(1_000.0);
+        let p1 = small_planet(1_000.0);
+        let v0 = VoxelVolume::new(10, p0.clone(), VolumeTransform::IDENTITY);
+        let v1 = VoxelVolume::new(20, p1.clone(), VolumeTransform::IDENTITY).in_space(3);
+
+        let volumes = Volumes::new(vec![v0, v1]);
+        let origin = DVec3::new(0.0, 1_500.0, 0.0);
+        let dir = DVec3::new(0.0, -1.0, 0.0);
+
+        assert_eq!(
+            volumes.raycast_in_space(0, origin, dir, 5_000.0, Matter::All).unwrap().id,
+            10
+        );
+        assert_eq!(
+            volumes.raycast_in_space(3, origin, dir, 5_000.0, Matter::All).unwrap().id,
+            20
+        );
+        assert!(volumes.raycast_in_space(9, origin, dir, 5_000.0, Matter::All).is_none());
+
+        let inside = DVec3::ZERO;
+        assert_eq!(volumes.locate(inside).len(), 2);
+        assert_eq!(volumes.locate_in_space(0, inside).len(), 1);
+        assert_eq!(volumes.locate_in_space(0, inside)[0].0, 0);
+        assert_eq!(volumes.locate_in_space(3, inside).len(), 1);
+        assert_eq!(volumes.locate_in_space(3, inside)[0].0, 1);
+        assert!(volumes.locate_in_space(9, inside).is_empty());
+
+        let solid_pt = p1.grid().cell_center(
+            p1.raycast(origin, dir, 5_000.0).unwrap().cell,
+        );
+        assert!(volumes.solid_in_space(0, solid_pt, Matter::All));
+        assert!(volumes.solid_in_space(3, solid_pt, Matter::All));
+        assert!(!volumes.solid_in_space(9, solid_pt, Matter::All));
     }
 }

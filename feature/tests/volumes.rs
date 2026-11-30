@@ -1239,3 +1239,207 @@ fn probe_place(eye: DVec3, level: u32, at: glam::I64Vec3) -> DVec3 {
     let first = (eye / spacing).floor().as_i64vec3() - 11;
     (first + at).as_dvec3() * spacing
 }
+
+fn read_r32f(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<f32> {
+    let size = texture.size();
+    let bytes_per_row = (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read_r32f"),
+        size: u64::from(bytes_per_row) * u64::from(size.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(size.height),
+            },
+        },
+        size,
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let mut out = Vec::with_capacity((size.width * size.height) as usize);
+    for y in 0..size.height {
+        let row_start = (y * bytes_per_row) as usize;
+        let row = &mapped[row_start..row_start + (size.width * 4) as usize];
+        for px in row.chunks_exact(4) {
+            out.push(f32::from_le_bytes([px[0], px[1], px[2], px[3]]));
+        }
+    }
+    drop(mapped);
+    staging.unmap();
+    out
+}
+
+#[test]
+fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary() {
+    use helio_pass_voxel_planet::chunks::{CaptureState, CaptureView};
+    use helio_voxel_world::{Brush, BrushOp, BrushShape};
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 2, 0.41, 0.33);
+    let ground = planet.surface_point(dir, 0.0);
+    let up = planet.grid().up(ground);
+    let side = up.any_orthonormal_vector();
+    let plane_point = ground + up * 8.0;
+    planet
+        .apply(Brush {
+            center: (ground + up * 12.0).to_array(),
+            radius: 10.0,
+            shape: BrushShape::Cube,
+            op: BrushOp::Add,
+            material: material::BRICK,
+            height: 18.0,
+        })
+        .unwrap();
+    let volumes = Volumes::new(vec![VoxelVolume::new(1, Arc::new(planet), VolumeTransform::IDENTITY)]);
+
+    let eye = ground + up * 20.0 - side * 40.0;
+    let forward = (side - up * 0.35).normalize().as_vec3();
+    let cam = Camera {
+        eye,
+        forward,
+        up: up.as_vec3(),
+        size: [128, 96],
+    };
+    let mut scene = Scene::new(gpu, &volumes);
+    scene.settle(gpu, &cam);
+
+    scene.frame(gpu, &cam, None);
+    let primary_before = read_r32f(
+        gpu,
+        &scene.world.targets().expect("primary targets").distance,
+    );
+    assert!(primary_before.iter().any(|&d| d > 0.0));
+
+    // Mirror camera across tangent plane at `plane_point` with camera-relative clip plane
+    // keeping points where `dot(up, p - plane_point) >= 0`.
+    let n = up.as_vec3();
+    let mirrored_eye = eye - up * (2.0 * up.dot(eye - plane_point));
+    let reflection = glam::Mat4::from_mat3(
+        glam::Mat3::IDENTITY - 2.0 * glam::Mat3::from_cols(n * n.x, n * n.y, n * n.z),
+    );
+    let view_m = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, forward, up.as_vec3()) * reflection;
+    let proj_m =
+        helio_core::depth::perspective(FOV_Y, cam.size[0] as f32 / cam.size[1] as f32, 0.05);
+    let mirrored_vp = proj_m * view_m;
+    let inv_mirrored_vp = mirrored_vp.inverse();
+    let clip_plane = [n.x, n.y, n.z, -(up.dot(plane_point - mirrored_eye) as f32)];
+
+    let mut capture = CaptureState::new(&gpu.device, cam.size);
+    let mut raw_encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut encoder = helio_core::CommandRecorder::from_encoder(&mut raw_encoder);
+        scene.world.draw_capture(
+            &mut encoder,
+            &mut capture,
+            &CaptureView {
+                frame: scene.frame + 1,
+                eye: mirrored_eye,
+                eye_frame: Vec3::ZERO,
+                view_proj: mirrored_vp,
+                prev_view_proj: mirrored_vp,
+                jitter: [glam::Vec2::ZERO; 2],
+                near: 0.05,
+                sun: scene.sun,
+                size: cam.size,
+                mirrored: true,
+                clip_plane,
+                space: None,
+                scene_depth: None,
+                lights: None,
+            },
+        );
+    }
+    gpu.queue.submit([raw_encoder.finish()]);
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+
+    // Verify hits stay on the kept side (`dot(up, hit_pos - plane_point) >= -0.5`) and
+    // primary distance buffer was untouched.
+    let capture_dists = read_r32f(gpu, capture.distance_texture());
+    let mut hits = 0usize;
+    let mut below_plane = 0usize;
+    for y in 0..cam.size[1] {
+        for x in 0..cam.size[0] {
+            let d = capture_dists[(y * cam.size[0] + x) as usize];
+            if d > 0.0 {
+                hits += 1;
+                let ndc_x = ((x as f32 + 0.5) / cam.size[0] as f32) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((y as f32 + 0.5) / cam.size[1] as f32) * 2.0;
+                let p_near = inv_mirrored_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+                let p_mid = inv_mirrored_vp * glam::Vec4::new(ndc_x, ndc_y, 0.5, 1.0);
+                let ray_dir = (p_mid.truncate() / p_mid.w - p_near.truncate() / p_near.w)
+                    .normalize()
+                    .as_dvec3();
+                let hit_pos = mirrored_eye + ray_dir * f64::from(d);
+                if up.dot(hit_pos - plane_point) < -0.5 {
+                    below_plane += 1;
+                }
+            }
+        }
+    }
+    assert!(hits > 50, "expected mirrored capture hits above clip plane, got {hits}");
+    assert_eq!(below_plane, 0, "clipped side should have zero hits");
+
+    let primary_after = read_r32f(
+        gpu,
+        &scene.world.targets().expect("primary targets").distance,
+    );
+    assert_eq!(primary_before, primary_after);
+
+    // Space-filtered capture pointing at an empty coordinate space draws zero hits cleanly.
+    let mut empty_capture = CaptureState::new(&gpu.device, cam.size);
+    let mut empty_encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut encoder = helio_core::CommandRecorder::from_encoder(&mut empty_encoder);
+        scene.world.draw_capture(
+            &mut encoder,
+            &mut empty_capture,
+            &CaptureView {
+                frame: scene.frame + 2,
+                eye: mirrored_eye,
+                eye_frame: Vec3::ZERO,
+                view_proj: mirrored_vp,
+                prev_view_proj: mirrored_vp,
+                jitter: [glam::Vec2::ZERO; 2],
+                near: 0.05,
+                sun: scene.sun,
+                size: cam.size,
+                mirrored: true,
+                clip_plane,
+                space: Some(99),
+                scene_depth: None,
+                lights: None,
+            },
+        );
+    }
+    gpu.queue.submit([empty_encoder.finish()]);
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let empty_dists = read_r32f(gpu, empty_capture.distance_texture());
+    assert!(
+        empty_dists.iter().all(|&d| d <= 0.0),
+        "empty space capture should have zero hits"
+    );
+    assert_eq!(empty_capture.sun_view().texture().size().width, cam.size[0]);
+}

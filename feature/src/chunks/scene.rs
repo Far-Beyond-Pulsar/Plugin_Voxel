@@ -49,6 +49,7 @@ impl VoxelMaterialMap {
 }
 
 /// A frame's scene material resources, borrowed from the host's context.
+#[derive(Clone, Copy)]
 pub struct SceneMaterialInputs<'a> {
     /// `GpuMaterial` rows (the materials' table), indexed by scene material row.
     pub materials: &'a wgpu::Buffer,
@@ -85,7 +86,7 @@ pub fn texture_capacity(device: &wgpu::Device) -> Option<u32> {
 }
 
 /// The line of chunk_draw.wgsl the scene materials replace: no scene surface.
-pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), false);\n}";
+pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), false);\n}";
 
 /// chunk_draw.wgsl with the scene materials spliced in for a texture table
 /// of `capacity` entries, and Helio's specular anti-aliasing, which they
@@ -112,9 +113,10 @@ pub(crate) fn table_binding(capacity: u32) -> helio_mats::MaterialBindingConfig 
 }
 
 pub(crate) fn layout_entries(capacity: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let stages = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
     let storage = |binding| wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: stages,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -123,10 +125,10 @@ pub(crate) fn layout_entries(capacity: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
         count: None,
     };
     let mut entries = vec![storage(0), storage(1)];
-    table_binding(capacity).append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
+    table_binding(capacity).append_layout_entries(&mut entries, 2, stages);
     entries.push(wgpu::BindGroupLayoutEntry {
         binding: 4,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: stages,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -144,7 +146,7 @@ pub(crate) fn shore_params_layout(device: &wgpu::Device) -> wgpu::BindGroupLayou
         label: Some("chunk water shore parameters"),
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -173,7 +175,25 @@ pub fn helio_scene_materials() -> SceneMaterialSource {
             sampler: textures.sampler,
             water_shore_fields,
             water_shore_params,
-            version: (textures.version, materials.epoch as u64),
+            version: (textures.version, materials.epoch),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scene_source_replaces_chunk_draw_stub() {
+        let draw = include_str!("../../shaders/chunk_draw.wgsl").replace("\r\n", "\n");
+        let stub = super::STUB;
+        assert!(
+            draw.contains("SCENE_MATERIALS"),
+            "chunk_draw.wgsl must contain SCENE_MATERIALS placeholder"
+        );
+        let with_stub = draw.replace("SCENE_MATERIALS", stub);
+        assert!(with_stub.contains(stub));
+        let patched = super::scene_source(&with_stub, 16);
+        assert!(!patched.contains(stub), "scene_source must replace STUB");
+        assert!(patched.contains("fn voxel_scene_surface("));
+    }
 }

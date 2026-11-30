@@ -1324,6 +1324,13 @@ fn parts(
             steer = None;
         }
         let l = o.layer();
+        if o.class() == RIDGE
+            && op & OP_REGION_DONE != 0
+            && k.layers[l].kind == StackLayer::MOUNTAINS
+            && (s.region[l].wrapping_sub(k.layers[l].a << 8)).wrapping_mul(3) <= 0
+        {
+            continue;
+        }
         if op & OP_MACRO != 0 {
             let (n, d) = m.ridges[usize::from((op >> OP_RANK_SHIFT) & 15)];
             ridge_step(&mut s, l, o, n, d, erosion);

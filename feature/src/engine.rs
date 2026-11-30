@@ -211,7 +211,7 @@ pub(crate) fn material_table(
         let row = helio_mats::MaterialRow::new(
             [base[0], base[1], base[2], 1.0],
             clean(m.colour[3]),
-            0.0,
+            clean(m.metallic),
             base,
             emission,
         );
@@ -1390,5 +1390,18 @@ mod wide_tests {
             let s = super::hardware_wide(&text);
             assert!(s.contains("u64(a) * u64(b)") && !s.contains("mid_carry"));
         }
+    }
+
+    #[test]
+    fn material_table_encodes_and_clamps_metallic() {
+        let mut appearance = crate::terrain::TerrainAppearance::default();
+        appearance.materials[1].metallic = 0.75;
+        appearance.materials[2].metallic = 2.5;
+        appearance.materials[3].metallic = f32::NAN;
+        let (rows, _, _, _) = super::material_table(&appearance);
+        assert_eq!(rows[0].roughness_metallic[1], 0.0);
+        assert_eq!(rows[1].roughness_metallic[1], 0.75);
+        assert_eq!(rows[2].roughness_metallic[1], 1.0);
+        assert_eq!(rows[3].roughness_metallic[1], 0.0);
     }
 }

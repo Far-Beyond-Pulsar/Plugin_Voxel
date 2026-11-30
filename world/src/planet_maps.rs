@@ -974,10 +974,119 @@ fn nearest_river(m: MapView, p: IVec3) -> Option<(i32, i32)> {
     best
 }
 
+struct InFlight {
+    done: Mutex<Option<Option<Arc<PlanetMaps>>>>,
+    wake: std::sync::Condvar,
+}
+
+enum CacheEntry {
+    Ready(Weak<PlanetMaps>),
+    Building(Arc<InFlight>),
+}
+
+#[derive(Default)]
+struct MapCache {
+    entries: Mutex<Vec<(u64, CacheEntry)>>,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a MapCache,
+    key: u64,
+    slot: Arc<InFlight>,
+    completed: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(k, entry)| {
+            !(*k == self.key
+                && matches!(entry, CacheEntry::Building(s) if Arc::ptr_eq(s, &self.slot)))
+        });
+        drop(entries);
+        let mut done = self.slot.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = Some(None);
+        drop(done);
+        self.slot.wake.notify_all();
+    }
+}
+
+impl MapCache {
+    fn get_or_build(&self, key: u64, build: impl FnOnce() -> PlanetMaps) -> Arc<PlanetMaps> {
+        let mut build = Some(build);
+        loop {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|(_, entry)| match entry {
+                CacheEntry::Ready(w) => w.strong_count() > 0,
+                CacheEntry::Building(_) => true,
+            });
+            match entries.iter().find(|(k, _)| *k == key) {
+                Some((_, CacheEntry::Ready(w))) => {
+                    if let Some(maps) = w.upgrade() {
+                        return maps;
+                    }
+                }
+                Some((_, CacheEntry::Building(slot))) => {
+                    let slot = Arc::clone(slot);
+                    drop(entries);
+                    let mut done = slot.done.lock().unwrap_or_else(|e| e.into_inner());
+                    while done.is_none() {
+                        done = slot.wake.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if let Some(maps) = done.as_ref().and_then(|m| m.as_ref()) {
+                        return Arc::clone(maps);
+                    }
+                    // The builder panicked; retry cleanly.
+                    continue;
+                }
+                None => {}
+            }
+            let slot = Arc::new(InFlight {
+                done: Mutex::new(None),
+                wake: std::sync::Condvar::new(),
+            });
+            entries.push((key, CacheEntry::Building(Arc::clone(&slot))));
+            drop(entries);
+
+            let mut guard = InFlightGuard {
+                cache: self,
+                key,
+                slot: Arc::clone(&slot),
+                completed: false,
+            };
+            let maps = Arc::new(build.take().expect("builder consumed once")());
+
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let replaced = entries.iter_mut().any(|(k, entry)| {
+                if *k == key && matches!(entry, CacheEntry::Building(s) if Arc::ptr_eq(s, &slot)) {
+                    *entry = CacheEntry::Ready(Arc::downgrade(&maps));
+                    true
+                } else {
+                    false
+                }
+            });
+            if !replaced {
+                entries.push((key, CacheEntry::Ready(Arc::downgrade(&maps))));
+            }
+            drop(entries);
+
+            let mut done = slot.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = Some(Some(Arc::clone(&maps)));
+            drop(done);
+            slot.wake.notify_all();
+            guard.completed = true;
+            return maps;
+        }
+    }
+}
+
 /// Process-wide bakes, by world: planets of the same world share them.
-fn cache() -> &'static Mutex<Vec<(u64, Weak<PlanetMaps>)>> {
-    static CACHE: OnceLock<Mutex<Vec<(u64, Weak<PlanetMaps>)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+fn cache() -> &'static MapCache {
+    static CACHE: OnceLock<MapCache> = OnceLock::new();
+    CACHE.get_or_init(MapCache::default)
 }
 
 /// The maps of `spec` over the terrain `k` (its rivers not yet carved) on
@@ -985,49 +1094,46 @@ fn cache() -> &'static Mutex<Vec<(u64, Weak<PlanetMaps>)>> {
 /// ([`set_disk_cache`]): later runs load them.
 pub fn maps(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> Arc<PlanetMaps> {
     let key = fingerprint(spec, k, grid);
-    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(_, w)| w.strong_count() > 0);
-    if let Some(maps) = cache
-        .iter()
-        .find(|(k, _)| *k == key)
-        .and_then(|(_, w)| w.upgrade())
-    {
-        return maps;
-    }
-    let path = disk_dir().map(|dir| dir.join(format!("{key:016x}.maps")));
-    let loaded = path
-        .as_ref()
-        .and_then(|p| load(p, key))
-        .map(|m| PlanetMaps {
-            rivers: spec.rivers.clone(),
-            ..m
-        });
-    let maps = Arc::new(loaded.unwrap_or_else(|| {
-        let maps = bake(spec, k, grid);
-        if let Some(p) = &path {
-            // A failed write only costs the next run a bake.
-            let _ = store(p, key, &maps);
-        }
-        maps
-    }));
-    cache.push((key, Arc::downgrade(&maps)));
-    maps
+    cache().get_or_build(key, || {
+        let path = disk_dir().map(|dir| dir.join(format!("{key:016x}.maps")));
+        let loaded = path
+            .as_ref()
+            .and_then(|p| load(p, key))
+            .map(|m| PlanetMaps {
+                rivers: spec.rivers.clone(),
+                ..m
+            });
+        loaded.unwrap_or_else(|| {
+            let maps = bake(spec, k, grid);
+            if let Some(p) = &path {
+                // A failed write only costs the next run a bake.
+                let _ = store(p, key, &maps);
+            }
+            maps
+        })
+    })
+}
+
+fn source_hashes() -> [u64; 4] {
+    static HASHES: OnceLock<[u64; 4]> = OnceLock::new();
+    *HASHES.get_or_init(|| {
+        [
+            crate::record::fnv64(include_str!("planet_maps.rs").as_bytes()),
+            crate::record::fnv64(include_str!("landform.rs").as_bytes()),
+            crate::record::fnv64(include_str!("noise.rs").as_bytes()),
+            crate::record::fnv64(include_str!("grid.rs").as_bytes()),
+        ]
+    })
 }
 
 /// What a world's maps depend on: its spec, terrain and grid, and the
 /// code that bakes them (a changed bake never loads an old file).
 pub fn fingerprint(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> u64 {
-    const SOURCES: [&str; 4] = [
-        include_str!("planet_maps.rs"),
-        include_str!("landform.rs"),
-        include_str!("noise.rs"),
-        include_str!("grid.rs"),
-    ];
     let mut bytes = format!("{spec:?}").into_bytes();
     bytes.extend_from_slice(bytemuck::bytes_of(k));
     bytes.extend_from_slice(format!("{grid:?}").as_bytes());
-    for source in SOURCES {
-        bytes.extend_from_slice(&crate::record::fnv64(source.as_bytes()).to_le_bytes());
+    for hash in source_hashes() {
+        bytes.extend_from_slice(&hash.to_le_bytes());
     }
     crate::record::fnv64(&bytes)
 }
@@ -2477,5 +2583,115 @@ mod tests {
         assert!(s.rivers > 500, "{s:?}");
         assert!(s.largest > 50.0, "{s:?}");
         assert!(s.clipped * 100 <= s.rivers, "{s:?}");
+    }
+
+    #[test]
+    fn fingerprint_matches_unmemoized_sources() {
+        let grid = Grid::new(1_000_000.0, 0.1).unwrap();
+        let stack = TerrainLayers::earth();
+        let (k, _) = stack.compile(&grid, 3).unwrap();
+        let spec = stack.map_spec(3).unwrap();
+        let expected = [
+            crate::record::fnv64(include_str!("planet_maps.rs").as_bytes()),
+            crate::record::fnv64(include_str!("landform.rs").as_bytes()),
+            crate::record::fnv64(include_str!("noise.rs").as_bytes()),
+            crate::record::fnv64(include_str!("grid.rs").as_bytes()),
+        ];
+        assert_eq!(source_hashes(), expected);
+        assert_eq!(fingerprint(&spec, &k, &grid), fingerprint(&spec, &k, &grid));
+    }
+
+    #[test]
+    fn map_cache_coalesces_same_key_and_allows_parallel_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let dummy = |tag: u32| PlanetMaps {
+            header: [[tag as i32; 4]; MAP_HEADER],
+            tables: vec![tag],
+            stats: MapStats::default(),
+            valleys: [0, 0],
+            grid: CubeGrid {
+                n: 32,
+                half: 1.0,
+                radius_m: 1.0,
+                radius_du: 1.0,
+            },
+            drains: Vec::new(),
+            ocean: false,
+            rivers: None,
+        };
+
+        let cache = MapCache::default();
+
+        // 1. Two distinct keys execute their builders concurrently (Barrier(2) would deadlock
+        // if the cache lock were held across the build).
+        let parallel_barrier = Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let ta = s.spawn(|| {
+                cache.get_or_build(1, || {
+                    parallel_barrier.wait();
+                    dummy(1)
+                })
+            });
+            let tb = s.spawn(|| {
+                cache.get_or_build(2, || {
+                    parallel_barrier.wait();
+                    dummy(2)
+                })
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        assert_eq!(a.tables, vec![1]);
+        assert_eq!(b.tables, vec![2]);
+
+        // 2. Two threads requesting the same key build once and share the same Arc.
+        let entered = Barrier::new(2);
+        let release = Barrier::new(2);
+        let builds = AtomicUsize::new(0);
+        let (c1, c2) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                cache.get_or_build(3, || {
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    entered.wait();
+                    release.wait();
+                    dummy(3)
+                })
+            });
+            entered.wait();
+            let t2 = s.spawn(|| {
+                cache.get_or_build(3, || {
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    dummy(3)
+                })
+            });
+            release.wait();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&c1, &c2));
+
+        // 3. A panicking builder wakes waiters and allows clean recovery.
+        let panic_entered = Barrier::new(2);
+        let panic_release = Barrier::new(2);
+        let (r1, r2) = std::thread::scope(|s| {
+            let t1 = s.spawn(std::panic::AssertUnwindSafe(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cache.get_or_build(4, || {
+                        panic_entered.wait();
+                        panic_release.wait();
+                        panic!("simulated bake failure");
+                    })
+                }))
+            }));
+            panic_entered.wait();
+            let t2 = s.spawn(|| cache.get_or_build(4, || dummy(4)));
+            // Let t2 enter Building wait before t1 panics.
+            std::thread::yield_now();
+            panic_release.wait();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(r1.is_err());
+        assert_eq!(r2.tables, vec![4]);
     }
 }

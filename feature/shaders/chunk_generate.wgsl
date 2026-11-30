@@ -2365,49 +2365,6 @@ fn feature_ground(job: u32, r: u32, face: u32, i: i32, j: i32) -> vec2<i32> {
     return generation_grid_column(FEATURE_LATTICE_AT + 4u * quad, 2u, first, face, i, j, 0u, false);
 }
 
-// Spawn `s`'s raw candidate on square `g` of `face` (`CompiledFeatures::
-// candidate`): its word pair, or none. Heights are the terrain's at base
-// columns, from block job `job`'s node quads (its square's reads from
-// `reads`).
-fn feature_candidate(job: u32, reads: u32, face: u32, s: u32, g: vec2<i32>) -> vec2<u32> {
-    let none = vec2<u32>(0u);
-    let f = i32(face);
-    let sp = i32(spawn_word(s, 0u));
-    let seed = spawn_word(s, 5u);
-    let anchor = candidate_square(face, s, g);
-    if anchor.w == 0 { return none; }
-    let i = anchor.x;
-    let j = anchor.y;
-    // Its column's domain point, which its field, heights and rules read.
-    let p = domain_point(face, i, j, 0u);
-    if !candidate_field(s, p) { return none; }
-    let column = feature_ground(job, reads, face, i, j);
-    let ground = div_floor(column.x, world.grid.y);
-    if !spawn_grows_at(s, p, ground) { return none; }
-    if (spawn_word(s, 6u) | spawn_word(s, 7u)) != 0u {
-        // The terrain's rules at its top cell on level ground.
-        let q = volume_point_half(p, ((ground - 1) << 1u) + 1);
-        if !spawn_surface(s, ground_material(q, u32(column.y) & 0xffu, column.x, 0, 0, ground - 1) & M_ID) { return none; }
-    }
-    let v = hash3(g.x, g.y, f, seed ^ 0xc2b2ae35u);
-    let index = v % spawn_word(s, 13u);
-    let max_relief = bitcast<i32>(spawn_word(s, 10u));
-    if max_relief < NO_RELIEF {
-        // Its anchor's and its footprint's corners' grounds.
-        var lo = ground;
-        var hi = ground;
-        for (var c = 1u; c < 5u; c++) {
-            let at = candidate_read(anchor, c);
-            let h = div_floor(feature_ground(job, reads + c, face, at.x, at.y).x, world.grid.y);
-            lo = min(lo, h);
-            hi = max(hi, h);
-        }
-        if hi - lo > max_relief { return none; }
-    }
-    let k = ground - bitcast<i32>(spawn_word(s, 11u));
-    return vec2<u32>(1u | (u32(i - g.x * sp) << 1u) | (u32(j - g.y * sp) << 11u) | (index << 21u) | (((v >> 8u) & 3u) << 29u) | (((v >> 10u) & 1u) << 31u), bitcast<u32>(k));
-}
-
 // A block job's node quads: a table of the quads its candidates' reads
 // fall in (keys their quad's coordinates, low bits: a block spans far
 // fewer quads; 0 free), each entry's quad in the job's list, its origin,
@@ -2480,15 +2437,93 @@ fn feature_block_nodes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local
     generation_grid_nodes(FEATURE_LATTICE_AT + 4u * q, 2u, block_job(wg.y).face, origin, 2u, 0u, n & 3u);
 }
 
+// The block jobs' anchor and corner ground columns (`wg.x` a job, `wg.y` read
+// `c` in 0..5, a lane a square) into `FEATURE_GROUNDS_AT`: `(height, surface)`
+// or `(OUTSIDE, 0)`.
+@compute @workgroup_size(64)
+fn feature_block_grounds_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let job = block_job(wg.x);
+    let c = wg.y;
+    if c > 0u && bitcast<i32>(spawn_word(job.spawn, 10u)) >= NO_RELIEF {
+        return;
+    }
+    let r = li * 5u + c;
+    let g_at = FEATURE_GROUNDS_AT + 2u * (wg.x * BLOCK_READS + r);
+    let a = candidate_anchor(job.face, job.spawn, block_square(job, li));
+    if a.w == 0 {
+        if c == 0u {
+            feature_blocks[g_at] = bitcast<u32>(OUTSIDE);
+            feature_blocks[g_at + 1u] = 0u;
+        }
+        return;
+    }
+    if c > 0u && a.z == 0 {
+        return;
+    }
+    let at = candidate_read(a, c);
+    let col = feature_ground(wg.x, r, job.face, at.x, at.y);
+    feature_blocks[g_at] = bitcast<u32>(col.x);
+    feature_blocks[g_at + 1u] = bitcast<u32>(col.y);
+}
+
 // The block jobs' raw candidates (a workgroup a job, a lane a square) into
-// their pool slots.
+// their pool slots, reading the pre-evaluated ground and four-corner relief
+// heights from `FEATURE_GROUNDS_AT`.
 @compute @workgroup_size(64)
 fn feature_block_candidates_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let job = block_job(wg.x);
-    let word = feature_candidate(wg.x, li * 5u, job.face, job.spawn, block_square(job, li));
-    let at = job.slot * BLOCK_WORDS + 2u * li;
-    feature_blocks[at] = word.x;
-    feature_blocks[at + 1u] = word.y;
+    let s = job.spawn;
+    let g = block_square(job, li);
+    let base_g = FEATURE_GROUNDS_AT + 2u * (wg.x * BLOCK_READS + li * 5u);
+    let h_raw = bitcast<i32>(feature_blocks[base_g]);
+    let out_at = job.slot * BLOCK_WORDS + 2u * li;
+    if h_raw == OUTSIDE {
+        feature_blocks[out_at] = 0u;
+        feature_blocks[out_at + 1u] = 0u;
+        return;
+    }
+    let surf_raw = feature_blocks[base_g + 1u];
+    let anchor = candidate_square(job.face, s, g);
+    let i = anchor.x;
+    let j = anchor.y;
+    let p = domain_point(job.face, i, j, 0u);
+    let ground = div_floor(h_raw, world.grid.y);
+    if !spawn_grows_at(s, p, ground) {
+        feature_blocks[out_at] = 0u;
+        feature_blocks[out_at + 1u] = 0u;
+        return;
+    }
+    if (spawn_word(s, 6u) | spawn_word(s, 7u)) != 0u {
+        // The terrain's rules at its top cell on level ground.
+        let q = volume_point_half(p, ((ground - 1) << 1u) + 1);
+        if !spawn_surface(s, ground_material(q, surf_raw & 0xffu, h_raw, 0, 0, ground - 1) & M_ID) {
+            feature_blocks[out_at] = 0u;
+            feature_blocks[out_at + 1u] = 0u;
+            return;
+        }
+    }
+    let max_relief = bitcast<i32>(spawn_word(s, 10u));
+    if max_relief < NO_RELIEF {
+        var lo = ground;
+        var hi = ground;
+        for (var c = 1u; c < 5u; c++) {
+            let h = div_floor(bitcast<i32>(feature_blocks[base_g + 2u * c]), world.grid.y);
+            lo = min(lo, h);
+            hi = max(hi, h);
+        }
+        if hi - lo > max_relief {
+            feature_blocks[out_at] = 0u;
+            feature_blocks[out_at + 1u] = 0u;
+            return;
+        }
+    }
+    let sp = i32(spawn_word(s, 0u));
+    let seed = spawn_word(s, 5u);
+    let v = hash3(g.x, g.y, i32(job.face), seed ^ 0xc2b2ae35u);
+    let index = v % spawn_word(s, 13u);
+    let k = ground - bitcast<i32>(spawn_word(s, 11u));
+    feature_blocks[out_at] = 1u | (u32(i - g.x * sp) << 1u) | (u32(j - g.y * sp) << 11u) | (index << 21u) | (((v >> 8u) & 3u) << 29u) | (((v >> 10u) & 1u) << 31u);
+    feature_blocks[out_at + 1u] = bitcast<u32>(k);
 }
 
 // Spawn `s`'s raw candidate word pair on square `g` of computed footprint
