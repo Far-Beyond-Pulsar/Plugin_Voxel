@@ -2437,39 +2437,52 @@ fn feature_block_nodes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local
     generation_grid_nodes(FEATURE_LATTICE_AT + 4u * q, 2u, block_job(wg.y).face, origin, 2u, 0u, n & 3u);
 }
 
-// The block jobs' anchor ground columns (a workgroup a job, a lane a square)
-// into `FEATURE_GROUNDS_AT`: `(height, surface)` or `(OUTSIDE, 0)`.
+// The block jobs' anchor and corner ground columns (`wg.x` a job, `wg.y` read
+// `c` in 0..5, a lane a square) into `FEATURE_GROUNDS_AT`: `(height, surface)`
+// or `(OUTSIDE, 0)`.
 @compute @workgroup_size(64)
-fn feature_block_anchors_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn feature_block_grounds_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let job = block_job(wg.x);
-    let a = candidate_anchor(job.face, job.spawn, block_square(job, li));
-    let g_at = FEATURE_GROUNDS_AT + 2u * (wg.x * 64u + li);
-    if a.w == 0 {
-        feature_blocks[g_at] = bitcast<u32>(OUTSIDE);
-        feature_blocks[g_at + 1u] = 0u;
+    let c = wg.y;
+    if c > 0u && bitcast<i32>(spawn_word(job.spawn, 10u)) >= NO_RELIEF {
         return;
     }
-    let col = feature_ground(wg.x, li * 5u, job.face, a.x, a.y);
+    let r = li * 5u + c;
+    let g_at = FEATURE_GROUNDS_AT + 2u * (wg.x * BLOCK_READS + r);
+    let a = candidate_anchor(job.face, job.spawn, block_square(job, li));
+    if a.w == 0 {
+        if c == 0u {
+            feature_blocks[g_at] = bitcast<u32>(OUTSIDE);
+            feature_blocks[g_at + 1u] = 0u;
+        }
+        return;
+    }
+    if c > 0u && a.z == 0 {
+        return;
+    }
+    let at = candidate_read(a, c);
+    let col = feature_ground(wg.x, r, job.face, at.x, at.y);
     feature_blocks[g_at] = bitcast<u32>(col.x);
     feature_blocks[g_at + 1u] = bitcast<u32>(col.y);
 }
 
-// The block jobs' provisional candidates (a workgroup a job, a lane a square)
-// into their pool slots (before the four-corner relief check).
+// The block jobs' raw candidates (a workgroup a job, a lane a square) into
+// their pool slots, reading the pre-evaluated ground and four-corner relief
+// heights from `FEATURE_GROUNDS_AT`.
 @compute @workgroup_size(64)
 fn feature_block_candidates_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let job = block_job(wg.x);
     let s = job.spawn;
     let g = block_square(job, li);
-    let g_at = FEATURE_GROUNDS_AT + 2u * (wg.x * 64u + li);
-    let h_raw = bitcast<i32>(feature_blocks[g_at]);
+    let base_g = FEATURE_GROUNDS_AT + 2u * (wg.x * BLOCK_READS + li * 5u);
+    let h_raw = bitcast<i32>(feature_blocks[base_g]);
     let out_at = job.slot * BLOCK_WORDS + 2u * li;
     if h_raw == OUTSIDE {
         feature_blocks[out_at] = 0u;
         feature_blocks[out_at + 1u] = 0u;
         return;
     }
-    let surf_raw = feature_blocks[g_at + 1u];
+    let surf_raw = feature_blocks[base_g + 1u];
     let anchor = candidate_square(job.face, s, g);
     let i = anchor.x;
     let j = anchor.y;
@@ -2489,6 +2502,21 @@ fn feature_block_candidates_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(
             return;
         }
     }
+    let max_relief = bitcast<i32>(spawn_word(s, 10u));
+    if max_relief < NO_RELIEF {
+        var lo = ground;
+        var hi = ground;
+        for (var c = 1u; c < 5u; c++) {
+            let h = div_floor(bitcast<i32>(feature_blocks[base_g + 2u * c]), world.grid.y);
+            lo = min(lo, h);
+            hi = max(hi, h);
+        }
+        if hi - lo > max_relief {
+            feature_blocks[out_at] = 0u;
+            feature_blocks[out_at + 1u] = 0u;
+            return;
+        }
+    }
     let sp = i32(spawn_word(s, 0u));
     let seed = spawn_word(s, 5u);
     let v = hash3(g.x, g.y, i32(job.face), seed ^ 0xc2b2ae35u);
@@ -2496,36 +2524,6 @@ fn feature_block_candidates_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(
     let k = ground - bitcast<i32>(spawn_word(s, 11u));
     feature_blocks[out_at] = 1u | (u32(i - g.x * sp) << 1u) | (u32(j - g.y * sp) << 11u) | (index << 21u) | (((v >> 8u) & 3u) << 29u) | (((v >> 10u) & 1u) << 31u);
     feature_blocks[out_at + 1u] = bitcast<u32>(k);
-}
-
-var<workgroup> w_relief_h: array<i32, 256>;
-
-// The block jobs' four-corner relief check (a workgroup a job, 4 lanes a
-// square): drops provisional candidates whose footprint corners exceed `max_relief`.
-@compute @workgroup_size(256)
-fn feature_block_relief_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let job = block_job(wg.x);
-    let sq = li >> 2u;
-    let c = (li & 3u) + 1u;
-    let max_relief = bitcast<i32>(spawn_word(job.spawn, 10u));
-    let out_at = job.slot * BLOCK_WORDS + 2u * sq;
-    let check_relief = max_relief < NO_RELIEF && (feature_blocks[out_at] & 1u) != 0u;
-    if check_relief {
-        let anchor = candidate_square(job.face, job.spawn, block_square(job, sq));
-        let at = candidate_read(anchor, c);
-        let col = feature_ground(wg.x, sq * 5u + c, job.face, at.x, at.y);
-        w_relief_h[li] = div_floor(col.x, world.grid.y);
-    }
-    workgroupBarrier();
-    if (li & 3u) == 0u && check_relief {
-        let ground = div_floor(bitcast<i32>(feature_blocks[FEATURE_GROUNDS_AT + 2u * (wg.x * 64u + sq)]), world.grid.y);
-        let lo = min(ground, min(min(w_relief_h[li], w_relief_h[li + 1u]), min(w_relief_h[li + 2u], w_relief_h[li + 3u])));
-        let hi = max(ground, max(max(w_relief_h[li], w_relief_h[li + 1u]), max(w_relief_h[li + 2u], w_relief_h[li + 3u])));
-        if hi - lo > max_relief {
-            feature_blocks[out_at] = 0u;
-            feature_blocks[out_at + 1u] = 0u;
-        }
-    }
 }
 
 // Spawn `s`'s raw candidate word pair on square `g` of computed footprint

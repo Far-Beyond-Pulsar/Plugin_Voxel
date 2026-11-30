@@ -1979,22 +1979,6 @@ fn solid_near(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     return solid_in(find_entry(vec4<i32>(key.x, at >> vec3<u32>(6u))), at & vec3<i32>(63));
 }
 
-struct MaterialSample {
-    albedo: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    emissive: vec3<f32>,
-    transmitted: vec3<f32>,
-}
-
-struct LeafBlend {
-    filtered: f32,
-    weights: array<f32, 4>,
-    mats: array<u32, 4>,
-    w_self: f32,
-    any_other: bool,
-}
-
 struct SurfaceDetail {
     ao: f32,
     bevel: vec2<f32>,
@@ -2005,27 +1989,6 @@ struct NoiseParams {
     mosaic: f32,
     pigment: f32,
     hue: f32,
-}
-
-fn eval_material_sample(
-    m: u32,
-    p: vec3<i32>,
-    hue: f32,
-    pixel_m: f32,
-    mosaic: f32,
-    pigment: f32,
-) -> MaterialSample {
-    let albedo = material_albedo(m, p, hue, pixel_m, mosaic) * pigment;
-    let row = slot_material(m);
-    let base = row.base_color.rgb;
-    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
-    return MaterialSample(
-        albedo,
-        row.roughness_metallic.x,
-        clamp(row.roughness_metallic.y, 0.0, 1.0),
-        emissive,
-        material_transmitted(row, albedo),
-    );
 }
 
 fn voxel_noise_params(cell: vec3<i32>, c: ChunkDraw, projected: f32, smooth_ground: f32, smoothing: f32) -> NoiseParams {
@@ -2042,10 +2005,9 @@ fn voxel_noise_params(cell: vec3<i32>, c: ChunkDraw, projected: f32, smooth_grou
     return NoiseParams(p, mosaic, pigment, hue);
 }
 
-// Surface material of stored leaf `(leaf_u, leaf_v)` along face axes
-// `(across_u, across_v)` near `cell[axis]` (checking +/-1 leaf along `out`
-// to follow slopes across leaves; 0 when empty or out of the chunk).
-fn leaf_face_material(
+// Single stored-leaf probe for neighbor `(leaf_u, leaf_v)` along face axes
+// `(across_u, across_v)` near `cell[axis]` (0 when empty or out of bounds).
+fn leaf_neighbor_mat(
     slot: u32,
     leaf_u: i32,
     leaf_v: i32,
@@ -2053,27 +2015,12 @@ fn leaf_face_material(
     across_u: u32,
     across_v: u32,
     top: bool,
-    out: vec3<i32>,
 ) -> u32 {
     if leaf_u < 0 || leaf_u > 15 || leaf_v < 0 || leaf_v > 15 { return 0u; }
     var nb = cell;
     nb[across_u] = leaf_u * 4 + 2;
     nb[across_v] = leaf_v * 4 + 2;
-    var idx = stored_leaf(slot, nb);
-    if idx == NONE {
-        let up = nb + out * 4;
-        if all(up >= vec3<i32>(0)) && all(up <= vec3<i32>(63)) {
-            let u_idx = stored_leaf(slot, up);
-            if u_idx != NONE { nb = up; idx = u_idx; }
-        }
-    }
-    if idx == NONE {
-        let dn = nb - out * 4;
-        if all(dn >= vec3<i32>(0)) && all(dn <= vec3<i32>(63)) {
-            let d_idx = stored_leaf(slot, dn);
-            if d_idx != NONE { nb = dn; idx = d_idx; }
-        }
-    }
+    let idx = stored_leaf(slot, nb);
     if idx == NONE { return 0u; }
     if slot_details[slot] != 0u {
         let own = leaf_detail(idx, nb);
@@ -2082,75 +2029,6 @@ fn leaf_face_material(
     let pair = leaf_pair(idx);
     let shown = select((pair >> 8u) & 0xffu, pair & 0xffu, top || !solid_over(slot, nb));
     return select(0u, min(shown, 31u), shown != 0u);
-}
-
-// Spatial 2x2 bilinear material filter weights across neighboring leaves once
-// cells shrink below ~3 pixels, shared by both untextured and textured voxels.
-fn compute_leaf_blend(
-    slot: u32,
-    cell: vec3<i32>,
-    axis: u32,
-    sign: u32,
-    local: vec3<f32>,
-    base_mat: u32,
-    projected: f32,
-) -> LeafBlend {
-    let filtered = 1.0 - smoothstep(1.0, 3.0, projected);
-    var blend = LeafBlend(
-        filtered,
-        array<f32, 4>(0.0, 0.0, 0.0, 0.0),
-        array<u32, 4>(0u, 0u, 0u, 0u),
-        1.0,
-        false,
-    );
-    if filtered <= 0.0 {
-        return blend;
-    }
-    let across_u = select(select(0u, 2u, axis == 1u), 1u, axis == 0u);
-    let across_v = select(select(1u, 0u, axis == 1u), 2u, axis == 0u);
-    var out = vec3<i32>(0);
-    out[axis] = select(-1, 1, sign == 1u);
-    let top = axis == 2u && sign == 1u;
-    let leaf_pos = (vec2<f32>(local[across_u], local[across_v]) - 2.0) * 0.25;
-    let base_leaf = vec2<i32>(floor(leaf_pos));
-    let f = clamp(leaf_pos - vec2<f32>(base_leaf), vec2<f32>(0.0), vec2<f32>(1.0));
-    let my_leaf = vec2<i32>(cell[across_u] >> 2u, cell[across_v] >> 2u);
-    blend.weights = array<f32, 4>(
-        (1.0 - f.x) * (1.0 - f.y),
-        f.x * (1.0 - f.y),
-        (1.0 - f.x) * f.y,
-        f.x * f.y,
-    );
-    var w_sum = 0.0;
-    for (var k = 0u; k < 4u; k++) {
-        let off = vec2<i32>(i32(k & 1u), i32(k >> 1u));
-        let lc = base_leaf + off;
-        let m = select(
-            leaf_face_material(slot, lc.x, lc.y, cell, across_u, across_v, top, out),
-            base_mat,
-            all(lc == my_leaf),
-        );
-        blend.mats[k] = m;
-        if m == 0u {
-            blend.weights[k] = 0.0;
-        } else {
-            w_sum += blend.weights[k];
-            blend.any_other |= (m != base_mat);
-        }
-    }
-    if blend.any_other && w_sum > 1e-5 {
-        let norm = filtered / w_sum;
-        var w_self = 1.0 - filtered;
-        for (var k = 0u; k < 4u; k++) {
-            blend.weights[k] *= norm;
-            if blend.mats[k] == base_mat {
-                w_self += blend.weights[k];
-                blend.weights[k] = 0.0;
-            }
-        }
-        blend.w_self = w_self;
-    }
-    return blend;
 }
 
 // Close-up corner ambient occlusion, edge darkening, and exposed convex micro-bevel
@@ -2193,12 +2071,12 @@ fn surface_detail(
     let fade = clamp((projected - 3.0) / 6.0, 0.0, 1.0);
     ao *= 1.0 - voxel_materials.detail.z * (1.0 - smoothing) * fade * ao_weight * (1.0 - smoothstep(0.0, 0.12, edge));
     var bevel = vec2<f32>(0.0);
-    if projected > 3.0 && smoothing < 1.0 {
-        // Expose-bevel only when both front and side neighbor cells are open air.
-        let ex_u0 = !s0 && !solid_near(slot, key, cell - du);
-        let ex_u1 = !s1 && !solid_near(slot, key, cell + du);
-        let ex_v0 = !s2 && !solid_near(slot, key, cell - dv);
-        let ex_v1 = !s3 && !solid_near(slot, key, cell + dv);
+    if projected > 3.0 && smoothing < 1.0 && edge < 0.10 {
+        // Expose-bevel only on outer 10% border when both front and side neighbor cells are open air.
+        let ex_u0 = uv.x < 0.10 && !s0 && !solid_near(slot, key, cell - du);
+        let ex_u1 = uv.x > 0.90 && !s1 && !solid_near(slot, key, cell + du);
+        let ex_v0 = uv.y < 0.10 && !s2 && !solid_near(slot, key, cell - dv);
+        let ex_v1 = uv.y > 0.90 && !s3 && !solid_near(slot, key, cell + dv);
         let bu = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.x)), ex_u0)
                + select(0.0, 1.0 - smoothstep(0.0, 0.10, 1.0 - uv.x), ex_u1);
         let bv = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.y)), ex_v0)
@@ -2374,7 +2252,6 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let voxel_px = params.planet.y / max(pixel_m, 1e-6);
     let detail = surface_detail(slot, key, cell, axis, sign, local, pixel_m, projected, smooth_ground, smoothing);
     let base_mat = min(material, 31u);
-    let leaf_blend = compute_leaf_blend(slot, cell, axis, sign, local, base_mat, projected);
     let level = u32(key_level(key.x)) & 31u;
     // A footprint along the face over its width (the view's slant).
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
@@ -2382,6 +2259,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let base_cell = key.yzw * 64 + cell;
     let in_cell = voxel_in_cell(cf, cell, position);
     let scene = voxel_scene_surface(base_mat, axis, sign, level, base_cell, in_cell, pixel_m, slant, world_xz_from_eye);
+    let self_row = slot_material(base_mat);
 
     var albedo = vec3<f32>(0.0);
     var roughness = 0.0;
@@ -2390,64 +2268,77 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     var transmitted = vec3<f32>(0.0);
     var occlusion = 1.0;
     var normal = shading;
-    var noise_ready = false;
-    var np = NoiseParams(vec3<i32>(0), 0.0, 1.0, 0.0);
 
     if scene.valid {
-        albedo = scene.albedo * leaf_blend.w_self;
-        roughness = scene.roughness * leaf_blend.w_self;
-        metallic = scene.metallic * leaf_blend.w_self;
-        emissive = scene.emissive * leaf_blend.w_self;
-        occlusion = scene.occlusion * leaf_blend.w_self;
+        albedo = scene.albedo;
+        roughness = scene.roughness;
+        metallic = scene.metallic;
+        emissive = scene.emissive;
+        occlusion = scene.occlusion;
         normal = textured_normal(normal, scene.normal, cf, axis);
-        transmitted = material_transmitted(slot_material(base_mat), scene.albedo) * leaf_blend.w_self;
-        if leaf_blend.filtered > 0.0 && leaf_blend.any_other {
-            for (var k = 0u; k < 4u; k++) {
-                let wk = leaf_blend.weights[k];
-                if wk > 0.0 {
-                    let nb_mat = leaf_blend.mats[k];
-                    let nb_scene = voxel_scene_surface(nb_mat, axis, sign, level, base_cell, in_cell, pixel_m, slant, world_xz_from_eye);
-                    if nb_scene.valid {
-                        albedo += nb_scene.albedo * wk;
-                        roughness += nb_scene.roughness * wk;
-                        metallic += nb_scene.metallic * wk;
-                        emissive += nb_scene.emissive * wk;
-                        occlusion += nb_scene.occlusion * wk;
-                        transmitted += material_transmitted(slot_material(nb_mat), nb_scene.albedo) * wk;
-                    } else {
-                        if !noise_ready {
-                            np = voxel_noise_params(cell, c, projected, smooth_ground, smoothing);
-                            noise_ready = true;
-                        }
-                        let s = eval_material_sample(nb_mat, np.p, np.hue, pixel_m, np.mosaic, np.pigment);
-                        albedo += s.albedo * wk;
-                        roughness += s.roughness * wk;
-                        metallic += s.metallic * wk;
-                        emissive += s.emissive * wk;
-                        occlusion += wk;
-                        transmitted += s.transmitted * wk;
-                    }
-                }
-            }
-        }
+        transmitted = material_transmitted(self_row, albedo);
     } else {
-        np = voxel_noise_params(cell, c, projected, smooth_ground, smoothing);
-        let self_sample = eval_material_sample(base_mat, np.p, np.hue, pixel_m, np.mosaic, np.pigment);
-        albedo = self_sample.albedo * leaf_blend.w_self;
-        roughness = self_sample.roughness * leaf_blend.w_self;
-        metallic = self_sample.metallic * leaf_blend.w_self;
-        emissive = self_sample.emissive * leaf_blend.w_self;
-        transmitted = self_sample.transmitted * leaf_blend.w_self;
-        if leaf_blend.filtered > 0.0 && leaf_blend.any_other {
-            for (var k = 0u; k < 4u; k++) {
-                let wk = leaf_blend.weights[k];
+        let np = voxel_noise_params(cell, c, projected, smooth_ground, smoothing);
+        albedo = material_albedo(base_mat, np.p, np.hue, pixel_m, np.mosaic) * np.pigment;
+        roughness = self_row.roughness_metallic.x;
+        metallic = clamp(self_row.roughness_metallic.y, 0.0, 1.0);
+        let base = self_row.base_color.rgb;
+        emissive = albedo * select(vec3<f32>(0.0), self_row.emissive.rgb / base, base > vec3<f32>(0.0)) * self_row.emissive.w;
+        transmitted = material_transmitted(self_row, albedo);
+    }
+
+    // Lightweight 2-neighbor leaf filtering once cells shrink below ~3 pixels.
+    let filtered = 1.0 - smoothstep(1.0, 3.0, projected);
+    if filtered > 0.0 {
+        let across_u = select(select(0u, 2u, axis == 1u), 1u, axis == 0u);
+        let across_v = select(select(1u, 0u, axis == 1u), 2u, axis == 0u);
+        let top = axis == 2u && sign == 1u;
+        let leaf_pos = (vec2<f32>(local[across_u], local[across_v]) - 2.0) * 0.25;
+        let my_leaf = vec2<i32>(cell[across_u] >> 2u, cell[across_v] >> 2u);
+        let d = clamp(leaf_pos - vec2<f32>(my_leaf), vec2<f32>(-0.5), vec2<f32>(0.5));
+        let du_step = select(-1, 1, d.x >= 0.0);
+        let dv_step = select(-1, 1, d.y >= 0.0);
+        var wu = abs(d.x) * filtered;
+        var wv = abs(d.y) * filtered;
+        var mu = 0u;
+        var mv = 0u;
+        if wu > 0.01 {
+            mu = leaf_neighbor_mat(slot, my_leaf.x + du_step, my_leaf.y, cell, across_u, across_v, top);
+            if mu == 0u || mu == base_mat { wu = 0.0; }
+        } else {
+            wu = 0.0;
+        }
+        if wv > 0.01 {
+            mv = leaf_neighbor_mat(slot, my_leaf.x, my_leaf.y + dv_step, cell, across_u, across_v, top);
+            if mv == 0u || mv == base_mat { wv = 0.0; }
+        } else {
+            wv = 0.0;
+        }
+        let w_tot = wu + wv;
+        if w_tot > 0.0 {
+            let scale = select(1.0, filtered / w_tot, w_tot > filtered);
+            let wu_s = wu * scale;
+            let wv_s = wv * scale;
+            let w_self = 1.0 - wu_s - wv_s;
+            let tint = clamp(albedo / max(self_row.base_color.rgb, vec3<f32>(1e-4)), vec3<f32>(0.5), vec3<f32>(1.5));
+            albedo *= w_self;
+            roughness *= w_self;
+            metallic *= w_self;
+            emissive *= w_self;
+            transmitted *= w_self;
+            for (var k = 0u; k < 2u; k++) {
+                let wk = select(wv_s, wu_s, k == 0u);
+                let mk = select(mv, mu, k == 0u);
                 if wk > 0.0 {
-                    let s = eval_material_sample(leaf_blend.mats[k], np.p, np.hue, pixel_m, np.mosaic, np.pigment);
-                    albedo += s.albedo * wk;
-                    roughness += s.roughness * wk;
-                    metallic += s.metallic * wk;
-                    emissive += s.emissive * wk;
-                    transmitted += s.transmitted * wk;
+                    let nb_row = slot_material(mk);
+                    let nb_base = nb_row.base_color.rgb;
+                    let nb_albedo = nb_base * tint;
+                    let nb_emissive = nb_albedo * select(vec3<f32>(0.0), nb_row.emissive.rgb / nb_base, nb_base > vec3<f32>(0.0)) * nb_row.emissive.w;
+                    albedo += nb_albedo * wk;
+                    roughness += nb_row.roughness_metallic.x * wk;
+                    metallic += clamp(nb_row.roughness_metallic.y, 0.0, 1.0) * wk;
+                    emissive += nb_emissive * wk;
+                    transmitted += material_transmitted(nb_row, nb_albedo) * wk;
                 }
             }
         }

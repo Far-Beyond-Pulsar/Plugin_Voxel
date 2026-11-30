@@ -143,30 +143,26 @@ fn landform_masked(mask: u32, x: i32, lw: vec2<i32>) -> i32 {
     return x;
 }
 
-// Per-layer accumulators (`Accumulators`), reset by every height evaluation
-// (function-scope so GPU compilers do not clear module-scope private arrays
-// on every invocation).
-struct LandformAcc {
-    value: array<i32, 8>,
-    region: array<i32, 8>,
-    weight: array<i32, 8>,
-    dvalue: array<vec3<i32>, 8>,
-    dregion: array<vec3<i32>, 8>,
-    dweight: array<vec3<i32>, 8>,
-}
+// Per-layer accumulators (`Accumulators`), reset by every height evaluation.
+var<private> lf_value: array<i32, 8>;
+var<private> lf_region: array<i32, 8>;
+var<private> lf_weight: array<i32, 8>;
+var<private> lf_dvalue: array<vec3<i32>, 8>;
+var<private> lf_dregion: array<vec3<i32>, 8>;
+var<private> lf_dweight: array<vec3<i32>, 8>;
 
 // Continents value and gradient, FINE_ONE (all land) without them.
-fn landform_continent(acc: ptr<function, LandformAcc>) -> vec4<i32> {
+fn landform_continent() -> vec4<i32> {
     let ci = terrain.levels.y - 1;
     if ci < 0 { return vec4<i32>(FINE_ONE, 0, 0, 0); }
     let l = u32(ci) & 7u;
-    return vec4<i32>((*acc).value[l], (*acc).dvalue[l]);
+    return vec4<i32>(lf_value[l], lf_dvalue[l]);
 }
 
 // Steering gradient of the continents and mountains w.r.t. the warped point
 // (`steering`).
-fn landform_steering(acc: ptr<function, LandformAcc>) -> vec3<i32> {
-    let cd = landform_continent(acc);
+fn landform_steering() -> vec3<i32> {
+    let cd = landform_continent();
     let c = cd.x;
     let dc = cd.yzw;
     let lw = landform_land(c);
@@ -185,11 +181,11 @@ fn landform_steering(acc: ptr<function, LandformAcc>) -> vec3<i32> {
             }
             x = landform_base(c, layer.a, layer.b);
         } else if layer.kind == LAYER_MOUNTAINS {
-            let m = ((*acc).region[l] - (layer.a << 8u)) * 3;
+            let m = (lf_region[l] - (layer.a << 8u)) * 3;
             let region = clamp(m, 0, FINE_ONE);
-            let dregion = mul_fine3((*acc).dregion[l] * 3, soft_inside(m, 0, FINE_ONE));
-            x = mul_fine((*acc).value[l], region);
-            dx = mul_fine3((*acc).dvalue[l], region) + mul_fine3(dregion, (*acc).value[l]);
+            let dregion = mul_fine3(lf_dregion[l] * 3, soft_inside(m, 0, FINE_ONE));
+            x = mul_fine(lf_value[l], region);
+            dx = mul_fine3(lf_dvalue[l], region) + mul_fine3(dregion, lf_value[l]);
         } else {
             continue;
         }
@@ -337,23 +333,23 @@ fn landform_noise(p: vec3<i32>, o: LandformOctave, gradient: bool) -> vec4<i32> 
 
 // One ridge octave (noise `nd`) into layer `l`'s chain (`height_parts`),
 // weighted by `gain`; `tracked` carries gradients.
-fn landform_ridge(acc: ptr<function, LandformAcc>, l: u32, o: LandformOctave, nd: vec4<i32>, tracked: bool, gain: i32) {
+fn landform_ridge(l: u32, o: LandformOctave, nd: vec4<i32>, tracked: bool, gain: i32) {
     let n = nd.x;
     let r = clamp(FINE_ONE - abs(n), 0, FINE_ONE - 1);
     let rr = mul_fine(r, r);
-    let v = mul_fine(rr, (*acc).weight[l]);
+    let v = mul_fine(rr, lf_weight[l]);
     if tracked {
         // The crest's sign flip is softened over |n| < 1/4.
         let dr = mul_fine3(landform_per_span3(-nd.yzw, o.shift), clamp(n * 4, -FINE_ONE, FINE_ONE));
-        let dv = mul_fine3(mul_fine3(dr, r) * 2, (*acc).weight[l]) + mul_fine3((*acc).dweight[l], rr);
-        (*acc).dweight[l] = mul_fine3(dv * 2, soft_inside(v * 2, FINE_ONE / 4, FINE_ONE - 1));
-        (*acc).dvalue[l] += mul_fine3(dv, o.amplitude);
+        let dv = mul_fine3(mul_fine3(dr, r) * 2, lf_weight[l]) + mul_fine3(lf_dweight[l], rr);
+        lf_dweight[l] = mul_fine3(dv * 2, soft_inside(v * 2, FINE_ONE / 4, FINE_ONE - 1));
+        lf_dvalue[l] += mul_fine3(dv, o.amplitude);
     }
-    (*acc).weight[l] = clamp(v * 2, FINE_ONE / 4, FINE_ONE - 1);
+    lf_weight[l] = clamp(v * 2, FINE_ONE / 4, FINE_ONE - 1);
     if gain == FINE_ONE {
-        (*acc).value[l] += mul_fine(o.amplitude, v);
+        lf_value[l] += mul_fine(o.amplitude, v);
     } else {
-        (*acc).value[l] += mul_fine(mul_fine(o.amplitude, v), gain);
+        lf_value[l] += mul_fine(mul_fine(o.amplitude, v), gain);
     }
 }
 
@@ -544,21 +540,20 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
     let q = p + warp;
     var up = vec3<i32>(0, 1073741824, 0);
     if terrain.shape.w == 0 { up = unit_q30(p); }
-    var acc: LandformAcc;
     // The macro octaves' sums come first; their ridges join the chains in
     // table order below.
     for (var l = 0u; l < 8u; l++) {
-        acc.value[l] = 0;
-        acc.region[l] = 0;
-        acc.weight[l] = FINE_ONE - 1;
-        acc.dvalue[l] = vec3<i32>(0);
-        acc.dregion[l] = vec3<i32>(0);
-        acc.dweight[l] = vec3<i32>(0);
-        if ((nodes >> l) & 1u) != 0u { acc.value[l] = generation_node_word(l); }
-        if erosion && ((nodes >> (NODE_DVALUE_SHIFT + l)) & 1u) != 0u { acc.dvalue[l] = landform_macro3(16u + l * 3u); }
+        lf_value[l] = 0;
+        lf_region[l] = 0;
+        lf_weight[l] = FINE_ONE - 1;
+        lf_dvalue[l] = vec3<i32>(0);
+        lf_dregion[l] = vec3<i32>(0);
+        lf_dweight[l] = vec3<i32>(0);
+        if ((nodes >> l) & 1u) != 0u { lf_value[l] = generation_node_word(l); }
+        if erosion && ((nodes >> (NODE_DVALUE_SHIFT + l)) & 1u) != 0u { lf_dvalue[l] = landform_macro3(16u + l * 3u); }
         if ((nodes >> (NODE_REGION_SHIFT + l)) & 1u) != 0u {
-            acc.region[l] = generation_node_word(8u + l);
-            if erosion { acc.dregion[l] = landform_macro3(40u + l * 3u); }
+            lf_region[l] = generation_node_word(8u + l);
+            if erosion { lf_dregion[l] = landform_macro3(40u + l * 3u); }
         }
     }
     var eroded = 0;
@@ -589,7 +584,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         // Outside a mountain range (its mask and the mask's slope zero:
         // m <= 0) its ridges change neither the height nor the steering:
         // the layer's value only ever reaches them times the mask.
-        if kind == LF_RIDGE && (op & OP_REGION_DONE) != 0u && terrain.layers[l].kind == LAYER_MOUNTAINS && (acc.region[l] - (terrain.layers[l].a << 8u)) * 3 <= 0 { continue; }
+        if kind == LF_RIDGE && (op & OP_REGION_DONE) != 0u && terrain.layers[l].kind == LAYER_MOUNTAINS && (lf_region[l] - (terrain.layers[l].a << 8u)) * 3 <= 0 { continue; }
         var gain = FINE_ONE;
         var gradient = erosion;
         if shown {
@@ -600,7 +595,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
                 let support = ridge_display_support(o.shift, level);
                 if support != FINE_ONE {
                     let mean_gain = mul_fine(ridge_gain, FINE_ONE - support);
-                    acc.value[l] += mul_fine(ridge_suffix_mean(ridge_row, acc.weight[l]), mean_gain);
+                    lf_value[l] += mul_fine(ridge_suffix_mean(ridge_row, lf_weight[l]), mean_gain);
                     ridge_gain = mul_fine(ridge_gain, support);
                 }
                 partial = ridge_gain;
@@ -618,19 +613,19 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             var nd = macro_nd;
             if !from_macro { nd = landform_noise(select(q, p, kind == LF_BASIN), o, gradient && kind <= LF_RIDGE); }
             if kind == LF_RIDGE {
-                landform_ridge(&acc, l, o, nd, gradient, gain);
+                landform_ridge(l, o, nd, gradient, gain);
             } else if kind <= LF_REGION {
                 let v = mul_fine(nd.x, o.amplitude << 8u);
                 let dv = mul_fine3(landform_per_span3(nd.yzw, o.shift), o.amplitude << 8u);
-                if kind == LF_CONTINENT { acc.value[l] += v; acc.dvalue[l] += dv; } else { acc.region[l] += v; acc.dregion[l] += dv; }
+                if kind == LF_CONTINENT { lf_value[l] += v; lf_dvalue[l] += dv; } else { lf_region[l] += v; lf_dregion[l] += dv; }
             } else if kind == LF_HILLS {
-                acc.value[l] += mul_fine(o.amplitude, nd.x);
+                lf_value[l] += mul_fine(o.amplitude, nd.x);
             } else {
-                acc.value[l] += nd.x;
+                lf_value[l] += nd.x;
             }
         } else if kind == LF_EROSION {
             if !steered {
-                let gq = landform_steering(&acc);
+                let gq = landform_steering();
                 // (I + J)^T: column j gathers every warp axis' dependence on p_j.
                 steer = gq + vec3<i32>(
                     mul_fine(gq.x, jx.x) + mul_fine(gq.y, jy.x) + mul_fine(gq.z, jz.x),
@@ -639,19 +634,19 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
                 steered = true;
             }
             let e = landform_erosion(terrain.layers[l].a, o, p, steer + deroded, up);
-            acc.value[l] += e.x;
+            lf_value[l] += e.x;
             eroded += e.x;
             deroded += e.yzw;
         } else if kind == LF_CRATER {
             let c = landform_crater(terrain.layers[l], o, p, up);
-            acc.value[l] += c.x;
+            lf_value[l] += c.x;
             ejecta = max(ejecta, c.y);
         } else {
-            acc.value[l] += scale_q16(noise(p, o.shift, o.seed), o.amplitude);
+            lf_value[l] += scale_q16(noise(p, o.shift, o.seed), o.amplitude);
         }
     }
     // Compose the layers in stack order.
-    let c = landform_continent(&acc).x;
+    let c = landform_continent().x;
     let lw = landform_land(c);
     var h = 0;
     var basin = 0;
@@ -681,11 +676,11 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         if layer.kind == LAYER_CONTINENTS {
             x = landform_base(c, layer.a, layer.b);
         } else if layer.kind == LAYER_MOUNTAINS {
-            x = mul_fine(acc.value[l], clamp((acc.region[l] - (layer.a << 8u)) * 3, 0, FINE_ONE));
+            x = mul_fine(lf_value[l], clamp((lf_region[l] - (layer.a << 8u)) * 3, 0, FINE_ONE));
         } else if layer.kind == LAYER_BASINS {
             // Basins flatten what lies below them in the stack by half and
             // sink it by their depth.
-            let m = landform_masked(layer.mask, clamp((acc.value[l] - layer.b) * 4, 0, FINE_ONE), lw);
+            let m = landform_masked(layer.mask, clamp((lf_value[l] - layer.b) * 4, 0, FINE_ONE), lw);
             basin = max(basin, m);
             h = mul_fine(h, FINE_ONE - m / 2) - mul_fine(layer.a, m);
             continue;
@@ -694,11 +689,11 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         } else if (layer.kind & 0xffffu) == LAYER_CLIFFS {
             // Escarpments: inside their regions, terraces of what lies below
             // them in the stack.
-            let m = landform_masked(layer.mask, clamp((acc.value[l] - layer.b) * 4, 0, FINE_ONE), lw);
+            let m = landform_masked(layer.mask, clamp((lf_value[l] - layer.b) * 4, 0, FINE_ONE), lw);
             h += mul_fine(landform_terrace(h, layer.a, i32(layer.kind >> 16u)) - h, m);
             continue;
         } else if layer.kind >= LAYER_HILLS && layer.kind <= LAYER_CRATERS {
-            x = acc.value[l];
+            x = lf_value[l];
         }
         h += landform_masked(layer.mask, x, lw);
     }

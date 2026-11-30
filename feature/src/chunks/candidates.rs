@@ -31,7 +31,7 @@ const COUNTS_AT: usize = JOBS_AT + 4 * BLOCK_JOBS;
 const QUADS_AT: usize = COUNTS_AT + BLOCK_JOBS;
 const READS_AT: usize = QUADS_AT + 2 * BLOCK_JOBS * BLOCK_READS;
 const GROUNDS_AT: usize = READS_AT + BLOCK_JOBS * BLOCK_READS;
-pub(crate) const TILES_AT: usize = GROUNDS_AT + 2 * 64 * BLOCK_JOBS;
+pub(crate) const TILES_AT: usize = GROUNDS_AT + 2 * BLOCK_READS * BLOCK_JOBS;
 pub(crate) const SLOTS_AT: usize = TILES_AT + 4 * MAX_SPAWNS * TILE_BATCH;
 
 /// `feature_blocks`' words for `features` (a word without features).

@@ -5193,11 +5193,9 @@ impl ChunkWorld {
                     block_jobs,
                     1,
                 );
-                pass.set_pipeline(&gen.feature_block_anchors);
-                pass.dispatch_workgroups(block_jobs, 1, 1);
+                pass.set_pipeline(&gen.feature_block_grounds);
+                pass.dispatch_workgroups(block_jobs, 5, 1);
                 pass.set_pipeline(&gen.feature_block_candidates);
-                pass.dispatch_workgroups(block_jobs, 1, 1);
-                pass.set_pipeline(&gen.feature_block_relief);
                 pass.dispatch_workgroups(block_jobs, 1, 1);
             }
             if computed_count > 0 && vol.has_features {

@@ -28,9 +28,8 @@ pub(super) struct GenPipelines {
     pub tile_slopes: wgpu::ComputePipeline,
     pub feature_block_quads: wgpu::ComputePipeline,
     pub feature_block_nodes: wgpu::ComputePipeline,
-    pub feature_block_anchors: wgpu::ComputePipeline,
+    pub feature_block_grounds: wgpu::ComputePipeline,
     pub feature_block_candidates: wgpu::ComputePipeline,
-    pub feature_block_relief: wgpu::ComputePipeline,
     pub tile_features: wgpu::ComputePipeline,
     pub chunk_columns: wgpu::ComputePipeline,
     pub chunk_cells: wgpu::ComputePipeline,
@@ -75,12 +74,10 @@ impl GenPipelines {
         let tile_slopes = kernels.add(|| compute(gen_layout, "tile_slopes_main"));
         let feature_block_quads = kernels.add(|| compute(gen_layout, "feature_block_quads_main"));
         let feature_block_nodes = kernels.add(|| compute(gen_layout, "feature_block_nodes_main"));
-        let feature_block_anchors =
-            kernels.add(|| compute(gen_layout, "feature_block_anchors_main"));
+        let feature_block_grounds =
+            kernels.add(|| compute(gen_layout, "feature_block_grounds_main"));
         let feature_block_candidates =
             kernels.add(|| compute(gen_layout, "feature_block_candidates_main"));
-        let feature_block_relief =
-            kernels.add(|| compute(gen_layout, "feature_block_relief_main"));
         let tile_features = kernels.add(|| compute(gen_layout, "tile_features_main"));
         let chunk_columns = kernels.add(|| compute(gen_layout, "chunk_columns_main"));
         let chunk_cells = kernels.add(|| compute(gen_layout, "chunk_cells_main"));
@@ -99,9 +96,8 @@ impl GenPipelines {
             tile_slopes: tile_slopes.take(),
             feature_block_quads: feature_block_quads.take(),
             feature_block_nodes: feature_block_nodes.take(),
-            feature_block_anchors: feature_block_anchors.take(),
+            feature_block_grounds: feature_block_grounds.take(),
             feature_block_candidates: feature_block_candidates.take(),
-            feature_block_relief: feature_block_relief.take(),
             tile_features: tile_features.take(),
             chunk_columns: chunk_columns.take(),
             chunk_cells: chunk_cells.take(),
