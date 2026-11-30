@@ -32,10 +32,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // ── Settings ────────────────────────────────────────────────────────────
 
-    // The project's voxel residency settings.
+    // The project's voxel settings (`project.voxels`).
     p.add(SettingsGroupRegistration {
         origin: p.origin(),
-        group: &helio_pass_voxel_planet::settings::VOXEL_RESIDENCY,
+        group: &helio_pass_voxel_planet::settings::VOXELS,
     });
 
     // ── Materials ───────────────────────────────────────────────────────────
@@ -88,7 +88,7 @@ mod tests {
                 .iter()
                 .any(|group| std::ptr::eq(
                     *group,
-                    &helio_pass_voxel_planet::settings::VOXEL_RESIDENCY
+                    &helio_pass_voxel_planet::settings::VOXELS
                 ))
         );
     }

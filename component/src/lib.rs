@@ -12,7 +12,7 @@
 //!   ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
 //!   `helio_pass_voxel_planet::VoxelFeature`) and its settings
-//!   ([`configure_renderer`], `VOXEL_RESIDENCY`), and the terrain's
+//!   ([`configure_renderer`], `VOXELS`), and the terrain's
 //!   material names for ground-material lists ([`material_name`], foliage's
 //!   ground).
 //!
@@ -48,7 +48,7 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
 pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     config.with_feature(helio_pass_voxel_planet::VoxelSettings::from_settings(
-        &project_settings::resolved(&helio_pass_voxel_planet::settings::VOXEL_RESIDENCY),
+        &project_settings::resolved(&helio_pass_voxel_planet::settings::VOXELS),
     ))
 }
 

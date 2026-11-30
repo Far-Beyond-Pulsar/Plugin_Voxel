@@ -6,7 +6,8 @@
 //! asks of the drawn world (picks, a save's chunks) into the owner's inbox.
 
 use super::{
-    residency, ChunkWorld, EditSync, FrameTimings, ResidencyConfig, UpdateStats, VolumeId,
+    residency, Capacity, ChunkWorld, EditSync, FrameTimings, LightingConfig, ResidencyConfig,
+    UpdateStats, VolumeId,
 };
 use crate::engine::{PlanetFrame, TerrainAppearance, VolumeAnswer, VOXEL_FRAME};
 use glam::{DVec3, Mat4, Vec2, Vec3};
@@ -53,6 +54,8 @@ fn shown_appearance(
 
 pub struct ChunkPass {
     config: ResidencyConfig,
+    capacity: Capacity,
+    lighting: LightingConfig,
     debug_mode: u32,
     world: Option<ChunkWorld>,
     /// The frame's volumes the world holds.
@@ -96,6 +99,18 @@ pub struct ChunkPass {
 }
 
 impl ChunkPass {
+    /// The most the pass's world may hold (default: [`Capacity::default`]).
+    pub fn with_capacity(mut self, capacity: Capacity) -> Self {
+        self.capacity = capacity;
+        self
+    }
+
+    /// How its terrain is lit (default: [`LightingConfig::default`]).
+    pub fn with_lighting(mut self, lighting: LightingConfig) -> Self {
+        self.lighting = lighting;
+        self
+    }
+
     /// A pass drawing the volumes the scene publishes ([`VOXEL_FRAME`]),
     /// with residency settings `config` (its pixel angle follows the
     /// camera).
@@ -106,6 +121,8 @@ impl ChunkPass {
         );
         Self {
             config,
+            capacity: Capacity::default(),
+            lighting: LightingConfig::default(),
             debug_mode: 0,
             world: None,
             held: Vec::new(),
@@ -167,7 +184,7 @@ impl ChunkPass {
     /// the frame's indirect diffuse resolves occlusion
     /// (`helio_frame_api::lighting::indirect_occlusion`), so the two do not
     /// darken the same occluder twice; none: the terrain's own reach
-    /// (`SKY_RANGE_CELLS` cells, `chunk_draw.wgsl`).
+    /// ([`LightingConfig::sky_range_cells`]).
     pub fn set_sky_reach(&mut self, reach: Option<f32>) {
         self.sky_reach = reach;
     }
@@ -364,15 +381,24 @@ impl RenderPass for ChunkPass {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
             return false;
         };
-        self.world = previous.world.take();
         self.debug_mode = previous.debug_mode;
-        if let Some(world) = &mut self.world {
-            world.set_debug_mode(self.debug_mode);
+        // A world's pools are bounded by the capacity it was made with: with
+        // another, the first frame makes a new world from the published
+        // volumes (their edits are theirs, so none is lost).
+        if self.capacity == previous.capacity {
+            self.world = previous.world.take();
+            if let Some(world) = &mut self.world {
+                world.set_debug_mode(self.debug_mode);
+            }
+            self.held = std::mem::take(&mut previous.held);
+            self.shown = previous.shown.take();
+            self.kept_loaded = previous.kept_loaded.take();
+            self.settling = previous.settling;
+        } else {
+            // The old world's memory goes before the new one is made.
+            previous.world = None;
+            previous.held.clear();
         }
-        self.held = std::mem::take(&mut previous.held);
-        self.shown = previous.shown.take();
-        self.kept_loaded = previous.kept_loaded.take();
-        self.settling = previous.settling;
         if self.scene.is_none() {
             self.scene = previous.scene.take();
         }
@@ -517,8 +543,9 @@ impl ChunkPass {
     /// again. Adding a volume starts its pipelines compiling.
     fn adopt_volumes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &PlanetFrame) {
         let debug_mode = self.debug_mode;
+        let capacity = self.capacity;
         let world = self.world.get_or_insert_with(|| {
-            let mut world = ChunkWorld::new(device, queue);
+            let mut world = ChunkWorld::with_capacity(device, queue, capacity);
             world.set_plain_colour(false);
             world.set_debug_mode(debug_mode);
             world
@@ -782,8 +809,9 @@ impl ChunkPass {
         if let Some((map, _)) = &self.scene {
             world.set_material_map(map);
         }
-        world.set_steady_shadows(self.steady_shadows);
+        world.set_steady_shadows(self.steady_shadows || self.lighting.reference_shadows);
         world.set_sky_reach(self.sky_reach);
+        world.set_lighting(self.lighting);
         // The atmosphere's sun disk sizes the shadows' penumbrae.
         world.set_atmosphere_frame(
             ctx.registry

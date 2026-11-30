@@ -176,7 +176,7 @@ const SLOPE_LATTICE: u64 = 1444;
 /// about 3 GB of device memory. `counters` builds the draw with trace
 /// counters (`take_counts`, `pixel_trace`, `lost_where`: diagnostics, and
 /// a fragment shader with side effects, slower).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
     pub chunks: usize,
     pub detail_pages: usize,
@@ -199,6 +199,100 @@ impl Default for Capacity {
             kept_bytes: 256 << 20,
             counters: false,
         }
+    }
+}
+
+impl Capacity {
+    /// A host's [`crate::settings::VOXELS`] values.
+    pub fn from_settings(settings: &helio_settings::Resolved) -> Self {
+        debug_assert!(std::ptr::eq(settings.group(), &crate::settings::VOXELS));
+        let n = |key| chosen(settings, key) as usize;
+        Self {
+            chunks: n("chunk_slots"),
+            detail_pages: n("detail_pages"),
+            footprints: n("footprints"),
+            bricks: n("brick_cache"),
+            kept_bytes: n("kept_edits_mb").saturating_mul(1 << 20),
+            counters: false,
+        }
+    }
+}
+
+/// How terrain surfaces are lit (`chunk_draw.wgsl`): the sky's occlusion
+/// rays, how long the sun's and the sky's samples accumulate, and the local
+/// lights walked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightingConfig {
+    /// Rays a sky sample casts a frame.
+    pub sky_rays: u32,
+    /// How far they reach, in cells of the surface they leave.
+    pub sky_range_cells: u32,
+    /// Most frames the sun's samples accumulate (4 at least: the short
+    /// history's).
+    pub sun_history_frames: u32,
+    /// Most frames the sky's samples accumulate (8 at least).
+    pub sky_history_frames: u32,
+    /// Most local lights of a screen tile walked (32 at most: a hit holds a
+    /// bit a light; 0: the terrain shadows none).
+    pub local_lights: u32,
+    /// Every hit walks its own sun rays and the sky rays hold still
+    /// (`ChunkWorld::set_steady_shadows`): the reference the denoised
+    /// shadows are judged against.
+    pub reference_shadows: bool,
+}
+
+/// The number a dropdown of numbers holds (`settings::VOXELS`' choices are
+/// all numbers: `every_setting_reaches_the_configuration` reads each).
+fn chosen(settings: &helio_settings::Resolved, key: &str) -> u64 {
+    settings
+        .text(key)
+        .parse()
+        .unwrap_or_else(|_| panic!("a choice of `{key}` is not a number"))
+}
+
+impl Default for LightingConfig {
+    fn default() -> Self {
+        Self {
+            sky_rays: 4,
+            sky_range_cells: 48,
+            sun_history_frames: 32,
+            sky_history_frames: 64,
+            local_lights: 32,
+            reference_shadows: false,
+        }
+    }
+}
+
+impl LightingConfig {
+    /// A host's [`crate::settings::VOXELS`] values.
+    pub fn from_settings(settings: &helio_settings::Resolved) -> Self {
+        debug_assert!(std::ptr::eq(settings.group(), &crate::settings::VOXELS));
+        let n = |key| settings.number(key) as u32;
+        Self {
+            sky_rays: chosen(settings, "sky_rays") as u32,
+            sky_range_cells: n("sky_range_cells"),
+            sun_history_frames: n("sun_history_frames"),
+            sky_history_frames: n("sky_history_frames"),
+            local_lights: if settings.bool("local_light_shadows") {
+                chosen(settings, "local_lights") as u32
+            } else {
+                0
+            },
+            reference_shadows: settings.bool("reference_shadows"),
+        }
+    }
+
+    /// `DrawParams::lighting` and `DrawParams::lights`.
+    fn gpu(self) -> ([u32; 4], [u32; 4]) {
+        (
+            [
+                self.sky_rays.max(1),
+                self.sky_range_cells.max(1),
+                self.sun_history_frames.max(4),
+                self.sky_history_frames.max(8),
+            ],
+            [self.local_lights.min(32), 0, 0, 0],
+        )
     }
 }
 
@@ -410,6 +504,11 @@ struct DrawParams {
     /// `RECT_ALIGN`): its volume's bounds on the screen, the whole view for
     /// the first pass, which also writes the pixels no volume hits.
     rect: [u32; 4],
+    /// [`LightingConfig`]: sky rays a sample, their reach (cells), the
+    /// sun's and the sky's most history frames.
+    lighting: [u32; 4],
+    /// x: [`LightingConfig::local_lights`].
+    lights: [u32; 4],
 }
 
 /// A pass rectangle's origin's alignment (pixels): whole workgroups of
@@ -2042,13 +2141,10 @@ impl Default for ResidencyConfig {
 }
 
 impl ResidencyConfig {
-    /// A host's [`crate::settings::VOXEL_RESIDENCY`] values (the pixel
-    /// angle is the pass's: it follows the view).
+    /// A host's [`crate::settings::VOXELS`] values (the pixel angle is the
+    /// pass's: it follows the view).
     pub fn from_settings(settings: &helio_settings::Resolved) -> Self {
-        debug_assert!(std::ptr::eq(
-            settings.group(),
-            &crate::settings::VOXEL_RESIDENCY
-        ));
+        debug_assert!(std::ptr::eq(settings.group(), &crate::settings::VOXELS));
         let n = |key| settings.number(key);
         let defaults = Self::default();
         Self {
@@ -2078,11 +2174,75 @@ impl ResidencyConfig {
 #[cfg(test)]
 #[test]
 fn default_settings_are_the_default_residency() {
-    let configured = ResidencyConfig::from_settings(&crate::settings::VOXEL_RESIDENCY.defaults());
+    let defaults = crate::settings::VOXELS.defaults();
     assert_eq!(
-        format!("{configured:?}"),
+        format!("{:?}", ResidencyConfig::from_settings(&defaults)),
         format!("{:?}", ResidencyConfig::default())
     );
+    assert_eq!(Capacity::from_settings(&defaults), Capacity::default());
+    assert_eq!(
+        LightingConfig::from_settings(&defaults),
+        LightingConfig::default()
+    );
+}
+
+/// Every setting reaches the configuration a host builds: changing any one
+/// changes it.
+#[cfg(test)]
+#[test]
+fn every_setting_reaches_the_configuration() {
+    use helio_settings::{Kind, Value};
+    let group = &crate::settings::VOXELS;
+    let read = |settings: &helio_settings::Resolved| {
+        format!("{:?}", crate::VoxelSettings::from_settings(settings))
+    };
+    let defaults = read(&group.defaults());
+    for setting in group.settings {
+        // Every other value the host's control offers (a range's ends).
+        let others: Vec<Value> = match (setting.kind, &setting.default) {
+            (Kind::Toggle, Value::Bool(on)) => vec![Value::Bool(!on)],
+            (Kind::Number { min, max, .. }, Value::Number(default)) => {
+                assert!((min..=max).contains(default), "`{}`", setting.key);
+                [min, max]
+                    .into_iter()
+                    .filter(|n| n != default)
+                    .map(Value::Number)
+                    .collect()
+            }
+            (Kind::Integer { min, max }, Value::Number(default)) => {
+                let (min, max) = (min as f64, max as f64);
+                assert!((min..=max).contains(default), "`{}`", setting.key);
+                [min, max]
+                    .into_iter()
+                    .filter(|n| n != default)
+                    .map(Value::Number)
+                    .collect()
+            }
+            (Kind::Choice(options), Value::Text(default)) => {
+                assert!(
+                    options.iter().any(|o| o.value == default),
+                    "`{}`'s default is not a choice",
+                    setting.key
+                );
+                options
+                    .iter()
+                    .filter(|o| o.value != default)
+                    .map(|o| Value::Text(o.value.into()))
+                    .collect()
+            }
+            _ => panic!("`{}`: a kind this test does not vary", setting.key),
+        };
+        assert!(!others.is_empty(), "`{}` offers one value", setting.key);
+        for other in others {
+            let changed = group.resolve(|key| (key == setting.key).then(|| other.clone()));
+            assert_ne!(
+                read(&changed),
+                defaults,
+                "`{}` = {other:?} reaches nothing",
+                setting.key
+            );
+        }
+    }
 }
 
 /// Publishing with the host's scene materials (`scene`; each form's
@@ -2184,6 +2344,8 @@ pub struct ChunkWorld {
     steady_shadows: bool,
     /// How far each pixel's sky rays walk (metres; `set_sky_reach`).
     sky_reach: Option<f32>,
+    /// How surfaces are lit (`set_lighting`).
+    lighting: LightingConfig,
     /// The sun's angular radius (radians), and the host's atmosphere frame
     /// (helio-pass-sky's `atmosphere_frame`) whose sun disk wins when given.
     sun_angular_radius: f32,
@@ -3450,6 +3612,7 @@ impl ChunkWorld {
             occluder_ms: 0.0,
             ground_later: Vec::new(),
             sky_reach: None,
+            lighting: LightingConfig::default(),
             scene,
             steady_shadows: false,
             sun_angular_radius: EARTH_SUN_ANGULAR_RADIUS,
@@ -6864,6 +7027,8 @@ impl ChunkWorld {
                 Some((vol, _)) if pass > 0 && v.ortho.is_none() => screen_rect(v, vol),
                 _ => [0, 0, v.size[0], v.size[1]],
             },
+            lighting: self.lighting.gpu().0,
+            lights: self.lighting.gpu().1,
         }
     }
 
@@ -9177,9 +9342,14 @@ impl ChunkWorld {
 
     /// How far each pixel's sky rays walk (metres: where the frame's
     /// indirect diffuse resolves occlusion, `ChunkPass::set_sky_reach`;
-    /// none: `SKY_RANGE_CELLS` cells).
+    /// none: [`LightingConfig::sky_range_cells`]).
     pub fn set_sky_reach(&mut self, reach: Option<f32>) {
         self.sky_reach = reach;
+    }
+
+    /// How surfaces are lit from the next draw on.
+    pub fn set_lighting(&mut self, lighting: LightingConfig) {
+        self.lighting = lighting;
     }
 
     /// [`Self::publish`], textured by the host's scene materials where

@@ -7348,3 +7348,42 @@ fn a_planner_that_dies_is_started_again_and_the_view_comes_back() {
     assert!(world.chunks.planner_stopped());
     assert_eq!(world.chunks.planner_restarts(), 3);
 }
+
+/// A rebuilt graph's pass keeps the running world unless the memory limits
+/// changed: a world's pools are bounded by the capacity it was made with, so
+/// a changed limit takes effect in a new one.
+#[test]
+fn a_rebuilt_pass_keeps_the_world_unless_its_capacity_changed() {
+    use helio_core::RenderPass;
+    use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+    use helio_pass_voxel_planet::engine::PlanetFrame;
+
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: voxel capacity");
+        return;
+    };
+    let planet = std::sync::Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
+    let frame = PlanetFrame::single(planet, Vec3::Y);
+    let pass = |capacity| ChunkPass::new(ResidencyConfig::default()).with_capacity(capacity);
+
+    let mut running = pass(TEST_CAPACITY);
+    running.precompile(&gpu.device, &gpu.queue, &frame);
+    assert!(running.has_world());
+
+    let mut same = pass(TEST_CAPACITY);
+    assert!(same.inherit_persistent_state(&mut running));
+    assert!(same.has_world() && !running.has_world());
+
+    let fewer = Capacity {
+        chunks: TEST_CAPACITY.chunks / 2,
+        ..TEST_CAPACITY
+    };
+    let mut changed = pass(fewer);
+    assert!(!changed.inherit_persistent_state(&mut same));
+    assert!(
+        !changed.has_world() && !same.has_world(),
+        "the old world goes before the new one is made"
+    );
+    changed.precompile(&gpu.device, &gpu.queue, &frame);
+    assert!(changed.has_world());
+}
