@@ -16,7 +16,10 @@ use helio_frame_api::rays::stream::{RegisterRayTracer, Tracer};
 use helio_frame_api::{FrameNode, Phase};
 
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
-use crate::chunks::{pass::ChunkPass, Capacity, LightingConfig, ResidencyConfig};
+use crate::chunks::{
+    pass::{ChunkPass, VoxelCapturePass},
+    Capacity, LightingConfig, ResidencyConfig,
+};
 
 /// The voxel feature's settings (a renderer config's `features`): with
 /// them, graphs draw the voxel volumes the scene publishes; without them
@@ -103,14 +106,14 @@ impl Feature for VoxelFeature {
                     let Some(settings) = build.env.setting::<VoxelSettings>().cloned() else {
                         return Ok(());
                     };
-                    // A secondary view (a reflection, a portal's, `helio_core::view`)
-                    // draws no terrain yet: the world is this pass's, and its
-                    // draw state (targets, denoiser history, per-eye motion,
-                    // parameters) is one camera's. Drawing the frame's world
-                    // for another view needs that state per view, the world
-                    // shared; until then a second pass here would build a
-                    // second world.
-                    if !draws_terrain(build.env) {
+                    let view = helio_frame_api::view::view_of(build.env);
+                    if !view.is_primary() {
+                        let pass = VoxelCapturePass::new(
+                            build.env.device,
+                            [build.env.frame.internal_width, build.env.frame.internal_height],
+                            view,
+                        );
+                        build.graph.add_pass(Box::new(pass));
                         return Ok(());
                     }
                     let mut pass = ChunkPass::new(settings.residency)

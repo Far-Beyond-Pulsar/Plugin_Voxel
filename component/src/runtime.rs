@@ -36,8 +36,8 @@ use helio_pass_voxel_planet::engine::{
     PickHit, PickRequest, PlanetFrame, VolumeAnswer, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
 use helio_pass_voxel_planet::queries::WorldQueries;
-use helio_pass_voxel_planet::terrain::material;
-use helio_pass_voxel_planet::{Planet, VolumeTransform, VoxelVolume};
+use helio_pass_voxel_planet::terrain::{TerrainAppearance, material};
+use helio_pass_voxel_planet::{Planet, VoxelVolume};
 use helio_voxel_data::VoxelEditJournal;
 use pulsar_scenedb::{Entity, World};
 
@@ -107,11 +107,59 @@ struct Asked {
     kept: Option<(u64, Arc<Planet>, KeptChunks)>,
 }
 
+/// Job queued onto the shared [`Voxel world builder`] service.
+struct SharedBuildJob {
+    request: Request,
+    reply: mpsc::Sender<Landed>,
+}
+
+/// Sender used by a [`TerrainWorld`] to schedule builds.
+enum BuildTx {
+    Dedicated(mpsc::Sender<Request>),
+    Shared {
+        tx: mpsc::Sender<SharedBuildJob>,
+        reply: mpsc::Sender<Landed>,
+    },
+}
+
+/// One shared background builder service shared by every voxel world in the process.
+fn shared_builder() -> Option<mpsc::Sender<SharedBuildJob>> {
+    static SHARED: OnceLock<Option<mpsc::Sender<SharedBuildJob>>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let (tx, inbox) = mpsc::channel::<SharedBuildJob>();
+            let started = helio_tasks::spawn_service(
+                helio_tasks::ServiceSpec::new("Voxel world builder", "voxel-world")
+                    .owner("voxel")
+                    .no_heartbeat(),
+                move |ctx| {
+                    while let Ok(job) = ctx.wait(|| inbox.recv()) {
+                        ctx.set_phase("Building the world");
+                        let built = guarded(|| {
+                            build(&job.request.target, job.request.base.as_deref())
+                        });
+                        ctx.set_phase("Waiting for a request");
+                        let _ = job.reply.send(Landed {
+                            target: job.request.target,
+                            built,
+                        });
+                    }
+                },
+            );
+            if let Err(error) = started {
+                tracing::error!("Voxel world builder not started: {error}");
+                return None;
+            }
+            Some(tx)
+        })
+        .clone()
+}
+
 /// One terrain's world and the worker that builds it. Readers share it
 /// through the terrain's [`VoxelTerrainRuntime`].
 pub struct TerrainWorld {
     state: Mutex<State>,
-    requests: mpsc::Sender<Request>,
+    requests: BuildTx,
     results: Mutex<mpsc::Receiver<Landed>>,
     /// Brick queries over the world shown, made with the first world built.
     queries: OnceLock<WorldQueries>,
@@ -119,6 +167,8 @@ pub struct TerrainWorld {
     asked: Mutex<Asked>,
     answers: Arc<VolumeAnswers>,
     strokes: Mutex<crate::sculpt::Strokes>,
+    /// Cached parse of `VoxelTerrainComponent::appearance_parameters`.
+    appearance: Mutex<Option<(String, Result<Option<TerrainAppearance>, String>)>>,
     /// Brick walks wait for their bricks instead of answering later (tests).
     wait_for_bricks: std::sync::atomic::AtomicBool,
 }
@@ -131,10 +181,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl TerrainWorld {
     fn new() -> Self {
-        Self::built_by(build)
+        let (reply, results) = mpsc::channel();
+        let requests = match shared_builder() {
+            Some(tx) => BuildTx::Shared { tx, reply },
+            None => {
+                // Disconnected channel so `want` reports `BUILDER_STOPPED`.
+                let (tx, _) = mpsc::channel();
+                BuildTx::Dedicated(tx)
+            }
+        };
+        Self::with_tx(requests, results)
     }
 
     /// A terrain's world whose builds `build` makes, on its own thread.
+    #[cfg(test)]
     fn built_by(
         build: impl Fn(&WorldTarget, Option<&BuiltWorld>) -> Built + Send + 'static,
     ) -> Self {
@@ -171,7 +231,12 @@ impl TerrainWorld {
     }
 
     /// A terrain's world over its builder's channels.
+    #[cfg(test)]
     fn over(requests: mpsc::Sender<Request>, results: mpsc::Receiver<Landed>) -> Self {
+        Self::with_tx(BuildTx::Dedicated(requests), results)
+    }
+
+    fn with_tx(requests: BuildTx, results: mpsc::Receiver<Landed>) -> Self {
         Self {
             state: Mutex::default(),
             requests,
@@ -180,8 +245,31 @@ impl TerrainWorld {
             asked: Mutex::default(),
             answers: Arc::default(),
             strokes: Mutex::default(),
+            appearance: Mutex::default(),
             wait_for_bricks: Default::default(),
         }
+    }
+
+    /// Cached parse of `VoxelTerrainComponent::appearance_parameters`.
+    pub(crate) fn parsed_appearance(
+        &self,
+        raw: &str,
+    ) -> Result<Option<TerrainAppearance>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mut cache = lock(&self.appearance);
+        if let Some((cached_raw, cached_res)) = cache.as_ref()
+            && cached_raw == trimmed
+        {
+            return cached_res.clone();
+        }
+        let parsed = serde_json::from_str::<TerrainAppearance>(trimmed)
+            .map(Some)
+            .map_err(|e| format!("invalid terrain appearance JSON: {e}"));
+        *cache = Some((trimmed.to_owned(), parsed.clone()));
+        parsed
     }
 
     /// The terrain's sculpt strokes.
@@ -377,7 +465,16 @@ impl TerrainWorld {
         }
         state.building = Some(target.clone());
         let base = state.shown.clone();
-        if self.requests.send(Request { target, base }).is_err() {
+        let send_err = match &self.requests {
+            BuildTx::Dedicated(tx) => tx.send(Request { target, base }).is_err(),
+            BuildTx::Shared { tx, reply } => tx
+                .send(SharedBuildJob {
+                    request: Request { target, base },
+                    reply: reply.clone(),
+                })
+                .is_err(),
+        };
+        if send_err {
             state.building = None;
             state.rejected = Some((None, BUILDER_STOPPED.into()));
         }
@@ -726,30 +823,29 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
         if let Some(error) = runtime.error() {
             problems.push(format!("voxel terrain {}: {error}", entity.bits()));
         }
+        let transform = match crate::world::terrain_transform(world, entity) {
+            Ok(transform) => transform,
+            Err(error) => {
+                if runtime.error().is_none() {
+                    problems.push(format!("voxel terrain {}: {error}", entity.bits()));
+                }
+                continue;
+            }
+        };
         let Some(built) = runtime.shown() else {
             continue;
         };
         // No appearance JSON: the terrain generator's own materials.
-        let appearance = match terrain.appearance_parameters.trim() {
-            "" => None,
-            json => serde_json::from_str(json)
-                .map_err(|e| {
-                    problems.push(format!(
-                        "voxel terrain {}: invalid terrain appearance JSON: {e}",
-                        entity.bits()
-                    ))
-                })
-                .ok(),
+        let appearance = match runtime.parsed_appearance(&terrain.appearance_parameters) {
+            Ok(appearance) => appearance,
+            Err(error) => {
+                problems.push(format!("voxel terrain {}: {error}", entity.bits()));
+                None
+            }
         };
         volumes.push(VolumeFrame {
-            // Centred on the origin (`crate::world::entity_source`), by the
-            // terrain's entity.
-            volume: VoxelVolume::new(
-                entity.bits(),
-                built.planet.clone(),
-                VolumeTransform::IDENTITY,
-            )
-            .in_space(pulsar_scene_model::frames::space_of(world, owner)),
+            volume: VoxelVolume::new(entity.bits(), built.planet.clone(), transform)
+                .in_space(pulsar_scene_model::frames::space_of(world, owner)),
             kept: built.kept.clone(),
             appearance,
             smoothing: terrain.smoothness,

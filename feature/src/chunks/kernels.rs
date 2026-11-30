@@ -5,4 +5,4 @@
 //! lanes inside the bundle's own compile job); the voxel feature's chunk
 //! bundles keep their names for it.
 
-pub(super) use helio_core::compile::{SideBySide as Kernels, Slot as Kernel};
+pub(super) use helio_core::compile::SideBySide as Kernels;

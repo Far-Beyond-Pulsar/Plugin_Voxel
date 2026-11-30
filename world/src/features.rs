@@ -890,24 +890,53 @@ impl CompiledFeatures {
 pub type PlacementCache =
     rustc_hash::FxHashMap<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>;
 
+/// Backing store for [`FeatureEval`]: either a local `PlacementCache` or a
+/// sharded cross-thread cache (`Planet::placements`).
+pub trait PlacementStore {
+    fn get(&mut self, key: &(u32, u8, i32, i32)) -> Option<(Option<Placement>, Option<bool>)>;
+    fn insert(&mut self, key: (u32, u8, i32, i32), value: (Option<Placement>, Option<bool>));
+}
+
+impl PlacementStore for PlacementCache {
+    fn get(&mut self, key: &(u32, u8, i32, i32)) -> Option<(Option<Placement>, Option<bool>)> {
+        rustc_hash::FxHashMap::get(self, key).copied()
+    }
+
+    fn insert(&mut self, key: (u32, u8, i32, i32), value: (Option<Placement>, Option<bool>)) {
+        rustc_hash::FxHashMap::insert(self, key, value);
+    }
+}
+
 /// Feature evaluation over a planet's terrain (the CPU's; the GPU lists a
 /// footprint's placements).
-pub struct FeatureEval<'a> {
+pub struct FeatureEval<'a, C: PlacementStore + ?Sized = PlacementCache> {
     pub features: &'a CompiledFeatures,
     pub grid: &'a Grid,
     pub field: &'a dyn TerrainField,
     /// The ground top layer and surface material of a base column.
     pub top: &'a dyn Fn(u8, i32, i32) -> (i32, i32),
-    cache: &'a mut PlacementCache,
+    cache: &'a mut C,
 }
 
-impl<'a> FeatureEval<'a> {
+impl<'a> FeatureEval<'a, PlacementCache> {
     pub fn new(
         features: &'a CompiledFeatures,
         grid: &'a Grid,
         field: &'a dyn TerrainField,
         top: &'a dyn Fn(u8, i32, i32) -> (i32, i32),
         cache: &'a mut PlacementCache,
+    ) -> Self {
+        Self::with_store(features, grid, field, top, cache)
+    }
+}
+
+impl<'a, C: PlacementStore + ?Sized> FeatureEval<'a, C> {
+    pub fn with_store(
+        features: &'a CompiledFeatures,
+        grid: &'a Grid,
+        field: &'a dyn TerrainField,
+        top: &'a dyn Fn(u8, i32, i32) -> (i32, i32),
+        cache: &'a mut C,
     ) -> Self {
         Self {
             features,
@@ -921,7 +950,7 @@ impl<'a> FeatureEval<'a> {
     /// Spawn `s`'s raw candidate on square `(gx, gy)` of `face`, if any.
     fn raw(&mut self, s: usize, face: u8, gx: i32, gy: i32) -> Option<Placement> {
         let key = (s as u32, face, gx, gy);
-        if let Some(&(p, _)) = self.cache.get(&key) {
+        if let Some((p, _)) = self.cache.get(&key) {
             return p;
         }
         let p = self
@@ -937,8 +966,8 @@ impl<'a> FeatureEval<'a> {
         let key = (s as u32, face, gx, gy);
         // A square decided before: one lookup.
         let p = match self.cache.get(&key) {
-            Some(&(p, Some(placed))) => return p.filter(|_| placed),
-            Some(&(p, None)) => p?,
+            Some((p, Some(placed))) => return p.filter(|_| placed),
+            Some((p, None)) => p?,
             None => self.raw(s, face, gx, gy)?,
         };
         let (fi, fj) = p.footprint(self.features);

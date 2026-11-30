@@ -21,18 +21,17 @@
 
 use std::sync::Arc;
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, grid::Shape,
-    terrain,
+    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
+    VolumeTransform, grid::Shape, terrain,
 };
 use helio_voxel_data::{
     VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditBase, VoxelEditJournal,
 };
-use pulsar_scene_model::components::Transform;
 use pulsar_scenedb::{Entity, World};
 
 use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
@@ -234,22 +233,39 @@ fn features_fingerprint(ground: u64, features: &FeatureRecipe) -> u64 {
         .max(1)
 }
 
-/// The uniform scale of a terrain instance's owner. A voxel world sits on
-/// the origin, unrotated.
-fn owner_scale(world: &World, entity: Entity) -> Result<f64, String> {
-    let transform = pulsar_scene_model::attachments::owner_component::<Transform>(world, entity)
-        .copied()
-        .unwrap_or_default();
-    if transform.position.iter().any(|v| v.abs() > 1.0e-6)
-        || transform.rotation.iter().any(|v| v.abs() > 1.0e-5)
+/// The world-space rigid transform and positive uniform scale of a terrain
+/// instance's owner.
+pub fn owner_transform(world: &World, entity: Entity) -> Result<(VolumeTransform, f64), String> {
+    let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
+    let transform =
+        pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner).unwrap_or_default();
+    if transform.position.iter().any(|v| !v.is_finite())
+        || transform.rotation.iter().any(|v| !v.is_finite())
     {
-        return Err("a voxel world is centred on the world origin; move the entity to (0, 0, 0) without rotation".into());
+        return Err("voxel worlds require a finite position and rotation".into());
     }
     let [sx, sy, sz] = transform.scale.map(f64::from);
     if !sx.is_finite() || sx <= 0.0 || (sx - sy).abs() > 1.0e-5 || (sx - sz).abs() > 1.0e-5 {
         return Err("voxel worlds require a positive uniform scale".into());
     }
-    Ok(sx)
+    let pos = transform.position;
+    let rot = transform.rotation;
+    let volume_transform = VolumeTransform::new(
+        DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])),
+        DQuat::from_euler(
+            glam::EulerRot::YXZ,
+            f64::from(rot[1]).to_radians(),
+            f64::from(rot[0]).to_radians(),
+            f64::from(rot[2]).to_radians(),
+        ),
+    );
+    Ok((volume_transform, sx))
+}
+
+/// The world-space rigid transform of `entity`'s voxel terrain.
+pub fn terrain_transform(world: &World, entity: Entity) -> Result<VolumeTransform, String> {
+    let instance = terrain_instance(world, entity)?;
+    owner_transform(world, instance).map(|(transform, _)| transform)
 }
 
 /// What the world of a terrain instance is made from, with its owner's
@@ -259,7 +275,7 @@ pub fn entity_source(
     entity: Entity,
     component: &VoxelTerrainComponent,
 ) -> Result<WorldSource, String> {
-    let scale = owner_scale(world, entity)?;
+    let (_, scale) = owner_transform(world, entity)?;
     let source = TerrainSource {
         generator: component.generator.id.clone(),
         version: component.generator.version,
@@ -285,7 +301,7 @@ pub fn entity_grid(
     entity: Entity,
     component: &VoxelTerrainComponent,
 ) -> Result<Grid, String> {
-    let scale = owner_scale(world, entity)?;
+    let (_, scale) = owner_transform(world, entity)?;
     ground_recipe(
         component.shape,
         component.planet_radius * scale,
@@ -519,6 +535,23 @@ pub fn frame_view(planet: &Planet, eye: DVec3, forward: DVec3, height: f64) -> (
     (position, (along * tilt.cos() - up * tilt.sin()).normalize())
 }
 
+/// [`frame_view`] for a voxel volume placed in the scene by `transform`.
+pub fn frame_view_in(
+    planet: &Planet,
+    transform: VolumeTransform,
+    eye: DVec3,
+    forward: DVec3,
+    height: f64,
+) -> (DVec3, DVec3) {
+    let (pos, dir) = frame_view(
+        planet,
+        transform.to_local(eye),
+        transform.dir_to_local(forward),
+        height,
+    );
+    (transform.to_world(pos), transform.dir_to_world(dir))
+}
+
 fn position(x: f64, y: f64, z: f64) -> Result<DVec3, String> {
     let p = DVec3::new(x, y, z);
     if p.is_finite() {
@@ -535,7 +568,8 @@ impl VoxelTerrainComponent {
     #[world_method(pure, category = "Voxel")]
     fn get_block(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<u32, String> {
         let planet = terrain_world(world, entity)?;
-        let (cell, _) = planet.grid().locate(position(x, y, z)?);
+        let transform = terrain_transform(world, entity)?;
+        let (cell, _) = planet.grid().locate(transform.to_local(position(x, y, z)?));
         Ok(planet.material(cell))
     }
 
@@ -550,7 +584,8 @@ impl VoxelTerrainComponent {
         material: u32,
     ) -> Result<(), String> {
         let grid = terrain_grid(world, entity)?;
-        let edit = block_edit(&grid, position(x, y, z)?, material);
+        let transform = terrain_transform(world, entity)?;
+        let edit = block_edit(&grid, transform.to_local(position(x, y, z)?), material);
         append_edits(world, entity, vec![edit])
     }
 
@@ -566,8 +601,9 @@ impl VoxelTerrainComponent {
         radius: f64,
         material: u32,
     ) -> Result<(), String> {
+        let transform = terrain_transform(world, entity)?;
         let edit = shape_edit(
-            position(x, y, z)?,
+            transform.to_local(position(x, y, z)?),
             radius,
             VoxelBrushShape::Sphere,
             material,
@@ -587,8 +623,9 @@ impl VoxelTerrainComponent {
         half_size: f64,
         material: u32,
     ) -> Result<(), String> {
+        let transform = terrain_transform(world, entity)?;
         let edit = shape_edit(
-            position(x, y, z)?,
+            transform.to_local(position(x, y, z)?),
             half_size,
             VoxelBrushShape::Cube,
             material,
@@ -612,11 +649,13 @@ impl VoxelTerrainComponent {
         max_distance: f64,
     ) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
+        let transform = terrain_transform(world, entity)?;
         let direction = position(dx, dy, dz)?;
         if direction.length_squared() == 0.0 {
             return Err("the ray direction is zero".into());
         }
-        let origin = position(x, y, z)?;
+        let origin = transform.to_local(position(x, y, z)?);
+        let direction = transform.dir_to_local(direction);
         // Over the bricks the world's queries keep resident (around the
         // camera, the players, a sculpting eye) a ray reads cells, it does
         // not evaluate terrain: taken when they hold exactly this world.
@@ -656,11 +695,13 @@ impl VoxelTerrainComponent {
         max_distance: f64,
     ) -> Result<i64, String> {
         terrain_world(world, entity)?;
+        let transform = terrain_transform(world, entity)?;
         let direction = position(dx, dy, dz)?;
         if direction.length_squared() == 0.0 {
             return Err("the ray direction is zero".into());
         }
-        let origin = position(x, y, z)?;
+        let origin = transform.to_local(position(x, y, z)?);
+        let direction = transform.dir_to_local(direction);
         let runtime = crate::runtime::VoxelTerrainRuntime::of(world, entity)
             .ok_or("the voxel world is not built yet")?;
         let queries = runtime
@@ -724,7 +765,8 @@ impl VoxelTerrainComponent {
         z: f64,
     ) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
-        Ok(planet.ground_height_of(position(x, y, z)?, Matter::Ground))
+        let transform = terrain_transform(world, entity)?;
+        Ok(planet.ground_height_of(transform.to_local(position(x, y, z)?), Matter::Ground))
     }
 
     /// The local vertical at the point (a planet's radial, a plane's +Y):
@@ -752,7 +794,8 @@ impl VoxelTerrainComponent {
     #[world_method(pure, category = "Voxel|Ground")]
     fn ground_lift(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
-        let p = position(x, y, z)?;
+        let transform = terrain_transform(world, entity)?;
+        let p = transform.to_local(position(x, y, z)?);
         let grid = planet.grid();
         if grid.radial(p) > planet.outer_radius() {
             return Ok(0.0);
@@ -771,7 +814,9 @@ impl VoxelTerrainComponent {
     #[world_method(pure, category = "Voxel|Ground")]
     fn clip_near(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
-        Ok((planet.air_clearance(position(x, y, z)?) * 0.25).clamp(0.05, 50_000.0))
+        let transform = terrain_transform(world, entity)?;
+        Ok((planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
+            .clamp(0.05, 50_000.0))
     }
 
     /// The farthest a camera at the point may need to see, in metres: the
@@ -779,17 +824,21 @@ impl VoxelTerrainComponent {
     #[world_method(pure, category = "Voxel|Ground")]
     fn clip_far(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
         terrain_world(world, entity)?;
-        Ok(position(x, y, z)?.length() + 40_000_000.0)
+        let transform = terrain_transform(world, entity)?;
+        Ok(transform.to_local(position(x, y, z)?).length() + 40_000_000.0)
     }
 }
 
-/// The local vertical of the terrain `entity` at a point.
+/// The world-space local vertical of the terrain `entity` at a point.
 fn local_up(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<DVec3, String> {
     let p = position(x, y, z)?;
-    Ok(match terrain(world, entity)?.shape {
-        VoxelWorldShape::Sphere => p.try_normalize().unwrap_or(DVec3::Y),
+    let transform = terrain_transform(world, entity)?;
+    let local_p = transform.to_local(p);
+    let up = match terrain(world, entity)?.shape {
+        VoxelWorldShape::Sphere => local_p.try_normalize().unwrap_or(DVec3::Y),
         VoxelWorldShape::Plane | VoxelWorldShape::InfinitePlane => DVec3::Y,
-    })
+    };
+    Ok(transform.dir_to_world(up))
 }
 
 /// The grid of the terrain `entity` (no world needed).

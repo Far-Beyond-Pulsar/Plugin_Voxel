@@ -256,13 +256,113 @@ fn the_cached_world_follows_the_journal_and_the_settings() {
 }
 
 #[test]
-fn terrains_off_the_origin_are_rejected() {
+fn moved_and_rotated_terrains_answer_blocks_rays_and_ground_in_world_space() {
+    use glam::DQuat;
+    use helio_pass_voxel_planet::engine::PlanetFrame;
+
     let (mut world, entity) = flat_world();
+    let owner = attachments::owner_of(&world, entity).unwrap();
     world.insert(
-        attachments::owner_of(&world, entity).unwrap(),
+        owner,
         Transform {
-            position: [1.0, 0.0, 0.0],
-            ..Default::default()
+            position: [100.0, 25.0, -40.0],
+            rotation: [0.0, 0.0, 90.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    );
+    // Rotating local +Y by +90 deg around Z places local (x, y, z) at (100 - y, 25 + x, -40 + z).
+    // Local cell (3.05, 1.95, 4.05) is GRASS at world (98.05, 28.05, -35.95).
+    assert_eq!(get(&mut world, entity, [98.05, 28.05, -35.95]), material::GRASS);
+    // Just above local y = 2.0 (world x = 97.95) is AIR until filled.
+    set(&mut world, entity, [97.95, 28.05, -35.95], material::BRICK).unwrap();
+    assert_eq!(get(&mut world, entity, [97.95, 28.05, -35.95]), material::BRICK);
+
+    // Raycast along +X toward the tilted plane hits the newly placed brick at local y in [2.0, 2.1].
+    let ray_args: Vec<Box<dyn Any>> = vec![
+        Box::new(90.0f64),
+        Box::new(28.05f64),
+        Box::new(-35.95f64),
+        Box::new(1.0f64),
+        Box::new(0.0f64),
+        Box::new(0.0f64),
+        Box::new(50.0f64),
+    ];
+    let hit_dist = *call(&mut world, entity, "raycast_distance", ray_args)
+        .unwrap()
+        .unwrap()
+        .downcast::<f64>()
+        .unwrap();
+    assert!((hit_dist - 7.9).abs() < 0.05, "expected hit near 7.9 m, got {hit_dist}");
+
+    // Ground altitude & world-space up at local y = 5.0 (world x = 95.0).
+    let alt = *call(
+        &mut world,
+        entity,
+        "ground_altitude",
+        vec![Box::new(95.0f64), Box::new(28.05f64), Box::new(-35.95f64)],
+    )
+    .unwrap()
+    .unwrap()
+    .downcast::<f64>()
+    .unwrap();
+    assert!((alt - 3.0).abs() < 0.2, "expected altitude ~3.0 m, got {alt}");
+
+    let up_x = *call(
+        &mut world,
+        entity,
+        "ground_up_x",
+        vec![Box::new(95.0f64), Box::new(28.05f64), Box::new(-35.95f64)],
+    )
+    .unwrap()
+    .unwrap()
+    .downcast::<f64>()
+    .unwrap();
+    let up_y = *call(
+        &mut world,
+        entity,
+        "ground_up_y",
+        vec![Box::new(95.0f64), Box::new(28.05f64), Box::new(-35.95f64)],
+    )
+    .unwrap()
+    .unwrap()
+    .downcast::<f64>()
+    .unwrap();
+    let up_z = *call(
+        &mut world,
+        entity,
+        "ground_up_z",
+        vec![Box::new(95.0f64), Box::new(28.05f64), Box::new(-35.95f64)],
+    )
+    .unwrap()
+    .unwrap()
+    .downcast::<f64>()
+    .unwrap();
+    assert!(
+        (DVec3::new(up_x, up_y, up_z) - DVec3::NEG_X).length() < 1e-5,
+        "expected world-space up -X, got ({up_x}, {up_y}, {up_z})"
+    );
+
+    // Payload publishes the rigid VolumeTransform to Helio.
+    let mut problems = Vec::new();
+    let payload = voxel_component::runtime::publish_payload(&world, &mut problems)
+        .expect("published planet frame");
+    let frame = payload.downcast_ref::<PlanetFrame>().expect("PlanetFrame");
+    assert_eq!(frame.volumes.len(), 1);
+    let vt = frame.volumes[0].volume.transform;
+    assert_eq!(vt.position, DVec3::new(100.0, 25.0, -40.0));
+    assert!(
+        vt.rotation
+            .angle_between(DQuat::from_rotation_z(90f64.to_radians()))
+            < 1e-5
+    );
+
+    // Non-uniform scales are still rejected.
+    world.insert(
+        owner,
+        Transform {
+            position: [100.0, 25.0, -40.0],
+            rotation: [0.0, 0.0, 90.0],
+            scale: [1.0, 2.0, 1.0],
         },
     );
     assert!(

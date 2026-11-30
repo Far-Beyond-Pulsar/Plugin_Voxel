@@ -127,7 +127,7 @@ fn tile_coord(b: i32, t: f32, span: f32, tile: i32) -> f32 {
 // `normal_map_roughness`).
 fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {
     let swash = select(vec3<f32>(0.0), swash_at(world_xz_from_eye), axis == 2u && sign == 1u);
-    let none = VoxelSceneSurface(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, swash, false);
+    let none = VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, swash, false);
     let faces = scene_map.faces[min(m, 31u)];
     var row = faces.y;
     if axis == 2u {
@@ -159,11 +159,13 @@ fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>
         colour *= texel;
     }
     var roughness = material.roughness_metallic.x;
+    var metallic = clamp(material.roughness_metallic.y, 0.0, 1.0);
     var occlusion = 1.0;
     if material.tex_roughness != MATERIAL_NO_TEXTURE && material.tex_roughness < MATERIAL_TEXTURES {
-        // Occlusion-roughness-metallic packing: roughness is green.
+        // Occlusion-roughness-metallic packing: roughness is green, metallic is blue.
         let orm = scene_sample(material.tex_roughness, uv, tile_px);
         roughness *= orm.g;
+        metallic *= orm.b;
         if material.tex_occlusion == material.tex_roughness { occlusion = orm.r; }
     }
     if material.tex_occlusion != MATERIAL_NO_TEXTURE && material.tex_occlusion < MATERIAL_TEXTURES && material.tex_occlusion != material.tex_roughness {
@@ -181,7 +183,7 @@ fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>
         let spread = textureSampleLevel(scene_textures[slot], scene_sampler, uv, footprint).a;
         roughness = normal_map_roughness(roughness, spread, 1.0);
     }
-    return VoxelSceneSurface(colour, roughness, material.emissive.rgb * material.emissive.w * texel, normal, occlusion, swash, true);
+    return VoxelSceneSurface(colour, roughness, metallic, material.emissive.rgb * material.emissive.w * texel, normal, occlusion, swash, true);
 }
 
 // The mip level whose texels are a pixel wide, for texture `slot` spanning

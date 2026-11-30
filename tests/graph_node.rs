@@ -102,6 +102,15 @@ fn voxel_pass_count(asset: &helio_graph_asset::GraphAsset) -> Option<usize> {
     )
 }
 
+fn instances_mut(
+    asset: &mut helio_graph_asset::GraphAsset,
+) -> impl Iterator<Item = &mut NodeInstance> {
+    asset
+        .nodes
+        .iter_mut()
+        .chain(asset.sections.iter_mut().flat_map(|s| s.nodes.iter_mut()))
+}
+
 #[test]
 fn the_plugin_registers_the_node_and_the_graph_builds_it() {
     let _serial = serial();
@@ -120,7 +129,7 @@ fn the_plugin_registers_the_node_and_the_graph_builds_it() {
 
     let mut asset = asset_of(&registry);
     assert!(
-        asset.nodes.iter().any(|n| n.kind == VOXEL_NODE),
+        instances_mut(&mut asset).any(|n| n.kind == VOXEL_NODE),
         "the default graph holds the voxel node"
     );
     let Some(enabled) = voxel_pass_count(&asset) else {
@@ -130,7 +139,7 @@ fn the_plugin_registers_the_node_and_the_graph_builds_it() {
     assert_eq!(enabled, 1, "the node builds the chunk pass");
 
     // The Enabled parameter bypasses the node: no pass.
-    for node in asset.nodes.iter_mut().filter(|n| n.kind == VOXEL_NODE) {
+    for node in instances_mut(&mut asset).filter(|n| n.kind == VOXEL_NODE) {
         node.params.insert("enabled".into(), false.into());
     }
     assert_eq!(voxel_pass_count(&asset), Some(0));
