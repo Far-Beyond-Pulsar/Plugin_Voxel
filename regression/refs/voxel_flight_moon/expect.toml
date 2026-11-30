@@ -1,0 +1,126 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_flight_moon"
+build = "Build: src-r4 2b63b291f +changes; plugins/vendor/voxel 55e3a71 +changes"
+runs = 3
+
+[[value]]
+name = "temporal.speckle_px"
+check = "near"
+reference = 1.7380952380952381
+noise = 2.607142857142857
+tolerance = 7.821428571428571
+runs = [
+    2.857142857142857,
+    2.357142857142857,
+    0.0,
+]
+
+[[value]]
+name = "temporal.temporal_sd"
+check = "report"
+reference = 0.00017553167029308396
+noise = 0.000006258906482692816
+tolerance = 0.00004388291757327099
+runs = [
+    0.00017970427461487916,
+    0.00017537752073475935,
+    0.00017151321552961337,
+]
+
+[[value]]
+name = "temporal.temporal_sd_p99"
+check = "report"
+reference = 0.002261728591596087
+noise = 0.00013463967479765415
+tolerance = 0.0005654321478990217
+runs = [
+    0.002348128706216812,
+    0.0022650882601737976,
+    0.0021719688083976507,
+]
+
+[[value]]
+name = "temporal.mean_dl"
+check = "report"
+reference = 0.00007703062214910909
+noise = 0.0000032128957767876213
+tolerance = 0.00001925765553727727
+runs = [
+    0.0000791725526669675,
+    0.00007631717471127222,
+    0.00007560213906908756,
+]
+
+[[value]]
+name = "temporal.changing_share"
+check = "report"
+reference = 0.00008791666666666668
+noise = 0.00002180555555555555
+tolerance = 0.00006541666666666665
+runs = [
+    0.00010245370370370371,
+    0.00008694444444444445,
+    0.00007435185185185187,
+]
+
+[[value]]
+name = "temporal.events"
+check = "near"
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "frame_gpu_ms"
+check = "report"
+reference = 19.073333333333334
+noise = 0.129999999999999
+tolerance = 4.7683333333333335
+runs = [
+    19.05,
+    19.01,
+    19.16,
+]
+
+[[value]]
+name = "lit.mad"
+check = "below"
+reference = 0.00011681571496781368
+noise = 0.00013611193840909542
+tolerance = 0.000980392156862745
+runs = [
+    0.00013611193840909542,
+    0.00009286861253667857,
+    0.00012146659395766707,
+]
+
+[[value]]
+name = "lit.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.000023202314441972405
+tolerance = 0.002
+runs = [
+    0.999976797685558,
+    1.0000143545874225,
+    1.0000088475180389,
+]
+
+[[value]]
+name = "lit.tile_max"
+check = "below"
+reference = 0.0012523741202635898
+noise = 0.0012968775117769837
+tolerance = 0.00392156862745098
+runs = [
+    0.0012225199413175387,
+    0.0012377249076962469,
+    0.0012968775117769837,
+]

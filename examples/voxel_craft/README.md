@@ -99,12 +99,17 @@ VOXEL_CRAFT_SHOTS=shots cargo run -p helio-voxel-examples --release --bin voxel_
   line gives the frames the view took to settle).
 * `VOXEL_CRAFT_BURST=<n>`: save `n` consecutive frames a pose
   (`shot_PP_FFF.png`), the camera still: flicker shows as frame-to-frame
-  differences. `python tools/flicker.py <dir>` measures it per pose (mean
-  luminance change a frame, pixels changing by more than 2%, and each
-  pixel's deviation over the burst, saved as `std_PP.npy`). It also lists
-  event frames, where over 5% of the image changed at once: on NVIDIA
-  Vulkan these are lost G-buffer writes (8x8 internal-pixel blocks showing
-  the background, driver bug 6939141), not flicker; retake that burst.
+  differences. The render regression suite measures it per pose
+  (`just render-regress measure <dir>` in Pulsar-Native, `tools/render_regress`):
+  speckle pixels a frame (over 40/255 brighter than the frames before and
+  after, in clusters of 4 or more), each pixel's deviation over the burst,
+  the mean luminance change a frame and the pixels changing by more than 2%.
+  It also counts event frames, where over 5% of the image changed at once:
+  on NVIDIA Vulkan these are lost G-buffer writes (8x8 internal-pixel blocks
+  showing the background, driver bug 6939141), not flicker; retake that
+  burst. The tour renders at a fixed 1/60 s step, so two runs of one build
+  shoot the same frames; the suite's cases (`regression/cases.toml`: poses 0
+  and 12) are judged against stored references.
 * `VOXEL_CRAFT_TRUNK=1`: at frame 700, move the camera 4 m in front of the
   nearest tree log (within 15 m) and log that log and the voxels in
   front of it, so the next shot looks at a trunk (pair it with

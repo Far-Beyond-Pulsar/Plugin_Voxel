@@ -36,6 +36,13 @@
 //!   the groups are `pulsar_settings::project::rendering::groups`: Helio's
 //!   and the plugins'), applied before the
 //!   first frame wherever the step stands.
+//! - `still`: the viewport as a capture renders it, applied before the
+//!   first frame wherever the step stands: the toolbar's Realtime toggle
+//!   off (wind, clouds and shader time frozen, so a settled view goes idle)
+//!   and a fixed frame step of 1/60 s for the temporal filters
+//!   (`set_frame_delta_override`): two runs capture the same frames (the
+//!   render regression suite's). A view that has not gone idle after its
+//!   frame limit ends the run with exit code 3 and no capture.
 //! - `debug:<mode>`: later views render the renderer's debug view `mode`
 //!   (the toolbar's view mode: 0 lit, 26 the voxel sun's visibility).
 //! - `at:<x>:<y>:<z>`: later views are placed over this direction from the
@@ -128,6 +135,9 @@ struct Harness {
     csv: std::fs::File,
     step: String,
     frame: u64,
+    /// The `still` step: a settled view goes idle, so a view that does not
+    /// is not captured.
+    still: bool,
     /// Submitted frames not yet done on the GPU.
     in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -188,7 +198,9 @@ impl Harness {
 
     /// Render until the editor goes idle (at most `limit` frames, or
     /// `HARNESS_SETTLE_FRAMES`: a world with wind or clouds never idles);
-    /// the frame times of the frames it rendered.
+    /// the frame times of the frames it rendered. Under `still` the editor
+    /// does go idle, so reaching the limit ends the run without a capture:
+    /// a frame of a view still loading is not that view.
     fn settle(&mut self, limit: usize) -> Vec<f64> {
         let limit = std::env::var("HARNESS_SETTLE_FRAMES")
             .ok()
@@ -205,6 +217,14 @@ impl Harness {
             "HARNESS {}: still rendering after {limit} frames",
             self.step
         );
+        if self.still {
+            eprintln!(
+                "HARNESS {}: a still view did not settle (resident chunks {}); nothing captured",
+                self.step,
+                self.voxel_word("resident_chunks")
+            );
+            std::process::exit(3);
+        }
         times
     }
 
@@ -599,6 +619,12 @@ fn main() {
     });
     println!("HARNESS pipeline: {pipeline:?}");
     renderer.editor_mailbox().set_render_pipeline(pipeline);
+    let still = steps.iter().any(|s| s == "still");
+    if still {
+        renderer.editor_mailbox().set_viewport_realtime(false);
+        renderer.set_frame_delta_override(Some(1.0 / 60.0));
+        println!("HARNESS still: realtime off, a fixed 1/60 s frame step");
+    }
     if let Some(camera) = camera {
         renderer.set_editor_camera_state(EditorCameraState {
             position: camera.position,
@@ -634,6 +660,7 @@ fn main() {
         csv,
         step: "start".into(),
         frame: 0,
+        still,
         in_flight: Default::default(),
     };
     writeln!(h.csv, "frame,step,ms,rendered,phases").ok();
@@ -776,7 +803,7 @@ fn main() {
                 h.capture(&format!("drag_{n}"));
             }
             // Applied before the first frame.
-            "set" | "world" => {}
+            "set" | "world" | "still" => {}
             "debug" => {
                 // The renderer's debug view for the views after (the
                 // toolbar's view mode; 0 lit, 26 the voxel sun).

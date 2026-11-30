@@ -1,0 +1,197 @@
+# The voxel plugin's render regression cases: Pulsar-Native's
+# `tools/render_regress` (`just render-regress`; Pulsar
+# `.agents/RENDER_REGRESSION.md`) runs each as its own GPU run of a
+# helio-voxel-examples executable or the editor harness and measures its frames.
+# `refs/<case>/` holds the stored values (`expect.toml`: reference, noise floor,
+# tolerance) and the reduced reference images; `render_regress bless <case>`
+# refreshes them.
+#
+# Placeholders: {out} the run's folder, {cache} the case's persistent working
+# folder (the pipeline cache), {repo} the checkout, {plugin} this plugin's
+# folder. Every case renders at a fixed 1/60 s step with its clock held or
+# stepped by the frame (voxel_craft's tour, voxel_flight's HOLD_FRAMES, the
+# harness's `still`): two runs render the same frames.
+
+[[case]]
+name = "voxel_craft_pose0"
+guards = """
+voxel_craft's first tour pose (the spawn's meadow and forest at 10 cm voxels,
+looking ahead), still, 16 frames at 1080p after 5000 settled frames: the lit
+image against its stored image, the burst's speckles and temporal deviation,
+the radiance cache's load. Catches a terrain, foliage or lighting change on the
+daily example: GI too bright or dark on voxel ground, the reservoir's receiver
+fault (r3), the cache churning (new cells a frame)."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "log"
+id = "cache_new_cells"
+prefix = "[stats] radiance_cache.new "
+
+[[case.metric]]
+type = "log"
+id = "pixel_hits_lit_by_a_cell"
+prefix = "[stats] gi.hits.pixels.cache "
+over = ["[stats] gi.hits.pixels.cache ", "[stats] gi.hits.pixels.absent ", "[stats] gi.hits.pixels.new ", "[stats] gi.hits.pixels.unexplored ", "[stats] gi.hits.pixels.occluded "]
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case]]
+name = "voxel_craft_pose12"
+guards = """
+voxel_craft's canopy pose: the forest's crowns from the meadow, 16 frames just
+after the camera swung a radian over 30 frames (young histories, pages of the
+new view still coming), the sun turning at play speed. Its speckles a frame
+keep the canopy gate (20) and their measured noise: r3's speckles in the
+crowns (120.6 before the denoiser kept a history held in part, 17.2 with the
+reservoir's old receiver), the lit image, the cache's churn."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "12", VOXEL_CRAFT_POSES = "13", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "temporal"
+frames = "shots/shot_12_*.png"
+max = { speckle_px = 20.0 }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "shots/shot_12_*.png"
+
+[[case.metric]]
+type = "log"
+id = "cache_new_cells"
+prefix = "[stats] radiance_cache.new "
+
+[[case.metric]]
+type = "log"
+id = "pixel_hits_lit_by_a_cell"
+prefix = "[stats] gi.hits.pixels.cache "
+over = ["[stats] gi.hits.pixels.cache ", "[stats] gi.hits.pixels.absent ", "[stats] gi.hits.pixels.new ", "[stats] gi.hits.pixels.unexplored ", "[stats] gi.hits.pixels.occluded "]
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "gather_ms"
+prefix = ", GIGather "
+report_only = true
+
+[[case]]
+name = "voxel_flight_earth"
+guards = """
+An Earth-scale planet (6371 km, 10 cm voxels) through the renderer's chunk
+pass: voxel_flight's Earth preset, standing on the ground, its clouds and
+wind running at a fixed step: 4500 frames held, the last 16 saved (1600x900).
+The lit image and the burst's temporal measures: faults that need planet scale
+(precision at 6371 km, far LOD, the sky over a planet). 4500 frames, not 1500:
+at 1500 the far tree line's shading was in one of two states (four runs of
+nine in the other, 0.004-0.007 of a tile apart) though the terrain and its
+sun occlusion pages had settled; at 4500 the runs agree."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "chunks_ground_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "chunks_ground_*.png"
+
+[[case.metric]]
+type = "log"
+id = "pixel_hits_lit_by_a_cell"
+prefix = "[stats] gi.hits.pixels.cache "
+over = ["[stats] gi.hits.pixels.cache ", "[stats] gi.hits.pixels.absent ", "[stats] gi.hits.pixels.new ", "[stats] gi.hits.pixels.unexplored ", "[stats] gi.hits.pixels.occluded "]
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case]]
+name = "voxel_flight_moon"
+guards = """
+A Moon-scale planet without air through the renderer's chunk pass:
+voxel_flight's Moon preset on the ground, 4500 frames held at a fixed step,
+the last 16 saved (1600x900). The lit image and the burst's temporal measures:
+the sun and GI with no sky light, planet-scale precision on another radius."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "chunks_ground_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "chunks_ground_*.png"
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case]]
+name = "voxel_editor_planet"
+guards = """
+The editor's path: the headless harness renders a fresh copy of the
+`voxel_planet` example level exactly as the editor's viewport does (its
+project's plugins and settings, the level's pipeline, idle and settling
+rules), with the toolbar's Realtime off and a fixed step (`still`), from 60 m
+over the ground pitched 5 degrees down: lit, and indirect diffuse (view 23).
+The view that showed r3's glowing discs (the reservoir's receiver packed at
+16:16 bits: past tens of metres its error passed GI's ray offset) and r4's
+(a reservoir's grazing sample read against other bits than its W was taken
+with, multiplied by the reuse after the camera's placement); a fault in
+the editor's own wiring (its pipeline, settings, plugins) that the examples do
+not share."""
+exe = "voxel_editor_harness"
+package = "voxel_plugin"
+example = true
+args = ["{out}/project/scene/default.level", "{out}", "1196", "729", "still", "debug:0", "view:60:-5", "debug:23", "view:60:-5"]
+fresh = [["{repo}/assets/examples/voxel_planet", "{out}/project"]]
+timeout_s = 1500
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "view_2.png"
+
+[[case.metric]]
+type = "image"
+id = "indirect"
+frames = "view_4.png"
