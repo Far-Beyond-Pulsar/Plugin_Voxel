@@ -104,14 +104,17 @@ name = "voxel_flight_earth"
 guards = """
 An Earth-scale planet (6371 km, 10 cm voxels) through the renderer's chunk
 pass: voxel_flight's Earth preset, standing on the ground, its clouds and
-wind running at a fixed step: 1500 frames held, the last 16 saved (1600x900).
+wind running at a fixed step: 4500 frames held, the last 16 saved (1600x900).
 The lit image and the burst's temporal measures: faults that need planet scale
-(precision at 6371 km, far LOD, the sky over a planet)."""
+(precision at 6371 km, far LOD, the sky over a planet). 4500 frames, not 1500:
+at 1500 the far tree line's shading was in one of two states (four runs of
+nine in the other, 0.004-0.007 of a tile apart) though the terrain and its
+sun occlusion pages had settled; at 4500 the runs agree."""
 exe = "voxel_flight"
 package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "1500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -138,14 +141,14 @@ report_only = true
 name = "voxel_flight_moon"
 guards = """
 A Moon-scale planet without air through the renderer's chunk pass:
-voxel_flight's Moon preset on the ground, 1500 frames held at a fixed step,
+voxel_flight's Moon preset on the ground, 4500 frames held at a fixed step,
 the last 16 saved (1600x900). The lit image and the burst's temporal measures:
 the sun and GI with no sky light, planet-scale precision on another radius."""
 exe = "voxel_flight"
 package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "1500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"

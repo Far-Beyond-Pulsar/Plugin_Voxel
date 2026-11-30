@@ -1664,7 +1664,8 @@ fn chunk_dig(
 /// `HELIO_VOXEL_FLIGHT_HOLD_FRAMES=<n>`: hold `n` frames instead, every
 /// frame a fixed step of 1/60 s, the frame clock (clouds, wind) still while
 /// the view settles and running from the hold's first frame: two runs render
-/// the same frames (the render regression suite's captures). The hold's last
+/// the same frames (the render regression suite's captures). A view that
+/// does not settle ends the run with exit code 3 and no capture. The hold's last
 /// `HELIO_VOXEL_FLIGHT_BURST` frames (default 1) are saved as
 /// `chunks_<view>_<k>.png`.
 fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3) {
@@ -1717,6 +1718,10 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
         }
         if frames > 6000 {
             eprintln!("CHUNKENGINE {view}: did not settle");
+            if hold_frames.is_some() {
+                // Nothing captured: an unready view is not a measure.
+                std::process::exit(3);
+            }
             break;
         }
     }
@@ -1726,6 +1731,12 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
         started.elapsed().as_secs_f64(),
         pass.stats_line()
     );
+    if let Some(p) = pass.sun_page_stats() {
+        eprintln!(
+            "CHUNKENGINE {view} sun pages at the settle: resident {} asked {} missing {} stale {} coarse {} out_of_pages {}",
+            p.resident, p.asked, p.missing, p.stale, p.coarse, p.out_of_pages
+        );
+    }
     let mut by_pass: Vec<(&str, f64)> = settling
         .iter()
         .map(|(name, (sum, n))| (*name, sum / f64::from((*n).max(1))))
