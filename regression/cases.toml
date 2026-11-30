@@ -109,7 +109,21 @@ The lit image and the burst's temporal measures: faults that need planet scale
 (precision at 6371 km, far LOD, the sky over a planet). 4500 frames, not 1500:
 at 1500 the far tree line's shading was in one of two states (four runs of
 nine in the other, 0.004-0.007 of a tile apart) though the terrain and its
-sun occlusion pages had settled; at 4500 the runs agree."""
+sun occlusion pages had settled; at 4500 the runs agree.
+
+Not in the gate (run it by name): builds of equivalent sources do not agree.
+One binary's runs agree to 0.0001, but binaries read 0.9990, 0.9999 and
+1.0114 of the stored image (r6's steps: a build whose crate graph changed
+read 1.011, one whose sources changed inside existing crates did not). The
+difference is on the meadow's blades only (about 3% brighter, a warm white
+added term; the ground between them, the bushes, the far trees and the sky
+equal) and follows the binary, not the directory it runs in. Equal between
+the two binaries, each viewed alone: albedo, indirect diffuse, sun
+visibility, the specular layer, direct light, ambient, emission and
+subsurface (debug views 1, 28, 26, 31, 22, 23, 25); the passes and their
+order; the unified cargo features that act. Not found: the cause. It returns
+to the gate when the blades' image is a function of the sources."""
+gate = false
 exe = "voxel_flight"
 package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
