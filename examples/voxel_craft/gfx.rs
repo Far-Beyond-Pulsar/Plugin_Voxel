@@ -455,6 +455,7 @@ impl Gfx {
         let appearance = palette.appearance;
         let terrain = helio_pass_voxel_planet::VoxelSettings {
             residency: chunk_config(render_size[1]),
+            ..Default::default()
         };
         let renderer_config = RendererConfig::new(render_size[0], render_size[1], render_format);
         // Render VR eyes at Performance scale by default, then reconstruct to

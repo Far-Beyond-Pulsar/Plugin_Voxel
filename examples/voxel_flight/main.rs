@@ -247,7 +247,10 @@ impl Flight {
             .or(helio_pass_voxel_planet::chunks::ResidencyConfig::default().generate_ms);
         // The generator's look with the materials the preset's features add.
         let appearance = preset.appearance(planet.field().appearance());
-        let terrain = helio_pass_voxel_planet::VoxelSettings { residency: config };
+        let terrain = helio_pass_voxel_planet::VoxelSettings {
+            residency: config,
+            ..Default::default()
+        };
         // `HELIO_VOXEL_FLIGHT_NO_AA`: no temporal upscaler and no
         // anti-aliasing at all, every frame drawn on its own (an offline
         // render drawn larger than it is shown, then downscaled).

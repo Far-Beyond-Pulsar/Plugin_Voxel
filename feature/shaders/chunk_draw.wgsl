@@ -58,7 +58,7 @@ struct DrawParams {
     light_eye: vec4<f32>,
     // x: how far the sky rays reach (m): the distance at which the frame's
     // indirect diffuse resolves occlusion (helio_frame_api's
-    // `lighting::indirect_occlusion`; 0, none: SKY_RANGE_CELLS cells); y: the sun's angular
+    // `lighting::indirect_occlusion`; 0, none: `lighting.y` cells); y: the sun's angular
     // radius (radians); z: the cosine of the atmosphere's, where a host's
     // atmosphere gives one (copied from its frame on the GPU; else 0).
     sky: vec4<f32>,
@@ -90,6 +90,13 @@ struct DrawParams {
     // of 32) holding its volume's bounds on the screen, the whole view for
     // the first pass. Its kernels run over it alone (`rect_id`).
     rect: vec4<u32>,
+    // The host's lighting settings (`LightingConfig`): x: sky rays a sample
+    // casts a frame; y: how far they reach (cells); z, w: the most frames
+    // the sun's and the sky's samples accumulate.
+    lighting: vec4<u32>,
+    // x: the most local lights of a screen tile walked (32 at most: a hit
+    // holds a bit a light).
+    lights: vec4<u32>,
 }
 
 // A chunk's frame, written when it is generated: M's columns and M^-1's
@@ -2584,11 +2591,6 @@ fn unpack_unit(u: u32) -> vec3<f32> {
 }
 
 
-// Sky rays a sample casts a frame (one sample a 4x4 block), and how far
-// they reach (cells).
-const SKY_RAYS: u32 = 4u;
-const SKY_RANGE_CELLS: f32 = 48.0;
-
 // `walk` crossing every box in a frame, as at levels finer than the exact
 // ones: the walk of the kernels for hits there (sun and sky samples),
 // whose rays an exact box's code would cost registers. Coarse air on
@@ -2779,7 +2781,7 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
     let ceiling = dot(f.normal, up) < -0.25;
     let t1 = normalize(select(cross(up, vec3<f32>(0.0, 0.0, 1.0)), cross(up, vec3<f32>(1.0, 0.0, 0.0)), abs(up.z) > 0.9));
     let t2 = cross(up, t1);
-    var range = SKY_RANGE_CELLS * f.cell;
+    var range = f32(params.lighting.y) * f.cell;
     // The frame's indirect diffuse holds the sky's occlusion past its
     // distance: these rays keep the nearer (no less than a few cells).
     if params.sky.x > 0.0 { range = clamp(params.sky.x, 4.0 * f.cell, range); }
@@ -2787,8 +2789,9 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
     let turn = select(f32(params.table.w % 64u) * 0.618034, 0.0, steady_shadows());
     var open = 0.0;
     var total = 0.0;
-    for (var i = 0u; i < SKY_RAYS; i++) {
-        let u = fract((f32(i) + 0.5) / f32(SKY_RAYS) + turn);
+    let rays = params.lighting.x;
+    for (var i = 0u; i < rays; i++) {
+        let u = fract((f32(i) + 0.5) / f32(rays) + turn);
         let phi = (f32(i) + turn * 7.0) * 2.39996323;
         let around = t1 * cos(phi) + t2 * sin(phi);
         var dir = normalize(around * sqrt(u) + up * sqrt(1.0 - u));
@@ -3468,7 +3471,6 @@ fn shadow_cross(@builtin(global_invocation_id) gid: vec3<u32>) {
 // A sample a 2x2 block (`local_sample`, rows of the half frame): its word,
 // its hit's distance (0: none).
 @group(1) @binding(34) var<storage, read_write> local_samples: array<vec2<u32>>;
-const LOCAL_LIGHTS: u32 = 32u;
 
 // Whether light `light` (in a tile's list) wants the terrain's shadow at
 // eye-relative point `at`: a shadowed point or spot light that reaches it,
@@ -3498,11 +3500,12 @@ fn light_reach(light: GpuLight, at: vec3<f32>, n: vec3<f32>, transmits: bool) ->
     return LightReach(true, dir, range, back);
 }
 
-// The tile list of pixel `p` (its first entry, its count up to 32).
+// The tile list of pixel `p` (its first entry, its count up to
+// `lights.x`).
 fn light_tile(p: vec2<u32>, size: vec2<u32>) -> vec2<u32> {
     let tiles_x = (size.x + LIGHT_TILE_SIZE - 1u) / LIGHT_TILE_SIZE;
     let tile = (p.y / LIGHT_TILE_SIZE) * tiles_x + p.x / LIGHT_TILE_SIZE;
-    return vec2<u32>(tile * LIGHT_MAX_PER_TILE, min(tile_light_counts[tile], LOCAL_LIGHTS));
+    return vec2<u32>(tile * LIGHT_MAX_PER_TILE, min(tile_light_counts[tile], params.lights.x));
 }
 
 // WALK {
@@ -3682,15 +3685,13 @@ fn local_shadow_far(@builtin(global_invocation_id) gid: vec3<u32>) {
 // filters read only `geometry` and their terms (the means and their
 // variance, halves).
 
-// Frames a term accumulates at most: the sun's samples visit a block's
-// pixels in 4 frames, the sky's in 16 (their rays turn over 64); the short
-// histories' (a cycle).
-const SUN_FRAMES: f32 = 32.0;
+// A term accumulates at most `lighting.z` (sun) and `lighting.w` (sky)
+// frames: the sun's samples visit a block's pixels in 4 frames, the sky's
+// in 16 (their rays turn over 64). The short histories hold a cycle.
 // A pixel's sun sample weighs 1 where it is its own, this where a
 // neighbour's; a frame's mean weight.
 const SUN_BORROWED: f32 = 0.05;
 const SUN_FRAME_WEIGHT: f32 = 0.25 + 0.75 * SUN_BORROWED;
-const SKY_FRAMES: f32 = 64.0;
 const SUN_SHORT: f32 = 4.0;
 const SKY_SHORT: f32 = 8.0;
 // How far the long history may stray from the short one before it
@@ -4035,9 +4036,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
         h.y = short.y;
         frames.y = min(frames.y, SKY_SHORT);
     }
-    sun_weight = min(sun_weight + weight, SUN_FRAMES * SUN_FRAME_WEIGHT);
-    let a = vec2<f32>(weight / sun_weight, 1.0 / min(frames.y, SKY_FRAMES));
-    let out = vec4<f32>(mix(h.x, sun, a.x), mix(h.y, sky, a.y), mix(h.z, sky * sky, a.y), min(frames.y, SKY_FRAMES));
+    sun_weight = min(sun_weight + weight, f32(params.lighting.z) * SUN_FRAME_WEIGHT);
+    let sky_frames = min(frames.y, f32(params.lighting.w));
+    let a = vec2<f32>(weight / sun_weight, 1.0 / sky_frames);
+    let out = vec4<f32>(mix(h.x, sun, a.x), mix(h.y, sky, a.y), mix(h.z, sky * sky, a.y), sky_frames);
     out_history[pixel] = to_halves(out);
     out_history_short[pixel] = to_halves(vec4<f32>(short, sun_weight, 0.0));
     out_geometry[pixel] = vec2<u32>(bitcast<u32>(s.depth), pack_unit(s.normal));

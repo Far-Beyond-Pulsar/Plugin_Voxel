@@ -16,7 +16,7 @@ use helio_frame_api::rays::stream::{RegisterRayTracer, Tracer};
 use helio_frame_api::{FrameNode, Phase};
 
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
-use crate::chunks::{pass::ChunkPass, ResidencyConfig};
+use crate::chunks::{pass::ChunkPass, Capacity, LightingConfig, ResidencyConfig};
 
 /// The voxel feature's settings (a renderer config's `features`): with
 /// them, graphs draw the voxel volumes the scene publishes; without them
@@ -26,14 +26,19 @@ pub struct VoxelSettings {
     /// How chunks stream (budgets, cache; the pixel angle follows the
     /// camera).
     pub residency: ResidencyConfig,
+    /// What the world may hold (a change loads the worlds again).
+    pub capacity: Capacity,
+    /// How terrain surfaces are lit.
+    pub lighting: LightingConfig,
 }
 
 impl VoxelSettings {
-    /// The settings `settings` (of [`crate::settings::VOXEL_RESIDENCY`])
-    /// hold.
+    /// The settings `settings` (of [`crate::settings::VOXELS`]) hold.
     pub fn from_settings(settings: &helio_settings::Resolved) -> Self {
         Self {
             residency: ResidencyConfig::from_settings(settings),
+            capacity: Capacity::from_settings(settings),
+            lighting: LightingConfig::from_settings(settings),
         }
     }
 }
@@ -108,7 +113,9 @@ impl Feature for VoxelFeature {
                     if !draws_terrain(build.env) {
                         return Ok(());
                     }
-                    let mut pass = ChunkPass::new(settings.residency);
+                    let mut pass = ChunkPass::new(settings.residency)
+                        .with_capacity(settings.capacity)
+                        .with_lighting(settings.lighting);
                     // The volumes the scene holds as this graph starts to build:
                     // their pipelines compile alongside the rest of the build
                     // (a first build only: a rebuild's pass inherits the

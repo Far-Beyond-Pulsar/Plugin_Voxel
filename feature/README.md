@@ -19,11 +19,12 @@ it. The Pulsar editor integration is documented in Pulsar-Native's
 3. [Data model](#data-model)
 4. [Chunk octree](#chunk-octree)
 5. [Invariants and decisions](#invariants-and-decisions)
-6. [Measuring](#measuring)
-7. [Tests](#tests)
-8. [Extending](#extending)
-9. [Known limits and open work](#known-limits-and-open-work)
-10. [Load-in, CPU queries and failures](#load-in-cpu-queries-and-failures)
+6. [Host settings](#host-settings)
+7. [Measuring](#measuring)
+8. [Tests](#tests)
+9. [Extending](#extending)
+10. [Known limits and open work](#known-limits-and-open-work)
+11. [Load-in, CPU queries and failures](#load-in-cpu-queries-and-failures)
 
 ## Goals
 
@@ -304,6 +305,23 @@ frame of `ChunkPass`:
   one-block cube is exactly one cell); spheres are balls in the seamless
   volume space (`Grid::volume_point`), round at any size and depth, the
   planet's centre included. Both use exact 64-bit squares.
+
+## Host settings
+
+[`settings::VOXELS`](src/settings.rs) describes every value a host can change
+(a Pulsar project's **Voxels** page); `VoxelSettings::from_settings` reads
+them. A change rebuilds the render graph. The voxel world carries over, unless
+a memory limit changed.
+
+| Page | Read into | Takes effect |
+|---|---|---|
+| Detail, Motion, Streaming, Generation | `chunks::ResidencyConfig` | the next plan |
+| Memory | `chunks::Capacity` | a new world: its volumes are added again from the published frame, so edits are kept; chunks regenerate |
+| Lighting, Debug | `chunks::LightingConfig`, given to `chunk_draw.wgsl` as `DrawParams::lighting` and `lights` (Reference Shadows: `ChunkWorld::set_steady_shadows`) | the next frame |
+
+The defaults are each type's `Default`. Two tests keep the description honest:
+the defaults resolve to those values, and changing any one setting changes
+what the host builds.
 
 ## Measuring
 
