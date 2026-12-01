@@ -3976,22 +3976,15 @@ fn read_local_walked(gpu: &Gpu, world: &World) -> Vec<f32> {
 /// (eye-relative) of range `range`, in every 16 px tile of `size`.
 fn one_light(gpu: &Gpu, at: Vec3, range: f32, size: [u32; 2]) -> [wgpu::Buffer; 3] {
     use wgpu::util::DeviceExt;
-    let mut light = [0u32; 32];
-    light[..4].copy_from_slice(&[
-        at.x.to_bits(),
-        at.y.to_bits(),
-        at.z.to_bits(),
-        range.to_bits(),
-    ]);
-    light[8..12].copy_from_slice(&[
-        1f32.to_bits(),
-        1f32.to_bits(),
-        1f32.to_bits(),
-        10f32.to_bits(),
-    ]);
-    // Shadowed (shadow index 0), a point light.
-    light[12] = 0;
-    light[13] = 1;
+    // Shadowed (shadow index 0), a point light: one row of the lights'
+    // own layout.
+    let light = helio_light_api::GpuLight {
+        position_range: [at.x, at.y, at.z, range],
+        color_intensity: [1.0, 1.0, 1.0, 10.0],
+        shadow_index: 0,
+        light_type: helio_light_api::LightType::Point as u32,
+        ..Default::default()
+    };
     let tiles = (size[0].div_ceil(16) * size[1].div_ceil(16)) as usize;
     let init = |label, contents: &[u32]| {
         gpu.device
@@ -4002,7 +3995,7 @@ fn one_light(gpu: &Gpu, at: Vec3, range: f32, size: [u32; 2]) -> [wgpu::Buffer; 
             })
     };
     [
-        init("lights", &light),
+        init("lights", bytemuck::cast_slice(&[light])),
         init("tile lists", &vec![0u32; tiles * 64]),
         init("tile counts", &vec![1u32; tiles]),
     ]
