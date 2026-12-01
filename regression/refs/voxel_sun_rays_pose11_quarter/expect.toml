@@ -2,19 +2,19 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "voxel_sun_rays_pose11_quarter"
-build = "Build: w0 7cf85bac2; plugins/vendor/voxel f07761e"
+build = "Build: w0 a7bc24bf8 +changes; plugins/vendor/voxel 30f1b81. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
 runs = 3
 
 [[value]]
 name = "traced_visibility"
 check = "near"
-reference = 0.6817799999999999
-noise = 0.00002999999999997449
-tolerance = 0.0136356
+reference = 0.6911266666666668
+noise = 0.000010000000000176534
+tolerance = 0.013822533333333336
 runs = [
-    0.68177,
-    0.6818,
-    0.68177,
+    0.69113,
+    0.69112,
+    0.69113,
 ]
 
 [[value]]
@@ -25,68 +25,68 @@ noise = 0.000010000000000065512
 tolerance = 0.014267933333333333
 runs = [
     0.7134,
-    0.7134,
     0.71339,
+    0.7134,
 ]
 
 [[value]]
 name = "mean_abs_difference"
 check = "near"
-reference = 0.043379999999999995
-noise = 0.000015000000000008062
-tolerance = 0.0008676
+reference = 0.03580333333333333
+noise = 0.000010000000000003062
+tolerance = 0.0007160666666666667
 runs = [
-    0.04338,
-    0.04337,
-    0.04339,
+    0.0358,
+    0.03581,
+    0.0358,
 ]
 
 [[value]]
 name = "disagree"
 check = "near"
-reference = 0.03305
-noise = 0.000015000000000008062
-tolerance = 0.000661
+reference = 0.02732
+noise = 0.000015000000000001124
+tolerance = 0.0005464
 runs = [
-    0.03305,
-    0.03304,
-    0.03306,
+    0.02732,
+    0.02733,
+    0.02731,
 ]
 
 [[value]]
 name = "traced_darker"
 check = "near"
-reference = 0.034646666666666666
-noise = 0.000025000000000004186
-tolerance = 0.0006929333333333333
+reference = 0.02811
+noise = 0.000015000000000001124
+tolerance = 0.0005622
 runs = [
-    0.03465,
-    0.03463,
-    0.03466,
+    0.02811,
+    0.02812,
+    0.0281,
 ]
 
 [[value]]
 name = "traced_brighter"
 check = "near"
-reference = 0.0027433333333333333
-noise = 0.000010000000000000026
-tolerance = 0.00005486666666666667
+reference = 0.00303
+noise = 0.0000000000000000004336808689942018
+tolerance = 0.0000606
 runs = [
-    0.00274,
-    0.00274,
-    0.00275,
+    0.00303,
+    0.00303,
+    0.00303,
 ]
 
 [[value]]
 name = "frame_gpu_ms"
 check = "report"
-reference = 23.549000000000003
-noise = 0.28350000000000364
-tolerance = 5.887250000000001
+reference = 24.004
+noise = 0.07499999999999929
+tolerance = 6.001
 runs = [
-    23.67,
-    23.36,
-    23.617,
+    24.007,
+    23.954,
+    24.051,
 ]
 
 [[value]]
@@ -104,23 +104,23 @@ runs = [
 [[value]]
 name = "voxel_rays_ms"
 check = "report"
-reference = 0.277
-noise = 0.0030000000000000027
-tolerance = 0.06925
+reference = 0.385
+noise = 0.0015000000000000013
+tolerance = 0.09625
 runs = [
-    0.276,
-    0.276,
-    0.279,
+    0.386,
+    0.384,
+    0.385,
 ]
 
 [[value]]
 name = "mesh_rays_ms"
 check = "report"
-reference = 0.04933333333333334
-noise = 0.000999999999999994
-tolerance = 0.012333333333333335
+reference = 0.04900000000000001
+noise = 0.000000000000000006938893903907228
+tolerance = 0.012250000000000002
 runs = [
-    0.05,
+    0.049,
     0.049,
     0.049,
 ]
@@ -128,83 +128,83 @@ runs = [
 [[value]]
 name = "compare_ms"
 check = "report"
-reference = 0.055
-noise = 0.0015000000000000083
-tolerance = 0.01375
+reference = 0.056
+noise = 0.000000000000000006938893903907228
+tolerance = 0.014
 runs = [
-    0.055,
     0.056,
-    0.054,
+    0.056,
+    0.056,
 ]
 
 [[value]]
 name = "terrain_shadow_ms"
 check = "report"
-reference = 1.1463333333333334
-noise = 0.008499999999999952
-tolerance = 0.28658333333333336
+reference = 1.145
+noise = 0.010500000000000176
+tolerance = 0.28625
 runs = [
-    1.143,
-    1.144,
-    1.152,
+    1.147,
+    1.138,
+    1.15,
 ]
 
 [[value]]
 name = "terrain_sun_samples_ms"
 check = "report"
-reference = 0.33966666666666673
-noise = 0.0010000000000000564
-tolerance = 0.08491666666666668
+reference = 0.3383333333333334
+noise = 0.0020000000000000573
+tolerance = 0.08458333333333334
 runs = [
     0.339,
-    0.34,
-    0.34,
+    0.337,
+    0.339,
 ]
 
 [[value]]
 name = "terrain_sky_samples_ms"
 check = "report"
-reference = 0.15833333333333333
-noise = 0.004000000000000031
-tolerance = 0.03958333333333333
+reference = 0.16033333333333333
+noise = 0.004999999999999977
+tolerance = 0.04008333333333333
 runs = [
+    0.162,
     0.157,
-    0.157,
-    0.161,
+    0.162,
 ]
 
 [[value]]
 name = "terrain_hits_ms"
 check = "report"
-reference = 0.3793333333333333
-noise = 0.004000000000000059
-tolerance = 0.09483333333333333
+reference = 0.37799999999999995
+noise = 0.003000000000000058
+tolerance = 0.09449999999999999
 runs = [
     0.378,
-    0.378,
-    0.382,
+    0.376,
+    0.38,
 ]
 
 [[value]]
 name = "terrain_local_ms"
 check = "report"
-reference = 0.26933333333333337
-noise = 0.0010000000000000009
-tolerance = 0.06733333333333334
+reference = 0.269
+noise = 0.0
+tolerance = 0.06725
 runs = [
     0.269,
     0.269,
-    0.27,
+    0.269,
 ]
 
 [[value]]
 name = "terrain_denoise_ms"
 check = "report"
-reference = 0.515
-noise = 0.0015000000000000568
-tolerance = 0.12875
+reference = 0.5146666666666667
+noise = 0.0010000000000000009
+tolerance = 0.12866666666666668
 runs = [
+    0.515,
     0.514,
-    0.516,
     0.515,
 ]
