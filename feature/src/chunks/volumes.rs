@@ -586,6 +586,7 @@ impl DrawLayouts {
                     uniform(62, c),
                     super::sun_occlusion_maps_entry(63),
                     read(65),
+                    write(66),
                 ],
             }),
             ray_surfaces: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

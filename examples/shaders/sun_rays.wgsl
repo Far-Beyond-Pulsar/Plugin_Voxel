@@ -45,13 +45,6 @@ var<workgroup> w_count: atomic<u32>;
 var<workgroup> w_base: u32;
 var<workgroup> w_stats: array<atomic<u32>, 12>;
 
-// How far a ray leaving frame point `p` starts off the surface a pixel of
-// footprint `width` shows there: a few ulps of f32 at the point, 2 mm, and a
-// hundredth of the footprint (the reference path tracer's rule).
-fn ray_offset(p: vec3<f32>, width: f32) -> f32 {
-    return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z))) + 0.01 * width;
-}
-
 // The pixel traced texel `t` stands for this frame: itself, or one of its
 // 2x2 block's pixels in turn over four frames.
 fn traced_pixel(t: vec2<u32>) -> vec2<u32> {
@@ -83,7 +76,7 @@ fn sun_rays_emit(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 let width = f32(frame.info.x) * frame.pixel.x * helio_view_depth(camera.proj, depth);
                 let side = select(-1.0, 1.0, facing >= 0.0);
                 let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), frame.info.z);
-                ray = SceneRay(p + n * (side * ray_offset(p, width)), REACH, l, cone);
+                ray = SceneRay(p + n * (side * scene_surface_offset(p, width)), REACH, l, cone);
                 owner = (pixel.y * frame.size.x + pixel.x) | select(0u, FACES_SUN, facing > 0.0);
                 want = true;
             }
@@ -100,7 +93,9 @@ fn sun_rays_emit(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if want {
         let n = w_base + slot;
         rays[n] = ray;
-        hits[n] = SceneHit(0.0, 0u, 0u, 0u);
+        // A pixel's ray: it leaves a surface no tracer is named for (the
+        // G-buffer holds none), as the direct pass's will.
+        hits[n] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
         owners[n] = owner;
     }
 }

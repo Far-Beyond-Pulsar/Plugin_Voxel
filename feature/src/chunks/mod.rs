@@ -2485,6 +2485,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
     (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_light_api::LIGHT_LIST_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+        .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
         .replace("WCOUNT(3)", &wcount(3))
@@ -2860,7 +2861,12 @@ impl ChunkWorld {
             uv_grid_view,
             uv_grid_sampler,
             no_scene_depth,
-            no_lights: buffer("chunk no lights", 128, wgpu::BufferUsages::STORAGE),
+            // One light row (`GpuLight`), the binding's least size.
+            no_lights: buffer(
+                "chunk no lights",
+                helio_light_api::GPU_LIGHT_BYTES as u64,
+                wgpu::BufferUsages::STORAGE,
+            ),
             probe_frame,
             probe_tiles,
             ground_changes: Vec::new(),
@@ -6793,6 +6799,7 @@ impl ChunkWorld {
                 frame: o.frame.clone(),
                 atlas: o.atlas_view.clone(),
                 pages: o.pages_buffer.clone(),
+                requests: o.requests.clone(),
             },
             scene: None,
         }));
@@ -6913,7 +6920,7 @@ impl ChunkWorld {
     }
 
     /// The sun's occlusion by the terrain (`helio_light_api::sun_occlusion`):
-    /// the pages the shadow passes asked for
+    /// the pages the shadow passes and the pixels' rays asked for
     /// (read back), those the terrain changed under (chunks generated or
     /// dug, volumes moved), the epochs for the sun toward `sun`; then the
     /// pages planned, traced as orthographic views along their epoch's sun
@@ -7056,7 +7063,7 @@ impl ChunkWorld {
         }
         laps[3] = clock.elapsed().as_secs_f64() * 1e3;
         // The tables' changed rows (runs of them a write), the near
-        // planes, the frame; this frame's requests cleared.
+        // planes, the frame (the draw clears the requests as it copies them).
         let o = self.sun_occlusion.as_mut().unwrap();
         for (from, words) in &rows {
             self.uploads.write(
@@ -7075,7 +7082,6 @@ impl ChunkWorld {
         );
         self.uploads
             .write(encoder, &o.frame, 0, bytemuck::bytes_of(&gpu));
-        encoder.clear_buffer(&o.requests, 0, None);
         self.uploads.flush();
         // The render thread's CPU time, by part (the update's occluder
         // boxes; readback; handing over and taking plans; recording;
@@ -7390,6 +7396,14 @@ impl ChunkWorld {
             pages,
             atlas,
         })
+    }
+
+    /// The sun's occlusion pages asked for since the last draw copied them
+    /// (a bit a page of each level's window, `ask_sun_pages`), read back
+    /// (tests; waits on the device).
+    pub fn read_sun_requests(&self) -> Option<Vec<u32>> {
+        let o = self.sun_occlusion.as_ref()?;
+        Some(self.read(&o.requests, (SUN_REQUEST_BYTES / 4) as usize))
     }
 
     /// The camera's view buffers (`trace_view`), its parameters volume
@@ -8396,8 +8410,8 @@ impl ChunkWorld {
             timing,
         );
         helio_core::cpu_scope!("VoxelChunks: draw: reports");
-        // The sun's occlusion pages this frame's pixels asked for, back
-        // without waiting (when a slot is free).
+        // The sun's occlusion pages this frame's pixels and the last frame's
+        // rays asked for, back without waiting (when a slot is free).
         if let Some(o) = &mut self.sun_occlusion {
             if let Some(asking) = o.asking.take() {
                 if let Some(r) = o
@@ -8416,6 +8430,11 @@ impl ChunkWorld {
                     r.asking = Some(asking);
                 }
             }
+            // Cleared once copied, not as the next frame's draw starts: the
+            // rays of the pixels' visibility, traced after this draw, mark
+            // the pages they read (chunk_draw.wgsl `ask_ray_pages`) into the
+            // next frame's copy.
+            encoder.clear_buffer(&o.requests, 0, None);
         }
         // Ray reports, back without waiting (a frame's copy when a slot is
         // free): the nodes the sampled hits want, and the Buried nodes rays

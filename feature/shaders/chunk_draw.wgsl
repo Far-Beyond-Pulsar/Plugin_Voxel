@@ -2863,6 +2863,41 @@ fn walk_fine(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f
 }
 
 
+// The share of the light a voxel staircase keeps where a ray leaving it is
+// lit as the smooth slope its steps stand for (`Face::skip`: natural steps,
+// smoothed surfaces, cells of a few pixels or less) and passes its own steps
+// (`skip_along`), toward light `l` (unit, the volume's frame), the surface
+// seen from `to_eye`: a staircase standing for a plane of normal n (the
+// slope's, `Face::ground`) has, per unit of the plane, |n_i| of facets
+// facing sign(n_i) along each of its cell axes i (`c`, the cell's frame).
+// Those facing away from the light are dark; the light the plane takes
+// (n . l) falls on those facing it, which would take sum |n_i l_i| if none
+// shaded another, so each keeps (n . l) / that of its area; the surface
+// shows the facets facing the eye, by their area seen from it (the V-cavity
+// shadowing of Torrance and Sparrow, Heitz 2014, with the voxel axes as the
+// facets). Exact for a staircase whose steps shade only its own facets, 1 on
+// a level surface; mixed in by the rule's weight (half the skip's). A ray
+// that walked the steps would find their shadows itself; one that skips them
+// takes this instead, in expectation what the steps let through.
+fn steps_share(f: Face, c: ChunkDraw, l: vec3<f32>, to_eye: vec3<f32>) -> f32 {
+    let w = 0.5 * f.skip;
+    if w <= 0.0 || dot(f.ground, f.ground) == 0.0 { return 1.0; }
+    let axes = mat3x3<f32>(normalize(c.m0.xyz), normalize(c.m1.xyz), normalize(c.m2.xyz));
+    let n = transpose(axes) * f.ground;
+    let side = sign(n);
+    let area = abs(n);
+    let towards_light = side * (transpose(axes) * l);
+    let towards_eye = side * (transpose(axes) * to_eye);
+    let facing = dot(area, max(towards_light, vec3<f32>(0.0)));
+    let away = dot(area, max(-towards_light, vec3<f32>(0.0)));
+    let lit = select(0.0, clamp((facing - away) / facing, 0.0, 1.0), facing > 0.0);
+    let seen = area * max(towards_eye, vec3<f32>(0.0));
+    let total = seen.x + seen.y + seen.z;
+    if total <= 1e-6 { return 1.0; }
+    let shown = dot(seen, select(vec3<f32>(0.0), vec3<f32>(lit), towards_light > vec3<f32>(0.0)));
+    return mix(1.0, shown / total, w);
+}
+
 // Where a ray from hit face `f` along `dir` starts: past the cell steps
 // a slope-lit face stands among (`Face::skip`), until it has risen a cell
 // off the slope (12 cells at most: a grazing ray).
@@ -5044,16 +5079,22 @@ fn cell_pair(slot: u32, c: vec3<i32>) -> u32 {
 // placed (`point_start`: the walk places itself), and the chunk is the
 // drawn one at the point (`place_at`, as the walk finds it), its cells the
 // grid's own (`cell_point`).
+// `within` (m, at least ON_FACE cells): how far off a face the origin may
+// lie, the stream contract's offset for a ray that says it leaves a surface
+// (`scene_surface_offset`). `axis` and `sign`: the side of `cell` the origin
+// lies off (`sign` 1 its positive side); axis 3 where it lies in the cell.
 struct SolidFace {
     slot: u32,
     key: vec4<i32>,
     cell: vec3<i32>,
     pair: u32,
     found: bool,
+    axis: u32,
+    sign: u32,
 }
 
-fn on_solid_face(start: Walk, org: vec3<f32>, r: i32) -> SolidFace {
-    var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false);
+fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32) -> SolidFace {
+    var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false, 3u, 0u);
     if !start.real {
         let level = key_level(start.key.x);
         if !exact_level(level) { return out; }
@@ -5073,11 +5114,13 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32) -> SolidFace {
         return out;
     }
     let into = o - vec3<f32>(c);
+    var near = ON_FACE;
+    if within > 0.0 { near = clamp(within / length(chunk_frame(out.slot).m0.xyz), ON_FACE, 0.5); }
     for (var axis = 0u; axis < 3u; axis++) {
         var step = vec3<i32>(0);
-        if into[axis] < ON_FACE {
+        if into[axis] < near {
             step[axis] = -1;
-        } else if into[axis] > 1.0 - ON_FACE {
+        } else if into[axis] > 1.0 - near {
             step[axis] = 1;
         } else {
             continue;
@@ -5088,10 +5131,27 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32) -> SolidFace {
             out.cell = n;
             out.pair = select(0u, cell_pair(out.slot, n), inside);
             out.found = true;
+            // The origin is off the side of `n` facing back across.
+            out.axis = axis;
+            out.sign = select(0u, 1u, step[axis] < 0);
             return out;
         }
     }
     return out;
+}
+
+// Cell `c` of chunk `slot` (key `key`; past its sides, the drawn chunk's
+// beside it at its level) in the chunk holding it: x that chunk's slot (-1:
+// none drawn there, a Solid or Buried node), yzw the cell in it.
+fn cell_owner(slot: u32, key: vec4<i32>, c: vec3<i32>) -> vec4<i32> {
+    if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) { return vec4<i32>(i32(slot), c); }
+    let world = key.yzw * 64 + c;
+    let e = find_entry(vec4<i32>(key.x, world >> vec3<u32>(6u)));
+    if e == NONE { return vec4<i32>(-1, c); }
+    let v = chunk_table[e * 2u + 1u];
+    let kind = entry_kind(v);
+    if kind == KIND_SOLID || kind == KIND_BURIED || v.x < 0 { return vec4<i32>(-1, c); }
+    return vec4<i32>(v.x, world & vec3<i32>(63));
 }
 
 // Whether cell `c` of chunk `slot` (key `key`; past its sides, the drawn
@@ -5100,19 +5160,10 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32) -> SolidFace {
 // far side, as the pixels' sun (`shadow`) and local lights' walks
 // (`hit_walk`'s `through`) take it.
 fn lets_light_through(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
-    var s = slot;
-    var at = c;
-    if any(c < vec3<i32>(0)) || any(c > vec3<i32>(63)) {
-        let world = key.yzw * 64 + c;
-        let e = find_entry(vec4<i32>(key.x, world >> vec3<u32>(6u)));
-        if e == NONE { return false; }
-        let v = chunk_table[e * 2u + 1u];
-        let kind = entry_kind(v);
-        if kind == KIND_SOLID || kind == KIND_BURIED || v.x < 0 { return false; }
-        s = bitcast<u32>(v.x);
-        at = world & vec3<i32>(63);
-    }
-    return material_transmission(slot_material(shown_material(cell_pair(s, at), s, at, false))) > 0.0;
+    let o = cell_owner(slot, key, c);
+    if o.x < 0 { return false; }
+    let s = u32(o.x);
+    return material_transmission(slot_material(shown_material(cell_pair(s, o.yzw), s, o.yzw, false))) > 0.0;
 }
 
 // Eye-relative point `p` in the cells of chunk `slot` (key `key`),
@@ -5183,13 +5234,22 @@ const START_RAYS: i32 = 4;
 // `RayStart::at.w`'s bit for a walk that starts past a cell that lets light
 // through (`stream_enter`).
 const THROUGH: u32 = 2u;
+// `RayStart::at.w`'s bit for a walk of a ray leaving the terrain's own face
+// (`stream_enter` with `within`): `at.y` the face (its solid cell, 6 bits an
+// axis, its axis at 18, its side at 20), `at.z` that cell's chunk; the walk
+// passes the steps it stands among (`steps_start`).
+const STEPS: u32 = 4u;
 
 fn start_missed() -> RayStart {
     return RayStart(vec4<i32>(0), vec4<i32>(0), vec4<i32>(0, 0, 0, START_MISS), vec4<u32>(0u));
 }
 
-// Ray `index`'s start in this volume, within `reach`.
-fn stream_enter(index: u32, ray: SceneRay, reach: f32) -> RayStart {
+// Ray `index`'s start in this volume, within `reach`. `within` (m; 0: a
+// thousandth of a cell, ON_FACE): how far off a solid face an origin is on
+// it, for a ray that says it leaves a surface (`ray_occlusion`): such a ray
+// from the terrain's own face is walked from its origin and keeps the face
+// (STEPS), not taken as starting inside it.
+fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart {
     var out = start_missed();
     let org = stream_origin(ray);
     let e = enter_volume(org, to_local(ray.dir), reach, fade_dither(vec2<u32>(index & 63u, index >> 6u)));
@@ -5207,7 +5267,7 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32) -> RayStart {
     var start = e.t;
     var through = 0u;
     if e.t <= 0.0 {
-        let face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)));
+        let face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within);
         if face.found {
             if lets_light_through(face.slot, face.key, face.cell) {
                 // Placed again where the ray leaves the cell (in the chunk
@@ -5226,6 +5286,17 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32) -> RayStart {
                 w = p.walk;
                 start = past + p.t;
                 through = THROUGH;
+            } else if within > 0.0 && face.axis < 3u {
+                // Off the terrain's own face: walked from the origin, the
+                // face kept for the steps it stands among (`steps_start`;
+                // none known in a Solid or Buried node beside).
+                let o = cell_owner(face.slot, face.key, face.cell);
+                if o.x >= 0 {
+                    let c = vec3<u32>(o.yzw);
+                    out.at.y = c.x | (c.y << 6u) | (c.z << 12u) | (face.axis << 18u) | (face.sign << 20u);
+                    out.at.z = u32(o.x);
+                    through = STEPS;
+                }
             } else {
                 let c = vec3<u32>(clamp(face.cell, vec3<i32>(0), vec3<i32>(63)));
                 out.hi.w = START_FACE;
@@ -5260,9 +5331,17 @@ fn stream_walk(index: u32, ray: SceneRay, s: RayStart, reach: f32) -> StreamEnd 
     }
     let q = vec2<u32>(index & 63u, index >> 6u);
     let start = Walk(u32(s.lo.w), s.key, s.lo.xyz, s.hi.xyz, (s.at.w & 1u) != 0u);
-    let end = walk(start, stream_origin(ray), to_local(ray.dir), t, reach, fade_dither(q), 96u, false, q);
+    let end = walk(start, stream_origin(ray), to_local(ray.dir), t, reach, fade_dither(q), stream_boxes(), false, q);
     // Its first cell solid where it starts: from inside.
     return StreamEnd(end.hit && end.t < reach, end, end.t <= 0.0);
+}
+
+// The boxes a stream's walk crosses at most (`ray_frame.tracer.z`,
+// `StreamTracer::with_boxes`; 0: 96, the walks' own). A walk that ends
+// short of its reach meets nothing more there: an occlusion ray takes the
+// sun's pages past it (`far_occlusion`).
+fn stream_boxes() -> u32 {
+    return select(96u, ray_frame.tracer.z, ray_frame.tracer.z > 0u);
 }
 
 // The rays of a stream in runs from one origin (`ray_frame.tracer.y`
@@ -5288,7 +5367,7 @@ fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
         // No first ray: the others place themselves.
         s.hi.w = START_RAYS;
     } else if stream_sees(ray) {
-        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]));
+        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), 0.0);
         if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 { s.hi.w = START_RAYS; }
     }
     run_starts[id.x] = s;
@@ -5306,7 +5385,7 @@ fn ray_enter_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= ray_header.count || run_start(id.x) { return; }
     let ray = stream_rays[id.x];
     var s = start_missed();
-    if stream_sees(ray) { s = stream_enter(id.x, ray, scene_hit_reach(ray, stream_hits[id.x])); }
+    if stream_sees(ray) { s = stream_enter(id.x, ray, scene_hit_reach(ray, stream_hits[id.x]), 0.0); }
     ray_starts[id.x] = s;
 }
 
@@ -5336,8 +5415,19 @@ const RAY_PAGES_MIXED: u32 = 0x1ffu;
 
 // How far an epoch's sun may be from a ray's direction: the part of the
 // ray's width the two drift apart by over the ray's length to the pages'
-// near plane, half the width.
+// near plane, half the width; and the sun's disc (`sun_disc_sine`): a ray
+// toward a point of the disc is the sun's, and the pages, traced along its
+// centre, answer it (as a virtual shadow map answers its light's samples:
+// the penumbra of what lies past the walked band is the centre's).
 const PAGE_DRIFT: f32 = 0.5;
+
+// The sine of the sun's disc's angular radius (`sun_disk_cos`: the
+// atmosphere's, else the host's): how far from the centre the pages were
+// traced along a ray toward the sun may point.
+fn sun_disc_sine() -> f32 {
+    let c = sun_disk_cos();
+    return sqrt(max(1.0 - c * c, 0.0));
+}
 
 // How far (in texels of the level read) an occlusion ray answered by the
 // pages walks first: its own surface, and every occluder nearer than this
@@ -5354,28 +5444,55 @@ const PAGE_DRIFT: f32 = 0.5;
 // and the surface's own slope up to 1.3 across the filter stays its own.
 const PAGE_WALK_TEXELS: f32 = 2.0;
 
+// The sun's turn (rad) past which the pages start a new epoch
+// (`sun_pages::TURN`, put in from Rust): how far a ray toward the turning
+// sun may be from the current epoch's, which then asks for its pages.
+const PAGE_TURN: f32 = PAGE_TURN_VALUE;
+
+// Whether the sun's pages can answer `ray` at all: it sees every caster, and
+// every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`), and pages exist.
+fn pages_hold(ray: SceneRay) -> bool {
+    let every = RAY_MASK_STATIC | RAY_MASK_MOVABLE;
+    let held = (params.volume.w >> RAY_VOLUME_PAGES_SHIFT) & 0x1ffu;
+    let space = scene_ray_space(ray);
+    return (scene_ray_mask(ray) & every) == every && sun_occlusion_frame.info.x > 0.0
+        && (space == SCENE_SPACE_ANY || space == held);
+}
+
+// Whether epoch `e`'s pages answer `ray` read at camera-relative `p` in
+// level `level`: the page there resident, its epoch's sun the ray's within
+// the sun's disc and `drift` (m) over the ray's length to the page's near
+// plane, for a ray that reaches that plane.
+fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32) -> bool {
+    if sun_occlusion_frame.epochs[e].right.w == 0.0 { return false; }
+    let forward = sun_occlusion_frame.epochs[e].forward.xyz;
+    if dot(ray.dir, -forward) <= 0.0 { return false; }
+    let at = sun_occlusion_texel(p, e, level);
+    let eye = sun_occlusion_frame.epochs[e].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
+    let slot = u32(sun_occlusion_frame.epochs[e].right.w) - 1u;
+    let physical = sun_occlusion_physical(slot, level, at.texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT), eye);
+    if physical == SUN_OCCLUSION_NONE { return false; }
+    let near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
+    let length_to_near = max(dot(p, forward) - near, 0.0);
+    let sine = length(cross(ray.dir, -forward));
+    return length_to_near <= ray.t_max && sine * length_to_near <= drift + sun_disc_sine() * length_to_near;
+}
+
 // What the sun's pages let through of an occlusion ray past its first
 // PAGE_WALK_TEXELS texels, if they answer it: the finest level resident
 // under the read's taps up to the one whose texel is the largest no wider
-// than half the ray's width (at least the finest), of an epoch whose sun is the ray's
-// direction within PAGE_DRIFT of its width over its length to the pages'
-// near plane, for a ray that sees every caster and every volume the pages
-// hold (`RAY_VOLUME_PAGES_SHIFT`); read at camera-relative `p`, the origin,
-// lifted a texel short of the walked band. x: the share, y: the level's
-// texel (0: no answer, the ray walks all of it). Decided by the ray's
-// footprint and the pages' residency, never by who sent it. Rays ask for
-// no pages: the pixels' and the always-resident ones about the eye answer
-// them (asked for at GI's footprints, the page tracer took 0.19 ms a frame
-// on voxel_craft where it took 0.01).
-fn paged_occlusion(ray: SceneRay, p: vec3<f32>) -> vec2<f32> {
+// than half the ray's width (at least the finest), of an epoch whose sun is
+// the ray's (`pages_answer`: within the disc and PAGE_DRIFT of its width),
+// for a ray the pages hold (`pages_hold`); read at camera-relative `p`, the
+// origin, lifted a texel short of the walked band. x: the share, y: the
+// level's texel (0: no answer, the ray walks all of it). Decided by the
+// footprint `width` (the ray's, or `ray_occlusion`'s for a pixel of a
+// surface the terrain does not hold) and the pages' residency; the rays of
+// the pixels' visibility ask for the pages they read (`ask_ray_pages`).
+fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32) -> vec2<f32> {
     let none = vec2<f32>(1.0, 0.0);
-    let every = RAY_MASK_STATIC | RAY_MASK_MOVABLE;
     let finest = sun_occlusion_frame.info.x;
-    let width = scene_ray_width(ray);
-    let held = (params.volume.w >> RAY_VOLUME_PAGES_SHIFT) & 0x1ffu;
-    let space = scene_ray_space(ray);
-    if (scene_ray_mask(ray) & every) != every || finest <= 0.0 || width < finest { return none; }
-    if space != SCENE_SPACE_ANY && space != held { return none; }
+    if !pages_hold(ray) || width < finest { return none; }
     // A level whose texels are half the ray's width at most: the read's 2x2
     // filter then spans the ray's width rather than twice it, so its taps
     // stay on the ray (wide_occlusion_rays_leave_the_ground in
@@ -5387,18 +5504,7 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>) -> vec2<f32> {
         let texel = finest * exp2(f32(level));
         let lifted = p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel);
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
-            if sun_occlusion_frame.epochs[e].right.w == 0.0 { continue; }
-            let forward = sun_occlusion_frame.epochs[e].forward.xyz;
-            if dot(ray.dir, -forward) <= 0.0 { continue; }
-            let at = sun_occlusion_texel(p, e, level);
-            let eye = sun_occlusion_frame.epochs[e].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
-            let slot = u32(sun_occlusion_frame.epochs[e].right.w) - 1u;
-            let physical = sun_occlusion_physical(slot, level, at.texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT), eye);
-            if physical == SUN_OCCLUSION_NONE { continue; }
-            let near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
-            let length_to_near = max(dot(p, forward) - near, 0.0);
-            let sine = length(cross(ray.dir, -forward));
-            if length_to_near > ray.t_max || sine * length_to_near > PAGE_DRIFT * width { continue; }
+            if !pages_answer(ray, e, level, p, PAGE_DRIFT * width) { continue; }
             let r = sun_occlusion_read_level(lifted, vec3<f32>(0.0), e, level);
             if r.y > 0.0 { return vec2<f32>(r.x, texel); }
         }
@@ -5406,14 +5512,90 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>) -> vec2<f32> {
     return none;
 }
 
+// What the sun's pages let through of an occlusion ray past camera-relative
+// `p`, where its walk ended short of its reach without meeting anything (it
+// ran out of boxes, `stream_boxes`, or off the cut), `along` its length from
+// its start: the finest level resident there (any: what lies past a walk's
+// boxes is far), read a texel short of `p` (the walk saw that far), of an
+// epoch whose sun is the ray's within the disc and half a texel or the ray's
+// width (the read resolves no finer). x: the share, y: 1 when answered (else
+// 0: nothing answers past the walk, a sun the pages do not hold).
+fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32) -> vec2<f32> {
+    let none = vec2<f32>(1.0, 0.0);
+    if !pages_hold(ray) { return none; }
+    let finest = sun_occlusion_frame.info.x;
+    let levels = min(u32(sun_occlusion_frame.info.y), SUN_OCCLUSION_LEVEL_COUNT);
+    let width = scene_ray_width(ray);
+    for (var level = 0u; level < levels; level++) {
+        let texel = finest * exp2(f32(level));
+        let at = p - ray.dir * min(texel, along);
+        for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
+            if !pages_answer(ray, e, level, at, PAGE_DRIFT * max(width, texel)) { continue; }
+            let r = sun_occlusion_read_level(at, vec3<f32>(0.0), e, level);
+            if r.y > 0.0 { return vec2<f32>(r.x, 1.0); }
+        }
+    }
+    return none;
+}
+
+// The pixels' rays (`SCENE_ORIGIN_SURFACE`) ask for the current epoch's
+// pages they read (`paged_occlusion`, at camera-relative `p` read `lifted`
+// up the ray, `width` the footprint `paged_occlusion` reads at), as the
+// pixels' shading does (`ask_sun_pages`): rays as wide as a texel at least, toward the epoch's sun within its disc and its turn
+// (PAGE_TURN), one in four a frame (a page spans many rays; the planner's
+// budget is the pages' own, 48 a frame). Rays from other surfaces (GI's
+// hits, the reference's) ask none: their footprints would churn pages for
+// what no pixel shows (0.19 ms a frame of page traces on voxel_craft).
+fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
+    let finest = sun_occlusion_frame.info.x;
+    if !pages_hold(ray) || width < finest || ((index ^ params.table.w) & 3u) != 0u { return; }
+    if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
+    let toward = -sun_occlusion_frame.epochs[0].forward.xyz;
+    if dot(ray.dir, toward) <= 0.0 || length(cross(ray.dir, toward)) > sun_disc_sine() + PAGE_TURN { return; }
+    let texel = finest * exp2(f32(sun_occlusion_level(0.5 * width)));
+    ask_sun_pages(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), 0.5 * width);
+}
+
+// Where the walk of a ray leaving the terrain's own face (STEPS:
+// `stream_enter` found it on face `s.at.y` of cell chunk `s.at.z`) starts,
+// and the share of the light its steps keep (x the start, y the share): the
+// face lit as a pixel `width` wide sees it (`face_rule`, `face_lit`: natural
+// steps by their slope, smoothed surfaces by theirs, cells of a few pixels
+// or less by the slope around them), its walk past the steps it then stands
+// among (`skip_along`, as the pixels' walks), with the steps' own shade put
+// back (`steps_share`) for the surface seen from the cut's eye (the camera
+// whose pixels these rays are). A face lit by its own normal walks from its
+// origin, share 1.
+fn steps_start(s: RayStart, ray: SceneRay) -> vec2<f32> {
+    let slot = s.at.z;
+    let cell = vec3<i32>(vec3<u32>(s.at.y, s.at.y >> 6u, s.at.y >> 12u) & vec3<u32>(63u));
+    let org = stream_origin(ray);
+    let rule = face_rule(slot, cell, (s.at.y >> 18u) & 3u, (s.at.y >> 20u) & 1u, org, scene_ray_width(ray), vec3<f32>(0.0));
+    if rule.done { return vec2<f32>(bitcast<f32>(s.at.x), 1.0); }
+    let f = face_lit(rule, slot, cell, rule.ground);
+    if f.skip <= 0.0 { return vec2<f32>(bitcast<f32>(s.at.x), 1.0); }
+    let dir = to_local(ray.dir);
+    return vec2<f32>(skip_along(f, dir), steps_share(f, rule.c, dir, -normalize(org)));
+}
+
 // An occlusion stream: a ray the terrain meets before its end lets nothing
 // through (voxels are opaque, foliage cells too, as the sun's walks see
 // them); rows already blocked are left. A ray the sun's pages answer
 // (`paged_occlusion`) walks only its first PAGE_WALK_TEXELS texels in each
 // volume, and the cut's first volume multiplies in what the pages let
-// through past that, for every volume they hold. Its entry stays in its
-// kernel: its rays (toward the sun, to nearby points) walk little, and a
-// start row's write and read cost them more than the entry's registers do.
+// through past that, for every volume they hold; one whose walk ends short
+// of its reach without a hit takes the pages past where it stopped
+// (`far_occlusion`), never "lit". A ray that says it leaves a surface its
+// consumer cannot name (`SCENE_ORIGIN_SURFACE`: a pixel's), as wide as its
+// footprint, is recognised on the terrain's own face by the contract's
+// offset (`scene_surface_offset`), passes the steps its face is lit across
+// and takes their share (`steps_start`); off the terrain (a mesh's pixel)
+// the pages answer it at their finest texels however narrow it is; and it
+// asks for the pages it reads (`ask_ray_pages`). A ray of no width asks for exact geometry (the
+// reference) and one naming a hit's surface (GI's) walks its steps from its
+// origin as before. Its entry stays in its kernel: its rays (toward the
+// sun, to nearby points) walk little, and a start row's write and read cost
+// them more than the entry's registers do.
 @compute @workgroup_size(64)
 fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= ray_header.count { return; }
@@ -5422,19 +5604,46 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if !stream_sees(ray) || row.t > 0.0 { return; }
     // The origin camera-relative in the world's axes (the pages').
     let p = ray.origin + (ray_frame.origin_hi.xyz - ray_eye.hi.xyz) + (ray_frame.origin_lo.xyz - ray_eye.lo.xyz);
-    // A ray from a cell that lets light through starts past it: the pages
-    // answer from there too.
-    let start = stream_enter(id.x, ray, ray.t_max);
-    let past = select(0.0, bitcast<f32>(start.at.x), start.hi.w == START_WALK && (start.at.w & THROUGH) != 0u);
-    let paged = paged_occlusion(ray, p + ray.dir * past);
+    let width = scene_ray_width(ray);
+    let surface = scene_hit_origin(row) == SCENE_ORIGIN_SURFACE && width > 0.0;
+    var start = stream_enter(id.x, ray, ray.t_max, select(0.0, scene_surface_offset(ray.origin, width), surface));
+    // A ray from a cell that lets light through starts past it, one from
+    // its own steps past them: the pages answer from there too.
+    let walks = start.hi.w == START_WALK;
+    var past = select(0.0, bitcast<f32>(start.at.x), walks && (start.at.w & THROUGH) != 0u);
+    var share = 1.0;
+    if walks && (start.at.w & STEPS) != 0u {
+        let steps = steps_start(start, ray);
+        past = max(steps.x, 0.0);
+        share = steps.y;
+        start.at.x = bitcast<u32>(steps.x);
+    }
+    // A pixel of a surface the terrain does not hold (a mesh's: grass, a
+    // building), not on its own face: the terrain lies past the offset the
+    // ray left it by, and the pages answer it at their finest texels past a
+    // band of two walked, as the terrain's own shading lights such pixels
+    // (`shadow`: meshes by the pages at their footprint, the finest level
+    // at least), however narrow the pixel.
+    let foreign = surface && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
+    let footprint = select(width, max(width, 2.0 * sun_occlusion_frame.info.x), foreign);
+    let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
+    if surface && first { ask_ray_pages(id.x, ray, p + ray.dir * past, footprint); }
+    let paged = paged_occlusion(ray, p + ray.dir * past, footprint);
     var reach = ray.t_max;
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
-    if stream_walk(id.x, ray, start, reach).hit {
+    let end = stream_walk(id.x, ray, start, reach);
+    if end.hit {
         stream_hits[id.x] = scene_occlusion(row, vec3<f32>(0.0));
         return;
     }
-    if paged.y > 0.0 && paged.x < 1.0 && (params.volume.w & RAY_VOLUME_FIRST) != 0u {
-        stream_hits[id.x] = scene_occlusion(row, vec3<f32>(paged.x));
+    var through = share;
+    if paged.y > 0.0 {
+        if first { through *= paged.x; }
+    } else if walks && end.end.t >= 0.0 && end.end.t < reach {
+        through *= far_occlusion(ray, p + ray.dir * end.end.t, end.end.t).x;
+    }
+    if through < 1.0 {
+        stream_hits[id.x] = scene_occlusion(row, vec3<f32>(through));
     }
 }
 
