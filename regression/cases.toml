@@ -20,7 +20,13 @@ looking ahead), still, 16 frames at 1080p after 5000 settled frames: the lit
 image against its stored image, the burst's speckles and temporal deviation,
 the radiance cache's load. Catches a terrain, foliage or lighting change on the
 daily example: GI too bright or dark on voxel ground, the reservoir's receiver
-fault (r3), the cache churning (new cells a frame)."""
+fault (r3), the cache churning (new cells a frame).
+
+Blessed from eight runs, not three: this view is full of the meadow's blades,
+and across r6's builds it left a three-run tolerance in about half its gate
+runs by small amounts (`lum_ratio` 0.9972 to 0.9975 against ± 0.002, speckles
+2.9 to 4.6 against 1.64 ± 1.0). Three runs understated its spread."""
+runs = 8
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
