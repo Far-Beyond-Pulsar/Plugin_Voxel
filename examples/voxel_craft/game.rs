@@ -300,7 +300,13 @@ impl Game {
             look,
             sun: self.sun(),
             outline: &outline,
-            time: self.started.elapsed().as_secs_f64(),
+            // A tour's frame is 1/60 s (its poses move by that): its shots
+            // do not follow the wall clock.
+            time: if self.tour.is_some() {
+                self.total_frames as f64 / 60.0
+            } else {
+                self.started.elapsed().as_secs_f64()
+            },
             weather: self.time,
             screenshot: shot.as_deref(),
         };
@@ -700,11 +706,34 @@ impl Tour {
                 .unwrap_or(default)
         };
         let minimum = frames("VOXEL_CRAFT_WAIT", 120);
+        // A measured shot (`VOXEL_CRAFT_SHOT_AT`): at that frame of the
+        // pose's wait exactly. The frame a view settles at follows the
+        // workers' and the pipeline compiles' wall clock and the frame's
+        // sampling follows the frame index, so a shot some frames after the
+        // settle covers different frames each run. A view not settled for
+        // the minimum by then is not a measure: nothing is shot.
+        let shot_at = std::env::var("VOXEL_CRAFT_SHOT_AT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        if let Some(at) = shot_at {
+            if self.shots == 0 && self.waited == at && self.settled_for < minimum {
+                eprintln!(
+                    "voxel_craft: pose {} settled for {} frames at frame {at}, under the {minimum} asked for: not shot",
+                    self.pose, self.settled_for
+                );
+                std::process::exit(3);
+            }
+        }
         // A burst, once started, shoots every frame (a moving pose's camera
         // unsettles the view it shoots).
         let ready = self.shots > 0
-            || self.settled_for >= minimum
-            || self.waited >= minimum.max(frames("VOXEL_CRAFT_WAIT_MAX", 900));
+            || match shot_at {
+                Some(at) => self.waited >= at,
+                None => {
+                    self.settled_for >= minimum
+                        || self.waited >= minimum.max(frames("VOXEL_CRAFT_WAIT_MAX", 900))
+                }
+            };
         if !ready {
             return None;
         }

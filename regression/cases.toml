@@ -22,15 +22,17 @@ the radiance cache's load. Catches a terrain, foliage or lighting change on the
 daily example: GI too bright or dark on voxel ground, the reservoir's receiver
 fault (r3), the cache churning (new cells a frame).
 
-Blessed from eight runs, not three: this view is full of the meadow's blades,
-and across r6's builds it left a three-run tolerance in about half its gate
-runs by small amounts (`lum_ratio` 0.9972 to 0.9975 against ± 0.002, speckles
-2.9 to 4.6 against 1.64 ± 1.0). Three runs understated its spread."""
-runs = 8
+Shot at a fixed frame (`VOXEL_CRAFT_SHOT_AT`, every voxel_craft case): shot
+some frames after its settle, this view left its tolerance in about half its
+gate runs by small amounts (`lum_ratio` 0.9972 to 0.9975 against ± 0.002,
+speckles 2.9 to 4.6 against 1.6 ± 1.2), and eight bless runs that happened to
+settle at one frame (409) did not show it where a gate run settling at 355
+did: the settle frame follows the workers' wall clock, the frame's sampling
+the frame index."""
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -66,7 +68,14 @@ after the camera swung a radian over 30 frames (young histories, pages of the
 new view still coming), the sun turning at play speed. Its speckles a frame
 keep the canopy gate (20) and their measured noise: r3's speckles in the
 crowns (120.6 before the denoiser kept a history held in part, 17.2 with the
-reservoir's old receiver), the lit image, the cache's churn."""
+reservoir's old receiver), the lit image, the cache's churn.
+
+Its frame is fixed already, by the wrong means: the view never reports
+settled in its wait (every run logs "shot 12 at 10029 frames, settled false
+for 0 frames"), so it is shot when `VOXEL_CRAFT_WAIT_MAX` runs out. Which
+term of the settle signal stays false at this pose is not read yet; until it
+is, the case keeps the long wait instead of `VOXEL_CRAFT_SHOT_AT` (which
+would refuse the shot)."""
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
@@ -230,7 +239,7 @@ package = "helio-voxel-examples"
 reference_only = true
 runs = 1
 timeout_s = 2400
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_WAIT_MAX = "12000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_SHOT_AT = "7000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -250,7 +259,7 @@ package = "helio-voxel-examples"
 reference_only = true
 runs = 1
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "4", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "15", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "4", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "15", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -270,7 +279,7 @@ prefilter, far visibility, denoiser) moving against the reference."""
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "path_traced"
