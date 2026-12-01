@@ -143,7 +143,7 @@ exe = "voxel_flight"
 package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "2000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -170,14 +170,16 @@ report_only = true
 name = "voxel_flight_moon"
 guards = """
 A Moon-scale planet without air through the renderer's chunk pass:
-voxel_flight's Moon preset on the ground, 4500 frames held at a fixed step,
-the last 16 saved (1600x900). The lit image and the burst's temporal measures:
+voxel_flight's Moon preset on the ground, 4500 frames held at a fixed step
+from frame 2000 of the run (not from the settle, whose frame follows the
+wall clock; a view not settled by then is refused), the last 16 saved
+(1600x900). The lit image and the burst's temporal measures:
 the sun and GI with no sky light, planet-scale precision on another radius."""
 exe = "voxel_flight"
 package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "2000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -764,7 +766,7 @@ package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 gate = false
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "4", HELIO_SUN_RAYS = "1", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "2000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "4", HELIO_SUN_RAYS = "1", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "log"
@@ -847,7 +849,7 @@ package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 gate = false
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "4", HELIO_SUN_RAYS = "4", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "2000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "4", HELIO_SUN_RAYS = "4", HELIO_SUN_RAYS_WINDOW = "240", HELIO_SUN_RAYS_IMAGES = "{out}/sun_rays", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "log"

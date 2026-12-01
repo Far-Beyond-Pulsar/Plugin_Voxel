@@ -5018,10 +5018,13 @@ fn stream_hit(t: f32, inside: bool, slot: u32, cell: vec3<i32>, axis: u32, sign:
     return scene_nearest(ray_frame.tracer.x, max(t, 1e-6), inside, payload, slot, c.x | (c.y << 6u) | (c.z << 12u) | (params.volume.x << 18u));
 }
 
-// How close to a solid cell's face (in cells) an origin counts as in it:
-// far past the frames' rounding (a millionth of a cell), so a ray from a
-// face (a consumer that started it on the surface, not off it) is a hit
-// from inside at once whichever way it goes, never what rounding picks.
+// How close to a solid cell's face (in cells) an origin that names no
+// surface counts as in it, at most: far past the frames' rounding (a
+// millionth of a cell), so a ray from a face (a consumer that started it on
+// the surface, not off it) is a hit from inside at once whichever way it
+// goes, never what rounding picks. Never more than half the contract's
+// offset of a ray of no width there (`on_solid_face`'s `bare`): a ray
+// started that offset off the face (as the contract asks) walks.
 const ON_FACE: f32 = 1.0 / 1024.0;
 
 // The walk's hit pair (`Hit::material`) of solid cell `c` of chunk `slot`
@@ -5047,8 +5050,16 @@ fn cell_pair(slot: u32, c: vec3<i32>) -> u32 {
 // `within` (m, at least ON_FACE cells): how far off a face the origin may
 // lie, for a ray that says it leaves a surface the contract's bound (twice
 // `scene_surface_offset`: the offset along the surface's normal plus the
-// point's own error, which the offset bounds). `axis` and `sign`: the side of `cell` the origin
-// lies off (`sign` 1 its positive side); axis 3 where it lies in the cell.
+// point's own error, which the offset bounds). For one that names none
+// (`within` 0): ON_FACE cells, but at most `bare` (m: half the contract's
+// offset of a ray of no width at the origin), where the cell's placement
+// rounds finer than that (below the exact levels it does by 8 times or
+// more: the eye-relative origin's few ulps, 2.4e-7 |p| against `bare`'s
+// 2e-6 |p|; at them `exact_cell` is off by up to a face's cells / 2^24,
+// which a planet of Earth's or the Moon's size makes 0.6 m or 0.16 m, so
+// there the bound stays ON_FACE until that placement is exact: step 7).
+// `axis` and `sign`: the side of `cell` the origin lies off (`sign` 1 its
+// positive side); axis 3 where it lies in the cell.
 struct SolidFace {
     slot: u32,
     key: vec4<i32>,
@@ -5059,7 +5070,7 @@ struct SolidFace {
     sign: u32,
 }
 
-fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32) -> SolidFace {
+fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
     var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false, 3u, 0u);
     if !start.real {
         let level = key_level(start.key.x);
@@ -5080,8 +5091,15 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32) -> SolidFace 
         return out;
     }
     let into = o - vec3<f32>(c);
+    let cell = length(chunk_frame(out.slot).m0.xyz);
     var near = ON_FACE;
-    if within > 0.0 { near = clamp(within / length(chunk_frame(out.slot).m0.xyz), ON_FACE, 0.5); }
+    if within > 0.0 {
+        near = clamp(within / cell, ON_FACE, 0.5);
+    } else {
+        let level = key_level(out.key.x);
+        let rounding = select(0.0, f32(params.table.y >> u32(level)) / 16777216.0, exact_level(level));
+        if rounding < bare / cell { near = min(ON_FACE, bare / cell); }
+    }
     for (var axis = 0u; axis < 3u; axis++) {
         var step = vec3<i32>(0);
         if into[axis] < near {
@@ -5211,7 +5229,8 @@ fn start_missed() -> RayStart {
 }
 
 // Ray `index`'s start in this volume, within `reach`. `within` (m; 0: a
-// thousandth of a cell, ON_FACE): how far off a solid face an origin is on
+// thousandth of a cell, ON_FACE, at most half the contract's offset of a
+// ray of no width there): how far off a solid face an origin is on
 // it, for a ray that says it leaves a surface (`ray_occlusion`): such a ray
 // from the terrain's own face is walked from its origin and keeps the face
 // (STEPS), not taken as starting inside it.
@@ -5233,7 +5252,7 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
     var start = e.t;
     var through = 0u;
     if e.t <= 0.0 {
-        let face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within);
+        let face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within, 0.5 * scene_surface_offset(ray.origin, 0.0));
         if face.found {
             if lets_light_through(face.slot, face.key, face.cell) {
                 // Placed again where the ray leaves the cell (in the chunk
