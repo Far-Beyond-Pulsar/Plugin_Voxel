@@ -29,8 +29,17 @@
 //!   row; rays whose origin is outside the volume, or a stream of single
 //!   rays, enter one by one (`ray_enter_nearest`). An occlusion stream's
 //!   short walks keep their entry in their kernel (`ray_occlusion`); one
-//!   along the sun as wide as a page texel walks only its first two texels
-//!   and takes the sun's occlusion pages past that (`paged_occlusion`). The
+//!   toward the sun's disc as wide as a page texel walks only its first two
+//!   texels and takes the sun's occlusion pages past that
+//!   (`paged_occlusion`), and one whose walk ends short of its reach without
+//!   a hit takes them past where it stopped (`far_occlusion`). A ray that
+//!   says it leaves a surface its consumer cannot name (a pixel's,
+//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face,
+//!   passes the steps it is lit across with their share of the light
+//!   (`steps_start`, `steps_share`); off the terrain (a mesh's pixel) the
+//!   pages answer it at their finest texels past a walked band, as the
+//!   terrain's own shading lights mesh pixels; and it asks for the pages it
+//!   reads (`ask_ray_pages`). The
 //!   surfaces are written once every tracer traced, only for the hits that
 //!   stayed the terrain's, by the stream's detail: `Full` shades a hit as
 //!   the G-buffer's publish shades the face (`ray_surface_full`,
@@ -353,6 +362,10 @@ pub(super) struct SunPages {
     pub frame: wgpu::Buffer,
     pub atlas: wgpu::TextureView,
     pub pages: wgpu::Buffer,
+    /// The pages asked for this frame (a bit a page), which the pixels'
+    /// rays mark as the pixels' shading does (chunk_draw.wgsl
+    /// `ask_ray_pages`).
+    pub requests: wgpu::Buffer,
 }
 
 impl RayCut {
@@ -461,7 +474,7 @@ pub struct StreamBindings<'a> {
 }
 
 /// `RayFrame` of chunk_draw.wgsl: the frame's origin (world, high and low
-/// parts) and the tracer's number.
+/// parts), the tracer's number, the stream's run and the walks' box budget.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuRayFrame {
@@ -481,6 +494,8 @@ pub struct StreamTracer {
     tracer: TracerId,
     /// The stream's rays a run from one origin (`Stream::run`; 1: none).
     run: u32,
+    /// The boxes a walk crosses at most (0: the walks' own, 96).
+    boxes: u32,
     frame: wgpu::Buffer,
     /// The rays' starts in the volume being traced (`RayStart`,
     /// [`START_BYTES`] a ray), and the runs' (one a run), as large as the
@@ -499,6 +514,7 @@ impl StreamTracer {
             detail: SurfaceDetail::Full,
             tracer,
             run: 1,
+            boxes: 0,
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("voxel ray frame"),
                 size: std::mem::size_of::<GpuRayFrame>() as u64,
@@ -516,6 +532,15 @@ impl StreamTracer {
     /// enter in their walk's kernel and ignore it.
     pub fn with_run(mut self, run: u32) -> Self {
         self.run = run.max(1);
+        self
+    }
+
+    /// Walks of at most `boxes` boxes (chunk_draw.wgsl `stream_boxes`; 0:
+    /// the walks' own, 96): an occlusion ray whose walk ends there takes
+    /// the sun's pages past it (`far_occlusion`). For tests and tools that
+    /// check what a walk cut short answers.
+    pub fn with_boxes(mut self, boxes: u32) -> Self {
+        self.boxes = boxes;
         self
     }
 
@@ -566,7 +591,7 @@ impl StreamTracer {
         let frame = GpuRayFrame {
             origin_hi,
             origin_lo,
-            tracer: [self.tracer.0, self.run, 0, 0],
+            tracer: [self.tracer.0, self.run, self.boxes, 0],
         };
         write(&self.frame, bytemuck::bytes_of(&frame));
     }
@@ -607,6 +632,7 @@ impl StreamTracer {
                         resource: wgpu::BindingResource::TextureView(&cut.sun.atlas),
                     },
                     entry(65, &cut.sun.pages),
+                    entry(66, &cut.sun.requests),
                 ]);
                 1
             }

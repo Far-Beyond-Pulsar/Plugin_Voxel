@@ -9,8 +9,10 @@
 //! 2x2 block, in turn over four frames). The node ([`SunRaysFeature`], at
 //! `Slot::LightingInputs`, after the G-buffer and the terrain's shadows) adds
 //! a generator pass (`SunRays`: a ray from each visible traced pixel, off its
-//! surface by the reference's offset, as wide as the pixels it stands for,
-//! toward the direction the terrain's visibility holds for the sun), every
+//! surface by the stream contract's offset (`scene_surface_offset`), as wide
+//! as the pixels it stands for, toward the direction the terrain's visibility
+//! holds for the sun, saying it leaves a surface no tracer is named for
+//! (`SCENE_ORIGIN_SURFACE`, as the direct pass's pixels will)), every
 //! tracer's passes for that stream (`stream::trace`: the voxel tracer's are
 //! `VoxelRays sun_rays`), and a comparison (`SunRaysCompare`) that sums, over
 //! the pixels facing the sun, the rays' visibility, the terrain's, their

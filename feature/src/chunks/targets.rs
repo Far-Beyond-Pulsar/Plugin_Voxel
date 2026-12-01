@@ -251,7 +251,7 @@ pub(super) struct ViewBuffers<'a> {
 }
 
 /// A frame's scene lights, for the terrain's shadows of them
-/// (`local_visibility`): Helio's lights (`GpuLight`, 128 bytes each), its
+/// (`local_visibility`): Helio's lights (`GpuLight` rows), its
 /// tile light lists and counts (16 px tiles, 64 lights a tile), and the
 /// eye in the lights' coordinates.
 pub struct SceneLights<'a> {

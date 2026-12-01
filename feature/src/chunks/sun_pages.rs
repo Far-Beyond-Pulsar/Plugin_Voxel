@@ -51,7 +51,7 @@ const KEEP_FRAMES: u64 = 8;
 /// The sun's turn (rad) that starts a new epoch once the last is done
 /// (shadows that much off their direction, as a level of the old clipmap
 /// was let lag), and the turn past which the last is dropped at once.
-const TURN: f64 = 0.002;
+pub(super) const TURN: f64 = 0.002;
 const JUMP: f64 = 0.05;
 /// Frames a new epoch may take to replace the last before it is dropped
 /// anyway (pages the atlas cannot hold never complete it).
