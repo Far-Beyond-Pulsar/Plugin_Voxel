@@ -435,10 +435,10 @@ const RAY_VOLUME_MOVABLE: u32 = 16;
 /// volume's ray parameters hold its coordinate space slot (8 bits).
 const RAY_VOLUME_SPACE_SHIFT: u32 = 8;
 /// `RAY_VOLUME_FIRST` of chunk_draw.wgsl: the cut's first volume, whose
-/// rays' dispatch multiplies in what the sun's occlusion pages let through
-/// for every volume.
+/// rays' dispatch asks for the pages the pixels' rays read (once a ray; the
+/// pages' answer itself is taken once a ray by the row's far bit).
 const RAY_VOLUME_FIRST: u32 = 32;
-/// `RAY_VOLUME_PAGES_SHIFT` of chunk_draw.wgsl: where in the first volume's
+/// `RAY_VOLUME_PAGES_SHIFT` of chunk_draw.wgsl: where in every volume's
 /// `volume.w` the coordinate space of every volume the pages hold is (as a
 /// ray encodes it), or `RAY_PAGES_MIXED`.
 const RAY_VOLUME_PAGES_SHIFT: u32 = 16;
@@ -1329,6 +1329,9 @@ pub struct TraceCounts {
     pub rock_ends: [u32; 2],
     pub rock_pixels: [(u32, u32); 2],
     pub rock_nodes: [[i32; 4]; 2],
+    /// Occlusion rays of the pixels' visibility found on the terrain's own
+    /// face (`stream_enter`, a volume's dispatch each).
+    pub surface_faces: u32,
 }
 
 /// A frame's GPU time (milliseconds).
@@ -2502,6 +2505,8 @@ fn draw_source(plane: bool, counting: bool) -> String {
         // one's pixel and node (counters[240..250]).
         .replace("ROCK_END", if counting { "if counted { let b = u32(next.level == BURIED); atomicAdd(&counters[240u + b], 1u); atomicStore(&counters[242u + b], pixel.x | (pixel.y << 16u)); atomicStore(&counters[244u + 3u * b], u32(next.hi.x)); atomicStore(&counters[245u + 3u * b], bitcast<u32>(next.lo.x)); atomicStore(&counters[246u + 3u * b], bitcast<u32>(next.lo.y)); atomicStore(&counters[250u + b], bitcast<u32>(next.lo.z)); }" } else { "" })
         .replace("WCOUNT_BOXES", if counting { "if counted { atomicAdd(&counters[9], chunk); }" } else { "" })
+        // Rays found on the terrain's own face (`stream_enter`, counters[252]).
+        .replace("COUNT(252)", &count(252))
         .replace("COUNT(0)", &count(0))
         .replace("COUNT(2)", &count(2))
         // Diagnostics (counting builds): the chunks one pixel's ray visits
@@ -6768,11 +6773,8 @@ impl ChunkWorld {
             params.cut[2] = u32::MAX;
             params.volume[3] = if vol.movable { RAY_VOLUME_MOVABLE } else { 0 }
                 | ((vol.space & 0xff) << RAY_VOLUME_SPACE_SHIFT)
-                | if volumes.is_empty() {
-                    RAY_VOLUME_FIRST | (pages_space << RAY_VOLUME_PAGES_SHIFT)
-                } else {
-                    0
-                };
+                | (pages_space << RAY_VOLUME_PAGES_SHIFT)
+                | if volumes.is_empty() { RAY_VOLUME_FIRST } else { 0 };
             self.uploads
                 .write(encoder, &vol.views.rays, 0, bytemuck::bytes_of(&params));
             volumes.push(rays::RayVolume {
@@ -8547,6 +8549,7 @@ impl ChunkWorld {
                 [words[61][0], words[61][1], words[61][2], words[62][2]].map(|w| w as i32),
                 [words[61][3], words[62][0], words[62][1], words[62][3]].map(|w| w as i32),
             ],
+            surface_faces: words[63][0],
         }
     }
 

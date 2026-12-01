@@ -5447,7 +5447,12 @@ use helio_frame_api::rays::stream::{
 
 /// A world drawn for ray streams: its ray kernels compiled.
 fn ray_world(gpu: &Gpu, planet: &Planet) -> World {
-    let mut world = World::new(gpu, planet);
+    ray_world_with(gpu, planet, TEST_CAPACITY)
+}
+
+/// [`ray_world`] of `capacity` (a counting build's: `Capacity::counters`).
+fn ray_world_with(gpu: &Gpu, planet: &Planet, capacity: Capacity) -> World {
+    let mut world = World::with_capacity(gpu, planet, capacity);
     world
         .chunks
         .want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
@@ -7328,7 +7333,7 @@ fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
             );
             if k % 8 < 6 {
                 stopped += usize::from(row.t > 0.0);
-                partly += usize::from(row.t == 0.0 && row.b != 0);
+                partly += usize::from(row.t == 0.0 && row.through()[0] < 1.0);
             }
         }
         eprintln!(
@@ -7406,7 +7411,10 @@ fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
 /// sun 15 degrees up, their mean visibility is the mean of exact walks (zero
 /// width, no origin: the reference's rays) from the same points, within
 /// 0.03, and some answer in fractions (the share: no pages here), where a
-/// walk answers 0 or 1.
+/// walk answers 0 or 1. Every such ray is found on its face (the contract's
+/// bound, twice the offset it left the surface by): all but one in two
+/// hundred, the rest a corner's other face in a Solid node beside (a
+/// counting build counts them, `TraceCounts::surface_faces`).
 #[test]
 fn surface_rays_take_the_share_of_their_steps() {
     let Some(gpu) = gpu() else { return };
@@ -7414,7 +7422,11 @@ fn surface_rays_take_the_share_of_their_steps() {
     let up = planet.grid().up(eye);
     let forward = (row_i * 0.8 + row_j * 0.6 - up * 0.6).normalize();
     let view = View::new(eye, forward.as_vec3(), [320, 180]);
-    let mut world = ray_world(gpu, &planet);
+    let counting = Capacity {
+        counters: true,
+        ..TEST_CAPACITY
+    };
+    let mut world = ray_world_with(gpu, &planet, counting);
     world.chunks.set_sun_angular_radius(0.0);
     world.settle(gpu, &planet, &view);
     let across = [
@@ -7443,6 +7455,7 @@ fn surface_rays_take_the_share_of_their_steps() {
         );
         // As wide as cells a pixel or less (the rule's weight 1 there).
         let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); surface.len()];
+        world.chunks.take_counts();
         let shared = trace(
             &surface
                 .iter()
@@ -7454,13 +7467,17 @@ fn surface_rays_take_the_share_of_their_steps() {
             h.iter().map(|h| f64::from(h.through()[0])).sum::<f64>() / h.len() as f64
         };
         // Partly through: only the share gives that here (no pages).
-        let fractions = shared.iter().filter(|h| h.t == 0.0 && h.b != 0).count();
+        let fractions = shared
+            .iter()
+            .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+            .count();
+        let found = world.chunks.take_counts().surface_faces as usize;
         let (e, s) = (mean(&exact), mean(&shared));
         eprintln!(
-            "sun {name}: exact walks {e:.4}, surface rays {s:.4}; {fractions} of {} in fractions",
+            "sun {name}: exact walks {e:.4}, surface rays {s:.4}; {found} of {} found on their face, {fractions} in fractions",
             surface.len()
         );
-        if (e - s).abs() > 0.03 || fractions == 0 {
+        if (e - s).abs() > 0.03 || fractions == 0 || found * 200 < surface.len() * 199 {
             failed.push(name);
         }
     }
@@ -7564,7 +7581,11 @@ fn pages_answer_rays_within_the_suns_disc_and_walk_another_suns() {
             .collect();
         common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, &rays, None, 0).0
     };
-    let partly = |h: &[SceneHit]| h.iter().filter(|h| h.t == 0.0 && h.b != 0).count();
+    let partly = |h: &[SceneHit]| {
+        h.iter()
+            .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+            .count()
+    };
     let off = (sun + across * 0.016).normalize();
     let centre = trace(&world, sun, 0.25);
     let inside = trace(&world, off, 0.25);
@@ -7830,7 +7851,10 @@ fn pixels_off_the_terrain_read_the_finest_pages() {
         .zip(&exact)
         .filter(|(a, b)| lit(a) == lit(b))
         .count();
-    let partly = pixels.iter().filter(|h| h.t == 0.0 && h.b != 0).count();
+    let partly = pixels
+        .iter()
+        .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+        .count();
     eprintln!(
         "{} points 1 m up: {agree} agree with the exact walks, {partly} partly through",
         blades.len()
