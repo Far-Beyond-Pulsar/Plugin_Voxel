@@ -7214,7 +7214,9 @@ fn wide_occlusion_rays_leave_the_ground() {
 /// unseeded rows', row for row: from ground points of a forest toward the
 /// sun, walked (zero width) and answered by the sun's pages past their
 /// walked band (a metre wide), from cleared rows, rows another tracer let
-/// half through and rows it blocked.
+/// half through and rows it blocked. The origins name other tracers'
+/// surfaces: a ray naming this tracer's is answered past its steps
+/// (`surface_rays_pass_the_steps_their_normal_stands_for`).
 #[test]
 fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
     use helio_frame_api::rays::stream::{unpack_unit, RayClass, MASK_ALL};
@@ -7284,7 +7286,9 @@ fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
         .enumerate()
         .map(|(k, row)| {
             let k = k as u32;
-            let origin = ((k % 15 + 1) << 28) | (SceneHit::PAYLOAD - k);
+            // Another tracer's surfaces (2..16): this tracer's own would be
+            // answered past their steps (the surface rule).
+            let origin = ((k % 14 + 2) << 28) | (SceneHit::PAYLOAD - k);
             SceneHit {
                 t: row.t,
                 b: row.b,
@@ -7352,8 +7356,8 @@ fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
 // ---- r6 step 8a: the tracer answers what the pixels' walks answered ----
 
 /// Points of the terrain seen from `eye` through a `n` x `n` grid of
-/// directions about `forward` (`spread` across each way): each hit's point
-/// and face normal, so the points are the surface as a camera there sees it
+/// directions about `forward` (`spread` across each way): each hit's point,
+/// face normal and origin word (`SceneHit::origin`), so the points are the surface as a camera there sees it
 /// (each facet by its area seen from the eye).
 fn seen_surface(
     gpu: &Gpu,
@@ -7363,7 +7367,7 @@ fn seen_surface(
     across: [DVec3; 2],
     n: i32,
     spread: f64,
-) -> Vec<(DVec3, DVec3)> {
+) -> Vec<(DVec3, DVec3, u32)> {
     let rays: Vec<SceneRay> = (0..n * n)
         .map(|k| {
             let (a, b) = (
@@ -7386,7 +7390,7 @@ fn seen_surface(
             }
             let dir = DVec3::from_array(r.dir.map(f64::from));
             let face = DVec3::from_array(unpack_unit(s.face).map(f64::from));
-            Some((eye + dir * t, face))
+            Some((eye + dir * t, face, h.origin()))
         })
         .collect()
 }
@@ -7403,20 +7407,20 @@ fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
     r
 }
 
-/// Item 1. Rays leaving the terrain's own surface as a pixel's do (the
-/// stream contract's `ORIGIN_SURFACE`, as wide as the footprint they stand
-/// for) skip the steps their slope is lit across and take the staircase's
-/// share of the light (`steps_share`), which is in expectation what the
-/// steps let through: over the desert's stepped ground seen from 3 m under a
-/// sun 15 degrees up, their mean visibility is the mean of exact walks (zero
-/// width, no origin: the reference's rays) from the same points, within
-/// 0.03, and some answer in fractions (the share: no pages here), where a
-/// walk answers 0 or 1. Every such ray is found on its face (the contract's
-/// bound, twice the offset it left the surface by): all but one in two
-/// hundred, the rest a corner's other face in a Solid node beside (a
-/// counting build counts them, `TraceCounts::surface_faces`).
+/// Item 1, the rule. A ray that names the surface it leaves (a pixel's,
+/// `ORIGIN_SURFACE`, as wide as its footprint; or a hit's own origin word,
+/// zero-wide as the reference's) is found on the terrain's own face within
+/// the contract's bound and answered for everything but the steps its face's
+/// normal stands for: over the desert's stepped ground seen from 3 m under
+/// suns 15 degrees up along the cell rows, against them and across, every
+/// one of those rays is found on its face (a counting build counts them)
+/// but for one in two hundred (a corner's other face in a Solid node), and
+/// each answers, ray for ray, as a zero-width ray naming no surface started
+/// where its walk did (`TraceCounts::ray_skips`, the first 32 rays of a
+/// stream: traced 32 at a time), but for f32 ties along a cell's side, one
+/// in a thousand at most.
 #[test]
-fn surface_rays_take_the_share_of_their_steps() {
+fn surface_rays_pass_the_steps_their_normal_stands_for() {
     let Some(gpu) = gpu() else { return };
     let (planet, eye, row_i, row_j) = desert_steps();
     let up = planet.grid().up(eye);
@@ -7433,8 +7437,8 @@ fn surface_rays_take_the_share_of_their_steps() {
         forward.cross(up).normalize(),
         forward.cross(up).cross(forward).normalize(),
     ];
-    let surface = seen_surface(gpu, &world, eye, forward, across, 96, 1.2);
-    assert!(surface.len() > 5000, "{} points", surface.len());
+    let surface = seen_surface(gpu, &world, eye, forward, across, 64, 1.2);
+    assert!(surface.len() > 2000, "{} points", surface.len());
     let low = 15f64.to_radians();
     let mut failed = Vec::new();
     for (name, toward) in [
@@ -7443,45 +7447,127 @@ fn surface_rays_take_the_share_of_their_steps() {
         ("across", (row_i - row_j * 0.7).normalize()),
     ] {
         let sun = (toward * low.cos() + up * low.sin()).normalize();
-        let trace = |rays: &[SceneRay], rows: Option<&[SceneHit]>| {
-            common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, rays, rows, 0).0
-        };
-        let exact = trace(
-            &surface
-                .iter()
-                .map(|&(p, n)| leaving(eye, p, n, sun, 0.0))
-                .collect::<Vec<_>>(),
-            None,
-        );
-        // As wide as cells a pixel or less (the rule's weight 1 there).
-        let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); surface.len()];
-        world.chunks.take_counts();
-        let shared = trace(
-            &surface
-                .iter()
-                .map(|&(p, n)| leaving(eye, p, n, sun, 0.2))
-                .collect::<Vec<_>>(),
-            Some(&asked),
-        );
-        let mean = |h: &[SceneHit]| {
-            h.iter().map(|h| f64::from(h.through()[0])).sum::<f64>() / h.len() as f64
-        };
-        // Partly through: only the share gives that here (no pages).
-        let fractions = shared
-            .iter()
-            .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
-            .count();
-        let found = world.chunks.take_counts().surface_faces as usize;
-        let (e, s) = (mean(&exact), mean(&shared));
-        eprintln!(
-            "sun {name}: exact walks {e:.4}, surface rays {s:.4}; {found} of {} found on their face, {fractions} in fractions",
-            surface.len()
-        );
-        if (e - s).abs() > 0.03 || fractions == 0 || found * 200 < surface.len() * 199 {
-            failed.push(name);
+        for (asker, width) in [("pixel", 0.2f32), ("hit", 0.0)] {
+            let (mut found, mut skipped, mut differ) = (0usize, 0usize, 0usize);
+            for batch in surface.chunks(32) {
+                let rays: Vec<SceneRay> = batch
+                    .iter()
+                    .map(|&(p, n, _)| leaving(eye, p, n, sun, width))
+                    .collect();
+                let rows: Vec<SceneHit> = batch
+                    .iter()
+                    .map(|&(_, _, word)| {
+                        SceneHit::ask(
+                            0,
+                            if width > 0.0 {
+                                SceneHit::ORIGIN_SURFACE
+                            } else {
+                                word
+                            },
+                        )
+                    })
+                    .collect();
+                world.chunks.take_counts();
+                let named = common::trace_stream(
+                    gpu,
+                    &world.chunks,
+                    RayClass::Occlusion,
+                    eye,
+                    &rays,
+                    Some(&rows),
+                    0,
+                )
+                .0;
+                let counts = world.chunks.take_counts();
+                found += counts.surface_faces as usize;
+                // The same rays naming nothing, started where each walked.
+                let started: Vec<SceneRay> = rays
+                    .iter()
+                    .zip(&counts.ray_skips)
+                    .map(|(r, &skip)| {
+                        let mut s = *r;
+                        let t = skip.max(0.0);
+                        for a in 0..3 {
+                            s.origin[a] += s.dir[a] * t;
+                        }
+                        s.cone = SceneRay::cone(0.0, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                        s
+                    })
+                    .collect();
+                let exact = common::trace_stream(
+                    gpu,
+                    &world.chunks,
+                    RayClass::Occlusion,
+                    eye,
+                    &started,
+                    None,
+                    0,
+                )
+                .0;
+                for (k, (a, b)) in named.iter().zip(&exact).enumerate() {
+                    skipped += usize::from(counts.ray_skips[k] > 0.0);
+                    differ += usize::from((a.t > 0.0) != (b.t > 0.0) || a.through() != b.through());
+                }
+            }
+            eprintln!(
+                "sun {name}, {asker} rays: {found} of {} found on their face, {skipped} past their steps, {differ} differ from the walk started there",
+                surface.len()
+            );
+            if found * 200 < surface.len() * 199 || differ * 1000 > surface.len() || skipped == 0 {
+                failed.push(format!("{name} {asker}"));
+            }
         }
     }
-    assert!(failed.is_empty(), "suns off: {failed:?}");
+    assert!(failed.is_empty(), "off: {failed:?}");
+}
+
+/// Item 1, the rule's other half: a real occluder past the skip still stops
+/// a ray that names its surface. Under a solid roof 20 m up toward the sun
+/// over a forest, from ground points whose ray to the sun passes within 4 m
+/// of the roof's centre (6 m half-wide), pixel rays as wide as 0.2 m and as
+/// none are all stopped.
+#[test]
+fn surface_rays_are_stopped_past_their_steps() {
+    let Some(gpu) = gpu() else { return };
+    let (world, planet, _view, eye, ground) = forest_ground(gpu, 0.0, true);
+    let sun = epoch_sun(&world);
+    let dir = eye.normalize();
+    let roof = planet.surface_point(dir, 20.0) + dir.any_orthonormal_vector() * 17.0;
+    let under: Vec<(DVec3, DVec3)> = ground
+        .iter()
+        .copied()
+        .filter(|&(p, _)| {
+            let along = (roof - p).dot(sun);
+            along > 0.0 && ((roof - p) - sun * along).length() < 4.0
+        })
+        .collect();
+    assert!(under.len() > 50, "{} points under the roof", under.len());
+    for width in [0.2f32, 0.0] {
+        let rays: Vec<SceneRay> = under
+            .iter()
+            .map(|&(p, n)| leaving(eye, p, n, sun, width))
+            .collect();
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        let answers = common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&rows),
+            0,
+        )
+        .0;
+        let lit = answers.iter().filter(|h| h.through()[0] > 0.0).count();
+        eprintln!(
+            "width {width}: {lit} of {} under the roof let anything through",
+            under.len()
+        );
+        assert_eq!(
+            lit, 0,
+            "width {width}: rays past their steps passed the roof"
+        );
+    }
 }
 
 /// A forest's ground seen from 1.7 m with the sun 50 degrees up (as

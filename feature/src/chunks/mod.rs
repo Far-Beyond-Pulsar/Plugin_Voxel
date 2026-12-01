@@ -1332,6 +1332,10 @@ pub struct TraceCounts {
     /// Occlusion rays of the pixels' visibility found on the terrain's own
     /// face (`stream_enter`, a volume's dispatch each).
     pub surface_faces: u32,
+    /// Where the first 32 rays of the last occlusion stream started their
+    /// walk past their steps (m; -1: not found on the terrain's face; 0
+    /// where no stream ran).
+    pub ray_skips: [f32; 32],
 }
 
 /// A frame's GPU time (milliseconds).
@@ -2507,6 +2511,16 @@ fn draw_source(plane: bool, counting: bool) -> String {
         .replace("WCOUNT_BOXES", if counting { "if counted { atomicAdd(&counters[9], chunk); }" } else { "" })
         // Rays found on the terrain's own face (`stream_enter`, counters[252]).
         .replace("COUNT(252)", &count(252))
+        // The first 32 occlusion rays' walk starts past their steps
+        // (`steps_start`; -1: not on the terrain's face), counters[160..192].
+        .replace(
+            "SKIP_PROBE",
+            if counting {
+                "if id.x < 32u { atomicStore(&counters[160u + id.x], bitcast<u32>(skip)); }"
+            } else {
+                ""
+            },
+        )
         .replace("COUNT(0)", &count(0))
         .replace("COUNT(2)", &count(2))
         // Diagnostics (counting builds): the chunks one pixel's ray visits
@@ -8550,6 +8564,7 @@ impl ChunkWorld {
                 [words[61][3], words[62][0], words[62][1], words[62][3]].map(|w| w as i32),
             ],
             surface_faces: words[63][0],
+            ray_skips: std::array::from_fn(|k| f32::from_bits(words[40 + k / 4][k % 4])),
         }
     }
 

@@ -2863,41 +2863,6 @@ fn walk_fine(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f
 }
 
 
-// The share of the light a voxel staircase keeps where a ray leaving it is
-// lit as the smooth slope its steps stand for (`Face::skip`: natural steps,
-// smoothed surfaces, cells of a few pixels or less) and passes its own steps
-// (`skip_along`), toward light `l` (unit, the volume's frame), the surface
-// seen from `to_eye`: a staircase standing for a plane of normal n (the
-// slope's, `Face::ground`) has, per unit of the plane, |n_i| of facets
-// facing sign(n_i) along each of its cell axes i (`c`, the cell's frame).
-// Those facing away from the light are dark; the light the plane takes
-// (n . l) falls on those facing it, which would take sum |n_i l_i| if none
-// shaded another, so each keeps (n . l) / that of its area; the surface
-// shows the facets facing the eye, by their area seen from it (the V-cavity
-// shadowing of Torrance and Sparrow, Heitz 2014, with the voxel axes as the
-// facets). Exact for a staircase whose steps shade only its own facets, 1 on
-// a level surface; mixed in by the rule's weight (half the skip's). A ray
-// that walked the steps would find their shadows itself; one that skips them
-// takes this instead, in expectation what the steps let through.
-fn steps_share(f: Face, c: ChunkDraw, l: vec3<f32>, to_eye: vec3<f32>) -> f32 {
-    let w = 0.5 * f.skip;
-    if w <= 0.0 || dot(f.ground, f.ground) == 0.0 { return 1.0; }
-    let axes = mat3x3<f32>(normalize(c.m0.xyz), normalize(c.m1.xyz), normalize(c.m2.xyz));
-    let n = transpose(axes) * f.ground;
-    let side = sign(n);
-    let area = abs(n);
-    let towards_light = side * (transpose(axes) * l);
-    let towards_eye = side * (transpose(axes) * to_eye);
-    let facing = dot(area, max(towards_light, vec3<f32>(0.0)));
-    let away = dot(area, max(-towards_light, vec3<f32>(0.0)));
-    let lit = select(0.0, clamp((facing - away) / facing, 0.0, 1.0), facing > 0.0);
-    let seen = area * max(towards_eye, vec3<f32>(0.0));
-    let total = seen.x + seen.y + seen.z;
-    if total <= 1e-6 { return 1.0; }
-    let shown = dot(seen, select(vec3<f32>(0.0), vec3<f32>(lit), towards_light > vec3<f32>(0.0)));
-    return mix(1.0, shown / total, w);
-}
-
 // Where a ray from hit face `f` along `dir` starts: past the cell steps
 // a slope-lit face stands among (`Face::skip`), until it has risen a cell
 // off the slope (12 cells at most: a grazing ray).
@@ -5559,26 +5524,26 @@ fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
     ask_sun_pages(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), 0.5 * width);
 }
 
-// Where the walk of a ray leaving the terrain's own face (STEPS:
-// `stream_enter` found it on face `s.at.y` of cell chunk `s.at.z`) starts,
-// and the share of the light its steps keep (x the start, y the share): the
-// face lit as a pixel `width` wide sees it (`face_rule`, `face_lit`: natural
-// steps by their slope, smoothed surfaces by theirs, cells of a few pixels
-// or less by the slope around them), its walk past the steps it then stands
-// among (`skip_along`, as the pixels' walks), with the steps' own shade put
-// back (`steps_share`) for the surface seen from the cut's eye (the camera
-// whose pixels these rays are). A face lit by its own normal walks from its
-// origin, share 1.
-fn steps_start(s: RayStart, ray: SceneRay) -> vec2<f32> {
+// Where the walk of a ray leaving the terrain's own face starts (STEPS:
+// `stream_enter` found it on face `s.at.y` of cell chunk `s.at.z`): past the
+// steps its surface's normal already stands for. A face lit by a normal
+// other than its own (natural steps by their slope, smoothed surfaces,
+// cells of a few pixels or less by the slope around them: `face_rule`,
+// `face_lit`, at the footprint the ray carries, the one its surface was
+// shaded at) has those steps' shadowing of each other in its normal: the
+// slope's light per unit of the plane is n . l whatever the facets shade of
+// each other, so a ray that walked them would take that share away a second
+// time. The ray passes them (`skip_along`, as the pixels' walks) and is
+// answered for everything else. A face lit by its own normal walks from its
+// origin.
+fn steps_start(s: RayStart, ray: SceneRay) -> f32 {
     let slot = s.at.z;
     let cell = vec3<i32>(vec3<u32>(s.at.y, s.at.y >> 6u, s.at.y >> 12u) & vec3<u32>(63u));
-    let org = stream_origin(ray);
-    let rule = face_rule(slot, cell, (s.at.y >> 18u) & 3u, (s.at.y >> 20u) & 1u, org, scene_ray_width(ray), vec3<f32>(0.0));
-    if rule.done { return vec2<f32>(bitcast<f32>(s.at.x), 1.0); }
+    let rule = face_rule(slot, cell, (s.at.y >> 18u) & 3u, (s.at.y >> 20u) & 1u, stream_origin(ray), scene_ray_width(ray), vec3<f32>(0.0));
+    if rule.done { return bitcast<f32>(s.at.x); }
     let f = face_lit(rule, slot, cell, rule.ground);
-    if f.skip <= 0.0 { return vec2<f32>(bitcast<f32>(s.at.x), 1.0); }
-    let dir = to_local(ray.dir);
-    return vec2<f32>(skip_along(f, dir), steps_share(f, rule.c, dir, -normalize(org)));
+    if f.skip <= 0.0 { return bitcast<f32>(s.at.x); }
+    return skip_along(f, to_local(ray.dir));
 }
 
 // An occlusion stream: a ray the terrain meets before its end lets nothing
@@ -5588,15 +5553,15 @@ fn steps_start(s: RayStart, ray: SceneRay) -> vec2<f32> {
 // volume, and what the pages let through past that is multiplied in once a
 // ray for every volume they hold (`scene_occlusion_far`); one whose walk ends
 // short of its reach without a hit takes the pages past where it stopped
-// (`far_occlusion`), never "lit", once a ray too. A ray that says it leaves a surface its
-// consumer cannot name (`SCENE_ORIGIN_SURFACE`: a pixel's), as wide as its
-// footprint, is recognised on the terrain's own face by the contract's
-// offset (`scene_surface_offset`), passes the steps its face is lit across
-// and takes their share (`steps_start`); off the terrain (a mesh's pixel)
-// the pages answer it at their finest texels however narrow it is; and it
-// asks for the pages it reads (`ask_ray_pages`). A ray of no width asks for exact geometry (the
-// reference) and one naming a hit's surface (GI's) walks its steps from its
-// origin as before. Its entry stays in its kernel: its rays (toward the
+// (`far_occlusion`), never "lit", once a ray too. A ray that names the
+// surface it leaves (`SCENE_ORIGIN_SURFACE`: a pixel's; or a hit of this
+// tracer's, GI's and the reference's) and is found on the terrain's own face
+// within the contract's bound (twice `scene_surface_offset`) passes the
+// steps its face's normal stands for (`steps_start`) and is walked past
+// them; a pixel's ray with a width off the terrain (a mesh's) is answered by
+// the pages at their finest texels however narrow it is, and pixels' rays
+// ask for the pages they read (`ask_ray_pages`). Its entry stays in its
+// kernel: its rays (toward the
 // sun, to nearby points) walk little, and a start row's write and read cost
 // them more than the entry's registers do.
 @compute @workgroup_size(64)
@@ -5608,29 +5573,34 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     // The origin camera-relative in the world's axes (the pages').
     let p = ray.origin + (ray_frame.origin_hi.xyz - ray_eye.hi.xyz) + (ray_frame.origin_lo.xyz - ray_eye.lo.xyz);
     let width = scene_ray_width(ray);
-    let surface = scene_hit_origin(row) == SCENE_ORIGIN_SURFACE && width > 0.0;
+    // A ray that names the surface it leaves: a pixel's (a surface its
+    // consumer cannot name), or a hit of this tracer's. Found on the
+    // terrain's own face within the contract's bound, it is answered for
+    // everything but the steps that face's normal stands for (`steps_start`).
+    let pixel = scene_hit_origin(row) == SCENE_ORIGIN_SURFACE;
+    let surface = pixel || scene_hit_tracer(row) == ray_frame.tracer.x;
     var start = stream_enter(id.x, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface));
     // A ray from a cell that lets light through starts past it, one from
     // its own steps past them: the pages answer from there too.
     let walks = start.hi.w == START_WALK;
     var past = select(0.0, bitcast<f32>(start.at.x), walks && (start.at.w & THROUGH) != 0u);
-    var share = 1.0;
+    var skip = -1.0;
     if walks && (start.at.w & STEPS) != 0u {
-        let steps = steps_start(start, ray);
-        past = max(steps.x, 0.0);
-        share = steps.y;
-        start.at.x = bitcast<u32>(steps.x);
+        skip = steps_start(start, ray);
+        past = max(skip, 0.0);
+        start.at.x = bitcast<u32>(skip);
     }
+    SKIP_PROBE
     // A pixel of a surface the terrain does not hold (a mesh's: grass, a
     // building), not on its own face: the terrain lies past the offset the
     // ray left it by, and the pages answer it at their finest texels past a
     // band of two walked, as the terrain's own shading lights such pixels
     // (`shadow`: meshes by the pages at their footprint, the finest level
     // at least), however narrow the pixel.
-    let foreign = surface && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
+    let foreign = pixel && width > 0.0 && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
     let footprint = select(width, max(width, 2.0 * sun_occlusion_frame.info.x), foreign);
     let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
-    if surface && first { ask_ray_pages(id.x, ray, p + ray.dir * past, footprint); }
+    if pixel && first { ask_ray_pages(id.x, ray, p + ray.dir * past, footprint); }
     let paged = paged_occlusion(ray, p + ray.dir * past, footprint);
     var reach = ray.t_max;
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
@@ -5655,9 +5625,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if answered {
-        stream_hits[id.x] = scene_occlusion_far(row, vec3<f32>(share * far));
-    } else if share < 1.0 {
-        stream_hits[id.x] = scene_occlusion(row, vec3<f32>(share));
+        stream_hits[id.x] = scene_occlusion_far(row, vec3<f32>(far));
     }
 }
 
