@@ -2,67 +2,67 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "voxel_flight_moon"
-build = "Build: src-r4 16fe32dc9 +changes; plugins/vendor/voxel 36d4784 +changes. Submodules off their pins: plugins/vendor/voxel"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes; plugins/vendor/lights 19c3c55 +changes; plugins/vendor/voxel 8063677 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
 runs = 3
 
 [[value]]
 name = "temporal.speckle_px"
 check = "near"
-reference = 0.14285714285714285
-noise = 0.42857142857142855
-tolerance = 1.2857142857142856
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
 runs = [
     0.0,
     0.0,
-    0.42857142857142855,
+    0.0,
 ]
 
 [[value]]
 name = "temporal.temporal_sd"
 check = "report"
-reference = 0.00017370519427231895
-noise = 0.00001883910069919791
-tolerance = 0.00005651730209759373
+reference = 0.00017828558945702584
+noise = 0.0000007167706342923531
+tolerance = 0.00004457139736425646
 runs = [
-    0.0001669735682962356,
-    0.0001862645947384509,
-    0.0001678774197822703,
+    0.00017876343654655406,
+    0.00017793655828964903,
+    0.00017815677353487445,
 ]
 
 [[value]]
 name = "temporal.temporal_sd_p99"
 check = "report"
-reference = 0.002188234512383739
-noise = 0.00022538600023835897
-tolerance = 0.0006761580007150769
+reference = 0.0022608203192551932
+noise = 0.0000037552090361714363
+tolerance = 0.0005652050798137983
 runs = [
-    0.002123851329088211,
-    0.0023384918458759785,
-    0.002102360362187028,
+    0.002258316846564412,
+    0.0022623897530138493,
+    0.002261754358187318,
 ]
 
 [[value]]
 name = "temporal.mean_dl"
 check = "report"
-reference = 0.00007687400677681534
-noise = 0.000008924024864361314
-tolerance = 0.00002677207459308394
+reference = 0.00008081128867896938
+noise = 0.00000015184396657452932
+tolerance = 0.000020202822169742346
 runs = [
-    0.00007441520244798825,
-    0.00008282335668638955,
-    0.00007338346119606825,
+    0.00008091251799001907,
+    0.0000807177552323588,
+    0.00008080359281453031,
 ]
 
 [[value]]
 name = "temporal.changing_share"
 check = "report"
-reference = 0.0001025925925925926
-noise = 0.00009506944444444447
-tolerance = 0.0002852083333333334
+reference = 0.0001578240740740741
+noise = 0.0000012499999999999762
+tolerance = 0.00003945601851851852
 runs = [
-    0.00008518518518518518,
-    0.00016597222222222225,
-    0.000056620370370370376,
+    0.00015699074074074077,
+    0.00015787037037037036,
+    0.0001586111111111111,
 ]
 
 [[value]]
@@ -80,47 +80,47 @@ runs = [
 [[value]]
 name = "frame_gpu_ms"
 check = "report"
-reference = 20.106666666666666
-noise = 0.10999999999999943
-tolerance = 5.026666666666666
+reference = 37.13666666666666
+noise = 25.059999999999995
+tolerance = 75.17999999999998
 runs = [
-    20.1,
-    20.04,
-    20.18,
+    49.34,
+    41.64,
+    20.43,
 ]
 
 [[value]]
 name = "lit.mad"
 check = "below"
-reference = 0.00024066801296451215
-noise = 0.0003093701899580839
+reference = 0.00017937006234656418
+noise = 0.0002169164473808643
 tolerance = 0.000980392156862745
 runs = [
-    0.00018739781150190808,
-    0.00022523603743354451,
-    0.0003093701899580839,
+    0.0002169164473808643,
+    0.00016480363495384657,
+    0.00015639010470498165,
 ]
 
 [[value]]
 name = "lit.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.0002139626802711847
+noise = 0.00036612551870973675
 tolerance = 0.002
 runs = [
-    1.0001259880907545,
-    1.0000879959997404,
-    0.9997860373197288,
+    1.0003661255187097,
+    0.9998050935166615,
+    0.9998288462554056,
 ]
 
 [[value]]
 name = "lit.tile_max"
 check = "below"
-reference = 0.0021732969261291954
-noise = 0.0025488079603140546
-tolerance = 0.007646423880942164
+reference = 0.0012807300210826934
+noise = 0.0015695020556449899
+tolerance = 0.00470850616693497
 runs = [
-    0.0018087031785398715,
-    0.00216237963953366,
-    0.0025488079603140546,
+    0.0015695020556449899,
+    0.0010686204380666222,
+    0.001204067569536468,
 ]
