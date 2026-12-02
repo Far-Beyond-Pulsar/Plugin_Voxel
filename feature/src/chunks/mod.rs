@@ -9080,9 +9080,10 @@ impl ChunkWorld {
                             2,
                             i.texture_views,
                             i.sampler,
+                            i.entries,
                         );
                         entries.push(wgpu::BindGroupEntry {
-                            binding: 4,
+                            binding: scene::SHORE_FIELDS_BINDING,
                             resource: wgpu::BindingResource::TextureView(
                                 i.water_shore_fields.unwrap_or(&s.swash_fallback_view),
                             ),

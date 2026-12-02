@@ -57,6 +57,8 @@ pub struct SceneMaterialInputs<'a> {
     pub texture_views: &'a [&'a wgpu::TextureView],
     /// The one sampler the table is read through.
     pub sampler: &'a wgpu::Sampler,
+    /// The texture entries, two words per virtual id (`scene_texture_entries`).
+    pub entries: &'a wgpu::Buffer,
     /// Shared Ultra-Water terrain fields; optional when no authored shore map
     /// is active. The texture is a two-layer `shore`/`travel` RGBA32F array.
     pub water_shore_fields: Option<&'a wgpu::TextureView>,
@@ -104,9 +106,13 @@ pub(crate) fn scene_source(draw: &str, capacity: u32) -> String {
     )
 }
 
+/// The binding of the shore fields, after the table's own (2: the sampler, 3: the
+/// textures, 4: the entries). `scene_materials.wgsl` repeats it; a test checks.
+pub(crate) const SHORE_FIELDS_BINDING: u32 = 5;
+
 /// The texture table's binding for a table of `capacity` entries: always
 /// binding arrays (the scene materials need descriptor indexing, see
-/// [`texture_capacity`]). Bound at 2 (the sampler) and 3 (the textures).
+/// [`texture_capacity`]). Bound at 2 (the sampler), 3 (the textures) and 4 (the entries).
 pub(crate) fn table_binding(capacity: u32) -> helio_mats::MaterialBindingConfig {
     helio_mats::MaterialBindingConfig {
         mode: helio_mats::MaterialBindingMode::BindingArray,
@@ -129,7 +135,7 @@ pub(crate) fn layout_entries(capacity: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![storage(0), storage(1)];
     table_binding(capacity).append_layout_entries(&mut entries, 2, stages);
     entries.push(wgpu::BindGroupLayoutEntry {
-        binding: 4,
+        binding: SHORE_FIELDS_BINDING,
         visibility: stages,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -211,6 +217,7 @@ pub fn helio_scene_materials() -> SceneMaterialSource {
             materials: &materials.buffer,
             texture_views: textures.texture_views,
             sampler: textures.sampler,
+            entries: textures.entries,
             water_shore_fields,
             water_shore_params,
             version: (textures.version, materials.epoch),
@@ -220,6 +227,18 @@ pub fn helio_scene_materials() -> SceneMaterialSource {
 
 #[cfg(test)]
 mod tests {
+    /// The shore fields sit right after the table's own bindings (sampler, textures, entries),
+    /// which `scene_materials.wgsl` repeats as a literal.
+    #[test]
+    fn the_shore_fields_binding_follows_the_table() {
+        assert_eq!(super::SHORE_FIELDS_BINDING, 2 + super::table_binding(16).binding_count());
+        let wgsl = include_str!("../../shaders/scene_materials.wgsl");
+        assert!(wgsl.contains(&format!(
+            "@group(2) @binding({}) var water_shore_fields",
+            super::SHORE_FIELDS_BINDING
+        )));
+    }
+
     #[test]
     fn scene_source_replaces_chunk_draw_stub() {
         let draw = include_str!("../../shaders/chunk_draw.wgsl").replace("\r\n", "\n");

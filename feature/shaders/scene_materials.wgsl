@@ -18,7 +18,7 @@ struct SceneMap {
 // gradient; layer 1 holds travel time/front direction/shoaling. state.zw is
 // the map center relative to this frame's eye, matching chunk hit positions.
 struct WaterShoreParams { center_extent: vec4<f32>, state: vec4<f32> }
-@group(2) @binding(4) var water_shore_fields: texture_2d_array<f32>;
+@group(2) @binding(5) var water_shore_fields: texture_2d_array<f32>;
 // Kept in group 3: WGPU forbids uniform buffers in a group that contains
 // descriptor binding arrays (the scene texture table in group 2).
 @group(3) @binding(0) var<uniform> water_shore_params: WaterShoreParams;
@@ -264,6 +264,6 @@ fn voxel_scene_demand(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>,
 // tile `tile_px` pixels wide, if the surface reads it at all.
 fn scene_note(slot: u32, tile_px: f32) {
     if scene_texture_valid(slot) {
-        texture_demand_note_level(slot, scene_texels_per_pixel(slot, tile_px) - 1.0);
+        scene_texture_note_level(slot, scene_texels_per_pixel(slot, tile_px) - 1.0);
     }
 }
