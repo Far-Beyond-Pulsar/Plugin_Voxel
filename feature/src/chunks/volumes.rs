@@ -292,6 +292,10 @@ pub(super) struct DrawLayouts {
     pub local_denoise: [wgpu::BindGroupLayout; 3],
     pub ground: wgpu::BindGroupLayout,
     pub feedback: wgpu::BindGroupLayout,
+    /// The hits the texture demand reads (`scene_demand`), and the buffer it notes
+    /// them in (group 3: `scene::demand_layout`).
+    pub demand_hits: wgpu::BindGroupLayout,
+    pub demand: wgpu::BindGroupLayout,
     /// A ray stream's traces and its surfaces (`chunks::rays`).
     pub rays: wgpu::BindGroupLayout,
     pub ray_occlusion: wgpu::BindGroupLayout,
@@ -605,6 +609,11 @@ impl DrawLayouts {
                 label: Some("chunk feedback"),
                 entries: &[hits[0], hits[1], write(24)],
             }),
+            demand_hits: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("chunk texture demand hits"),
+                entries: &[hits[0], hits[1], float(14)],
+            }),
+            demand: scene::demand_layout(device),
             draw,
             trace,
             seed,
@@ -736,6 +745,9 @@ pub(super) struct DrawPipelines {
     /// shared with `RayKernel::SurfaceFull`.
     pub publish_scene: Option<wgpu::RenderPipeline>,
     pub scene_module: Option<wgpu::ShaderModule>,
+    /// The scene materials' texture demand (`scene_demand`), from the same module:
+    /// what the voxel feedback pass runs in the frame's `Slot::Feedback`.
+    pub scene_demand: Option<wgpu::ComputePipeline>,
 }
 
 impl DrawPipelines {
@@ -959,7 +971,32 @@ impl DrawPipelines {
                         cache: None,
                     },
                 );
-                (pipeline, module)
+                // The texture demand of the hits this publish shows: its own
+                // layout (the hits, the scene table, the demand buffer), so
+                // the shading pipeline above binds no demand.
+                let demand = helio_core::shader::create_compute_pipeline(
+                    device,
+                    wgpu::ComputePipelineDescriptor {
+                        label: Some("chunk texture demand"),
+                        layout: Some(&device.create_pipeline_layout(
+                            &wgpu::PipelineLayoutDescriptor {
+                                label: None,
+                                bind_group_layouts: &[
+                                    Some(&layouts.draw),
+                                    Some(&layouts.demand_hits),
+                                    Some(textures),
+                                    Some(&layouts.demand),
+                                ],
+                                immediate_size: 0,
+                            },
+                        )),
+                        module: &module,
+                        entry_point: Some("scene_demand"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    },
+                );
+                (pipeline, module, demand)
             })
         });
         let seed_outside = kernels.add(|| seed("seed_vertex", "seed_fragment"));
@@ -1083,7 +1120,10 @@ impl DrawPipelines {
         let feedback =
             kernels.add(|| tiled("chunk feedback", &layout(&layouts.feedback), "feedback"));
         kernels.compile();
-        let (publish_scene, scene_module) = publish_scene.take().unzip();
+        let (publish_scene, scene_module, scene_demand) = match publish_scene.take() {
+            Some((pipeline, module, demand)) => (Some(pipeline), Some(module), Some(demand)),
+            None => (None, None, None),
+        };
         Self {
             seed_outside: seed_outside.take(),
             seed_inside: seed_inside.take(),
@@ -1115,6 +1155,7 @@ impl DrawPipelines {
             exits_open: exits_open.take(),
             publish_scene,
             scene_module,
+            scene_demand,
             module,
         }
     }

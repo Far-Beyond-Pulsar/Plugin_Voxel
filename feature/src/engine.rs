@@ -596,6 +596,18 @@ pub fn validation_sources() -> Vec<(String, String)> {
             );
             crate::chunks::shader_sources(plane, &program, wide64, wide64)
                 .into_iter()
+                .flat_map(|(label, source)| {
+                    // The draw again with the scene materials (and their
+                    // texture demand) spliced in, as a device with texture
+                    // binding arrays compiles it.
+                    let textured = label.starts_with("chunk draw").then(|| {
+                        (
+                            format!("{label} (scene materials)"),
+                            crate::chunks::scene::scene_source(&source, 64),
+                        )
+                    });
+                    [Some((label.to_string(), source)), textured].into_iter().flatten()
+                })
                 .map(move |(label, source)| (format!("{label} ({form})"), source))
         })
         .collect()

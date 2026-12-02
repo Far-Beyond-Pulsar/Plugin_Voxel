@@ -9145,6 +9145,75 @@ impl ChunkWorld {
         );
     }
 
+    /// Notes in `demand` (the materials' texture-demand buffer, one word a table
+    /// slot) which mip of each scene texture the hits the last
+    /// [`Self::publish_scene`] showed are read at: one pixel of each 4x4 block,
+    /// `scene_demand`, so what it costs follows the pixels the terrain covers
+    /// and nothing that exists beyond them (not the chunks, not the volumes'
+    /// extent). Returns whether it recorded anything: no (nothing is drawn,
+    /// the form has no scene materials, or no material map is written yet)
+    /// is not a measurement, and the host must not read it as "nothing is
+    /// needed" (`helio_mats::feedback::note_drawn`).
+    pub fn record_scene_demand(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        demand: &wgpu::Buffer,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+    ) -> bool {
+        if !self.drawable {
+            return false;
+        }
+        let (Some(targets), Some(groups)) = (&self.targets, &self.last_groups) else {
+            return false;
+        };
+        let Some((textures, _)) = self.scene_bind_groups(inputs) else {
+            return false;
+        };
+        let cache = &self.gpu_cache;
+        let hits = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk texture demand hits"),
+                layout: &self.layouts.demand_hits,
+                entries: &[
+                    view_entry(4, &cache.view(&targets.distance)),
+                    view_entry(7, &cache.view(&targets.visibility)),
+                    view_entry(14, &cache.view(&targets.normal)),
+                ],
+            },
+        );
+        let noted = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk texture demand"),
+                layout: &self.layouts.demand,
+                entries: &[entry(1, demand)],
+            },
+        );
+        let mut recorded = false;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk texture demand"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(1, &hits, &[]);
+        pass.set_bind_group(2, &textures, &[]);
+        pass.set_bind_group(3, &noted, &[]);
+        for (index, group, rect) in &groups.volumes {
+            let Some(pipeline) = &self.pipelines_of(*index).scene_demand else {
+                continue;
+            };
+            if rect[2] <= rect[0] || rect[3] <= rect[1] {
+                continue;
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            let (x, y) = rect_groups(*rect, 32);
+            pass.dispatch_workgroups(x, y, 1);
+            recorded = true;
+        }
+        recorded
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn publish_with_targets(
         &self,

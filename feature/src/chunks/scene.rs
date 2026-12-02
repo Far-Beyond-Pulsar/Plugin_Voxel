@@ -85,16 +85,19 @@ pub fn texture_capacity(device: &wgpu::Device) -> Option<u32> {
         .then_some(binding.max_textures as u32)
 }
 
-/// The line of chunk_draw.wgsl the scene materials replace: no scene surface.
-pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), false);\n}";
+/// The lines of chunk_draw.wgsl the scene materials replace: no scene surface,
+/// and no demand to note for one (`scene_demand`).
+pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), false);\n}\nfn voxel_scene_demand(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {}";
 
 /// chunk_draw.wgsl with the scene materials spliced in for a texture table
-/// of `capacity` entries, and Helio's specular anti-aliasing, which they
-/// shade normal maps with.
+/// of `capacity` entries, their texture demand note (`texture_demand.wgsl`:
+/// only `scene_demand` calls it) and Helio's specular anti-aliasing, which
+/// they shade normal maps with.
 pub(crate) fn scene_source(draw: &str, capacity: u32) -> String {
-    let real = include_str!("../../shaders/scene_materials.wgsl")
-        .replace("MATERIAL_TEXTURES", &format!("{capacity}"))
-        + "\n"
+    let real = helio_mats::inline_texture_demand(
+        &include_str!("../../shaders/scene_materials.wgsl")
+            .replace("MATERIAL_TEXTURES", &format!("{capacity}")),
+    ) + "\n"
         + helio_mats::SPECULAR_AA;
     format!(
         "enable wgpu_binding_array;\n{}",
@@ -137,6 +140,26 @@ pub(crate) fn layout_entries(capacity: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
         count: None,
     });
     entries
+}
+
+/// The texture demand's group (3, binding 1; `scene_materials.wgsl`): the
+/// materials' table buffer of one word a slot, written by `scene_demand` only.
+/// A group of its own beside the shore's uniform, which the shading
+/// pipelines bind, so they bind nothing that records.
+pub(crate) fn demand_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("chunk texture demand"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
 }
 
 /// Water's frame parameters use a separate group because WGPU forbids a
