@@ -28,7 +28,10 @@ gate runs by small amounts (`lum_ratio` 0.9972 to 0.9975 against ± 0.002,
 speckles 2.9 to 4.6 against 1.6 ± 1.2), and eight bless runs that happened to
 settle at one frame (409) did not show it where a gate run settling at 355
 did: the settle frame follows the workers' wall clock, the frame's sampling
-the frame index."""
+the frame index. And the tour counts only frames that were drawn: a window
+whose surface gives no texture (occluded, a timeout on a shared GPU) draws
+nothing, and a run that counted such frames shot at "frame 6000" after about
+1,200 (speckles 7.9, lit `tile_max` 0.0040)."""
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
@@ -179,7 +182,7 @@ exe = "voxel_flight"
 package = "helio-voxel-examples"
 args = ["{out}", "1600", "900"]
 timeout_s = 1500
-env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "2000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_HOLD = "ground", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "3000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "4500", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -209,7 +212,16 @@ The view that showed r3's glowing discs (the reservoir's receiver packed at
 (a reservoir's grazing sample read against other bits than its W was taken
 with, multiplied by the reuse after the camera's placement); a fault in
 the editor's own wiring (its pipeline, settings, plugins) that the examples do
-not share."""
+not share.
+
+Its capture is the frame at which the editor goes idle, and the index of that
+frame follows the wall clock (the start went idle at frames 1,145, 1,146 and
+near 4,000 in different runs): its indirect read 1.002 against 1.000 +- 0.002
+in two branches whose changes do not reach it. Drawing on to a fixed frame
+after the idle one (tried: the renderer's keep-rendering switch) is not the
+fix as it stands: one of three runs then did not go idle again within 1,500
+frames at the next view (content streaming, `needs_frame`), and one did not
+exit. Open; rendering.md, the integration's note."""
 exe = "voxel_editor_harness"
 package = "voxel_plugin"
 example = true
