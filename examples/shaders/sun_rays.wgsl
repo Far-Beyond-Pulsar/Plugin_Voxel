@@ -104,9 +104,10 @@ fn sun_rays_emit(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
 @compute @workgroup_size(1)
 fn sun_rays_header() {
     let count = atomicLoad(&header[3]);
-    atomicStore(&header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&header[1], 1u);
-    atomicStore(&header[2], 1u);
+    let header_groups = ray_stream_groups(count);
+    atomicStore(&header[0], header_groups.x);
+    atomicStore(&header[1], header_groups.y);
+    atomicStore(&header[2], header_groups.z);
     ray_count[0] = count;
 }
 
@@ -116,11 +117,11 @@ fn add(stat: u32, value: u32) {
 
 // Each ray's answer against the terrain's visibility at its pixel, summed a
 // workgroup at a time.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn sun_rays_compare(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li < 12u { atomicStore(&w_stats[li], 0u); }
     workgroupBarrier();
-    let r = id.x;
+    let r = ray_stream_row(id);
     if r < ray_count[0] {
         let owner = owners[r];
         let index = owner & ~FACES_SUN;

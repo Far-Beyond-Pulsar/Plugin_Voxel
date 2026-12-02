@@ -5324,10 +5324,11 @@ fn stream_run() -> u32 {
 // (its first ray's dither places it during a level's fade; the walks then
 // take their own); outside, each ray enters where it reaches the volume
 // (START_RAYS: `ray_enter_nearest` places them).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
-    let first = id.x * stream_run();
-    if first >= ray_header.count || id.x >= arrayLength(&run_starts) { return; }
+    let row = ray_stream_row(id);
+    let first = row * stream_run();
+    if first >= ray_header.count || row >= arrayLength(&run_starts) { return; }
     let ray = stream_rays[first];
     var s = start_missed();
     if ray.t_max <= 0.0 {
@@ -5337,7 +5338,7 @@ fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
         s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), 0.0);
         if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 { s.hi.w = START_RAYS; }
     }
-    run_starts[id.x] = s;
+    run_starts[row] = s;
 }
 
 // Whether ray `index` starts from its run's row (`ray_enter_runs`).
@@ -5347,27 +5348,29 @@ fn run_start(index: u32) -> bool {
 
 // The starts of a nearest-hit stream's rays, within what each row leaves
 // (`scene_hit_reach`): those not in a run that starts as one.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_enter_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count || run_start(id.x) { return; }
-    let ray = stream_rays[id.x];
+    let row = ray_stream_row(id);
+    if row >= ray_header.count || run_start(row) { return; }
+    let ray = stream_rays[row];
     var s = start_missed();
-    if stream_sees(ray) { s = stream_enter(id.x, ray, scene_hit_reach(ray, stream_hits[id.x]), 0.0); }
-    ray_starts[id.x] = s;
+    if stream_sees(ray) { s = stream_enter(row, ray, scene_hit_reach(ray, stream_hits[row]), 0.0); }
+    ray_starts[row] = s;
 }
 
 // A nearest-hit stream: each ray's nearest terrain within what its row
 // leaves, written where nearer.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
+    let row = ray_stream_row(id);
+    if row >= ray_header.count { return; }
     var start: RayStart;
-    if run_start(id.x) { start = run_starts[id.x / stream_run()]; } else { start = ray_starts[id.x]; }
+    if run_start(row) { start = run_starts[row / stream_run()]; } else { start = ray_starts[row]; }
     if start.hi.w == START_MISS { return; }
-    let ray = stream_rays[id.x];
-    let s = stream_walk(id.x, ray, start, scene_hit_reach(ray, stream_hits[id.x]));
+    let ray = stream_rays[row];
+    let s = stream_walk(row, ray, start, scene_hit_reach(ray, stream_hits[row]));
     if !s.hit { return; }
-    stream_hits[id.x] = stream_hit(s.end.t, s.inside, s.end.slot, s.end.cell, s.end.axis, s.end.sign, s.end.material);
+    stream_hits[row] = stream_hit(s.end.t, s.inside, s.end.slot, s.end.cell, s.end.axis, s.end.sign, s.end.material);
 }
 
 // `params.volume.w` of the cut's first volume (its dispatch asks for the
@@ -5564,11 +5567,12 @@ fn steps_start(s: RayStart, ray: SceneRay) -> f32 {
 // kernel: its rays (toward the
 // sun, to nearby points) walk little, and a start row's write and read cost
 // them more than the entry's registers do.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
-    let ray = stream_rays[id.x];
-    let row = stream_hits[id.x];
+    let i = ray_stream_row(id);
+    if i >= ray_header.count { return; }
+    let ray = stream_rays[i];
+    let row = stream_hits[i];
     if !stream_sees(ray) || row.t > 0.0 { return; }
     // The origin camera-relative in the world's axes (the pages').
     let p = ray.origin + (ray_frame.origin_hi.xyz - ray_eye.hi.xyz) + (ray_frame.origin_lo.xyz - ray_eye.lo.xyz);
@@ -5579,7 +5583,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     // everything but the steps that face's normal stands for (`steps_start`).
     let pixel = scene_hit_origin(row) == SCENE_ORIGIN_SURFACE;
     let surface = pixel || scene_hit_tracer(row) == ray_frame.tracer.x;
-    var start = stream_enter(id.x, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface));
+    var start = stream_enter(i, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface));
     // A ray from a cell that lets light through starts past it, one from
     // its own steps past them: the pages answer from there too.
     let walks = start.hi.w == START_WALK;
@@ -5600,13 +5604,13 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let foreign = pixel && width > 0.0 && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
     let footprint = select(width, max(width, 2.0 * sun_occlusion_frame.info.x), foreign);
     let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
-    if pixel && first { ask_ray_pages(id.x, ray, p + ray.dir * past, footprint); }
+    if pixel && first { ask_ray_pages(i, ray, p + ray.dir * past, footprint); }
     let paged = paged_occlusion(ray, p + ray.dir * past, footprint);
     var reach = ray.t_max;
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
-    let end = stream_walk(id.x, ray, start, reach);
+    let end = stream_walk(i, ray, start, reach);
     if end.hit {
-        stream_hits[id.x] = scene_occlusion(row, vec3<f32>(0.0));
+        stream_hits[i] = scene_occlusion(row, vec3<f32>(0.0));
         return;
     }
     // The pages are one answer for every volume they hold: taken once a ray
@@ -5625,7 +5629,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if answered {
-        stream_hits[id.x] = scene_occlusion_far(row, vec3<f32>(far));
+        stream_hits[i] = scene_occlusion_far(row, vec3<f32>(far));
     }
 }
 
@@ -5703,28 +5707,30 @@ fn stream_ours(hit: SceneHit) -> bool {
 
 // The surfaces of a `Diffuse` stream's hits this volume found
 // (`diffuse_surface`).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_surface(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
-    let hit = stream_hits[id.x];
+    let row = ray_stream_row(id);
+    if row >= ray_header.count { return; }
+    let hit = stream_hits[row];
     if !stream_ours(hit) { return; }
-    let f = stream_face(stream_rays[id.x], hit);
-    stream_surfaces[id.x] = scene_surface_pack(diffuse_surface(f), to_world(f.normal));
+    let f = stream_face(stream_rays[row], hit);
+    stream_surfaces[row] = scene_surface_pack(diffuse_surface(f), to_world(f.normal));
 }
 
 // The surfaces of a `Full` stream's hits this volume found: each shaded as
 // the G-buffer's publish shades the face (`voxel_surface`), at the ray's
 // footprint; a hit in rock, or from inside, the diffuse surface (no face
 // to shade).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_surface_full(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
-    let hit = stream_hits[id.x];
+    let row = ray_stream_row(id);
+    if row >= ray_header.count { return; }
+    let hit = stream_hits[row];
     if !stream_ours(hit) { return; }
-    let f = stream_face(stream_rays[id.x], hit);
+    let f = stream_face(stream_rays[row], hit);
     var surface = diffuse_surface(f);
     if f.slot != NONE && !scene_hit_inside(hit) {
         surface = voxel_surface(f.slot, f.cell, f.axis, f.sign, f.material, f.position, f.dir, f.shading, f.footprint);
     }
-    stream_surfaces[id.x] = scene_surface_pack(surface, to_world(f.normal));
+    stream_surfaces[row] = scene_surface_pack(surface, to_world(f.normal));
 }

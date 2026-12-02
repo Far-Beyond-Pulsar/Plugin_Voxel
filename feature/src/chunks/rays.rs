@@ -663,7 +663,8 @@ impl StreamTracer {
         // The runs' starts: a thread a run, over as many as the rays' rows
         // hold (those past the header's count return at once).
         let rows = stream.rays.size() / helio_frame_api::rays::stream::SceneRay::BYTES;
-        let run_groups = rows.div_ceil(u64::from(self.run)).div_ceil(64) as u32;
+        let runs = rows.div_ceil(u64::from(self.run)) as u32;
+        let [run_x, run_y, _] = helio_frame_api::rays::stream::groups(runs);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("voxel rays"),
             timestamp_writes: timing,
@@ -678,7 +679,7 @@ impl StreamTracer {
             if self.class == RayClass::Nearest {
                 if self.run > 1 {
                     pass.set_pipeline(kernels.get(RayKernel::EnterRuns));
-                    pass.dispatch_workgroups(run_groups, 1, 1);
+                    pass.dispatch_workgroups(run_x, run_y, 1);
                 }
                 pass.set_pipeline(kernels.get(RayKernel::EnterNearest));
                 pass.dispatch_workgroups_indirect(stream.header, 0);
