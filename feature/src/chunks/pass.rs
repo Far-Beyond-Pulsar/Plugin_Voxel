@@ -1148,6 +1148,94 @@ impl RenderPass for VoxelCapturePass {
     }
 }
 
+/// The terrain's texture feedback (`helio_mats::feedback`), in the frame's
+/// `Slot::Feedback` after the G-buffer: notes which mip of each scene texture
+/// the terrain the frame shows is read at, for the host's texture residency.
+/// Without it a texture only the terrain shows (`scene_materials.wgsl` reads
+/// the materials' table itself) is never seen to be wanted.
+///
+/// It draws nothing and owns nothing: the primary graph's [`ChunkWorld`] (the
+/// [`ChunkPass`] publishes it as [`VOXEL_WORLD_RESOURCE`], as it does for the
+/// capture views) holds the hits of the frame and the compiled `scene_demand`
+/// kernel, and the materials' table holds the buffer to note in. A frame the
+/// feedback does not run in (`helio_mats::feedback::PERIOD`), a world with no
+/// drawable hits and a device without the scene materials record nothing and
+/// do not count as a measurement. What it costs is one load of the hit's words
+/// for a sixteenth of the pixels the terrain covers: it follows the pixels,
+/// never the chunks or the world's extent.
+pub struct VoxelFeedbackPass {
+    /// The resolution the table measures at (`helio_mats::FeedbackLayout`): the
+    /// block of pixels one thread of `scene_demand` stands for.
+    layout: helio_mats::FeedbackLayout,
+}
+
+impl VoxelFeedbackPass {
+    pub fn new(layout: helio_mats::FeedbackLayout) -> Self {
+        Self { layout }
+    }
+}
+
+impl RenderPass for VoxelFeedbackPass {
+    fn name(&self) -> &'static str {
+        "VoxelFeedback"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &[helio_mats::MATERIAL_TEXTURES]
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        builder.read_optional(helio_mats::MATERIAL_TEXTURES);
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _: &'a wgpu::TextureView,
+        _: &'a wgpu::TextureView,
+        _: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let Some(world_ref) = ctx
+            .registry
+            .get::<VoxelWorldRef<'_>>(helio_core::ResourceKey::new(VOXEL_WORLD_RESOURCE))
+        else {
+            return Ok(());
+        };
+        let Some(textures) = ctx
+            .registry
+            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
+        else {
+            return Ok(());
+        };
+        // Not a render the pass runs in (its cadence, off, or a multiview frame).
+        if helio_mats::feedback::skips(ctx.registry) {
+            return Ok(());
+        }
+        let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
+        let recorded = {
+            let mut cmds = ctx.graphics_cmds();
+            world_ref.world.record_scene_demand(
+                &mut cmds,
+                textures.demand,
+                textures.feedback,
+                self.layout.divisor,
+                scene_inputs,
+            )
+        };
+        if recorded {
+            helio_mats::feedback::note_drawn_at(ctx.registry, self.layout.divisor);
+        }
+        Ok(())
+    }
+}
+
 /// Surface smoothing within 0 to 1.
 fn clean_smoothing(smoothing: f32) -> f32 {
     if smoothing.is_finite() {

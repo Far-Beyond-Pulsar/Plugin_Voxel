@@ -10,14 +10,14 @@
 
 use std::sync::Arc;
 
-use helio_feature_api::{BuildEnv, Feature, FeatureRegistrar, NodeDescriptor, ParamDesc};
+use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, NodeDescriptor, ParamDesc};
 use helio_frame_api::lighting::indirect_occlusion;
 use helio_frame_api::rays::stream::{RegisterRayTracer, Tracer};
-use helio_frame_api::{FrameNode, Phase};
+use helio_frame_api::{FrameNode, Phase, Slot};
 
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
 use crate::chunks::{
-    pass::{ChunkPass, VoxelCapturePass},
+    pass::{ChunkPass, VoxelCapturePass, VoxelFeedbackPass},
     Capacity, LightingConfig, ResidencyConfig,
 };
 
@@ -149,6 +149,32 @@ impl Feature for VoxelFeature {
             .with_param(ParamDesc::boolean("enabled", "Enabled", true))
             .with_generated_pins()
             .drawer(Phase::GBuffer, 40),
+        );
+        // The terrain's texture feedback (`helio_mats::feedback`): which mip of
+        // each scene texture the terrain on screen is read at, noted from the
+        // hits the chunk node published, for texture streaming. One pixel of
+        // each 4x4 block, so it costs what the terrain's pixels cost.
+        registrar.node(
+            pass_node(
+                "voxel_feedback",
+                "Feedback: Voxel Textures",
+                "Passes: Feedback",
+                "The scene textures the voxel terrain on screen reads, and at which mip (texture streaming's demand), noted from the hits the chunk node traced. One pixel of each 4x4 block; draws nothing. Builds nothing without VoxelSettings.",
+                |build| {
+                    let layout = build
+                        .env
+                        .setting::<helio_mats::FeedbackLayout>()
+                        .copied()
+                        .unwrap_or_default();
+                    // Off: no kind registers a feedback pass (`helio_mats::FeedbackLayout`).
+                    if !layout.enabled || !draws_terrain(build.env) {
+                        return Ok(());
+                    }
+                    build.graph.add_pass(Box::new(VoxelFeedbackPass::new(layout)));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Feedback, 30),
         );
     }
 }

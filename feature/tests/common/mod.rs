@@ -211,3 +211,34 @@ pub fn trace_stream_detailed(
         .unwrap_or_default();
     (hits, surfaces)
 }
+
+/// A device as the engine requests it with the renderer's own features and
+/// limits (`helio::required_wgpu_features`: texture binding arrays among them),
+/// for what draws terrain textured by the scene's materials. None without an
+/// adapter, and with `PULSAR_REQUIRE_GPU=1` that is a failure, not a skip.
+pub fn bindless_gpu() -> Option<&'static Gpu> {
+    static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
+    let gpu = GPU
+        .get_or_init(|| {
+            let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+            let adapter =
+                pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_features: helio::required_wgpu_features(adapter.features()),
+                    required_limits: helio::required_wgpu_limits(adapter.limits()),
+                    experimental_features: helio::required_experimental_features(
+                        adapter.features(),
+                    ),
+                    ..Default::default()
+                }))
+                .ok()?;
+            Some(Gpu { device, queue })
+        })
+        .as_ref();
+    assert!(
+        gpu.is_some() || std::env::var_os("PULSAR_REQUIRE_GPU").is_none_or(|v| v != "1"),
+        "PULSAR_REQUIRE_GPU=1 and no adapter with the renderer's features"
+    );
+    gpu
+}

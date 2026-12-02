@@ -7387,3 +7387,267 @@ fn a_rebuilt_pass_keeps_the_world_unless_its_capacity_changed() {
     changed.precompile(&gpu.device, &gpu.queue, &frame);
     assert!(changed.has_world());
 }
+
+/// The terrain's texture feedback (`ChunkWorld::record_scene_demand`, the
+/// frame's `Slot::Feedback`): a texture only the terrain shows is noted, at the
+/// mip its nearest pixel reads it at, and a texture no face uses is not. The
+/// face's material rows are the scene's: every voxel material shows row 0,
+/// whose base colour is slot 1 (1024 texels), a tile of one voxel; slot 2 is
+/// loaded and unused. The shader picks one pixel of each 4x4 block a frame, so
+/// 16 frames visit every pixel and the buffer holds the finest of them all,
+/// which the test computes from the hits: a texel is `texture / tile_px` of a
+/// pixel, the level its half-pixel read (`scene_sample`) takes, less nothing
+/// (unclamped: a texture too coarse says so with a negative level).
+#[test]
+fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_them() {
+    use helio_pass_voxel_planet::chunks::scene::{SceneMaterialInputs, VoxelMaterialMap, SLOTS};
+
+    const BIAS: i64 = 16;
+    const UNSEEN: u32 = u32::MAX;
+    let Some(gpu) = common::bindless_gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: voxel texture demand");
+        return;
+    };
+    if helio_pass_voxel_planet::chunks::scene::texture_capacity(&gpu.device).is_none() {
+        assert!(
+            std::env::var_os("PULSAR_REQUIRE_GPU").is_none_or(|v| v != "1"),
+            "PULSAR_REQUIRE_GPU=1 and the device has no texture binding arrays"
+        );
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_BINDING_ARRAYS: voxel texture demand");
+        return;
+    }
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
+    let mut world = World::new(gpu, &planet);
+
+    let (materials, views, sampler) = scene_textures(gpu);
+    let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
+    let mut map = VoxelMaterialMap::default();
+    for material in 0..SLOTS as u32 {
+        map.set(material, 0, 0, 0, 0.0);
+    }
+    world.chunks.set_material_map(&map);
+    let entries = helio_mats::create_identity_entries(&gpu.device, view_refs.len().max(1));
+    let inputs = || SceneMaterialInputs {
+        materials: &materials,
+        texture_views: &view_refs,
+        sampler: &sampler,
+        entries: &entries,
+        water_shore_fields: None,
+        water_shore_params: None,
+        version: (1, 1),
+    };
+
+    let hits = world.settle(gpu, &planet, &view);
+    let demand = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test texture demand"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue
+        .write_buffer(&demand, 0, bytemuck::cast_slice(&[UNSEEN; 4]));
+    // The table's feedback parameters (`helio_mats::TextureFeedbackParams`): the pass
+    // follows its sweep, which names a texel of each block a run; 16 runs of the
+    // default 4x4 block visit them all.
+    let layout = helio_mats::FeedbackLayout::default();
+    let params = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test texture feedback parameters"),
+        size: std::mem::size_of::<helio_mats::feedback::TextureFeedbackParams>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    for run in 0..u64::from(layout.block_texels()) {
+        world.frame(gpu, &planet, &view, None);
+        let origin = helio_mats::feedback::origin(
+            helio_mats::SamplePattern::Bayer,
+            layout.divisor,
+            run,
+        );
+        gpu.queue.write_buffer(
+            &params,
+            0,
+            bytemuck::bytes_of(&helio_mats::feedback::TextureFeedbackParams::new(
+                origin,
+                layout,
+                helio_mats::FeedbackConfig::default(),
+            )),
+        );
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let recorded = world.chunks.record_scene_demand(
+            &mut helio_core::CommandRecorder::from_encoder(&mut encoder),
+            &demand,
+            &params,
+            layout.divisor,
+            Some(inputs()),
+        );
+        gpu.queue.submit([encoder.finish()]);
+        assert!(recorded, "a settled world with a material map records");
+    }
+    let words = read_words(gpu, &demand);
+
+    // The finest level any pixel reads slot 1 at, from the hits.
+    let view_proj = view.view_proj(&planet);
+    let voxel = planet.grid().voxel_size();
+    let mut finest = i64::MAX;
+    let [w, h] = view.size;
+    for y in 0..h {
+        for x in 0..w - 1 {
+            let Some(hit) = hits[(y * w + x) as usize] else {
+                continue;
+            };
+            let step = view.pixel_dir(view_proj, x + 1, y) - view.pixel_dir(view_proj, x, y);
+            let pixel_m = hit.distance * step.length();
+            let level = ((1024.0 * pixel_m / voxel).log2() - 1.0).floor() as i64;
+            finest = finest.min(level);
+        }
+    }
+    assert!(finest != i64::MAX, "the view shows terrain");
+    let noted = i64::from(words[1]) - BIAS;
+    eprintln!("slot 1 noted at level {noted}, the hits' finest {finest}; words {words:?}");
+    assert_ne!(words[1], UNSEEN, "the terrain's texture was noted");
+    assert!(
+        (noted - finest).abs() <= 1,
+        "noted level {noted}, the nearest pixel reads {finest}"
+    );
+    assert_eq!(words[0], UNSEEN, "the fallback slot is no face's texture");
+    assert_eq!(words[2], UNSEEN, "a loaded texture no face uses is unseen");
+}
+
+/// The scene's materials of the texture demand tests: one row whose base colour
+/// is slot 1, and three textures (slot 0 the white 1x1 fallback, slot 1 of 1024
+/// texels, slot 2 of 256 that no face uses) with the table's sampler.
+fn scene_textures(gpu: &Gpu) -> (wgpu::Buffer, Vec<wgpu::TextureView>, wgpu::Sampler) {
+    let none = helio_mats::GpuMaterial::NO_TEXTURE;
+    let row = helio_mats::GpuMaterial {
+        base_color: [1.0; 4],
+        emissive: [0.0; 4],
+        roughness_metallic: [0.5, 0.0, 1.5, 0.0],
+        tex_base_color: 1,
+        tex_normal: none,
+        tex_roughness: none,
+        tex_emissive: none,
+        tex_occlusion: none,
+        workflow: 0,
+        flags: 0,
+        material_class: 0,
+        class_params: [0.0; 4],
+    };
+    let materials = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test scene materials"),
+        size: std::mem::size_of::<helio_mats::GpuMaterial>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue
+        .write_buffer(&materials, 0, bytemuck::bytes_of(&row));
+    let views = [1u32, 1024, 256]
+        .iter()
+        .map(|&size| {
+            gpu.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("test scene texture"),
+                    size: wgpu::Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        })
+        .collect();
+    (materials, views, gpu.device.create_sampler(&Default::default()))
+}
+/// What the terrain's texture feedback costs a frame, by view size
+/// (`cargo test --release -p helio-pass-voxel-planet --test chunks --
+/// --ignored --nocapture scene_demand_cost`): 64 records in one submission
+/// against 64 empty compute passes, GPU and driver together, median of 9. It
+/// follows the pixels of the view (a sixteenth of them), nothing else.
+#[test]
+#[ignore = "a measurement"]
+fn scene_demand_cost() {
+    use helio_pass_voxel_planet::chunks::scene::{SceneMaterialInputs, VoxelMaterialMap, SLOTS};
+
+    let Some(gpu) = common::bindless_gpu() else { return };
+    if helio_pass_voxel_planet::chunks::scene::texture_capacity(&gpu.device).is_none() {
+        return;
+    }
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let (materials, views, sampler) = scene_textures(gpu);
+    let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
+    let demand = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test texture demand"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let params = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test texture feedback parameters"),
+        size: std::mem::size_of::<helio_mats::feedback::TextureFeedbackParams>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let time = |submit: &dyn Fn(&mut wgpu::CommandEncoder)| {
+        let mut samples: Vec<f64> = (0..9)
+            .map(|_| {
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                submit(&mut encoder);
+                let started = std::time::Instant::now();
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                started.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[4]
+    };
+    for size in [[320u32, 180], [480, 270], [640, 360]] {
+        let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+        let mut world = World::new(gpu, &planet);
+        let mut map = VoxelMaterialMap::default();
+        for material in 0..SLOTS as u32 {
+            map.set(material, 0, 0, 0, 0.0);
+        }
+        world.chunks.set_material_map(&map);
+        world.settle(gpu, &planet, &view);
+        let entries = helio_mats::create_identity_entries(&gpu.device, view_refs.len().max(1));
+        let inputs = || SceneMaterialInputs {
+            materials: &materials,
+            texture_views: &view_refs,
+            sampler: &sampler,
+            entries: &entries,
+            water_shore_fields: None,
+            water_shore_params: None,
+            version: (1, 1),
+        };
+        let empty = time(&|encoder| {
+            for _ in 0..64 {
+                drop(encoder.begin_compute_pass(&Default::default()));
+            }
+        });
+        let recorded = time(&|encoder| {
+            let mut recorder = helio_core::CommandRecorder::from_encoder(encoder);
+            for _ in 0..64 {
+                assert!(world
+                    .chunks
+                    .record_scene_demand(&mut recorder, &demand, &params, 4, Some(inputs())));
+            }
+        });
+        eprintln!(
+            "scene demand {}x{}: {:.1} us a record over an empty pass ({recorded:.0} us for 64, {empty:.0} us empty)",
+            size[0],
+            size[1],
+            (recorded - empty) / 64.0
+        );
+    }
+}

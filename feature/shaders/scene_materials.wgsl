@@ -12,16 +12,32 @@ struct SceneMap {
 
 @group(2) @binding(0) var<storage, read> scene_map: SceneMap;
 @group(2) @binding(1) var<storage, read> scene_materials: array<GpuMaterial>;
-@group(2) @binding(2) var scene_sampler: sampler;
-@group(2) @binding(3) var scene_textures: binding_array<texture_2d<f32>, MATERIAL_TEXTURES>;
+//!declare scene_texture_table(2, 2)
+//!use scene_texture_table
 // Shared with WaterSim. Layer 0 holds terrain height/coast distance/coast
 // gradient; layer 1 holds travel time/front direction/shoaling. state.zw is
 // the map center relative to this frame's eye, matching chunk hit positions.
 struct WaterShoreParams { center_extent: vec4<f32>, state: vec4<f32> }
-@group(2) @binding(4) var water_shore_fields: texture_2d_array<f32>;
+@group(2) @binding(5) var water_shore_fields: texture_2d_array<f32>;
 // Kept in group 3: WGPU forbids uniform buffers in a group that contains
 // descriptor binding arrays (the scene texture table in group 2).
 @group(3) @binding(0) var<uniform> water_shore_params: WaterShoreParams;
+// The texture demand's buffer (`texture_demand.wgsl`: the mip each table slot
+// is read at, for the host's texture residency). Group 3 as well, for the
+// same reason, and only `scene_demand` (chunk_draw.wgsl) writes it: the
+// shading entries (`publish`, the ray surfaces) never touch it, so the
+// terrain's shading keeps its early work and its bindings (a shader with a
+// storage write has side effects), and the demand costs what the pixels of one
+// block in sixteen cost (`helio_mats::feedback`).
+//!use texture_demand
+//!declare texture_demand_at(3, 1)
+// The table's feedback parameters, in the same group: the block's side (the feedback
+// resolution, as every kind's feedback pass follows it).
+//!declare texture_feedback_params(3, 2)
+
+fn voxel_demand_block() -> u32 {
+    return max(texture_feedback.decimate, 1u);
+}
 
 fn swash_hash12(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
@@ -112,6 +128,44 @@ fn tile_coord(b: i32, t: f32, span: f32, tile: i32) -> f32 {
     return select(fract(x), min(x, 0.99999), x <= 1.0);
 }
 
+// Where material `m`'s texture is read on a face (`voxel_scene_surface` and
+// `voxel_scene_demand` both ask, so the surface that is shaded and the demand
+// that is noted for it cannot disagree): the scene material row of the face
+// (`MATERIAL_NO_TEXTURE`: the voxel material has none there), the texture
+// coordinate, and how many pixels the material's tile spans on screen.
+struct SceneFace {
+    row: u32,
+    uv: vec2<f32>,
+    tile_px: f32,
+}
+
+fn voxel_scene_face(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) -> SceneFace {
+    let faces = scene_map.faces[min(m, 31u)];
+    var row = faces.y;
+    if axis == 2u {
+        row = select(faces.z, faces.x, sign == 1u);
+    }
+    if row == MATERIAL_NO_TEXTURE || row >= arrayLength(&scene_materials) {
+        return SceneFace(MATERIAL_NO_TEXTURE, vec2<f32>(0.0), 0.0);
+    }
+    let tile = max(i32(round(bitcast<f32>(faces.w) / params.planet.y)), 1);
+    let span = f32(1u << min(level, 15u));
+    let base = cell << vec3<u32>(min(level, 15u));
+    // u along the face's first index, v down its second (down a side).
+    var uv = vec2<f32>(tile_coord(base.x, in_cell.x, span, tile), tile_coord(base.y, in_cell.y, span, tile));
+    if axis == 0u {
+        uv = vec2<f32>(tile_coord(base.y, in_cell.y, span, tile), 1.0 - tile_coord(base.z, in_cell.z, span, tile));
+    } else if axis == 1u {
+        uv = vec2<f32>(tile_coord(base.x, in_cell.x, span, tile), 1.0 - tile_coord(base.z, in_cell.z, span, tile));
+    }
+    uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.99999));
+    // A texture's pixels on screen; a texel a half pixel wide (not a whole
+    // one): TSR averages the jittered samples, so the detail the mip would
+    // have averaged away is rebuilt.
+    let tile_px = f32(tile) * params.planet.y / max(pixel_m, 1e-6);
+    return SceneFace(row, uv, tile_px);
+}
+
 // Material `m`'s surface on a face of cell `cell` (its index at `level`) of
 // `level` (`axis` 2 is the radial one: a top face is its sign 1, a bottom
 // its sign 0). `in_cell` is the hit's place in the cell. A texture spans
@@ -128,51 +182,34 @@ fn tile_coord(b: i32, t: f32, span: f32, tile: i32) -> f32 {
 fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {
     let swash = select(vec3<f32>(0.0), swash_at(world_xz_from_eye), axis == 2u && sign == 1u);
     let none = VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, swash, false);
-    let faces = scene_map.faces[min(m, 31u)];
-    var row = faces.y;
-    if axis == 2u {
-        row = select(faces.z, faces.x, sign == 1u);
-    }
-    if row == MATERIAL_NO_TEXTURE || row >= arrayLength(&scene_materials) {
+    let face = voxel_scene_face(m, axis, sign, level, cell, in_cell, pixel_m);
+    if face.row == MATERIAL_NO_TEXTURE {
         return none;
     }
-    let material = scene_materials[row];
-    let tile = max(i32(round(bitcast<f32>(faces.w) / params.planet.y)), 1);
-    let span = f32(1u << min(level, 15u));
-    let base = cell << vec3<u32>(min(level, 15u));
-    // u along the face's first index, v down its second (down a side).
-    var uv = vec2<f32>(tile_coord(base.x, in_cell.x, span, tile), tile_coord(base.y, in_cell.y, span, tile));
-    if axis == 0u {
-        uv = vec2<f32>(tile_coord(base.y, in_cell.y, span, tile), 1.0 - tile_coord(base.z, in_cell.z, span, tile));
-    } else if axis == 1u {
-        uv = vec2<f32>(tile_coord(base.x, in_cell.x, span, tile), 1.0 - tile_coord(base.z, in_cell.z, span, tile));
-    }
-    uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.99999));
-    // A texture's pixels on screen; a texel a half pixel wide (not a whole
-    // one): TSR averages the jittered samples, so the detail the mip would
-    // have averaged away is rebuilt.
-    let tile_px = f32(tile) * params.planet.y / max(pixel_m, 1e-6);
+    let material = scene_materials[face.row];
+    let uv = face.uv;
+    let tile_px = face.tile_px;
     var colour = material.base_color.rgb;
     var texel = vec3<f32>(1.0);
-    if material.tex_base_color != MATERIAL_NO_TEXTURE && material.tex_base_color < MATERIAL_TEXTURES {
+    if scene_texture_valid(material.tex_base_color) {
         texel = scene_sample(material.tex_base_color, uv, tile_px).rgb;
         colour *= texel;
     }
     var roughness = material.roughness_metallic.x;
     var metallic = clamp(material.roughness_metallic.y, 0.0, 1.0);
     var occlusion = 1.0;
-    if material.tex_roughness != MATERIAL_NO_TEXTURE && material.tex_roughness < MATERIAL_TEXTURES {
+    if scene_texture_valid(material.tex_roughness) {
         // Occlusion-roughness-metallic packing: roughness is green, metallic is blue.
         let orm = scene_sample(material.tex_roughness, uv, tile_px);
         roughness *= orm.g;
         metallic *= orm.b;
         if material.tex_occlusion == material.tex_roughness { occlusion = orm.r; }
     }
-    if material.tex_occlusion != MATERIAL_NO_TEXTURE && material.tex_occlusion < MATERIAL_TEXTURES && material.tex_occlusion != material.tex_roughness {
+    if scene_texture_valid(material.tex_occlusion) && material.tex_occlusion != material.tex_roughness {
         occlusion = scene_sample(material.tex_occlusion, uv, tile_px).r;
     }
     var normal = vec3<f32>(0.0, 0.0, 1.0);
-    if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && material.tex_normal != MATERIAL_NO_TEXTURE && material.tex_normal < MATERIAL_TEXTURES {
+    if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && scene_texture_valid(material.tex_normal) {
         let slot = material.tex_normal;
         let n = scene_sample(slot, uv, tile_px).rgb * 2.0 - 1.0;
         normal = n / max(length(n), 1e-4);
@@ -180,7 +217,7 @@ fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>
         // its longer side (not the half pixel the direction is sampled at):
         // the mip whose texels are that long.
         let footprint = max(scene_texels_per_pixel(slot, tile_px) + log2(clamp(slant, 1.0, 16.0)), 0.0);
-        let spread = textureSampleLevel(scene_textures[slot], scene_sampler, uv, footprint).a;
+        let spread = scene_texture_read_level(slot, uv, footprint).a;
         roughness = normal_map_roughness(roughness, spread, 1.0);
     }
     return VoxelSceneSurface(colour, roughness, metallic, material.emissive.rgb * material.emissive.w * texel, normal, occlusion, swash, true);
@@ -189,7 +226,7 @@ fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>
 // The mip level whose texels are a pixel wide, for texture `slot` spanning
 // `tile_px` pixels: log2 of its texels per pixel.
 fn scene_texels_per_pixel(slot: u32, tile_px: f32) -> f32 {
-    let size = f32(textureDimensions(scene_textures[slot]).x);
+    let size = f32(scene_texture_extent(slot).x);
     return log2(size / max(tile_px, 1e-6));
 }
 
@@ -197,5 +234,36 @@ fn scene_texels_per_pixel(slot: u32, tile_px: f32) -> f32 {
 // `voxel_scene_surface`) on a texture `tile_px` pixels wide.
 fn scene_sample(slot: u32, uv: vec2<f32>, tile_px: f32) -> vec4<f32> {
     let lod = max(scene_texels_per_pixel(slot, tile_px) - 1.0, 0.0);
-    return textureSampleLevel(scene_textures[slot], scene_sampler, uv, lod);
+    return scene_texture_read_level(slot, uv, lod);
+}
+
+// Notes the mip level `voxel_scene_surface` reads of each texture of the face
+// (`texture_demand.wgsl`), for a hit of the frame (`scene_demand`): the same
+// face and the same level as the surface reads them at (`scene_sample`: the
+// texels' size over the tile's size on screen, less the half pixel TSR
+// rebuilds), unclamped so a texture too coarse for its footprint says so (a
+// negative level). The normal map's spread read (`footprint`, coarser than
+// its sample) says nothing more.
+fn voxel_scene_demand(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {
+    let face = voxel_scene_face(m, axis, sign, level, cell, in_cell, pixel_m);
+    if face.row == MATERIAL_NO_TEXTURE {
+        return;
+    }
+    let material = scene_materials[face.row];
+    scene_note(material.tex_base_color, face.tile_px);
+    scene_note(material.tex_roughness, face.tile_px);
+    if material.tex_occlusion != material.tex_roughness {
+        scene_note(material.tex_occlusion, face.tile_px);
+    }
+    if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u {
+        scene_note(material.tex_normal, face.tile_px);
+    }
+}
+
+// Texture `slot` is read at the level its texels are half a pixel wide at, on a
+// tile `tile_px` pixels wide, if the surface reads it at all.
+fn scene_note(slot: u32, tile_px: f32) {
+    if scene_texture_valid(slot) {
+        scene_texture_note_level(slot, scene_texels_per_pixel(slot, tile_px) - 1.0);
+    }
 }
