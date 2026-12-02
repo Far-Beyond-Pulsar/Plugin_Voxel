@@ -7447,12 +7447,38 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
     });
     gpu.queue
         .write_buffer(&demand, 0, bytemuck::cast_slice(&[UNSEEN; 4]));
-    for _ in 0..16 {
+    // The table's feedback parameters (`helio_mats::TextureFeedbackParams`): the pass
+    // follows its sweep, which names a texel of each block a run; 16 runs of the
+    // default 4x4 block visit them all.
+    let layout = helio_mats::FeedbackLayout::default();
+    let params = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test texture feedback parameters"),
+        size: std::mem::size_of::<helio_mats::feedback::TextureFeedbackParams>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    for run in 0..u64::from(layout.block_texels()) {
         world.frame(gpu, &planet, &view, None);
+        let origin = helio_mats::feedback::origin(
+            helio_mats::SamplePattern::Bayer,
+            layout.divisor,
+            run,
+        );
+        gpu.queue.write_buffer(
+            &params,
+            0,
+            bytemuck::bytes_of(&helio_mats::feedback::TextureFeedbackParams::new(
+                origin,
+                layout,
+                helio_mats::FeedbackConfig::default(),
+            )),
+        );
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let recorded = world.chunks.record_scene_demand(
             &mut helio_core::CommandRecorder::from_encoder(&mut encoder),
             &demand,
+            &params,
+            layout.divisor,
             Some(inputs()),
         );
         gpu.queue.submit([encoder.finish()]);
@@ -7561,6 +7587,12 @@ fn scene_demand_cost() {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let params = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test texture feedback parameters"),
+        size: std::mem::size_of::<helio_mats::feedback::TextureFeedbackParams>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let time = |submit: &dyn Fn(&mut wgpu::CommandEncoder)| {
         let mut samples: Vec<f64> = (0..9)
             .map(|_| {
@@ -7604,7 +7636,7 @@ fn scene_demand_cost() {
             for _ in 0..64 {
                 assert!(world
                     .chunks
-                    .record_scene_demand(&mut recorder, &demand, Some(inputs())));
+                    .record_scene_demand(&mut recorder, &demand, &params, 4, Some(inputs())));
             }
         });
         eprintln!(

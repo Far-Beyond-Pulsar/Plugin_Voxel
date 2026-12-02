@@ -2450,22 +2450,34 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
 // The texture demand of the hits the frame shows (`ChunkWorld::record_scene_demand`,
 // the voxel feedback pass in the frame's `Slot::Feedback`, after `publish`): which
 // mip of each scene texture the shown terrain reads, noted for the host's texture
-// residency (`texture_demand.wgsl`). One thread a 4x4 block of pixels, each frame
-// the block's pixel `sky_pixel` picks (16 frames visit them all), so what it
-// costs follows the pixels the terrain covers (a sixteenth of them, one load of
+// residency (`texture_demand.wgsl`). One thread a block of pixels (the table's
+// feedback resolution, `voxel_demand_block`: 4x4 by default), each frame the
+// block's pixel `demand_pixel` picks (every pixel is visited within `block^2`
+// frames), so what it costs follows the pixels the terrain covers
+// (a sixteenth of them at the default, one load of
 // the hit's words each; the chunks, however many exist, are not visited) and
 // never the world. It reads what `publish` shows (the hit, and the shading
 // normal, which is zero where a mesh is in front of the hit) and derives the
 // face as `voxel_surface` does, so a texture the terrain shows is noted at the
 // level its pixel reads it at. A hit of a material with no scene texture, or of
 // a form without the scene materials (the stub), notes nothing.
+// The pixel of block `b` (of side `block`) the demand samples this frame: the order
+// `sky_pixel` has at the default block of 4, so the terrain's measurement moves with
+// the feedback's resolution setting only by the block's size.
+fn demand_pixel(b: vec2<u32>, block: u32, size: vec2<u32>) -> vec2<u32> {
+    let cells = block * block;
+    let turn = select((params.table.w * 7u) % cells, 5u % cells, steady_shadows());
+    return min(b * block + vec2<u32>(turn % block, turn / block), size - 1u);
+}
+
 @compute @workgroup_size(8, 8)
 fn scene_demand(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 4u);
+    let block = voxel_demand_block();
+    let id = rect_id(gid, block);
     let size = textureDimensions(hit_distance);
-    let quarter = (size + 3u) / 4u;
-    if id.x >= quarter.x || id.y >= quarter.y { return; }
-    let q = sky_pixel(id.xy, size);
+    let blocks = (size + vec2<u32>(block - 1u)) / block;
+    if id.x >= blocks.x || id.y >= blocks.y { return; }
+    let q = demand_pixel(id.xy, block, size);
     let p = vec2<i32>(q);
     let v = textureLoad(hit_visibility, p, 0).xy;
     if v.x == NONE || !ours(v.x) { return; }

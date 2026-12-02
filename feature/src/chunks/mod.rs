@@ -9147,17 +9147,21 @@ impl ChunkWorld {
 
     /// Notes in `demand` (the materials' texture-demand buffer, one word a table
     /// slot) which mip of each scene texture the hits the last
-    /// [`Self::publish_scene`] showed are read at: one pixel of each 4x4 block,
-    /// `scene_demand`, so what it costs follows the pixels the terrain covers
+    /// [`Self::publish_scene`] showed are read at: one pixel of each `divisor` by
+    /// `divisor` block (`feedback` is the table's `helio_mats::feedback::TextureFeedbackParams`, whose
+    /// block side the kernel reads), `scene_demand`, so what it costs follows the
+    /// pixels the terrain covers
     /// and nothing that exists beyond them (not the chunks, not the volumes'
     /// extent). Returns whether it recorded anything: no (nothing is drawn,
     /// the form has no scene materials, or no material map is written yet)
     /// is not a measurement, and the host must not read it as "nothing is
-    /// needed" (`helio_mats::feedback::note_drawn`).
+    /// needed" (`helio_mats::feedback::note_drawn_at`).
     pub fn record_scene_demand(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
         demand: &wgpu::Buffer,
+        feedback: &wgpu::Buffer,
+        divisor: u32,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) -> bool {
         if !self.drawable {
@@ -9187,7 +9191,7 @@ impl ChunkWorld {
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk texture demand"),
                 layout: &self.layouts.demand,
-                entries: &[entry(1, demand)],
+                entries: &[entry(1, demand), entry(2, feedback)],
             },
         );
         let mut recorded = false;
@@ -9207,7 +9211,8 @@ impl ChunkWorld {
             }
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            let (x, y) = rect_groups(*rect, 32);
+            // One thread a block of `divisor` pixels a side, eight threads a workgroup.
+            let (x, y) = rect_groups(*rect, 8 * divisor.max(1));
             pass.dispatch_workgroups(x, y, 1);
             recorded = true;
         }

@@ -161,10 +161,16 @@ impl Feature for VoxelFeature {
                 "Passes: Feedback",
                 "The scene textures the voxel terrain on screen reads, and at which mip (texture streaming's demand), noted from the hits the chunk node traced. One pixel of each 4x4 block; draws nothing. Builds nothing without VoxelSettings.",
                 |build| {
-                    if !draws_terrain(build.env) {
+                    let layout = build
+                        .env
+                        .setting::<helio_mats::FeedbackLayout>()
+                        .copied()
+                        .unwrap_or_default();
+                    // Off: no kind registers a feedback pass (`helio_mats::FeedbackLayout`).
+                    if !layout.enabled || !draws_terrain(build.env) {
                         return Ok(());
                     }
-                    build.graph.add_pass(Box::new(VoxelFeedbackPass));
+                    build.graph.add_pass(Box::new(VoxelFeedbackPass::new(layout)));
                     Ok(())
                 },
             )

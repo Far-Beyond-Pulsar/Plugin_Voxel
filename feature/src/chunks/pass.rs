@@ -1163,7 +1163,17 @@ impl RenderPass for VoxelCapturePass {
 /// do not count as a measurement. What it costs is one load of the hit's words
 /// for a sixteenth of the pixels the terrain covers: it follows the pixels,
 /// never the chunks or the world's extent.
-pub struct VoxelFeedbackPass;
+pub struct VoxelFeedbackPass {
+    /// The resolution the table measures at (`helio_mats::FeedbackLayout`): the
+    /// block of pixels one thread of `scene_demand` stands for.
+    layout: helio_mats::FeedbackLayout,
+}
+
+impl VoxelFeedbackPass {
+    pub fn new(layout: helio_mats::FeedbackLayout) -> Self {
+        Self { layout }
+    }
+}
 
 impl RenderPass for VoxelFeedbackPass {
     fn name(&self) -> &'static str {
@@ -1204,18 +1214,23 @@ impl RenderPass for VoxelFeedbackPass {
         else {
             return Ok(());
         };
-        if !helio_mats::feedback::is_active(textures.feedback_origin) {
+        // Not a render the pass runs in (its cadence, off, or a multiview frame).
+        if helio_mats::feedback::skips(ctx.registry) {
             return Ok(());
         }
         let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
         let recorded = {
             let mut cmds = ctx.graphics_cmds();
-            world_ref
-                .world
-                .record_scene_demand(&mut cmds, textures.demand, scene_inputs)
+            world_ref.world.record_scene_demand(
+                &mut cmds,
+                textures.demand,
+                textures.feedback,
+                self.layout.divisor,
+                scene_inputs,
+            )
         };
         if recorded {
-            helio_mats::feedback::note_drawn(ctx.registry);
+            helio_mats::feedback::note_drawn_at(ctx.registry, self.layout.divisor);
         }
         Ok(())
     }
