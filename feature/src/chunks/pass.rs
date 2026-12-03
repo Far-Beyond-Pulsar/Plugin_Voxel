@@ -385,7 +385,6 @@ const WRITES: &[&str] = &[
     helio_frame_api::gbuffer::SSS,
     helio_frame_api::gbuffer::EXTRA,
     helio_frame_api::gbuffer::VELOCITY,
-    helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
     "local_visibility",
     // helio-pass-tsr's STOCHASTIC_MASK.
     helio_pass_tsr::STOCHASTIC_MASK,
@@ -472,13 +471,6 @@ impl RenderPass for ChunkPass {
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
         if let Some(view) = self.world.as_ref().and_then(ChunkWorld::stochastic_view) {
             frame.write_texture_binding(helio_pass_tsr::STOCHASTIC_MASK, view, self.name());
-        }
-        if let Some(view) = self.world.as_ref().and_then(ChunkWorld::sun_view) {
-            frame.write_texture_binding(
-                helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
-                view,
-                self.name(),
-            );
         }
         if let Some(buffer) = self.world.as_ref().and_then(ChunkWorld::local_visibility) {
             frame.write_buffer_binding("local_visibility", buffer, self.name());
@@ -970,7 +962,6 @@ const CAPTURE_WRITES: &[&str] = &[
     helio_frame_api::gbuffer::SSS,
     helio_frame_api::gbuffer::EXTRA,
     helio_frame_api::gbuffer::VELOCITY,
-    helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
     "local_visibility",
     helio_pass_tsr::STOCHASTIC_MASK,
 ];
@@ -985,11 +976,7 @@ pub struct VoxelCapturePass {
 }
 
 impl VoxelCapturePass {
-    pub fn new(
-        device: &wgpu::Device,
-        size: [u32; 2],
-        view: helio_core::ViewDescription,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, size: [u32; 2], view: helio_core::ViewDescription) -> Self {
         Self {
             view,
             state: CaptureState::new(device, size),
@@ -1039,11 +1026,6 @@ impl RenderPass for VoxelCapturePass {
             self.state.stochastic_view(),
             self.name(),
         );
-        frame.write_texture_binding(
-            helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
-            self.state.sun_view(),
-            self.name(),
-        );
         if let Some(buffer) = self.state.local_visibility() {
             frame.write_buffer_binding("local_visibility", buffer, self.name());
         }
@@ -1091,7 +1073,10 @@ impl RenderPass for VoxelCapturePass {
         let at = Vec3::from_slice(&camera.position_near[..3]);
         let (trace_eye, view_proj, prev_view_proj) = trace_camera(camera, ctx.world_origin);
         let jitter_now = Vec2::from_slice(&camera.jitter_frame[..2]);
-        let jitter = [jitter_now, std::mem::replace(&mut self.last_jitter, jitter_now)];
+        let jitter = [
+            jitter_now,
+            std::mem::replace(&mut self.last_jitter, jitter_now),
+        ];
         let lights = ctx
             .scene_buffers
             .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST))

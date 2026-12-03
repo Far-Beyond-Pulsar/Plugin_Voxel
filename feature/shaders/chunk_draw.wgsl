@@ -5610,7 +5610,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
     let end = stream_walk(i, ray, start, reach);
     if end.hit {
-        stream_hits[i] = scene_occlusion(row, vec3<f32>(0.0));
+        stream_hits[i] = scene_occlusion_at(row, vec3<f32>(0.0), end.end.t);
         return;
     }
     // The pages are one answer for every volume they hold: taken once a ray
