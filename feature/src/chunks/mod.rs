@@ -9081,6 +9081,7 @@ impl ChunkWorld {
                             i.texture_views,
                             i.sampler,
                             i.entries,
+                            i.graph_textures,
                         );
                         entries.push(wgpu::BindGroupEntry {
                             binding: scene::SHORE_FIELDS_BINDING,

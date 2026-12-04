@@ -7428,11 +7428,13 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
     }
     world.chunks.set_material_map(&map);
     let entries = helio_mats::create_identity_entries(&gpu.device, view_refs.len().max(1));
+    let graph_textures = helio_mats::create_empty_graph_textures(&gpu.device);
     let inputs = || SceneMaterialInputs {
         materials: &materials,
         texture_views: &view_refs,
         sampler: &sampler,
         entries: &entries,
+        graph_textures: &graph_textures,
         water_shore_fields: None,
         water_shore_params: None,
         version: (1, 1),
@@ -7621,11 +7623,13 @@ fn scene_demand_cost() {
         world.chunks.set_material_map(&map);
         world.settle(gpu, &planet, &view);
         let entries = helio_mats::create_identity_entries(&gpu.device, view_refs.len().max(1));
+        let graph_textures = helio_mats::create_empty_graph_textures(&gpu.device);
         let inputs = || SceneMaterialInputs {
             materials: &materials,
             texture_views: &view_refs,
             sampler: &sampler,
             entries: &entries,
+            graph_textures: &graph_textures,
             water_shore_fields: None,
             water_shore_params: None,
             version: (1, 1),

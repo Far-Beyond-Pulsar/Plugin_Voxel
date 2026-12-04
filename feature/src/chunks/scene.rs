@@ -59,6 +59,8 @@ pub struct SceneMaterialInputs<'a> {
     pub sampler: &'a wgpu::Sampler,
     /// The texture entries, two words per virtual id (`scene_texture_entries`).
     pub entries: &'a wgpu::Buffer,
+    /// The material graphs' texture lists, bound after the entries.
+    pub graph_textures: &'a wgpu::Buffer,
     /// Shared Ultra-Water terrain fields; optional when no authored shore map
     /// is active. The texture is a two-layer `shore`/`travel` RGBA32F array.
     pub water_shore_fields: Option<&'a wgpu::TextureView>,
@@ -107,12 +109,14 @@ pub(crate) fn scene_source(draw: &str, capacity: u32) -> String {
 }
 
 /// The binding of the shore fields, after the table's own (2: the sampler, 3: the
-/// textures, 4: the entries). `scene_materials.wgsl` repeats it; a test checks.
-pub(crate) const SHORE_FIELDS_BINDING: u32 = 5;
+/// textures, 4: the entries, 5: the graph texture lists). `scene_materials.wgsl`
+/// repeats it; a test checks.
+pub(crate) const SHORE_FIELDS_BINDING: u32 = 6;
 
 /// The texture table's binding for a table of `capacity` entries: always
 /// binding arrays (the scene materials need descriptor indexing, see
-/// [`texture_capacity`]). Bound at 2 (the sampler), 3 (the textures) and 4 (the entries).
+/// [`texture_capacity`]). Bound at 2 (the sampler), 3 (the textures), 4 (the entries) and 5 (the graph
+/// texture lists).
 pub(crate) fn table_binding(capacity: u32) -> helio_mats::MaterialBindingConfig {
     helio_mats::MaterialBindingConfig {
         mode: helio_mats::MaterialBindingMode::BindingArray,
@@ -218,6 +222,7 @@ pub fn helio_scene_materials() -> SceneMaterialSource {
             texture_views: textures.texture_views,
             sampler: textures.sampler,
             entries: textures.entries,
+            graph_textures: textures.graph_textures,
             water_shore_fields,
             water_shore_params,
             version: (textures.version, materials.epoch),
