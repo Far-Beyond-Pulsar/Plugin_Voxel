@@ -487,13 +487,17 @@ impl Gfx {
         // Open ground: GI's finest probes a metre apart (its default is
         // half a metre, for rooms); the pixels' sky rays stop where GI's
         // indirect diffuse resolves occlusion (`indirect_occlusion`).
-        let renderer_config =
-            renderer_config
-                .with_feature(terrain)
-                .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
-                    probe_spacing: Some(1.0),
-                    ..Default::default()
-                }));
+        let renderer_config = renderer_config
+            .with_feature(terrain)
+            .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
+                probe_spacing: Some(1.0),
+                ..Default::default()
+            }))
+            // `HELIO_REFERENCE_<KEY>`: the reference path tracer's
+            // settings for a run (`MAX_DEPTH=1`: direct light only).
+            .with_feature(helio_capture::reference_settings(
+                helio_pass_reference::ReferenceSettings::default(),
+            ));
         let handle = scene_db_handle(&scene);
         let builder = RendererBuilder::new(renderer_config.clone(), handle).with_graph(
             // The voxel world, the leaf kinds (particles, sprites, decals,
@@ -515,7 +519,9 @@ impl Gfx {
                     .with(helio_pass_volumetric_fog::FogFeature)
                     .with(helio_pass_post_volumes::PostVolumesFeature)
                     .with(helio_pass_sky::SkyFeature)
-                    .with(helio_pass_gi::GiFeature),
+                    .with(helio_pass_gi::GiFeature)
+                    // `HELIO_SUN_RAYS`: the sun occlusion rays' measurement.
+                    .extended(&crate::sun_rays::features()),
             ),
         );
         let (mut renderer, xr_input) = graphics
@@ -674,7 +680,12 @@ impl Gfx {
     }
 
     /// Draws a frame of `view`.
-    pub fn draw(&mut self, view: &View) {
+    /// Draws a frame; whether one was drawn. A measured frame (a tour's) the
+    /// window's surface gave no texture for (the window occluded, a timeout
+    /// while another program holds the GPU) is not drawn. The renderer's
+    /// `render_window_frame` skips such a frame without saying so, which is
+    /// right for a game and wrong for a count of frames.
+    pub fn draw(&mut self, view: &View) -> bool {
         let (planet, eye, forward) = (view.planet, view.eye, view.look);
         // The planet pass draws from the camera's eye and streams around the
         // residency eye. In VR both must be the tracked head position, not
@@ -815,9 +826,10 @@ impl Gfx {
             40_000_000.0,
         );
 
-        // Let Helio own the ordinary window frame and its XR mirror. Screenshot
-        // capture is the sole path that needs the acquired surface texture.
-        let output = if view.screenshot.is_some() {
+        // Let Helio own the ordinary window frame and its XR mirror. A
+        // screenshot needs the acquired surface texture, and a tour's frame
+        // needs to know it had one.
+        let output = if view.screenshot.is_some() || view.measured {
             match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(texture)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
@@ -829,10 +841,12 @@ impl Gfx {
                         wgpu::CurrentSurfaceTexture::Lost => "lost",
                         _ => "validation",
                     };
-                    log::error!(
-                        "screenshot {:?}: no surface texture ({why})",
-                        view.screenshot
-                    );
+                    if view.screenshot.is_some() {
+                        log::warn!(
+                            "screenshot {:?}: no surface texture ({why}); asked again",
+                            view.screenshot
+                        );
+                    }
                     // A surface out of date or lost is configured again
                     // (wgpu's rule); the next frame draws to it.
                     if why == "outdated" || why == "lost" {
@@ -840,7 +854,7 @@ impl Gfx {
                         self.configured = None;
                         self.configure(size);
                     }
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -911,6 +925,7 @@ impl Gfx {
             self.queue.present(output);
         }
         self.collect_screenshots(false);
+        true
     }
 
     /// Starts writing the frame just drawn to `path` (PNG): its copy is
@@ -1028,4 +1043,8 @@ pub struct View<'a> {
     pub weather: f64,
     /// Save this frame to a PNG at this path.
     pub screenshot: Option<&'a str>,
+    /// A frame of a tour: it counts only if it was drawn (`Gfx::draw`'s
+    /// answer), so the window's surface texture is taken here, where a
+    /// frame without one is known.
+    pub measured: bool,
 }

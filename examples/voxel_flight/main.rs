@@ -53,6 +53,8 @@
 mod cinematic;
 #[path = "../gi_ab.rs"]
 mod gi_ab;
+#[path = "../sun_rays.rs"]
+mod sun_rays;
 mod worlds;
 
 use glam::{DVec3, Vec3};
@@ -320,7 +322,9 @@ impl Flight {
                     .with(helio_pass_volumetric_fog::FogFeature)
                     .with(helio_pass_post_volumes::PostVolumesFeature)
                     .with(helio_pass_sky::SkyFeature)
-                    .with(helio_pass_gi::GiFeature),
+                    .with(helio_pass_gi::GiFeature)
+                    // `HELIO_SUN_RAYS`: the sun occlusion rays' measurement.
+                    .extended(&sun_rays::features()),
             ))
             .build(
                 device.clone(),
@@ -1663,14 +1667,23 @@ fn chunk_dig(
 ///
 /// `HELIO_VOXEL_FLIGHT_HOLD_FRAMES=<n>`: hold `n` frames instead, every
 /// frame a fixed step of 1/60 s, the frame clock (clouds, wind) still while
-/// the view settles and running from the hold's first frame: two runs render
-/// the same frames (the render regression suite's captures). A view that
+/// the view settles and running from the hold's first frame. A view that
 /// does not settle ends the run with exit code 3 and no capture. The hold's last
 /// `HELIO_VOXEL_FLIGHT_BURST` frames (default 1) are saved as
 /// `chunks_<view>_<k>.png`.
+///
+/// `HELIO_VOXEL_FLIGHT_HOLD_FROM=<frame>`: the hold starts at that frame of
+/// the run, not at the frame the view settles at, so two runs render the same
+/// frames (the render regression suite's captures): the frame a view settles
+/// at follows the workers' and the pipeline compiles' wall clock, while the
+/// frame's sampling follows the frame index, so a hold from the settle
+/// covers different frames each run. A view not settled at that frame ends
+/// the run with exit code 3 and no capture (an unready view is not a
+/// measure).
 fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3) {
     let env_u32 = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<u32>().ok());
     let hold_frames = env_u32("HELIO_VOXEL_FLIGHT_HOLD_FRAMES");
+    let hold_from = env_u32("HELIO_VOXEL_FLIGHT_HOLD_FROM");
     let burst = env_u32("HELIO_VOXEL_FLIGHT_BURST").unwrap_or(1).max(1);
     if hold_frames.is_some() {
         flight.renderer.set_frame_delta_override(Some(1.0 / 60.0));
@@ -1682,6 +1695,7 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
     let mut settling: std::collections::BTreeMap<&'static str, (f64, u32)> = Default::default();
     let mut settle_seen = 0;
     let (mut draw_ms, mut wait_ms) = (Vec::new(), Vec::new());
+    let mut settled_at = None;
     loop {
         let drawn = Instant::now();
         flight.draw(eye, forward);
@@ -1708,13 +1722,27 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
                 }
             }
         }
-        if frames > 10
+        let settled = frames > 10
             && flight
                 .renderer
                 .find_pass::<ChunkPass>()
-                .is_some_and(ChunkPass::settled)
-        {
-            break;
+                .is_some_and(ChunkPass::settled);
+        if settled && settled_at.is_none() {
+            settled_at = Some(frames);
+        }
+        match hold_from {
+            Some(from) if frames >= from => {
+                if !settled {
+                    eprintln!(
+                        "CHUNKENGINE {view}: not settled at frame {from} (first settled: {settled_at:?}): not held"
+                    );
+                    std::process::exit(3);
+                }
+                break;
+            }
+            Some(_) => {}
+            None if settled => break,
+            None => {}
         }
         if frames > 6000 {
             eprintln!("CHUNKENGINE {view}: did not settle");
@@ -1727,8 +1755,9 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
     }
     let pass = flight.renderer.find_pass_mut::<ChunkPass>().unwrap();
     eprintln!(
-        "CHUNKENGINE {view} settled in {:.2} s ({frames} frames): {}",
+        "CHUNKENGINE {view} settled in {:.2} s ({} frames; held from frame {frames}): {}",
         started.elapsed().as_secs_f64(),
+        settled_at.unwrap_or(frames),
         pass.stats_line()
     );
     if let Some(p) = pass.sun_page_stats() {

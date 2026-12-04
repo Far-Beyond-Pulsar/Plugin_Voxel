@@ -1,0 +1,186 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_craft_pose0_direct"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes; plugins/vendor/lights 19c3c55 +changes; plugins/vendor/voxel 8063677 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
+runs = 3
+
+[[value]]
+name = "direct_pt.ratio"
+check = "near"
+reference = 1.0209311718681102
+noise = 0.00009909761413640084
+tolerance = 0.002
+runs = [
+    1.0209910495334347,
+    1.020937359278877,
+    1.0208651067920194,
+]
+
+[[value]]
+name = "direct_pt.mre"
+check = "near"
+reference = 0.2292327254624398
+noise = 0.00028021793789137495
+tolerance = 0.002
+runs = [
+    0.22941953742103408,
+    0.22919125386261543,
+    0.22908738510366997,
+]
+
+[[value]]
+name = "direct_pt.canopy.ratio"
+check = "near"
+reference = 1.0315100055708
+noise = 0.00023066755607792366
+tolerance = 0.002
+runs = [
+    1.0316130786950806,
+    1.0315607108172384,
+    1.0313562272000814,
+]
+
+[[value]]
+name = "direct_pt.canopy.mre"
+check = "near"
+reference = 0.3132159841342499
+noise = 0.0008445427108396131
+tolerance = 0.0025336281325188392
+runs = [
+    0.31377901260814295,
+    0.3131034251530027,
+    0.3127655146416039,
+]
+
+[[value]]
+name = "direct_pt.ground.ratio"
+check = "near"
+reference = 1.0320685913373528
+noise = 0.0000027594207123726733
+tolerance = 0.002
+runs = [
+    1.0320671855107193,
+    1.032070430951161,
+    1.0320681575501778,
+]
+
+[[value]]
+name = "direct_pt.ground.mre"
+check = "near"
+reference = 0.27739398904525603
+noise = 0.000003088967129027953
+tolerance = 0.002
+runs = [
+    0.2773953752113429,
+    0.2773919297338367,
+    0.2773946621905885,
+]
+
+[[value]]
+name = "temporal.speckle_px"
+check = "near"
+reference = 6.309523809523809
+noise = 0.5714285714285703
+tolerance = 1.7142857142857109
+runs = [
+    6.357142857142857,
+    5.928571428571429,
+    6.642857142857143,
+]
+
+[[value]]
+name = "temporal.temporal_sd"
+check = "report"
+reference = 0.00024075408468323387
+noise = 0.00000014376061825964893
+tolerance = 0.00006018852117080847
+runs = [
+    0.00024065824427106077,
+    0.0002408215932947268,
+    0.00024078241648391407,
+]
+
+[[value]]
+name = "temporal.temporal_sd_p99"
+check = "report"
+reference = 0.002139906476562222
+noise = 0.0000006277114152908325
+tolerance = 0.0005349766191405555
+runs = [
+    0.0021394880022853613,
+    0.002139934105798602,
+    0.002140297321602702,
+]
+
+[[value]]
+name = "temporal.mean_dl"
+check = "report"
+reference = 0.00009726838418316752
+noise = 0.00000018478299538880565
+tolerance = 0.00002431709604579188
+runs = [
+    0.00009714519551957498,
+    0.00009734708691001947,
+    0.00009731287011990812,
+]
+
+[[value]]
+name = "temporal.changing_share"
+check = "report"
+reference = 0.0002173246742112483
+noise = 0.0000009805812757201918
+tolerance = 0.000054331168552812074
+runs = [
+    0.00021669238683127572,
+    0.0002179783950617284,
+    0.00021730324074074075,
+]
+
+[[value]]
+name = "temporal.events"
+check = "near"
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "direct.mad"
+check = "below"
+reference = 0.000051057702909436896
+noise = 0.0000541546013104355
+tolerance = 0.000980392156862745
+runs = [
+    0.0000541546013104355,
+    0.00004810658114634083,
+    0.00005091192627153437,
+]
+
+[[value]]
+name = "direct.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.0000696016051893178
+tolerance = 0.002
+runs = [
+    1.0000696016051893,
+    0.9999993510770268,
+    0.9999310501615328,
+]
+
+[[value]]
+name = "direct.tile_max"
+check = "below"
+reference = 0.00029534654984470567
+noise = 0.00032900976172337937
+tolerance = 0.00392156862745098
+runs = [
+    0.00029751079879739944,
+    0.00032900976172337937,
+    0.00025951908901333814,
+]

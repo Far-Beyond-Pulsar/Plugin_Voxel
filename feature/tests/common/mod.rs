@@ -152,6 +152,32 @@ pub fn trace_stream_in_runs(
     )
 }
 
+/// An occlusion stream of `rays` (relative to frame origin `frame`, rows
+/// cleared) traced by the terrain with walks of at most `boxes` boxes
+/// (`StreamTracer::with_boxes`): its rows after.
+pub fn trace_occlusion_in_boxes(
+    gpu: &Gpu,
+    world: &helio_pass_voxel_planet::chunks::ChunkWorld,
+    frame: glam::DVec3,
+    rays: &[helio_frame_api::rays::stream::SceneRay],
+    boxes: u32,
+) -> Vec<helio_frame_api::rays::stream::SceneHit> {
+    use helio_frame_api::rays::stream::{RayClass, SurfaceDetail};
+    trace_with(
+        gpu,
+        world,
+        RayClass::Occlusion,
+        SurfaceDetail::Diffuse,
+        frame,
+        rays,
+        None,
+        0,
+        1,
+        boxes,
+    )
+    .0
+}
+
 /// [`trace_stream_in_runs`] with the surfaces at `detail`.
 #[allow(clippy::too_many_arguments)]
 pub fn trace_stream_detailed(
@@ -164,6 +190,27 @@ pub fn trace_stream_detailed(
     before: Option<&[helio_frame_api::rays::stream::SceneHit]>,
     past: usize,
     run: u32,
+) -> (
+    Vec<helio_frame_api::rays::stream::SceneHit>,
+    Vec<helio_frame_api::rays::stream::SceneSurface>,
+) {
+    trace_with(gpu, world, class, detail, frame, rays, before, past, run, 0)
+}
+
+/// [`trace_stream_detailed`] with walks of at most `boxes` boxes (0: the
+/// walks' own).
+#[allow(clippy::too_many_arguments)]
+fn trace_with(
+    gpu: &Gpu,
+    world: &helio_pass_voxel_planet::chunks::ChunkWorld,
+    class: helio_frame_api::rays::stream::RayClass,
+    detail: helio_frame_api::rays::stream::SurfaceDetail,
+    frame: glam::DVec3,
+    rays: &[helio_frame_api::rays::stream::SceneRay],
+    before: Option<&[helio_frame_api::rays::stream::SceneHit]>,
+    past: usize,
+    run: u32,
+    boxes: u32,
 ) -> (
     Vec<helio_frame_api::rays::stream::SceneHit>,
     Vec<helio_frame_api::rays::stream::SceneSurface>,
@@ -183,7 +230,8 @@ pub fn trace_stream_detailed(
     );
     let tracer = StreamTracer::new(&gpu.device, class, TracerId(VOXEL_TRACER))
         .with_run(run)
-        .with_detail(detail);
+        .with_detail(detail)
+        .with_boxes(boxes);
     tracer.write_frame(frame, |buffer, bytes| {
         gpu.queue.write_buffer(buffer, 0, bytes)
     });

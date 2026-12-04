@@ -1163,16 +1163,14 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
         0.05,
         1000.0,
     );
+    // Until the pass says it settled: the residency settles as its worker
+    // threads deliver (wall clock), and these frames are a few hundred
+    // pixels, so a count of frames ends first on a busy machine.
     let started = std::time::Instant::now();
-    let mut frames = 0;
-    while frames < 2000 && started.elapsed().as_secs() < 300 {
+    while started.elapsed().as_secs() < 300 {
         editor.render(&camera);
-        let pass = editor.renderer.find_pass::<ChunkPass>().unwrap();
-        if pass.settled() {
+        if editor.renderer.find_pass::<ChunkPass>().unwrap().settled() {
             break;
-        }
-        if pass.has_world() {
-            frames += 1;
         }
     }
     assert!(editor.renderer.find_pass::<ChunkPass>().unwrap().settled());

@@ -37,6 +37,8 @@
 mod common;
 #[path = "../gi_ab.rs"]
 mod gi_ab;
+#[path = "../sun_rays.rs"]
+mod sun_rays;
 
 mod app;
 mod blocks;
