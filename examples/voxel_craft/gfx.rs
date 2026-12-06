@@ -519,9 +519,7 @@ impl Gfx {
                     .with(helio_pass_volumetric_fog::FogFeature)
                     .with(helio_pass_post_volumes::PostVolumesFeature)
                     .with(helio_pass_sky::SkyFeature)
-                    .with(helio_pass_gi::GiFeature)
-                    // `HELIO_SUN_RAYS`: the sun occlusion rays' measurement.
-                    .extended(&crate::sun_rays::features()),
+                    .with(helio_pass_gi::GiFeature),
             ),
         );
         let (mut renderer, xr_input) = graphics

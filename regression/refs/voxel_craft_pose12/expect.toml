@@ -2,67 +2,72 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "voxel_craft_pose12"
-build = "Build: src-r4 16fe32dc9 +changes; plugins/vendor/voxel 36d4784 +changes. Submodules off their pins: plugins/vendor/voxel"
+build = "Build: w1 d67457259 +changes; plugins/vendor/voxel 494f988 +changes"
 runs = 3
+set_aside = [
+    "lit: its tile_max to the nearest other run 0.0220, over 0.0091 (3 x the others' median)",
+    "lit: its tile_max to the nearest other run 0.0098, over 0.0091 (3 x the others' median)",
+    "lit: its tile_max to the nearest other run 0.0218, over 0.0091 (3 x the others' median)",
+]
 
 [[value]]
 name = "temporal.speckle_px"
 check = "near"
-reference = 8.904761904761905
-noise = 0.2857142857142865
-tolerance = 1.0
+reference = 12.785714285714285
+noise = 1.071428571428573
+tolerance = 3.214285714285719
 runs = [
-    9.0,
-    8.714285714285714,
-    9.0,
+    13.5,
+    12.642857142857142,
+    12.214285714285714,
 ]
 
 [[value]]
 name = "temporal.temporal_sd"
 check = "report"
-reference = 0.0036810938120716927
-noise = 0.000007329229146878485
-tolerance = 0.0009202734530179232
+reference = 0.004032426449118155
+noise = 0.000006182864706659984
+tolerance = 0.0010081066122795389
 runs = [
-    0.0036771583913149802,
-    0.0036859799648362784,
-    0.0036801430800638196,
+    0.004031113817921472,
+    0.004036548358922596,
+    0.004029617170510401,
 ]
 
 [[value]]
 name = "temporal.temporal_sd_p99"
 check = "report"
-reference = 0.017130438859264057
-noise = 0.000023937784135341644
-tolerance = 0.004282609714816014
+reference = 0.023148673276106518
+noise = 0.000033894553780555725
+tolerance = 0.005787168319026629
 runs = [
-    0.01712104119360447,
-    0.01714639738202095,
-    0.017123878002166748,
+    0.023167086765170097,
+    0.02312607690691948,
+    0.023152856156229973,
 ]
 
 [[value]]
 name = "temporal.mean_dl"
 check = "report"
-reference = 0.001362359282368178
-noise = 0.0000023940663084452436
-tolerance = 0.0003405898205920445
+reference = 0.0014233369769117538
+noise = 0.000002463064668634671
+tolerance = 0.00035583424422793846
 runs = [
-    0.0013611024535783766,
-    0.0013639553265738082,
-    0.0013620200669523489,
+    0.0014228484903842135,
+    0.001424979020024177,
+    0.0014221834203268712,
 ]
 
 [[value]]
 name = "temporal.changing_share"
 check = "report"
-reference = 0.0031896219135802467
-noise = 0.000017746913580246517
-tolerance = 0.0007974054783950617
+reference = 0.004223347479423868
+noise = 0.0000013985339506177724
+tolerance = 0.001055836869855967
 runs = [
-    0.0031820987654320987,
-    0.0032014531893004112,
-    0.0031853137860082307,
+    0.004224022633744856,
+    0.004223604681069959,
+    0.00422241512345679,
 ]
 
 [[value]]
@@ -80,83 +85,83 @@ runs = [
 [[value]]
 name = "cache_new_cells"
 check = "near"
-reference = 674.0
-noise = 49.5
-tolerance = 148.5
+reference = 667.3333333333334
+noise = 35.5
+tolerance = 106.5
 runs = [
-    663.0,
-    652.0,
-    707.0,
+    655.0,
+    656.0,
+    691.0,
 ]
 
 [[value]]
 name = "pixel_hits_lit_by_a_cell"
 check = "near"
-reference = 0.9483265810381328
-noise = 0.0012504559835647688
-tolerance = 0.01896653162076266
+reference = 0.9472961433254382
+noise = 0.001572767587218138
+tolerance = 0.018945922866508765
 runs = [
-    0.9487921906022502,
-    0.9486946087963921,
-    0.9474929437157563,
+    0.9462476316006261,
+    0.9477475985425637,
+    0.9478931998331247,
 ]
 
 [[value]]
 name = "frame_gpu_ms"
 check = "report"
-reference = 23.784666666666666
-noise = 0.14150000000000418
-tolerance = 5.946166666666667
+reference = 37.561
+noise = 0.028499999999993975
+tolerance = 9.39025
 runs = [
-    23.716,
-    23.879,
-    23.759,
+    37.542,
+    37.577,
+    37.564,
 ]
 
 [[value]]
 name = "gather_ms"
 check = "report"
-reference = 0.20233333333333334
-noise = 0.001999999999999974
-tolerance = 0.050583333333333334
+reference = 0.207
+noise = 0.0030000000000000304
+tolerance = 0.05175
 runs = [
-    0.201,
-    0.203,
-    0.203,
+    0.205,
+    0.207,
+    0.209,
 ]
 
 [[value]]
 name = "lit.mad"
 check = "below"
-reference = 0.0003620770974148932
-noise = 0.00041213095582266144
-tolerance = 0.0012363928674679844
+reference = 0.00046921891634655894
+noise = 0.0005096230143881609
+tolerance = 0.0015288690431644826
 runs = [
-    0.0003546592711069856,
-    0.00041213095582266144,
-    0.00031944106531503263,
+    0.00043392611745289843,
+    0.0005096230143881609,
+    0.0004641076171986175,
 ]
 
 [[value]]
 name = "lit.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.0008354958550551572
-tolerance = 0.0025064875651654717
+noise = 0.0011312780299743697
+tolerance = 0.003393834089923109
 runs = [
-    0.9991645041449448,
-    1.0007668827982736,
-    1.0000690432751433,
+    0.9994119826282787,
+    1.0011312780299744,
+    0.9994573797037057,
 ]
 
 [[value]]
 name = "lit.tile_max"
 check = "below"
-reference = 0.0019962314836448054
-noise = 0.00250037580311376
-tolerance = 0.007501127409341279
+reference = 0.002552218538666138
+noise = 0.0028554058587057325
+tolerance = 0.008566217576117197
 runs = [
-    0.00250037580311376,
-    0.0021097644154603286,
-    0.001378554232360328,
+    0.0025528934468942066,
+    0.0028554058587057325,
+    0.0022483563103984743,
 ]

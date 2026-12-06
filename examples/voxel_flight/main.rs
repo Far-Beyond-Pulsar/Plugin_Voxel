@@ -53,8 +53,6 @@
 mod cinematic;
 #[path = "../gi_ab.rs"]
 mod gi_ab;
-#[path = "../sun_rays.rs"]
-mod sun_rays;
 mod worlds;
 
 use glam::{DVec3, Vec3};
@@ -322,9 +320,7 @@ impl Flight {
                     .with(helio_pass_volumetric_fog::FogFeature)
                     .with(helio_pass_post_volumes::PostVolumesFeature)
                     .with(helio_pass_sky::SkyFeature)
-                    .with(helio_pass_gi::GiFeature)
-                    // `HELIO_SUN_RAYS`: the sun occlusion rays' measurement.
-                    .extended(&sun_rays::features()),
+                    .with(helio_pass_gi::GiFeature),
             ))
             .build(
                 device.clone(),
