@@ -5582,6 +5582,170 @@ fn ball_ground() -> (Planet, DVec3, View, DVec3, DVec3) {
     (planet, eye, view, up, ground)
 }
 
+/// The contract's offset on a coarse cell: on a plane of 1 m voxels (no
+/// exact levels), seen from 400 m up (the ground 1-10 km off, its cells 8 m
+/// and more), where a thousandth of a cell (`ON_FACE`) is wider than the
+/// offset a ray of no width is started off a surface
+/// (`scene_surface_offset(p, 0)`, 2 mm and a few ulps of `p`). From where a
+/// camera ray of no width meets such a cell's face, a nearest ray of no
+/// width started that offset off the face walks both ways: out over it, it
+/// is not a hit from inside; back toward it, it meets the face that far on
+/// (within half the offset: past the walk's rounding, short of a start
+/// inside). One started on the face itself and sent into it is a hit from
+/// inside at once. (Sent out over it, it is too, except where the face is a
+/// chunk's side and the chunk past it is not drawn (air): the start is then
+/// placed in no drawn chunk and `on_solid_face` finds no face, as before
+/// this bound; counted, not asserted.)
+#[test]
+fn a_ray_the_contract_s_offset_off_a_coarse_face_walks() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        shape: Shape::InfinitePlane,
+        voxel_size_m: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let eye = planet.surface_point(DVec3::new(31.0, 0.0, -17.0), 400.0);
+    let up = planet.grid().up(eye);
+    let fwd = up.cross(up.any_orthonormal_vector());
+    let view = View::new(eye, (fwd - up * 0.2).normalize().as_vec3(), [160, 90]);
+    let mut world = ray_world(gpu, &planet);
+    let picks = world.settle(gpu, &planet, &view);
+    let frame = eye + DVec3::new(0.75, -0.5, 1.25);
+    // The contract's offset of a ray of no width (`scene_surface_offset`).
+    let offset = |p: DVec3| {
+        let f = p - frame;
+        0.002 + 4e-6 * f.x.abs().max(f.y.abs()).max(f.z.abs())
+    };
+    let view_proj = view.view_proj(&planet);
+    let mut dirs = Vec::new();
+    for y in 0..view.size[1] {
+        for x in 0..view.size[0] {
+            if let Some(pick) = picks[(y * view.size[0] + x) as usize] {
+                let cell = planet.grid().voxel_size() * f64::from(1u32 << pick.level);
+                dirs.push((view.pixel_dir(view_proj, x, y), cell));
+            }
+        }
+    }
+    let camera: Vec<SceneRay> = dirs
+        .iter()
+        .map(|&(d, _)| common::scene_ray(frame, eye, d, 1e30, 0.0))
+        .collect();
+    let (hits, surfaces) = common::trace_stream(
+        gpu,
+        &world.chunks,
+        RayClass::Nearest,
+        frame,
+        &camera,
+        None,
+        0,
+    );
+    // The faces met on cells where the offset is under a thousandth of the
+    // cell, within 8 km (the volume's side 8.9 km off along x: an origin on
+    // or past it is outside the volume, `enter_volume`): the case this
+    // tests. Each face's rays go at the same row of
+    // their own streams (the camera's again among them), so a level fading
+    // in or out (`fade_dither`, by the row) draws the same cells for all.
+    let wide: Vec<DVec3> = dirs
+        .iter()
+        .enumerate()
+        .filter(|&(k, &(d, cell))| {
+            terrain_hit(&hits[k]).is_some_and(|(t, inside)| {
+                !inside && t < 8_000.0 && offset(eye + d * t) < cell / 1024.0
+            })
+        })
+        .map(|(_, &(d, _))| d)
+        .collect();
+    let trace = |rays: Vec<SceneRay>| {
+        common::trace_stream(gpu, &world.chunks, RayClass::Nearest, frame, &rays, None, 0)
+    };
+    let (seen, surfaces) = trace(
+        wide.iter()
+            .map(|&d| common::scene_ray(frame, eye, d, 1e30, 0.0))
+            .collect(),
+    );
+    // The face again as a ray from a metre over it finds it: a walk meets
+    // the cells of the level drawn where it starts, and every ray below
+    // starts there (the camera's, from far off, met the level drawn along
+    // its way).
+    let camera: Vec<(DVec3, DVec3)> = wide
+        .iter()
+        .enumerate()
+        .map(|(k, &d)| {
+            let t = terrain_hit(&seen[k]).map_or(0.0, |h| h.0);
+            let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+            (eye + d * t + n, n)
+        })
+        .collect();
+    let (over, _) = trace(
+        camera
+            .iter()
+            .map(|&(from, n)| common::scene_ray(frame, from, -n, 2.0, 0.0))
+            .collect(),
+    );
+    // Kept where it is the face the camera's ray met (a metre on: the same
+    // level's cells there); every row kept, those without a face too, so a
+    // face's rays keep its row.
+    let faces: Vec<Option<(DVec3, DVec3)>> = camera
+        .iter()
+        .enumerate()
+        .map(|(k, &(from, n))| {
+            terrain_hit(&over[k])
+                .filter(|&(t, inside)| !inside && (t - 1.0).abs() < 1e-3)
+                .map(|(t, _)| (from - n * t, n))
+        })
+        .collect();
+    let kind = |off: bool, sign: f64| {
+        trace(
+            faces
+                .iter()
+                .zip(&camera)
+                .map(|(face, &over)| {
+                    let (at, n) = face.unwrap_or(over);
+                    let from = if off { at + n * offset(at) } else { at };
+                    common::scene_ray(frame, from, n * sign, 1e30, 0.0)
+                })
+                .collect(),
+        )
+        .0
+    };
+    let (off_out, off_back, on_out, on_back) = (
+        kind(true, 1.0),
+        kind(true, -1.0),
+        kind(false, 1.0),
+        kind(false, -1.0),
+    );
+    let (mut out_inside, mut back_wrong, mut on_not_inside, mut on_out_walked) = (0, 0, 0, 0);
+    let mut found = 0;
+    for (k, face) in faces.iter().enumerate() {
+        let Some((at, _)) = *face else { continue };
+        found += 1;
+        out_inside += usize::from(terrain_hit(&off_out[k]).is_some_and(|(_, inside)| inside));
+        let off = offset(at);
+        back_wrong += usize::from(
+            !terrain_hit(&off_back[k])
+                .is_some_and(|(t, inside)| !inside && (t - off).abs() <= 0.5 * off),
+        );
+        let inside_at_once =
+            |h: &SceneHit| terrain_hit(h).is_some_and(|(t, inside)| inside && t < 1e-5);
+        on_not_inside += usize::from(!inside_at_once(&on_back[k]));
+        on_out_walked += usize::from(!inside_at_once(&on_out[k]));
+    }
+    eprintln!(
+        "{found} faces on cells over 1024 offsets wide: off them, out and inside {out_inside}, back and wrong {back_wrong}; on them, into the face not inside {on_not_inside}, out over it walked {on_out_walked}"
+    );
+    assert!(found >= 64, "{found} faces on coarse cells");
+    assert_eq!(
+        out_inside, 0,
+        "rays started the offset off a face start inside"
+    );
+    assert_eq!(back_wrong, 0, "rays started the offset off a face miss it");
+    assert_eq!(
+        on_not_inside, 0,
+        "rays started on a face are not hits from inside"
+    );
+}
+
 /// The terrain traces ray streams from anywhere on an Earth (6371 km, 10 cm
 /// voxels): from GI's finest probes about the eye (open air; in the ground:
 /// a hit from inside at once), from hits on the ground and on a glowing,

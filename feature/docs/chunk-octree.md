@@ -746,9 +746,13 @@ offers that to its graph (`stream::offer`).
   contract): a ray that starts in rock, or in a solid cell of the chunk it
   starts in, is a hit from inside at once (`SCENE_HIT_INSIDE`, t 1e-6, its
   face back along the ray: no walk), and so is one that starts on a solid
-  cell's face, within `ON_FACE` (1/1024) of a cell of it, whichever way it
-  goes (`on_solid_face`: far past the frames' rounding, so the answer never
-  depends on it; as GI's probes on a mesh's surface count as inside). At
+  cell's face, within `ON_FACE` (1/1024) of a cell of it but never more
+  than half the contract's offset of a ray of no width there, whichever way
+  it goes (`on_solid_face`: far past the frames' rounding, so the answer
+  never depends on it; as GI's probes on a mesh's surface count as inside),
+  while a ray started the contract's offset off the face walks. At the
+  exact levels the bound stays `ON_FACE` where `exact_cell`'s placement
+  (off by up to a face's cells / 2^24) is coarser than that half offset. At
   every level: below the exact levels in the start chunk's frame; at them,
   where a start is not placed in a chunk (`point_start`: the walk places
   itself), in the drawn chunk at the point (`place_at`, as the walk finds

@@ -2,77 +2,77 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "voxel_editor_planet"
-build = "Build: src-r4 16fe32dc9 +changes; plugins/vendor/voxel 36d4784 +changes. Submodules off their pins: plugins/vendor/voxel"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/voxel 8063677 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
 runs = 3
 
 [[value]]
 name = "lit.mad"
 check = "below"
-reference = 0.0003373298943221655
-noise = 0.000352043462114777
-tolerance = 0.001056130386344331
+reference = 0.0004566521978389601
+noise = 0.0005139425895833482
+tolerance = 0.0015418277687500445
 runs = [
-    0.000352043462114777,
-    0.00032503453159106726,
-    0.0003349116892606522,
+    0.0004070765955897647,
+    0.0005139425895833482,
+    0.00044893740834376733,
 ]
 
 [[value]]
 name = "lit.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.00016773372534351072
+noise = 0.00014785157896057832
 tolerance = 0.002
 runs = [
-    1.0001313077022294,
-    1.0000364418184229,
-    0.9998322662746565,
+    1.0001478515789606,
+    0.9998554870666614,
+    0.9999966758348227,
 ]
 
 [[value]]
 name = "lit.tile_max"
 check = "below"
-reference = 0.0025730364076379264
-noise = 0.0030315867625176894
-tolerance = 0.009094760287553069
+reference = 0.0032816889902783763
+noise = 0.004729324757742384
+tolerance = 0.014187974273227152
 runs = [
-    0.002922233892604707,
-    0.0017652885677913828,
-    0.0030315867625176894,
+    0.002332354430109263,
+    0.004729324757742384,
+    0.0027833877829834823,
 ]
 
 [[value]]
 name = "indirect.mad"
 check = "below"
-reference = 0.000341612197904385
-noise = 0.00035534659341823635
-tolerance = 0.0010660397802547091
+reference = 0.0004510196562686793
+noise = 0.0005206128354784614
+tolerance = 0.0015618385064353844
 runs = [
-    0.00035534659341823635,
-    0.00033952508877539255,
-    0.0003299649115195262,
+    0.0003767690108014831,
+    0.0005206128354784614,
+    0.0004556771225260935,
 ]
 
 [[value]]
 name = "indirect.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.0001198159013040545
+noise = 0.00013638839917984313
 tolerance = 0.002
 runs = [
-    1.0000838778195131,
-    0.999880184098696,
-    1.0000359458257606,
+    1.0001363883991798,
+    0.9999342370773592,
+    0.9999293838701001,
 ]
 
 [[value]]
 name = "indirect.tile_max"
 check = "below"
-reference = 0.0029135601664030987
-noise = 0.003085539365808168
-tolerance = 0.009256618097424504
+reference = 0.004101473358318662
+noise = 0.005961880144296272
+tolerance = 0.017885640432888816
 runs = [
-    0.0030176139747103057,
-    0.003085539365808168,
-    0.0026375271586908233,
+    0.0031056044566811947,
+    0.005961880144296272,
+    0.00323693547397852,
 ]

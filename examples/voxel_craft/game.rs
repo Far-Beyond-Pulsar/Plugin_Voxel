@@ -35,6 +35,11 @@ pub struct Game {
     sun_axes: (DVec3, DVec3),
     show_help: bool,
     total_frames: u64,
+    /// The tour's frames that were drawn (its clock).
+    tour_frames: u64,
+    /// What the tour asked of a frame that was not drawn (the shot's path,
+    /// whether to end after it): asked again of the next frame.
+    undrawn: Option<(Option<String>, bool)>,
     frame_limit: Option<u64>,
     tour: Option<Tour>,
     pub quit: bool,
@@ -116,6 +121,8 @@ impl Game {
             sun_axes: (up, e1),
             show_help: true,
             total_frames: 0,
+            tour_frames: 0,
+            undrawn: None,
             frame_limit: std::env::var("VOXEL_CRAFT_FRAMES")
                 .ok()
                 .and_then(|v| v.parse().ok()),
@@ -268,13 +275,24 @@ impl Game {
         }
         let settled = self.gfx.settled() && self.world.loaded();
         let sun = self.sun();
-        let shot = self.tour.as_mut().and_then(|t| {
-            t.world_ms = world_ms;
-            t.sun = sun;
-            t.step(&mut self.player, &mut self.world, settled, &mut self.quit)
-        });
-        // A moving pose's sun, a frame of play at a time.
-        self.time += self.tour.as_ref().map_or(0.0, |t| t.sun_step);
+        // A tour advances by the frames that were drawn: a frame the window
+        // gave no surface texture for is not a frame of the measure (the
+        // frame's sampling and histories did not advance), so what the tour
+        // asked of it is asked again, unchanged, of the next.
+        let (shot, tour_quit) = match (self.tour.as_mut(), self.undrawn.take()) {
+            (Some(_), Some(again)) => again,
+            (Some(t), None) => {
+                t.world_ms = world_ms;
+                t.sun = sun;
+                let mut quit = false;
+                let shot = t.step(&mut self.player, &mut self.world, settled, &mut quit);
+                // A moving pose's sun, a frame of play at a time.
+                self.time += t.sun_step;
+                self.tour_frames += 1;
+                (shot, quit)
+            }
+            (None, _) => (None, false),
+        };
         let (eye, look) = self.player.camera(&self.world);
         #[cfg(not(target_arch = "wasm32"))]
         let (eye, look) = vr.as_ref().map_or((eye, look), |vr| {
@@ -303,14 +321,22 @@ impl Game {
             // A tour's frame is 1/60 s (its poses move by that): its shots
             // do not follow the wall clock.
             time: if self.tour.is_some() {
-                self.total_frames as f64 / 60.0
+                self.tour_frames as f64 / 60.0
             } else {
                 self.started.elapsed().as_secs_f64()
             },
             weather: self.time,
             screenshot: shot.as_deref(),
+            measured: self.tour.is_some(),
         };
-        self.gfx.draw(&view);
+        let drawn = self.gfx.draw(&view);
+        if self.tour.is_some() {
+            if drawn {
+                self.quit |= tour_quit;
+            } else {
+                self.undrawn = Some((shot, tour_quit));
+            }
+        }
         self.quit |= self.gfx.failed;
         if self
             .frame_limit
