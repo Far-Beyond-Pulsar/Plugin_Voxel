@@ -1,6 +1,6 @@
 //! The sun's occlusion pages (`helio_light_api::sun_occlusion`):
 //! which pages of the virtual clipmap are resident, which to trace next and
-//! where each sits in the atlas, as Unreal's virtual shadow maps keep a
+//! where each sits in the atlas, as another engine's virtual shadow maps keep a
 //! directional light's pages, planned on the CPU from the pages the frame's
 //! pixels asked for (read back a frame or two later; meanwhile a reader
 //! takes the nearest coarser level resident).

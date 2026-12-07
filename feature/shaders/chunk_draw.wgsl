@@ -3387,32 +3387,8 @@ fn sees_past(org: vec3<f32>, dir: vec3<f32>, r: i32, q: vec2<u32>) -> f32 {
 
 // The sun's occlusion pages this frame's pixels read (a bit a page of each
 // level's window: `ChunkWorld::draw_sun_occlusion` reads them back and
-// traces those missing).
+// traces those missing; set by the lights' `sun_occlusion_request`).
 @group(1) @binding(66) var<storage, read_write> sun_requests: array<atomic<u32>>;
-
-// Asks for the pages camera-relative `p` reads at `footprint` (m): its
-// level's (`sun_occlusion_level`) under its filter's taps, in the current
-// epoch.
-fn ask_sun_pages(p: vec3<f32>, footprint: f32) {
-    if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
-    let level = sun_occlusion_level(footprint);
-    let at = sun_occlusion_texel(p, 0u, level);
-    let base = at.texel + select(vec2<i32>(0), vec2<i32>(-1), at.frac < vec2<f32>(0.5));
-    let eye = sun_occlusion_frame.epochs[0].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
-    let side = 1 << SUN_OCCLUSION_WINDOW_SHIFT;
-    let lo = (base >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT)) - eye + side / 2;
-    let hi = ((base + 1) >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT)) - eye + side / 2;
-    for (var y = lo.y; y <= hi.y; y++) {
-        for (var x = lo.x; x <= hi.x; x++) {
-            if x < 0 || y < 0 || x >= side || y >= side { continue; }
-            let bit = (level * u32(side) + u32(y)) * u32(side) + u32(x);
-            let mask = 1u << (bit & 31u);
-            if (atomicLoad(&sun_requests[bit >> 5u]) & mask) == 0u {
-                atomicOr(&sun_requests[bit >> 5u], mask);
-            }
-        }
-    }
-}
 
 // The sun at camera-relative `p` (receiver normal `n`) by its occlusion
 // pages, for pixel `q` `footprint` m wide, asked for (by one pixel of each
@@ -3423,7 +3399,7 @@ fn ask_sun_pages(p: vec3<f32>, footprint: f32) {
 fn sun_by_pages(p: vec3<f32>, n: vec3<f32>, footprint: f32, q: vec2<u32>, coarser: u32) -> f32 {
     let turn = params.table.w & 3u;
     if all((q & vec2<u32>(1u)) == vec2<u32>(turn & 1u, turn >> 1u)) {
-        ask_sun_pages(p, footprint);
+        sun_occlusion_request(p, footprint);
     }
     let seen = sun_occlusion_at(p, n, footprint, coarser);
     return select(-1.0, seen.x, seen.y > 0.0);
@@ -3517,7 +3493,7 @@ fn shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
         let through = material_transmission(slot_material((v.y >> 21u) & 31u));
         if dot(f.normal, sun) < 0.0 && through > 0.0 {
             let back = to_world(at_hit - f.normal * (1.5 * f.cell));
-            ask_sun_pages(back, footprint);
+            sun_occlusion_request(back, footprint);
             lit = sun_occlusion(back, vec3<f32>(0.0), footprint);
             paged = true;
         }

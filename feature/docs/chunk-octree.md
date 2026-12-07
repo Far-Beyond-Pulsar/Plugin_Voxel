@@ -972,5 +972,5 @@ Laine and Karras, *Efficient Sparse Voxel Octrees* (2010); Crassin et al.,
 Large Sparse Voxel DAGs* (HashDAG, 2020); Fang et al., *Aokana: a GPU-driven
 voxel rendering framework for open world games* (2025); Teardown's renderer
 (Gustafsson, 2020-22); sparse 64-tree tracing (dubiousconst282, 2024);
-Karis, *Nanite* (2021) for the screen-space cut; *Filtered Appearance for
+Karis et al., virtualized-geometry talk, SIGGRAPH 2021 (Advances in Real-Time Rendering) for the screen-space cut; *Filtered Appearance for
 Voxels* (HPG 2023); Distant Horizons for LOD crossfades.
