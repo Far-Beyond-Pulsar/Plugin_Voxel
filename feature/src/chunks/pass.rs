@@ -165,7 +165,7 @@ impl ChunkPass {
     }
 
     /// The terrain as the ground foliage grows on: give it to a foliage placement pass
-    /// (`FoliagePlacePass::set_ground`); this pass answers its queries and reports where
+    /// (`FoliagePlacePass::set_grounds`); this pass answers its queries and reports where
     /// the terrain changed under it.
     pub fn foliage_ground(&self) -> std::sync::Arc<helio_foliage_api::GroundLink> {
         self.foliage_ground.clone()
