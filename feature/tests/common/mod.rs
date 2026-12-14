@@ -245,6 +245,7 @@ fn trace_with(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         tracer.trace(&gpu.device, &mut recorder, &cut, bindings, None);
         tracer.surface(&gpu.device, &mut recorder, &cut, bindings, None);

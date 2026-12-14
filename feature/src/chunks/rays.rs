@@ -471,6 +471,8 @@ pub struct StreamBindings<'a> {
     pub hits: &'a wgpu::Buffer,
     /// A nearest-hit stream's; none for an occlusion stream.
     pub surfaces: Option<&'a wgpu::Buffer>,
+    /// Optional per-ray surface origins (`Stream::with_origins`); none uses a zeroed stand-in.
+    pub origins: Option<&'a wgpu::Buffer>,
 }
 
 /// `RayFrame` of chunk_draw.wgsl: the frame's origin (world, high and low
@@ -501,6 +503,8 @@ pub struct StreamTracer {
     /// [`START_BYTES`] a ray), and the runs' (one a run), as large as the
     /// stream's rays need.
     starts: Mutex<Option<[wgpu::Buffer; 2]>>,
+    /// Zeroed 16-byte stand-in bound at binding 75 when a nearest stream has no origins buffer.
+    no_origins: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
@@ -522,6 +526,12 @@ impl StreamTracer {
                 mapped_at_creation: false,
             }),
             starts: Mutex::new(None),
+            no_origins: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("voxel ray no origins"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             cache: helio_core::gpu_cache::GpuCache::new(),
         }
     }
@@ -621,7 +631,11 @@ impl StreamTracer {
             }
             (RayClass::Nearest, _) => {
                 let [starts, runs] = starts.as_ref().expect("a trace's starts");
-                entries.extend([entry(73, starts), entry(74, runs)]);
+                entries.extend([
+                    entry(73, starts),
+                    entry(74, runs),
+                    entry(75, stream.origins.unwrap_or(&self.no_origins)),
+                ]);
                 0
             }
             _ => {
@@ -778,13 +792,17 @@ impl VoxelRayPass {
         } else {
             (format!("VoxelRays {}", stream.name), vec![stream.hits])
         };
+        let mut reads = vec![stream.header, stream.rays, stream.hits];
+        if !surface {
+            reads.extend(stream.origins);
+        }
         Self {
             link,
             answers,
             tracer,
             surface,
             name: helio_frame_api::static_name(&name),
-            reads: helio_frame_api::static_names(&[stream.header, stream.rays, stream.hits]),
+            reads: helio_frame_api::static_names(&reads),
             writes: helio_frame_api::static_names(&writes),
             stream,
         }
@@ -831,6 +849,7 @@ impl RenderPass for VoxelRayPass {
             rays,
             hits,
             surfaces: self.stream.surfaces.and_then(binding),
+            origins: self.stream.origins.and_then(binding),
         };
         let mut cmds = ctx.graphics_cmds();
         if self.surface {

@@ -573,6 +573,7 @@ impl DrawLayouts {
                     uniform(72, c),
                     write(73),
                     write(74),
+                    read(75),
                 ],
             }),
             ray_occlusion: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

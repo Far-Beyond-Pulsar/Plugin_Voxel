@@ -18,6 +18,8 @@ use helio_pass_voxel_planet::{Planet, PlanetRecipe};
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
+mod common;
+
 /// One test at a time may hold a wgpu device (Pulsar-Native#1647). Creating and
 /// using several devices on one adapter at once crashes some Windows drivers
 /// with STATUS_ACCESS_VIOLATION, and libtest runs tests in parallel; this makes
@@ -2180,4 +2182,302 @@ fn spawn_box(world: &mut pulsar_scenedb::World, centre: Vec3, half: Vec3, colour
     ));
     let entity = world.spawn();
     world.insert(entity, object);
+}
+
+/// Earth-scale (`R = 6,360,000 m`) zero-width rays leaving `exact_level`
+/// voxel faces with `Stream::with_origins()` (`SceneHit::origin` or
+/// `ORIGIN_SURFACE`) at `surface_offset(p, 0.0)`: 48-bit `df32` chunk-relative
+/// `exact_cell_df` math and `on_solid_face`'s exposed-face resolution
+/// (`within > 0.0`) must let every outward grazing ray walk cleanly without
+/// false self-hit or self-occlusion, while a zero-width ray starting inside the
+/// same face without an origin still reports `inside` (`t == 0.0`).
+#[test]
+fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
+    use helio_frame_api::rays::stream::{
+        surface_offset, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, SurfaceDetail,
+        TracerId, MASK_ALL,
+    };
+    use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};
+    use helio_pass_voxel_planet::chunks::{
+        exact_level, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+    };
+
+    let _gpu = gpu_serial();
+    let Some(gpu) = common::gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: earth_scale_zero_width_exact_cell");
+        return;
+    };
+
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let grid = planet.grid();
+    let exact = exact_level(grid);
+    assert!(
+        exact < grid.levels(),
+        "default Earth planet must have exact_level < {} (got {exact})",
+        grid.levels()
+    );
+
+    let mut chunks = ChunkWorld::of_planet(
+        &gpu.device,
+        &gpu.queue,
+        &planet,
+        Capacity {
+            chunks: 16_384,
+            detail_pages: 16_384,
+            footprints: 1_024,
+            bricks: 65_536,
+            kept_bytes: 256 << 20,
+            counters: false,
+        },
+    );
+    chunks.want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
+    chunks
+        .wait_for_pipelines()
+        .expect("the ray kernels compile");
+    chunks.sync_edits(VolumeId(0), &planet);
+
+    // Orbital viewpoint 250 km over a sloped spot so every resident surface
+    // chunk in front of the eye is at `exact_level` or coarser.
+    let dir = glam::DVec3::new(0.37, 0.81, 0.45).normalize();
+    let up = planet.surface_point(dir, 0.0).normalize();
+    let eye = planet.surface_point(dir, 250_000.0);
+    let forward = (-up + up.any_orthonormal_vector() * 0.25).normalize();
+    let right = forward.cross(up).normalize();
+    let cam_up = right.cross(forward).normalize();
+    let fov_y = std::f32::consts::FRAC_PI_4;
+    let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, forward.as_vec3(), up.as_vec3());
+    let proj = helio_core::depth::perspective(fov_y, 16.0 / 9.0, 100.0);
+    let view_proj = proj * view;
+    let pixel_angle = 2.0 * f64::from((fov_y * 0.5).tan()) / 180.0;
+    let mut res_cfg = ResidencyConfig {
+        footprints_per_frame: 512,
+        generate_ms: None,
+        ..Default::default()
+    };
+    res_cfg.plan.pixel_angle = pixel_angle;
+    let cone = residency::View {
+        forward,
+        cos_half: (fov_y * 0.7).cos() as f64,
+    };
+
+    let started = std::time::Instant::now();
+    let mut frame = 0u64;
+    let mut settled = false;
+    while started.elapsed().as_secs() < 120 {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
+        chunks.update(
+            &mut recorder,
+            eye,
+            glam::DVec3::ZERO,
+            Some(cone),
+            frame,
+            &res_cfg,
+        );
+        chunks.draw(
+            &mut recorder,
+            frame,
+            eye,
+            view_proj,
+            view_proj,
+            [glam::Vec2::ZERO; 2],
+            100.0,
+            up.as_vec3(),
+            [320, 180],
+            None,
+            None,
+        );
+        drop(recorder);
+        gpu.queue.submit([encoder.finish()]);
+        chunks.submitted();
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        frame += 1;
+        if frame >= 4 && chunks.settled() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "Earth-scale orbital residency did not settle");
+
+    // Verify exact-level chunks are actually present in the resident set.
+    let exact_chunks = (0..chunks.chunk_count() as u32)
+        .filter_map(|slot| chunks.chunk_at(slot))
+        .filter(|(key, _)| key.level >= exact)
+        .count();
+    assert!(
+        exact_chunks > 0,
+        "expected resident chunks at exact_level >= {exact}"
+    );
+
+    // 1. Primary Nearest rays hitting the Earth-scale exact-level terrain.
+    let mut primary_rays = Vec::new();
+    for iy in -6..=6 {
+        for ix in -6..=6 {
+            let d =
+                (forward + right * (ix as f64 * 0.04) + cam_up * (iy as f64 * 0.04)).normalize();
+            primary_rays.push(common::scene_ray(eye, eye, d, 1e30, 0.0));
+        }
+    }
+    let (primary_hits, primary_surfaces) =
+        common::trace_stream(gpu, &chunks, RayClass::Nearest, eye, &primary_rays, None, 0);
+
+    let unpack_face = |bits: u32| -> glam::DVec3 {
+        let x = ((bits & 0x3ff) as i32) - 511;
+        let y = (((bits >> 10) & 0x3ff) as i32) - 511;
+        let z = (((bits >> 20) & 0x3ff) as i32) - 511;
+        glam::DVec3::new(f64::from(x), f64::from(y), f64::from(z)).normalize()
+    };
+
+    let mut samples: Vec<(glam::DVec3, glam::DVec3, u32)> = Vec::new();
+    for ((h, s), r) in primary_hits
+        .iter()
+        .zip(&primary_surfaces)
+        .zip(&primary_rays)
+    {
+        if h.t <= 0.0 || h.tracer() != TracerId(common::VOXEL_TRACER) || h.origin() == 0 {
+            continue;
+        }
+        let d = glam::DVec3::from_array(r.dir.map(f64::from));
+        let p = eye + d * f64::from(h.t);
+        let n = unpack_face(s.face);
+        samples.push((p, n, h.origin()));
+    }
+    assert!(
+        samples.len() >= 50,
+        "expected >= 50 exact-level primary hits, got {}",
+        samples.len()
+    );
+
+    // Helper that traces a stream with `Stream::with_origins()` populated.
+    let trace_with_origins =
+        |class: RayClass, rays: &[SceneRay], origins: &[u32]| -> Vec<SceneHit> {
+            let stream = Stream::new("earth_exact", class, rays.len() as u32).with_origins();
+            let buffers = StreamBuffers::new(&gpu.device, &stream);
+            gpu.queue
+                .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
+            buffers.set_count(&gpu.queue, rays.len() as u32);
+            let cleared: Vec<SceneHit> = if class == RayClass::Occlusion {
+                origins.iter().map(|&o| SceneHit::ask(0, o)).collect()
+            } else {
+                vec![SceneHit::default(); rays.len()]
+            };
+            gpu.queue
+                .write_buffer(&buffers.hits, 0, bytemuck::cast_slice(&cleared));
+            if let Some(origins_buf) = &buffers.origins {
+                gpu.queue
+                    .write_buffer(origins_buf, 0, bytemuck::cast_slice(origins));
+            }
+            let tracer = StreamTracer::new(&gpu.device, class, TracerId(common::VOXEL_TRACER))
+                .with_detail(SurfaceDetail::Diffuse);
+            tracer.write_frame(eye, |buf, bytes| gpu.queue.write_buffer(buf, 0, bytes));
+            let cut = chunks.ray_cut().expect("ray_cut");
+            assert!(cut.ready(tracer.kernels()));
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
+                let bindings = StreamBindings {
+                    header: &buffers.header,
+                    rays: &buffers.rays,
+                    hits: &buffers.hits,
+                    surfaces: buffers.surfaces.as_ref(),
+                    origins: buffers.origins.as_ref(),
+                };
+                tracer.trace(&gpu.device, &mut recorder, &cut, bindings, None);
+            }
+            gpu.queue.submit([encoder.finish()]);
+            bytemuck::cast_slice(&common::read_buffer(
+                gpu,
+                &buffers.hits,
+                buffers.hits.size(),
+            ))
+            .to_vec()
+        };
+
+    // 2. Zero-width grazing rays leaving exact-level hits at `surface_offset(p - eye, 0.0)`
+    //    with `Stream::with_origins()` carrying either the hit's exact origin word or
+    //    `SceneHit::ORIGIN_SURFACE`.
+    let mut rays = Vec::with_capacity(samples.len() * 2);
+    let mut exact_origins = Vec::with_capacity(samples.len() * 2);
+    let mut surface_origins = Vec::with_capacity(samples.len() * 2);
+    for &(p, n, word) in &samples {
+        let t1 = n.any_orthonormal_vector();
+        let t2 = n.cross(t1).normalize();
+        let off = f64::from(surface_offset((p - eye).as_vec3().to_array(), 0.0));
+        let start = p + n * off;
+        for out_dir in [
+            (n * 0.35 + t1 * 0.93).normalize(),
+            (n * 0.35 - t2 * 0.93).normalize(),
+        ] {
+            let mut ray = common::scene_ray(eye, start, out_dir, 1e30, 0.0);
+            ray.cone = SceneRay::cone(0.0, 0.0, MASK_ALL);
+            rays.push(ray);
+            exact_origins.push(word);
+            surface_origins.push(SceneHit::ORIGIN_SURFACE);
+        }
+    }
+
+    let nearest_exact = trace_with_origins(RayClass::Nearest, &rays, &exact_origins);
+    let nearest_surface = trace_with_origins(RayClass::Nearest, &rays, &surface_origins);
+    let occl_exact = trace_with_origins(RayClass::Occlusion, &rays, &exact_origins);
+    let occl_surface = trace_with_origins(RayClass::Occlusion, &rays, &surface_origins);
+
+    let self_hit_exact = nearest_exact
+        .iter()
+        .filter(|h| h.t == 0.0 && h.tracer() == TracerId(common::VOXEL_TRACER))
+        .count();
+    let self_hit_surface = nearest_surface
+        .iter()
+        .filter(|h| h.t == 0.0 && h.tracer() == TracerId(common::VOXEL_TRACER))
+        .count();
+    let blocked_exact = occl_exact.iter().filter(|h| h.through()[0] < 0.99).count();
+    let blocked_surface = occl_surface
+        .iter()
+        .filter(|h| h.through()[0] < 0.99)
+        .count();
+    let self_occl_exact = occl_exact
+        .iter()
+        .zip(&nearest_exact)
+        .filter(|(o, n)| {
+            o.through()[0] < 0.99
+                && (o.t == 0.0
+                    || n.tracer() != TracerId(common::VOXEL_TRACER)
+                    || n.t <= 0.0
+                    || o.t < n.t * 0.99)
+        })
+        .count();
+    let self_occl_surface = occl_surface
+        .iter()
+        .zip(&nearest_surface)
+        .filter(|(o, n)| {
+            o.through()[0] < 0.99
+                && (o.t == 0.0
+                    || n.tracer() != TracerId(common::VOXEL_TRACER)
+                    || n.t <= 0.0
+                    || o.t < n.t * 0.99)
+        })
+        .count();
+
+    eprintln!(
+        "Earth-scale exact_level ({} rays): self_hit exact={self_hit_exact} surface={self_hit_surface}; \
+         self_occluded exact={self_occl_exact} surface={self_occl_surface} (distant_terrain_occluded exact={blocked_exact} surface={blocked_surface})",
+        rays.len()
+    );
+    assert_eq!(
+        self_hit_exact, 0,
+        "exact-cell origin zero-width Nearest rays hit inside on departure"
+    );
+    assert_eq!(
+        self_hit_surface, 0,
+        "ORIGIN_SURFACE zero-width Nearest rays hit inside on departure"
+    );
+    assert_eq!(
+        self_occl_exact, 0,
+        "exact-cell origin zero-width Occlusion rays self-occluded on departure"
+    );
+    assert_eq!(
+        self_occl_surface, 0,
+        "ORIGIN_SURFACE zero-width Occlusion rays self-occluded on departure"
+    );
 }

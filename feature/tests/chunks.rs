@@ -6805,6 +6805,7 @@ fn record_streams(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         let at = wgpu::ComputePassTimestampWrites {
             query_set: queries,

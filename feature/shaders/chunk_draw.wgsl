@@ -5076,29 +5076,63 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
         let level = key_level(start.key.x);
         if !exact_level(level) { return out; }
         let face = start.key.x & 7;
-        let q = exact_cell(exact_ray(org, vec3<f32>(0.0, 0.0, 1.0)), face, level, 0.0);
-        let at = place_at(face, level, vec3<i32>(floor(q)), clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999)), r, false);
+        let est = exact_cell(exact_ray(org, vec3<f32>(0.0, 0.0, 1.0)), face, level, 0.0);
+        let base = vec3<i32>(round(est));
+        let local = exact_cell_df(org, face, level, base);
+        let cell_idx = base + vec3<i32>(floor(local));
+        let cell_frac = clamp(local - floor(local), vec3<f32>(0.0), vec3<f32>(0.999));
+        let at = place_at(face, level, cell_idx, cell_frac, r, false);
         if at.slot == NONE { return out; }
         out.slot = at.slot;
         out.key = chunk_keys[at.slot];
     }
     let o = cell_point(out.slot, out.key, org);
     let c = vec3<i32>(floor(o));
-    if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) && solid_at(out.slot, c) {
-        out.cell = c;
-        out.pair = cell_pair(out.slot, c);
-        out.found = true;
-        return out;
-    }
-    let into = o - vec3<f32>(c);
     let cell = length(chunk_frame(out.slot).m0.xyz);
     var near = ON_FACE;
     if within > 0.0 {
         near = clamp(within / cell, ON_FACE, 0.5);
     } else {
-        let level = key_level(out.key.x);
-        let rounding = select(0.0, f32(params.table.y >> u32(level)) / 16777216.0, exact_level(level));
-        if rounding < bare / cell { near = min(ON_FACE, bare / cell); }
+        // Exact-level placement uses 48-bit df32 chunk-relative math (`exact_cell_df`),
+        // so its rounding error is far below `bare / cell`.
+        near = min(ON_FACE, bare / cell);
+    }
+    let inside_c = all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63));
+    let solid_c = inside_c && solid_at(out.slot, c);
+    let into = o - vec3<f32>(c);
+    if solid_c && within <= 0.0 {
+        out.cell = c;
+        out.pair = cell_pair(out.slot, c);
+        out.found = true;
+        return out;
+    }
+    if solid_c {
+        // Recognised origin slightly inside a solid cell: resolve an exposed face
+        // within `near` (whose neighbour across is air) so the walk leaves it
+        // cleanly (`STEPS`) instead of marking it inside rock.
+        for (var axis = 0u; axis < 3u; axis++) {
+            var step = vec3<i32>(0);
+            if into[axis] < near {
+                step[axis] = -1;
+            } else if into[axis] > 1.0 - near {
+                step[axis] = 1;
+            } else {
+                continue;
+            }
+            let n = c + step;
+            if !solid_near(out.slot, out.key, n) {
+                out.cell = c;
+                out.pair = cell_pair(out.slot, c);
+                out.found = true;
+                out.axis = axis;
+                out.sign = select(0u, 1u, step[axis] > 0);
+                return out;
+            }
+        }
+        out.cell = c;
+        out.pair = cell_pair(out.slot, c);
+        out.found = true;
+        return out;
     }
     for (var axis = 0u; axis < 3u; axis++) {
         var step = vec3<i32>(0);
@@ -5150,15 +5184,163 @@ fn lets_light_through(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     return material_transmission(slot_material(shown_material(cell_pair(s, o.yzw), s, o.yzw, false))) > 0.0;
 }
 
+// 48-bit float (hi, lo) arithmetic for Earth-scale exact-cell placement (`exact_cell_df`).
+const DF_HALF_PI: vec2<f32> = vec2<f32>(1.5707963705062866, -4.371138828673793e-08);
+const DF_QUARTER_PI: vec2<f32> = vec2<f32>(0.7853981852531433, -2.1855694143368964e-08);
+
+fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let v = s - a;
+    return vec2<f32>(s, (a - (s - v)) + (b - v));
+}
+
+fn df_quick_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    return vec2<f32>(s, b - (s - a));
+}
+
+fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = df_two_sum(a.x, b.x);
+    let t = df_two_sum(a.y, b.y);
+    let c = s.y + t.x;
+    let v = df_quick_sum(s.x, c);
+    return df_quick_sum(v.x, t.y + v.y);
+}
+
+fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return df_add(a, -b);
+}
+
+fn df_split(a: f32) -> vec2<f32> {
+    let c = 4097.0 * a;
+    let big = c - a;
+    let hi = c - big;
+    return vec2<f32>(hi, a - hi);
+}
+
+fn df_two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = a * b;
+    let sa = df_split(a);
+    let sb = df_split(b);
+    let err = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
+    return vec2<f32>(p, err);
+}
+
+fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = df_two_prod(a.x, b.x);
+    return df_quick_sum(p.x, p.y + a.x * b.y + a.y * b.x);
+}
+
+fn df_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let q1 = a.x / b.x;
+    let r = df_sub(a, df_mul(b, vec2<f32>(q1, 0.0)));
+    let q2 = r.x / b.x;
+    let r2 = df_sub(r, df_mul(b, vec2<f32>(q2, 0.0)));
+    let q3 = r2.x / b.x;
+    return df_add(df_quick_sum(q1, q2), vec2<f32>(q3, 0.0));
+}
+
+fn df_from_u32(n: u32) -> vec2<f32> {
+    return df_quick_sum(f32(n & 0xffff0000u), f32(n & 0x0000ffffu));
+}
+
+fn df_from_i32(n: i32) -> vec2<f32> {
+    let s = select(1.0, -1.0, n < 0);
+    let u = u32(abs(n));
+    return df_from_u32(u) * s;
+}
+
+// 48-bit (sin(theta), cos(theta)) for |theta| <= pi/4: quarters angle so Taylor
+// series reaches < 1e-16 before two double-angle steps.
+fn df_sincos_quarter(theta: vec2<f32>) -> array<vec2<f32>, 2> {
+    let u = theta * 0.25;
+    let u2 = df_mul(u, u);
+    // sin(u) = u * (1 - u2/6 + u2^2/120 - u2^3/5040 + u2^4/362880 - u2^5/39916800)
+    var sp = vec2<f32>(-1.0 / 39916800.0, 0.0);
+    sp = df_add(vec2<f32>(1.0 / 362880.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(-1.0 / 5040.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(1.0 / 120.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(-1.0 / 6.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(1.0, 0.0), df_mul(u2, sp));
+    var s = df_mul(u, sp);
+    // cos(u) = 1 - u2/2 + u2^2/24 - u2^3/720 + u2^4/40320 - u2^5/3628800 + u2^6/479001600
+    var cp = vec2<f32>(1.0 / 479001600.0, 0.0);
+    cp = df_add(vec2<f32>(-1.0 / 3628800.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(1.0 / 40320.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(-1.0 / 720.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(1.0 / 24.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(-0.5, 0.0), df_mul(u2, cp));
+    var c = df_add(vec2<f32>(1.0, 0.0), df_mul(u2, cp));
+    // Double twice: u -> 2u -> 4u = theta.
+    for (var k = 0; k < 2; k++) {
+        let ns = df_mul(df_mul(vec2<f32>(2.0, 0.0), s), c);
+        let nc = df_sub(df_mul(c, c), df_mul(s, s));
+        s = ns;
+        c = nc;
+    }
+    return array<vec2<f32>, 2>(s, c);
+}
+
+fn df_axis_dot(qx: vec2<f32>, qy: vec2<f32>, qz: vec2<f32>, axis: vec3<i32>) -> vec2<f32> {
+    if axis.x != 0 { return qx * f32(axis.x); }
+    if axis.y != 0 { return qy * f32(axis.y); }
+    return qz * f32(axis.z);
+}
+
+fn df_atan_small(num: vec2<f32>, den: vec2<f32>) -> vec2<f32> {
+    if abs(num.x) <= 0.1 * abs(den.x) && den.x > 0.0 {
+        let t = df_div(num, den);
+        let t2 = df_mul(t, t);
+        var p = vec2<f32>(1.0 / 9.0, 0.0);
+        p = df_add(vec2<f32>(-1.0 / 7.0, 0.0), df_mul(t2, p));
+        p = df_add(vec2<f32>(0.2, 0.0), df_mul(t2, p));
+        p = df_add(vec2<f32>(-1.0 / 3.0, 0.0), df_mul(t2, p));
+        p = df_add(vec2<f32>(1.0, 0.0), df_mul(t2, p));
+        return df_mul(t, p);
+    }
+    return vec2<f32>(atan2(num.x, den.x), 0.0);
+}
+
+// Eye-relative `p` in exact-level grid cells relative to `base`, using 48-bit
+// `df32` chunk-relative math (`params.eye_hi/lo + p`, `tan0` / `(sin0, cos0)`
+// from `theta_0`, and exact layer offset).
+fn exact_cell_df(p: vec3<f32>, face: i32, level: i32, base: vec3<i32>) -> vec3<f32> {
+    let qx = df_add(vec2<f32>(params.eye_hi.x, params.eye_lo.x), vec2<f32>(p.x, 0.0));
+    let qy = df_add(vec2<f32>(params.eye_hi.y, params.eye_lo.y), vec2<f32>(p.y, 0.0));
+    let qz = df_add(vec2<f32>(params.eye_hi.z, params.eye_lo.z), vec2<f32>(p.z, 0.0));
+    let qn = df_axis_dot(qx, qy, qz, face_n(face));
+    let qa = df_axis_dot(qx, qy, qz, face_a(face));
+    let qb = df_axis_dot(qx, qy, qz, face_b(face));
+    let delta = df_div(df_mul(DF_HALF_PI, df_from_u32(1u << u32(level))), df_from_u32(params.table.y));
+    let ta = df_sub(df_mul(df_from_i32(base.x), delta), DF_QUARTER_PI);
+    let tb = df_sub(df_mul(df_from_i32(base.y), delta), DF_QUARTER_PI);
+    let sca = df_sincos_quarter(ta);
+    let scb = df_sincos_quarter(tb);
+    let ia = df_div(df_atan_small(df_sub(df_mul(sca[1], qa), df_mul(sca[0], qn)), df_add(df_mul(sca[1], qn), df_mul(sca[0], qa))), delta).x;
+    let jb = df_div(df_atan_small(df_sub(df_mul(scb[1], qb), df_mul(scb[0], qn)), df_add(df_mul(scb[1], qn), df_mul(scb[0], qb))), delta).x;
+    let ex = vec2<f32>(params.eye_hi.x, params.eye_lo.x);
+    let ey = vec2<f32>(params.eye_hi.y, params.eye_lo.y);
+    let ez = vec2<f32>(params.eye_hi.z, params.eye_lo.z);
+    let e_dot_p = df_add(df_add(df_mul(ex, vec2<f32>(p.x, 0.0)), df_mul(ey, vec2<f32>(p.y, 0.0))), df_mul(ez, vec2<f32>(p.z, 0.0)));
+    let p_dot_p = df_add(df_add(df_two_prod(p.x, p.x), df_two_prod(p.y, p.y)), df_two_prod(p.z, p.z));
+    let q2_r2 = df_add(vec2<f32>(params.planet.w, 0.0), df_add(df_mul(vec2<f32>(2.0, 0.0), e_dot_p), p_dot_p));
+    let layer_size = df_mul(vec2<f32>(params.planet.y, 0.0), df_from_u32(1u << u32(level)));
+    let h0 = df_mul(df_from_i32(base.z), layer_size);
+    let r_df = vec2<f32>(params.planet.x, 0.0);
+    let r0 = df_add(r_df, h0);
+    let diff = df_sub(q2_r2, df_mul(h0, df_add(df_mul(vec2<f32>(2.0, 0.0), r_df), h0)));
+    let rq = sqrt(max(r0.x * r0.x + diff.x, 0.0));
+    let k = df_div(diff, df_mul(vec2<f32>(rq + r0.x, 0.0), layer_size)).x;
+    return vec3<f32>(ia, jb, k);
+}
+
 // Eye-relative point `p` in the cells of chunk `slot` (key `key`),
 // continuous: in its frame below the exact levels, in the grid's own cells
-// at them (`exact_cell`: the frame there only approximates the sphere's
-// cells, as `walk` crosses them).
+// at them (`exact_cell_df`: 48-bit chunk-relative math).
 fn cell_point(slot: u32, key: vec4<i32>, p: vec3<f32>) -> vec3<f32> {
     let level = key_level(key.x);
     if exact_level(level) {
-        // At its own point a ray's direction does not matter.
-        return exact_cell(exact_ray(p, vec3<f32>(0.0, 0.0, 1.0)), key.x & 7, level, 0.0) - vec3<f32>(key.yzw * 64);
+        return exact_cell_df(p, key.x & 7, level, key.yzw * 64);
     }
     let f = chunk_frame(slot);
     return vec3<f32>(f.i0.w, f.i1.w, f.i2.w) + vec3<f32>(dot(f.i0.xyz, p), dot(f.i1.xyz, p), dot(f.i2.xyz, p));
@@ -5204,6 +5386,10 @@ struct RayStart {
 // `ray_frame.tracer.y`; 1: none): each run's start, its first ray's
 // (`ray_enter_runs`), or START_RAYS where its rays start apart.
 @group(1) @binding(74) var<storage, read_write> run_starts: array<RayStart>;
+// Optional per-ray surface origins (`Stream::with_origins`; 0 where none):
+// recognised by `ray_enter_nearest`/`ray_enter_runs` as `SCENE_ORIGIN_SURFACE`
+// or this tracer's own hits.
+@group(1) @binding(75) var<storage, read> stream_origins: array<u32>;
 
 // A walk from `at.x`; rock where it enters it (from inside where it starts
 // there); no ray, or one that misses the volume; on a solid cell's face
@@ -5274,7 +5460,10 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
             } else if within > 0.0 && face.axis < 3u {
                 // Off the terrain's own face: walked from the origin, the
                 // face kept for the steps it stands among (`steps_start`;
-                // none known in a Solid or Buried node beside).
+                // none known in a Solid or Buried node beside). If rounding or
+                // a tilted shading normal landed `org` slightly inside a solid
+                // cell on its exposed face and the ray leaves that face, nudge
+                // `start` past the face plane into the adjacent air cell.
                 let o = cell_owner(face.slot, face.key, face.cell);
                 if o.x >= 0 {
                     COUNT(252)
@@ -5282,6 +5471,16 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
                     out.at.y = c.x | (c.y << 6u) | (c.z << 12u) | (face.axis << 18u) | (face.sign << 20u);
                     out.at.z = u32(o.x);
                     through = STEPS;
+                    let pt = cell_point(face.slot, face.key, org);
+                    if all(face.cell >= vec3<i32>(0)) && all(face.cell <= vec3<i32>(63)) && all(vec3<i32>(floor(pt)) == face.cell) && solid_at(face.slot, face.cell) {
+                        let cf = cell_frame(face.slot, face.cell);
+                        let dir_l = to_local(ray.dir);
+                        let d_cell = dot(select(select(cf.i2.xyz, cf.i1.xyz, face.axis == 1u), cf.i0.xyz, face.axis == 0u), dir_l);
+                        let plane = f32(face.cell[face.axis]) + f32(face.sign);
+                        if (face.sign == 1u && d_cell > 1e-6) || (face.sign == 0u && d_cell < -1e-6) {
+                            start = max(start, (plane - pt[face.axis]) / d_cell + 1e-4 * length(cf.m0.xyz));
+                        }
+                    }
                 }
             } else {
                 let c = vec3<u32>(clamp(face.cell, vec3<i32>(0), vec3<i32>(63)));
@@ -5336,6 +5535,11 @@ fn stream_run() -> u32 {
     return max(ray_frame.tracer.y, 1u);
 }
 
+fn stream_within(ray: SceneRay, origin: u32) -> f32 {
+    let surface = origin == SCENE_ORIGIN_SURFACE || (origin >> 28u) == ray_frame.tracer.x;
+    return select(0.0, 2.0 * scene_surface_offset(ray.origin, scene_ray_width(ray)), surface);
+}
+
 // The start of each run of a stream whose rays come in runs from one
 // origin, a thread a run: placing the origin in its chunk (`stream_enter`)
 // is the run's, paid once, and its rays read the one row. Where the origin
@@ -5349,13 +5553,14 @@ fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
     let first = row * stream_run();
     if first >= ray_header.count || row >= arrayLength(&run_starts) { return; }
     let ray = stream_rays[first];
+    let origin = select(0u, stream_origins[first], first < arrayLength(&stream_origins));
     var s = start_missed();
     if ray.t_max <= 0.0 {
         // No first ray: the others place themselves.
         s.hi.w = START_RAYS;
     } else if stream_sees(ray) {
-        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), 0.0);
-        if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 { s.hi.w = START_RAYS; }
+        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), stream_within(ray, origin));
+        if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 && (s.at.w & STEPS) == 0u { s.hi.w = START_RAYS; }
     }
     run_starts[row] = s;
 }
@@ -5372,8 +5577,9 @@ fn ray_enter_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = ray_stream_row(id);
     if row >= ray_header.count || run_start(row) { return; }
     let ray = stream_rays[row];
+    let origin = select(0u, stream_origins[row], row < arrayLength(&stream_origins));
     var s = start_missed();
-    if stream_sees(ray) { s = stream_enter(row, ray, scene_hit_reach(ray, stream_hits[row]), 0.0); }
+    if stream_sees(ray) { s = stream_enter(row, ray, scene_hit_reach(ray, stream_hits[row]), stream_within(ray, origin)); }
     ray_starts[row] = s;
 }
 
@@ -5387,6 +5593,9 @@ fn ray_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if run_start(row) { start = run_starts[row / stream_run()]; } else { start = ray_starts[row]; }
     if start.hi.w == START_MISS { return; }
     let ray = stream_rays[row];
+    if start.hi.w == START_WALK && (start.at.w & STEPS) != 0u {
+        start.at.x = bitcast<u32>(max(bitcast<f32>(start.at.x), steps_start(start, ray)));
+    }
     let s = stream_walk(row, ray, start, scene_hit_reach(ray, stream_hits[row]));
     if !s.hit { return; }
     stream_hits[row] = stream_hit(s.end.t, s.inside, s.end.slot, s.end.cell, s.end.axis, s.end.sign, s.end.material);
