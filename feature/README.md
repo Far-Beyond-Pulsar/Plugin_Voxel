@@ -25,6 +25,7 @@ it. The Pulsar editor integration is documented in Pulsar-Native's
 9. [Extending](#extending)
 10. [Known limits and open work](#known-limits-and-open-work)
 11. [Load-in, CPU queries and failures](#load-in-cpu-queries-and-failures)
+12. [Texture feedback](#texture-feedback)
 
 ## Goals
 
@@ -64,9 +65,9 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Buried, Empty, Solid) from its footprint's ranges and the edits over it. |
 | `src/chunks/residency.rs` | The planner (on a worker thread): which nodes are drawn, generated next and released for a moving eye, from distance and what rays met. |
 | `src/chunks/drawn.rs` | The drawn cut: drawn nodes, their ancestors' content boxes and level fades, uploaded as the changes of each frame. |
-| `src/chunks/pass.rs` | `ChunkPass`, the render-graph pass hosts add: reads a `PlanetFrame`, writes Helio's gbuffer and `directional_visibility`. |
+| `src/chunks/pass.rs` | `ChunkPass`, the render-graph pass hosts add: reads a `PlanetFrame`, writes Helio's gbuffer and `directional_visibility`; `VoxelCapturePass` (secondary views); `VoxelFeedbackPass` (the terrain's texture demand, [Texture feedback](#texture-feedback)). |
 | `src/chunks/rays.rs` | The terrain as a tracer of Helio's ray streams (`helio_frame_api::rays::stream`): the cut each draw leaves for them, the passes a consumer's node gets, their kernels ([Ray streams](docs/chunk-octree.md#ray-streams)). |
-| `src/chunks/scene.rs`, `shaders/scene_materials.wgsl` | Voxel materials drawn with the host's scene materials (Helio material rows and textures for each material's top, side and bottom faces), on devices with texture binding arrays. |
+| `src/chunks/scene.rs`, `shaders/scene_materials.wgsl` | Voxel materials drawn with the host's scene materials (Helio material rows and textures for each material's top, side and bottom faces), on devices with texture binding arrays. The same file notes which mip of each of those textures the terrain on screen reads (`voxel_scene_demand`, run by `scene_demand` in `chunk_draw.wgsl`, [Texture feedback](#texture-feedback)). |
 | `src/engine.rs` | What hosts share with the pass (`PlanetFrame`, picks, appearance) and the terrain half of the shaders (`terrain_source`), checked by `verify_field`. |
 | `shaders/chunk_generate.wgsl` | Footprint columns (two-rate nodes, material slopes, cave primitives, volume extents, feature placements), chunk columns (field, cliff shapes and caves, features, edits, materials), 64-tree build, eviction, packing and restoring kept chunks. |
 | `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, sun and local light shadows, sky visibility, appearance, gbuffer publish, ray reports, and ray streams' traces and surfaces. |
@@ -393,6 +394,7 @@ unit tests, `tests/chunks.rs`, `tests/wide_products.rs`) and
   Mixed child exists, eviction by pressure and release by age, rays
   deciding detail, prefetch), the drawn set (fades, the search a ray
   makes, content boxes); both shaders validate (naga).
+- Texture feedback: `tests/scene_demand.rs` (naga: only the `scene_demand` entry reaches the demand buffer, which is group 3 binding 1; the flat form has none) and `scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_them` (`tests/chunks.rs`, GPU on a device with texture binding arrays: the level a 1024-texel slot is noted at equals the one the hits give, an unused slot stays unseen).
 - Graph: the pass builds, settles from any first eye, holds still views
   settled, drops its world with the source and resizes; appearance edits
   show in one frame; the atmosphere follows the eye and sun.
@@ -629,3 +631,46 @@ evaluation.
 - Kept chunks are checked by checksum, fingerprint and history, not by
   structure: a pack is copied to the GPU as it is.
 - The packaged game's load-in is not measured (see "In the editor").
+
+## Texture feedback
+
+Texture streaming (`.agents/TEXTURE_STREAMING_PLAN.md`) needs to know which mip
+of each texture the frame reads. The terrain reads the materials' texture table
+itself (`scene_materials.wgsl`, not Helio's `sample_texture`), so a texture only
+the terrain shows would look unseen and never be made finer. The terrain notes
+what it reads the way every kind does (`helio_mats::feedback`), with the
+smallest design that fits a ray-traced terrain:
+
+- **A feedback node.** `helio.pass.voxel_feedback` ("Feedback: Voxel Textures",
+  `Slot::Feedback`, order 30) builds `VoxelFeedbackPass` in the primary view,
+  with `VoxelSettings`. It draws nothing and owns nothing: it reads the primary
+  graph's `ChunkWorld` from the frame (`VOXEL_WORLD_RESOURCE`, as the capture
+  views do) and the materials' texture-demand buffer from the table, and
+  records `ChunkWorld::record_scene_demand`.
+- **A compute entry, not a re-draw.** The shading pass (`publish`) never
+  records (a shader with a storage write has side effects, which would cost the
+  hidden work); there is also nothing to re-draw: the trace already left the
+  frame's hits (cell, face, material, distance, the shading normal that is zero
+  where a mesh is in front). `scene_demand` (`chunk_draw.wgsl`) is one thread
+  a 4x4 block of pixels, the pixel `sky_pixel` picks that frame (16 frames visit
+  every pixel), reads that hit, derives the face's texture coordinate and tile
+  size on screen exactly as the shading does (`voxel_scene_face`, one function
+  for both) and notes each texture the material reads at the level the shading
+  reads it at (`voxel_scene_demand`, unclamped, so a texture too coarse says
+  so).
+- **Cost.** One load of the hit's words for a sixteenth of the pixels the
+  terrain covers per frame, a few atomics once a word has converged (the note
+  loads first). It follows the pixels, never the chunks, the volumes or the
+  world's extent: an Earth-sized world with tens of thousands of chunks costs
+  what its pixels cost. One dispatch a volume (over the volume's pixel
+  rectangle), in one compute pass.
+- **Binding.** The demand buffer is group 3 binding 1, a group of its own
+  beside the shore uniform (a uniform cannot share group 2 with the table's
+  binding array); only the demand pipeline's layout has it, so the shading
+  pipelines bind nothing that records. It is compiled with the scene materials'
+  module (devices with texture binding arrays), so a form without them has no
+  demand pipeline and notes nothing.
+- **Not counted.** Secondary views (`VoxelCapturePass`, planar reflections), and
+  the ray streams' surfaces (what GI and reflections see) read the same
+  textures but are not noted; a texture only they read is not promoted.
+- **Stereo.** A frame drawn for two eyes notes the hits of the last eye drawn (one pass, one buffer; the eyes see the same scene).

@@ -2447,6 +2447,53 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
         vec4<f32>(velocity, 0.0, select(0.0, 1.0, (params.volume.w & 2u) != 0u)), clip.z / clip.w);
 }
 
+// The texture demand of the hits the frame shows (`ChunkWorld::record_scene_demand`,
+// the voxel feedback pass in the frame's `Slot::Feedback`, after `publish`): which
+// mip of each scene texture the shown terrain reads, noted for the host's texture
+// residency (`texture_demand.wgsl`). One thread a block of pixels (the table's
+// feedback resolution, `voxel_demand_block`: 4x4 by default), each frame the
+// block's pixel `demand_pixel` picks (every pixel is visited within `block^2`
+// frames), so what it costs follows the pixels the terrain covers
+// (a sixteenth of them at the default, one load of
+// the hit's words each; the chunks, however many exist, are not visited) and
+// never the world. It reads what `publish` shows (the hit, and the shading
+// normal, which is zero where a mesh is in front of the hit) and derives the
+// face as `voxel_surface` does, so a texture the terrain shows is noted at the
+// level its pixel reads it at. A hit of a material with no scene texture, or of
+// a form without the scene materials (the stub), notes nothing.
+// The pixel of block `b` (of side `block`) the demand samples this frame: the order
+// `sky_pixel` has at the default block of 4, so the terrain's measurement moves with
+// the feedback's resolution setting only by the block's size.
+fn demand_pixel(b: vec2<u32>, block: u32, size: vec2<u32>) -> vec2<u32> {
+    let cells = block * block;
+    let turn = select((params.table.w * 7u) % cells, 5u % cells, steady_shadows());
+    return min(b * block + vec2<u32>(turn % block, turn / block), size - 1u);
+}
+
+@compute @workgroup_size(8, 8)
+fn scene_demand(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let block = voxel_demand_block();
+    let id = rect_id(gid, block);
+    let size = textureDimensions(hit_distance);
+    let blocks = (size + vec2<u32>(block - 1u)) / block;
+    if id.x >= blocks.x || id.y >= blocks.y { return; }
+    let q = demand_pixel(id.xy, block, size);
+    let p = vec2<i32>(q);
+    let v = textureLoad(hit_visibility, p, 0).xy;
+    if v.x == NONE || !ours(v.x) { return; }
+    let shading = textureLoad(hit_normal, p, 0);
+    if dot(shading.xyz, shading.xyz) == 0.0 { return; }
+    let t = textureLoad(hit_distance, p, 0).r;
+    let position = pixel_ray(q, size) * t;
+    let axis = (v.y >> 18u) & 3u;
+    let sign = (v.y >> 20u) & 1u;
+    let material = min((v.y >> 21u) & 31u, 31u);
+    let cell = vec3<i32>(vec3<u32>(v.y, v.y >> 6u, v.y >> 12u) & vec3<u32>(63u));
+    let key = chunk_keys[v.x];
+    let level = u32(key_level(key.x)) & 31u;
+    voxel_scene_demand(material, axis, sign, level, key.yzw * 64 + cell, voxel_in_cell(chunk_frame(v.x), cell, position), pixel_width(q, size, t));
+}
+
 // ---- 4. Sun shadows ----
 // A walk towards the sun from a quarter of the hits (one a 2x2 block, the
 // pixel moving each frame: the denoiser gathers them all, 4c), a
@@ -3340,32 +3387,8 @@ fn sees_past(org: vec3<f32>, dir: vec3<f32>, r: i32, q: vec2<u32>) -> f32 {
 
 // The sun's occlusion pages this frame's pixels read (a bit a page of each
 // level's window: `ChunkWorld::draw_sun_occlusion` reads them back and
-// traces those missing).
+// traces those missing; set by the lights' `sun_occlusion_request`).
 @group(1) @binding(66) var<storage, read_write> sun_requests: array<atomic<u32>>;
-
-// Asks for the pages camera-relative `p` reads at `footprint` (m): its
-// level's (`sun_occlusion_level`) under its filter's taps, in the current
-// epoch.
-fn ask_sun_pages(p: vec3<f32>, footprint: f32) {
-    if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
-    let level = sun_occlusion_level(footprint);
-    let at = sun_occlusion_texel(p, 0u, level);
-    let base = at.texel + select(vec2<i32>(0), vec2<i32>(-1), at.frac < vec2<f32>(0.5));
-    let eye = sun_occlusion_frame.epochs[0].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
-    let side = 1 << SUN_OCCLUSION_WINDOW_SHIFT;
-    let lo = (base >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT)) - eye + side / 2;
-    let hi = ((base + 1) >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT)) - eye + side / 2;
-    for (var y = lo.y; y <= hi.y; y++) {
-        for (var x = lo.x; x <= hi.x; x++) {
-            if x < 0 || y < 0 || x >= side || y >= side { continue; }
-            let bit = (level * u32(side) + u32(y)) * u32(side) + u32(x);
-            let mask = 1u << (bit & 31u);
-            if (atomicLoad(&sun_requests[bit >> 5u]) & mask) == 0u {
-                atomicOr(&sun_requests[bit >> 5u], mask);
-            }
-        }
-    }
-}
 
 // The sun at camera-relative `p` (receiver normal `n`) by its occlusion
 // pages, for pixel `q` `footprint` m wide, asked for (by one pixel of each
@@ -3376,7 +3399,7 @@ fn ask_sun_pages(p: vec3<f32>, footprint: f32) {
 fn sun_by_pages(p: vec3<f32>, n: vec3<f32>, footprint: f32, q: vec2<u32>, coarser: u32) -> f32 {
     let turn = params.table.w & 3u;
     if all((q & vec2<u32>(1u)) == vec2<u32>(turn & 1u, turn >> 1u)) {
-        ask_sun_pages(p, footprint);
+        sun_occlusion_request(p, footprint);
     }
     let seen = sun_occlusion_at(p, n, footprint, coarser);
     return select(-1.0, seen.x, seen.y > 0.0);
@@ -3470,7 +3493,7 @@ fn shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
         let through = material_transmission(slot_material((v.y >> 21u) & 31u));
         if dot(f.normal, sun) < 0.0 && through > 0.0 {
             let back = to_world(at_hit - f.normal * (1.5 * f.cell));
-            ask_sun_pages(back, footprint);
+            sun_occlusion_request(back, footprint);
             lit = sun_occlusion(back, vec3<f32>(0.0), footprint);
             paged = true;
         }
@@ -5740,7 +5763,7 @@ fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32) -> vec2<f32> {
 // The pixels' rays (`SCENE_ORIGIN_SURFACE`) ask for the current epoch's
 // pages they read (`paged_occlusion`, at camera-relative `p` read `lifted`
 // up the ray, `width` the footprint `paged_occlusion` reads at), as the
-// pixels' shading does (`ask_sun_pages`): rays as wide as a texel at least, toward the epoch's sun within its disc and its turn
+// pixels' shading does (`sun_occlusion_request`): rays as wide as a texel at least, toward the epoch's sun within its disc and its turn
 // (PAGE_TURN), one in four a frame (a page spans many rays; the planner's
 // budget is the pages' own, 48 a frame). Rays from other surfaces (GI's
 // hits, the reference's) ask none: their footprints would churn pages for
@@ -5752,7 +5775,7 @@ fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
     let toward = -sun_occlusion_frame.epochs[0].forward.xyz;
     if dot(ray.dir, toward) <= 0.0 || length(cross(ray.dir, toward)) > sun_disc_sine() + PAGE_TURN { return; }
     let texel = finest * exp2(f32(sun_occlusion_level(0.5 * width)));
-    ask_sun_pages(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), 0.5 * width);
+    sun_occlusion_request(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), 0.5 * width);
 }
 
 // Where the walk of a ray leaving the terrain's own face starts (STEPS:

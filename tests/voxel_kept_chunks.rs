@@ -7,6 +7,9 @@
 
 // The plugin as a game links it: its root, with every registration.
 use voxel_plugin as _;
+// The pipelines a renderer builds (`pulsar.default_pipelines`): without them it has
+// no pipeline and draws nothing.
+use default_pipelines_plugin as _;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,9 +79,32 @@ struct Viewport {
     view: wgpu::TextureView,
 }
 
+/// The project a renderer runs in: the pipelines are the project's and the
+/// plugins' (`pulsar.default_pipelines`), so a renderer has one only once a
+/// project is open, and it runs the pipeline a level that names none runs.
+fn open_project() {
+    static PROJECT: std::sync::Once = std::sync::Once::new();
+    PROJECT.call_once(|| {
+        let folder = std::env::temp_dir().join(format!("voxel_kept_chunks_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Pulsar.toml"), "# a test project\n").unwrap();
+        engine_state::EngineContext::new().set_global();
+        engine_state::set_project_path(folder.display().to_string());
+    });
+}
+
 impl Viewport {
     fn new(device: &wgpu::Device, scene: &engine_backend::scene::SharedScene) -> Self {
+        open_project();
         let mut renderer = HelioRenderer::new(scene.clone());
+        {
+            use engine_backend::subsystems::render::helio_renderer::pipelines;
+            renderer
+                .editor_mailbox()
+                .set_render_pipeline(Some(pipelines::migrate_pipeline_id(
+                    pipelines::LEGACY_DEFAULT_PIPELINE.to_string(),
+                )));
+        }
         renderer.set_editor_camera_state(EditorCameraState {
             position: [0.0, 14.0, 0.0],
             yaw: 0.0,
@@ -112,9 +138,12 @@ impl Viewport {
         rendered
     }
 
-    /// Render until the viewport goes idle.
+    /// Render until the viewport goes idle: the world is built on its own thread
+    /// and the pipelines compile on the task queue's, so it takes time, not
+    /// frames.
     fn settle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        for _ in 0..4000 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(180) {
             if !self.frame(device, queue) {
                 return;
             }
@@ -158,7 +187,12 @@ fn a_saved_journal_keeps_the_edited_chunks_and_a_new_renderer_restores_them() {
     let (scene, terrain) = dug_scene(true);
     let mut viewport = Viewport::new(&device, &scene);
     viewport.settle(&device, &queue);
-    assert_eq!(viewport.word("kept_loaded"), "None", "nothing to load yet");
+    assert_eq!(
+        viewport.word("kept_loaded"),
+        "None",
+        "nothing to load yet (pipeline: {:?})",
+        viewport.renderer.health()
+    );
 
     // A save asks off the render thread; the idle viewport renders again
     // until it has answered.

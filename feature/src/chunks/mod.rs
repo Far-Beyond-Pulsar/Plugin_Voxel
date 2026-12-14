@@ -2491,7 +2491,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_light_api::LIGHT_LIST_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_light_api::LIGHT_LIST_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -5577,7 +5577,7 @@ impl ChunkWorld {
     }
 
     /// The frame's chunk records in one upload, scattered into `statics`
-    /// and `chunk_keys` by one dispatch, as Unreal's scatter uploads do (a
+    /// and `chunk_keys` by one dispatch, as another engine's scatter uploads do (a
     /// write a chunk was a wgpu staging buffer a chunk: hundreds a frame
     /// while loading).
     fn flush_records(&mut self, encoder: &mut helio_core::CommandRecorder<'_>) {
@@ -9117,9 +9117,11 @@ impl ChunkWorld {
                             2,
                             i.texture_views,
                             i.sampler,
+                            i.entries,
+                            i.graph_textures,
                         );
                         entries.push(wgpu::BindGroupEntry {
-                            binding: 4,
+                            binding: scene::SHORE_FIELDS_BINDING,
                             resource: wgpu::BindingResource::TextureView(
                                 i.water_shore_fields.unwrap_or(&s.swash_fallback_view),
                             ),
@@ -9180,6 +9182,80 @@ impl ChunkWorld {
             depth,
             inputs,
         );
+    }
+
+    /// Notes in `demand` (the materials' texture-demand buffer, one word a table
+    /// slot) which mip of each scene texture the hits the last
+    /// [`Self::publish_scene`] showed are read at: one pixel of each `divisor` by
+    /// `divisor` block (`feedback` is the table's `helio_mats::feedback::TextureFeedbackParams`, whose
+    /// block side the kernel reads), `scene_demand`, so what it costs follows the
+    /// pixels the terrain covers
+    /// and nothing that exists beyond them (not the chunks, not the volumes'
+    /// extent). Returns whether it recorded anything: no (nothing is drawn,
+    /// the form has no scene materials, or no material map is written yet)
+    /// is not a measurement, and the host must not read it as "nothing is
+    /// needed" (`helio_mats::feedback::note_drawn_at`).
+    pub fn record_scene_demand(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        demand: &wgpu::Buffer,
+        feedback: &wgpu::Buffer,
+        divisor: u32,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+    ) -> bool {
+        if !self.drawable {
+            return false;
+        }
+        let (Some(targets), Some(groups)) = (&self.targets, &self.last_groups) else {
+            return false;
+        };
+        let Some((textures, _)) = self.scene_bind_groups(inputs) else {
+            return false;
+        };
+        let cache = &self.gpu_cache;
+        let hits = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk texture demand hits"),
+                layout: &self.layouts.demand_hits,
+                entries: &[
+                    view_entry(4, &cache.view(&targets.distance)),
+                    view_entry(7, &cache.view(&targets.visibility)),
+                    view_entry(14, &cache.view(&targets.normal)),
+                ],
+            },
+        );
+        let noted = cache.bind_group(
+            &self.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("chunk texture demand"),
+                layout: &self.layouts.demand,
+                entries: &[entry(1, demand), entry(2, feedback)],
+            },
+        );
+        let mut recorded = false;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk texture demand"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(1, &hits, &[]);
+        pass.set_bind_group(2, &textures, &[]);
+        pass.set_bind_group(3, &noted, &[]);
+        for (index, group, rect) in &groups.volumes {
+            let Some(pipeline) = &self.pipelines_of(*index).scene_demand else {
+                continue;
+            };
+            if rect[2] <= rect[0] || rect[3] <= rect[1] {
+                continue;
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            // One thread a block of `divisor` pixels a side, eight threads a workgroup.
+            let (x, y) = rect_groups(*rect, 8 * divisor.max(1));
+            pass.dispatch_workgroups(x, y, 1);
+            recorded = true;
+        }
+        recorded
     }
 
     #[allow(clippy::too_many_arguments)]
