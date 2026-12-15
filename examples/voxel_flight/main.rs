@@ -707,10 +707,9 @@ fn volumes_tour(flight: &mut Flight, ground: DVec3, heading: f64, seed: u64) {
         percentile(&timings.iter().map(f).collect::<Vec<_>>(), 0.5)
     };
     eprintln!(
-        "VOLUMES tour chunk stages p50: draw {:.3} shadows {:.3} (walks {:.3}) denoiser {:.3} occlusion {:.3}",
+        "VOLUMES tour chunk stages p50: draw {:.3} shade {:.3} denoiser {:.3} occlusion {:.3}",
         p50(|t| t.draw),
-        p50(|t| t.shadow),
-        p50(|t| t.fallbacks),
+        p50(|t| t.shade),
         p50(|t| t.denoise),
         p50(|t| t.occlusion)
     );
@@ -1119,7 +1118,6 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
                 flight.sun_at(eye),
                 [w, h],
                 None,
-                None,
             );
             flight.queue.submit([encoder.finish()]);
             world.submitted();
@@ -1166,7 +1164,7 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
     let mut pending = std::collections::VecDeque::new();
     let mut times = Vec::new();
     let mut seed_times = Vec::new();
-    let mut shadow_times = Vec::new();
+    let mut shade_times = Vec::new();
     let first = frame;
     let mut draw_cpu = Vec::new();
     while started.elapsed().as_secs_f64() < seconds {
@@ -1182,7 +1180,6 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
             near,
             flight.sun_at(eye),
             [w, h],
-            None,
             None,
         );
         draw_cpu.push(cpu.elapsed().as_secs_f64() * 1e3);
@@ -1203,7 +1200,7 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
         {
             times.push(t.draw);
             seed_times.push(t.seed);
-            shadow_times.push(t.shadow);
+            shade_times.push(t.shade);
         }
         frame += 1;
         if frame == first + 2 {
@@ -1231,7 +1228,6 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
             flight.sun_at(eye),
             [w, h],
             None,
-            None,
         );
         flight.queue.submit([encoder.finish()]);
         let counts = world.take_counts();
@@ -1247,7 +1243,6 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
                 near,
                 flight.sun_at(eye),
                 [w, h],
-                None,
                 None,
             );
             flight.queue.submit([encoder.finish()]);
@@ -1268,12 +1263,12 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
         );
     }
     eprintln!(
-        "CHUNKHOLD {view} n={} primary {:.3} p95 {:.3} seed {:.3} shadow {:.3} boxes {outside}+{inside} chunks {}",
+        "CHUNKHOLD {view} n={} primary {:.3} p95 {:.3} seed {:.3} shade {:.3} boxes {outside}+{inside} chunks {}",
         times.len(),
         percentile(&times, 0.5),
         percentile(&times, 0.95),
         percentile(&seed_times, 0.5),
-        percentile(&shadow_times, 0.5),
+        percentile(&shade_times, 0.5),
         world.chunk_count(),
     );
     // `HELIO_VOXEL_CHUNKS_PROBE=x,y;x,y`: each pixel's chunk hit against
@@ -1427,7 +1422,6 @@ fn chunk_dig(
             near,
             flight.sun_at(eye),
             [w, h],
-            None,
             None,
         );
         flight.queue.submit([encoder.finish()]);
@@ -1819,11 +1813,10 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
         .unwrap()
         .take_timings();
     let draw: Vec<f64> = timings.iter().map(|t| t.draw).collect();
-    let shadow: Vec<f64> = timings.iter().map(|t| t.shadow).collect();
+    let shade: Vec<f64> = timings.iter().map(|t| t.shade).collect();
     let denoise: Vec<f64> = timings.iter().map(|t| t.denoise).collect();
     let occlusion: Vec<f64> = timings.iter().map(|t| t.occlusion).collect();
-    let fallbacks: Vec<f64> = timings.iter().map(|t| t.fallbacks).collect();
-    eprintln!("CHUNKENGINE {view} n={} chunk draw p50 {:.3} p95 {:.3}; shadows p50 {:.3} (walks {:.3}), their denoiser p50 {:.3}; sun occlusion p50 {:.3} p95 {:.3} max {:.3}", draw.len(), percentile(&draw, 0.5), percentile(&draw, 0.95), percentile(&shadow, 0.5), percentile(&fallbacks, 0.5), percentile(&denoise, 0.5), percentile(&occlusion, 0.5), percentile(&occlusion, 0.95), percentile(&occlusion, 1.0));
+    eprintln!("CHUNKENGINE {view} n={} chunk draw p50 {:.3} p95 {:.3}; shade p50 {:.3}, sky denoiser p50 {:.3}; sun occlusion p50 {:.3} p95 {:.3} max {:.3}", draw.len(), percentile(&draw, 0.5), percentile(&draw, 0.95), percentile(&shade, 0.5), percentile(&denoise, 0.5), percentile(&occlusion, 0.5), percentile(&occlusion, 0.95), percentile(&occlusion, 1.0));
     let mut by_pass: Vec<(&str, f64)> = passes
         .iter()
         .map(|(name, (sum, n))| (*name, sum / f64::from((*n).max(1))))
@@ -2111,7 +2104,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut draw_ms, mut generate_ms) = (Vec::new(), Vec::new());
     // The sun's occlusion pages traced and the hits' own sun walks, a frame.
-    let (mut occlusion_ms, mut walks_ms) = (Vec::new(), Vec::new());
+    let mut occlusion_ms = Vec::new();
     // The chunk stages' GPU (draw, shadows, denoiser, generation), a frame.
     let mut stage_gpu: Vec<[f64; 4]> = Vec::new();
     // The sun pages' planning and recording CPU, a frame.
@@ -2358,8 +2351,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
             draw_ms.push(timing.draw);
             generate_ms.push(timing.generate);
             occlusion_ms.push(timing.occlusion);
-            walks_ms.push(timing.fallbacks);
-            stage_gpu.push([timing.draw, timing.shadow, timing.denoise, timing.generate]);
+            stage_gpu.push([timing.draw, timing.shade, timing.denoise, timing.generate]);
             for (total, ms) in stage_ms.iter_mut().zip(timing.stages) {
                 *total += ms;
             }
@@ -2559,13 +2551,10 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
     let generation: f64 = generate_ms.iter().sum();
     let per_chunk = |ms: f64| ms * 1e3 / generated_chunks.max(1) as f64;
     eprintln!(
-        "CHUNKSTRESS {mode}: sun occlusion p50 {:.3} p95 {:.3} max {:.3} ms, sun walks p50 {:.3} p95 {:.3} max {:.3} ms, sun pages cpu p50 {:.3} p95 {:.3} max {:.3} ms",
+        "CHUNKSTRESS {mode}: sun occlusion p50 {:.3} p95 {:.3} max {:.3} ms, sun pages cpu p50 {:.3} p95 {:.3} max {:.3} ms",
         percentile(&occlusion_ms, 0.5),
         percentile(&occlusion_ms, 0.95),
         percentile(&occlusion_ms, 1.0),
-        percentile(&walks_ms, 0.5),
-        percentile(&walks_ms, 0.95),
-        percentile(&walks_ms, 1.0),
         percentile(&pages_cpu_ms, 0.5),
         percentile(&pages_cpu_ms, 0.95),
         percentile(&pages_cpu_ms, 1.0)
@@ -2575,13 +2564,12 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
         let mean =
             |i: usize| stage_gpu.iter().map(|s| s[i]).sum::<f64>() / stage_gpu.len().max(1) as f64;
         eprintln!(
-            "CHUNKSTRESS {mode}: chunk gpu mean draw {:.3} shadows {:.3} denoise {:.3} generate {:.3} occlusion {:.3} walks {:.3} ms; sun pages render-thread cpu mean by part (occluders, readback, hand-over, record, upload) {}, planner thread {:.3}",
+            "CHUNKSTRESS {mode}: chunk gpu mean draw {:.3} shade {:.3} denoise {:.3} generate {:.3} occlusion {:.3} ms; sun pages render-thread cpu mean by part (occluders, readback, hand-over, record, upload) {}, planner thread {:.3}",
             mean(0),
             mean(1),
             mean(2),
             mean(3),
             occlusion_ms.iter().sum::<f64>() / occlusion_ms.len().max(1) as f64,
-            walks_ms.iter().sum::<f64>() / walks_ms.len().max(1) as f64,
             pages_cpu_parts.map(|v| format!("{:.3}", v / n)).join(" "),
             planner_ms / n
         );
@@ -2946,7 +2934,6 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
             near,
             flight.sun_at(eye),
             [w, h],
-            None,
             None,
         );
         pending.push_back(flight.queue.submit([encoder.finish()]));

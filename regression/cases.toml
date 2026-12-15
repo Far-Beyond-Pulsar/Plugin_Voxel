@@ -73,16 +73,14 @@ keep the canopy gate (20) and their measured noise: r3's speckles in the
 crowns (120.6 before the denoiser kept a history held in part, 17.2 with the
 reservoir's old receiver), the lit image, the cache's churn.
 
-Its frame is fixed already, by the wrong means: the view never reports
-settled in its wait (every run logs "shot 12 at 10029 frames, settled false
-for 0 frames"), so it is shot when `VOXEL_CRAFT_WAIT_MAX` runs out. Which
-term of the settle signal stays false at this pose is not read yet; until it
-is, the case keeps the long wait instead of `VOXEL_CRAFT_SHOT_AT` (which
-would refuse the shot)."""
+Shot at a fixed frame (`VOXEL_CRAFT_SHOT_AT = "6000"`): the pose settles for
+5000 frames before starting its 30-frame pre-burst swing (`Tour::step` keeps
+`ready` true while `swung > 0` so turning the camera does not abort the swing
+at frame 1 and stall until `WAIT_MAX`)."""
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "12", VOXEL_CRAFT_POSES = "13", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_WAIT_MAX = "10000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "12", VOXEL_CRAFT_POSES = "13", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "temporal"

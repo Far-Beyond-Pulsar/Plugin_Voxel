@@ -750,9 +750,10 @@ impl Tour {
                 std::process::exit(3);
             }
         }
-        // A burst, once started, shoots every frame (a moving pose's camera
-        // unsettles the view it shoots).
+        // A burst or pre-burst swing, once started, runs every frame (turning
+        // the camera unsettles the view it is swinging or shooting).
         let ready = self.shots > 0
+            || self.swung > 0
             || match shot_at {
                 Some(at) => self.waited >= at,
                 None => {
@@ -768,6 +769,12 @@ impl Tour {
         let pose = &POSES[self.pose];
         if pose.swing != 0.0 && self.shots == 0 && self.swung < SWING_FRAMES {
             if self.swung == 0 {
+                log::info!(
+                    "pose {} swing start at {} frames, settled {settled} for {} frames",
+                    self.pose,
+                    self.waited,
+                    self.settled_for
+                );
                 player.turn(-pose.swing);
             }
             player.turn(pose.swing / f64::from(SWING_FRAMES));

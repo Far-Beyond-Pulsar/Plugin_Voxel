@@ -791,6 +791,7 @@ pub(super) fn texel(finest: f64, level: usize) -> f64 {
 }
 
 /// The eye's page in each level of epoch `e` (none: all zero).
+#[cfg(test)]
 pub(super) fn eye_pages(finest: f64, e: Option<&EpochGrid>, eye: DVec3) -> [[i32; 2]; LEVELS] {
     let mut out = [[0; 2]; LEVELS];
     if let Some(e) = e {
@@ -813,6 +814,7 @@ pub(super) fn frame(
     nears: &[(u64, f64)],
     eye: DVec3,
 ) -> (SunOcclusionFrame, Vec<f32>) {
+    let current_id = epochs.first().map_or(u64::MAX, |e| e.id);
     let mut frame = SunOcclusionFrame {
         info: [
             finest as f32,
@@ -820,7 +822,12 @@ pub(super) fn frame(
             SUN_OCCLUSION_PAGE as f32,
             SUN_OCCLUSION_WINDOW as f32,
         ],
-        atlas: [SUN_OCCLUSION_ATLAS_PAGES, SUN_OCCLUSION_TABLE_WORDS, 0, 0],
+        atlas: [
+            SUN_OCCLUSION_ATLAS_PAGES,
+            SUN_OCCLUSION_TABLE_WORDS,
+            current_id as u32,
+            (current_id >> 32) as u32,
+        ],
         ..Default::default()
     };
     for (out, e) in frame.epochs.iter_mut().zip(epochs) {
@@ -1096,6 +1103,7 @@ impl SunPlanner {
     }
 
     /// The eye's page in each level of the current epoch.
+    #[cfg(test)]
     pub fn eye_pages(&self, eye: DVec3) -> [[i32; 2]; LEVELS] {
         eye_pages(self.finest, self.current(), eye)
     }

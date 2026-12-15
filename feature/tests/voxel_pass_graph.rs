@@ -1339,9 +1339,12 @@ fn terrain_under_an_atmosphere_is_lit_at_every_height() {
                 brightest > 90,
                 "{case} sun, {height} m: the view is black: {mean:?}"
             );
+            // Display-linear Rgba8Unorm under reference-matched AgX Punchy:
+            // sunlit grass at 2 m is ~[17, 24, 14] (sum ~55; ~18% darker than
+            // the earlier polynomial AgX fit), well above a shadowed/black frame.
             if case == "high" {
                 assert!(
-                    mean.iter().sum::<f64>() > 60.0,
+                    mean.iter().sum::<f64>() > 45.0,
                     "{height} m: sunlit terrain too dark: {mean:?}"
                 );
             }
@@ -2284,7 +2287,6 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
             100.0,
             up.as_vec3(),
             [320, 180],
-            None,
             None,
         );
         drop(recorder);

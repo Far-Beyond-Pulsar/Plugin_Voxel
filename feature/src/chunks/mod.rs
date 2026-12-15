@@ -21,14 +21,14 @@ mod sun_pages;
 mod targets;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
-use kept::{Kept, PackReadback, KEPT_FORMAT};
 pub use kept::KeptChunks;
+use kept::{Kept, PackReadback, KEPT_FORMAT};
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
-    OCCLUSION_PARAMS_STRIDE, OCCLUSION_VIEW, SEED_FORMAT, SUN_REQUEST_BYTES,
+    OCCLUSION_PARAMS_STRIDE, OCCLUSION_VIEW, SEED_FORMAT,
 };
-pub use targets::{CaptureState, CaptureView, LocalTargets, SceneLights, Targets};
+pub use targets::{CaptureState, CaptureView, Targets};
 pub mod ground;
 pub mod pass;
 pub mod rays;
@@ -224,27 +224,16 @@ impl Capacity {
     }
 }
 
-/// How terrain surfaces are lit (`chunk_draw.wgsl`): the sky's occlusion
-/// rays, how long the sun's and the sky's samples accumulate, and the local
-/// lights walked.
+/// How terrain surfaces sample sky occlusion (`chunk_draw.wgsl`): the sky's
+/// occlusion rays and how long their samples accumulate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LightingConfig {
     /// Rays a sky sample casts a frame.
     pub sky_rays: u32,
     /// How far they reach, in cells of the surface they leave.
     pub sky_range_cells: u32,
-    /// Most frames the sun's samples accumulate (4 at least: the short
-    /// history's).
-    pub sun_history_frames: u32,
     /// Most frames the sky's samples accumulate (8 at least).
     pub sky_history_frames: u32,
-    /// Most local lights of a screen tile walked (32 at most: a hit holds a
-    /// bit a light; 0: the terrain shadows none).
-    pub local_lights: u32,
-    /// Every hit walks its own sun rays and the sky rays hold still
-    /// (`ChunkWorld::set_steady_shadows`): the reference the denoised
-    /// shadows are judged against.
-    pub reference_shadows: bool,
 }
 
 /// The number a dropdown of numbers holds (`settings::VOXELS`' choices are
@@ -261,10 +250,7 @@ impl Default for LightingConfig {
         Self {
             sky_rays: 4,
             sky_range_cells: 48,
-            sun_history_frames: 32,
             sky_history_frames: 64,
-            local_lights: 32,
-            reference_shadows: false,
         }
     }
 }
@@ -277,28 +263,18 @@ impl LightingConfig {
         Self {
             sky_rays: chosen(settings, "sky_rays") as u32,
             sky_range_cells: n("sky_range_cells"),
-            sun_history_frames: n("sun_history_frames"),
             sky_history_frames: n("sky_history_frames"),
-            local_lights: if settings.bool("local_light_shadows") {
-                chosen(settings, "local_lights") as u32
-            } else {
-                0
-            },
-            reference_shadows: settings.bool("reference_shadows"),
         }
     }
 
-    /// `DrawParams::lighting` and `DrawParams::lights`.
-    fn gpu(self) -> ([u32; 4], [u32; 4]) {
-        (
-            [
-                self.sky_rays.max(1),
-                self.sky_range_cells.max(1),
-                self.sun_history_frames.max(4),
-                self.sky_history_frames.max(8),
-            ],
-            [self.local_lights.min(32), 0, 0, 0],
-        )
+    /// `DrawParams::lighting`.
+    fn gpu(self) -> [u32; 4] {
+        [
+            self.sky_rays.max(1),
+            self.sky_range_cells.max(1),
+            0,
+            self.sky_history_frames.max(8),
+        ]
     }
 }
 
@@ -463,8 +439,8 @@ struct DrawParams {
     sun: [f32; 4],
     /// x: the renderer's debug mode in the low byte (1 UV grid, 32 trace
     /// cost, 34 levels, 35 levels over the left half), the plain colour
-    /// flag (bit 8), steady shadows (0x1000); y: a counting build; z, w:
-    /// the debug pixel (`set_debug_pixel`).
+    /// flag (bit 8); y: a counting build; z, w: the debug pixel
+    /// (`set_debug_pixel`).
     debug: [u32; 4],
     /// Chunk table slots - 1, base cells per face edge, boxes holding the
     /// eye, frame.
@@ -487,8 +463,6 @@ struct DrawParams {
     /// eye under the ground walks from; w: the volume's anchor
     /// (`ChunkWorld::place_anchors`).
     cut: [u32; 4],
-    /// The eye in the scene lights' coordinates; w 1 with lights bound.
-    light_eye: [f32; 4],
     /// x: the sky rays' reach (m) with GI probes, else 0; y: the sun's
     /// angular radius (radians); z: the cosine of the atmosphere's
     /// (`set_atmosphere_frame`: copied from its frame on the GPU).
@@ -518,11 +492,9 @@ struct DrawParams {
     /// `RECT_ALIGN`): its volume's bounds on the screen, the whole view for
     /// the first pass, which also writes the pixels no volume hits.
     rect: [u32; 4],
-    /// [`LightingConfig`]: sky rays a sample, their reach (cells), the
-    /// sun's and the sky's most history frames.
+    /// [`LightingConfig`]: sky rays a sample, their reach (cells), reserved,
+    /// the sky's most history frames.
     lighting: [u32; 4],
-    /// x: [`LightingConfig::local_lights`].
-    lights: [u32; 4],
     /// This volume's slice of `drawn_slots`: start offset (x) and chunk
     /// count (y).
     cull: [u32; 4],
@@ -582,75 +554,11 @@ fn screen_rect(v: &ViewInput, vol: &volumes::Volume) -> [u32; 4] {
     [x0, y0, x1, y1]
 }
 
-/// The pixels volume `vol`'s sun shadow can fall on in view `v`: its
-/// bounds' rectangle (`screen_rect`) stretched the way the shadow runs from
-/// it, to its vanishing point (where the direction away from the sun
-/// projects) when that is ahead of the eye (the infinite cylinder of the
-/// shadow projects into the hull of the bounds' disk and that point), else
-/// to the view's edges it heads for (it comes towards the eye). The whole
-/// view where the bounds reach behind the eye.
-fn shadow_rect(v: &ViewInput, vol: &volumes::Volume) -> [u32; 4] {
-    let whole = [0, 0, v.size[0], v.size[1]];
-    let rect = screen_rect(v, vol);
-    if vol.bounds.is_none() || rect == whole {
-        return whole;
-    }
-    let size = Vec2::new(v.size[0] as f32, v.size[1] as f32);
-    let (mut lo, mut hi) = (
-        Vec2::new(rect[0] as f32, rect[1] as f32),
-        Vec2::new(rect[2] as f32, rect[3] as f32),
-    );
-    let away = v.view_proj * (-v.sun).extend(0.0);
-    if away.w > 1e-6 {
-        // NDC y up, pixels y down.
-        let ndc = away.truncate().truncate() / away.w;
-        let p = Vec2::new((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y);
-        lo = lo.min(p);
-        hi = hi.max(p);
-    } else {
-        // The way its centre's projection moves along the shadow (the sign
-        // of d/ds of (c + s a).xy / (c + s a).w).
-        let c = v.view_proj * (vol.transform.position - v.eye).as_vec3().extend(1.0);
-        let d = away.truncate().truncate() * c.w - c.truncate().truncate() * away.w;
-        if d.x > 0.0 {
-            hi.x = size.x;
-        } else if d.x < 0.0 {
-            lo.x = 0.0;
-        }
-        if d.y > 0.0 {
-            lo.y = 0.0;
-        } else if d.y < 0.0 {
-            hi.y = size.y;
-        }
-    }
-    let clamp = |p: f32, most: u32| (p.max(0.0) as u32).min(most);
-    let x0 = clamp(lo.x, v.size[0]) / RECT_ALIGN * RECT_ALIGN;
-    let y0 = clamp(lo.y, v.size[1]) / RECT_ALIGN * RECT_ALIGN;
-    [
-        x0,
-        y0,
-        clamp(hi.x + 1.0, v.size[0]).max(x0),
-        clamp(hi.y + 1.0, v.size[1]).max(y0),
-    ]
-}
-
-/// Whether volume `caster`'s sun shadow (its bounds' cylinder away from the
-/// sun, `sun` towards it) reaches `receiver`'s bounds.
-fn shadow_reaches(caster: &volumes::Volume, receiver: &volumes::Volume, sun: DVec3) -> bool {
-    let (Some(rc), Some(rr)) = (caster.bounds, receiver.bounds) else {
-        return true;
-    };
-    let d = receiver.transform.position - caster.transform.position;
-    let along = -d.dot(sun);
-    along > -(rc + rr) && (d + sun * along).length() < rc + rr
-}
-
 /// A view of the volumes in the world frame (`ChunkWorld::draw_params`):
 /// its frame number, eye, camera-relative view-projection and the last
 /// frame's (rebased to this frame's eye), projection jitter (this frame's,
 /// the last's), size (pixels), near plane, the sun's direction, the drawn
-/// chunks, the scene lights' eye, whether GI probes trace, and an
-/// orthographic view's axis and near offset.
+/// chunks, and an orthographic view's axis and near offset.
 struct ViewInput {
     frame: u64,
     eye: DVec3,
@@ -661,7 +569,6 @@ struct ViewInput {
     near: f32,
     sun: Vec3,
     drawn: u32,
-    light_eye: Option<Vec3>,
     ortho: Option<(Vec3, f32)>,
     mirrored: bool,
     /// Eye-relative world clip plane `[nx, ny, nz, d_eye]`; zero `xyz` disables clipping.
@@ -1176,7 +1083,6 @@ impl GenBatch {
     }
 }
 
-
 /// The edits of `planet` as classification and generation read them;
 /// `bricks`, the index of its baked store when that is unchanged.
 /// The analytic brushes `planet` shows and where they are (`EditView`):
@@ -1342,19 +1248,15 @@ pub struct TraceCounts {
 #[derive(Clone, Copy, Debug)]
 pub struct FrameTimings {
     pub frame: u64,
-    /// The draw in all (seeds, traces), its first seed; then sun shadows.
+    /// The draw in all (seeds, traces), its first seed; then sky samples and
+    /// shading normals.
     pub draw: f64,
     pub seed: f64,
-    pub shadow: f64,
-    /// The shadows' parts: sun samples, sky samples, every hit's sun (and
-    /// the fallbacks' walks), local lights.
-    pub shadow_stages: [f64; 4],
-    /// Of every hit's sun: the fallbacks' walks.
-    pub fallbacks: f64,
+    pub shade: f64,
     /// The sun's occlusion clipmap's level drawn this frame.
     pub occlusion: f64,
-    /// The shadows' denoiser (from the shadows' end: a pass's start
-    /// timestamp may come before the work ahead of it is done).
+    /// The sky denoiser (from `shade`'s end: a pass's start timestamp may come
+    /// before the work ahead of it is done).
     pub denoise: f64,
     /// The update's eviction and generation, and the tiles and chunks it
     /// generated.
@@ -1369,14 +1271,12 @@ pub struct FrameTimings {
     pub tile_stages: [f64; 4],
 }
 
-/// Timestamps a frame writes: generation start, tile volumes end, seed start
-/// and end, trace end, chunk columns end, chunk builds end, shadows end,
-/// tile nodes end, tile columns end, tile features end, the shadows'
-/// denoiser end; the shadows' parts: sun samples end, sky samples end,
-/// every hit's sun end (local lights end at shadows end); the sun's
-/// occlusion start and end; every hit's own sun end (before the fallbacks'
-/// walks).
-const QUERIES: u32 = 18;
+/// Timestamps a frame writes: generation start (0), tile volumes end (1), seed
+/// start (2) and end (3), trace end (4), chunk columns end (5), chunk builds
+/// end (6), sky samples and shading normals end (7), tile nodes end (8), tile
+/// columns end (9), tile features end (10), sky denoiser end (11), sun
+/// occlusion start (12) and end (13).
+const QUERIES: u32 = 14;
 
 /// Times a world starts its planner again after its thread ended: a plan
 /// that panics on what the world holds would panic again each time, so past
@@ -1858,8 +1758,6 @@ pub struct ChunkWorld {
     uv_grid_sampler: wgpu::Sampler,
     /// The scene depth of a draw given none: no meshes (1x1, cleared).
     no_scene_depth: wgpu::TextureView,
-    /// Bound when a draw has no scene lights (no light, empty lists).
-    no_lights: wgpu::Buffer,
     /// Foliage ground probes (`chunks::ground`): the probe frame and the
     /// asked tiles' places.
     probe_frame: wgpu::Buffer,
@@ -1880,8 +1778,6 @@ pub struct ChunkWorld {
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
     scene: Option<SceneState>,
-    /// Whether every hit walks its own sun ray (`set_steady_shadows`).
-    steady_shadows: bool,
     /// How far each pixel's sky rays walk (metres; `set_sky_reach`).
     sky_reach: Option<f32>,
     /// How surfaces are lit (`set_lighting`).
@@ -2116,18 +2012,6 @@ pub struct ChunkWorld {
 struct DrawGroups {
     volumes: Vec<(u16, wgpu::BindGroup, [u32; 4])>,
     ground: Vec<(u16, wgpu::BindGroup)>,
-}
-
-/// A volume that lights the other volumes' points in a draw
-/// (`ChunkWorld::cross_volumes`): its bind group (the camera's view, over
-/// `shadow`'s rectangle), the rectangle its sun shadow can fall on another
-/// volume's hits in (none: it falls on none), whether foliage's probes may
-/// meet it.
-struct CrossVolume {
-    index: u16,
-    group: wgpu::BindGroup,
-    shadow: Option<[u32; 4]>,
-    ground: bool,
 }
 
 /// How far from the eye (m) foliage's probes may meet a volume besides the
@@ -2401,8 +2285,8 @@ fn uniform(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayou
 /// The chunk shaders as compiled for a world form and terrain program:
 /// generation, then drawing (with diagnostic counters when `counting`).
 /// The draw shader's walk templates (`// WALK {` .. `// } WALK`) twice:
-/// with `walk` (`hit_walk`, `hit_lights`, `sky_visibility`), and with `walk_fine`
-/// (`..._fine`: the kernels for hits finer than the exact levels).
+/// with `walk` (`sky_visibility`), and with `walk_fine`
+/// (`sky_visibility_fine`: the kernel for hits finer than the exact levels).
 fn walk_templates(source: &str) -> String {
     // Past a marker's line (checkouts may end lines with \r\n).
     let past_line =
@@ -2420,8 +2304,6 @@ fn walk_templates(source: &str) -> String {
         out.push_str(
             &body
                 .replace("walk(Walk(", "walk_fine(Walk(")
-                .replace("hit_walk(", "hit_walk_fine(")
-                .replace("fn hit_lights(", "fn hit_lights_fine(")
                 .replace("fn sky_visibility(", "fn sky_visibility_fine("),
         );
         rest = &rest[past_line(rest, end)..];
@@ -2491,7 +2373,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_light_api::LIGHT_LIST_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -2835,7 +2717,9 @@ impl ChunkWorld {
             })
             .collect();
         let mut drawn_set = drawn::DrawnSet::new(slots, table_slots);
-        drawn_set.set_max_table_entries(((binding / 32).next_power_of_two() as usize / 2).max(table_slots));
+        drawn_set.set_max_table_entries(
+            ((binding / 32).next_power_of_two() as usize / 2).max(table_slots),
+        );
         let chunk_table = buffer("chunk table", (table_slots * 32) as u64, s);
         let pool_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk pool"),
@@ -2880,12 +2764,6 @@ impl ChunkWorld {
             uv_grid_view,
             uv_grid_sampler,
             no_scene_depth,
-            // One light row (`GpuLight`), the binding's least size.
-            no_lights: buffer(
-                "chunk no lights",
-                helio_light_api::GPU_LIGHT_BYTES as u64,
-                wgpu::BufferUsages::STORAGE,
-            ),
             probe_frame,
             probe_tiles,
             ground_changes: Vec::new(),
@@ -2896,7 +2774,6 @@ impl ChunkWorld {
             sky_reach: None,
             lighting: LightingConfig::default(),
             scene,
-            steady_shadows: false,
             sun_angular_radius: EARTH_SUN_ANGULAR_RADIUS,
             atmosphere_frame: None,
             last_groups: None,
@@ -5723,7 +5600,10 @@ impl ChunkWorld {
             return None;
         }
         let node = NodeKey::from_table_key(key);
-        let volume = volume_tags.get(usize::from(node.volume)).copied().flatten()?;
+        let volume = volume_tags
+            .get(usize::from(node.volume))
+            .copied()
+            .flatten()?;
         let local = [cell & 63, (cell >> 6) & 63, (cell >> 12) & 63].map(|c| c as i32);
         let axis = (cell >> 18) & 3;
         // Visibility's side: 1 when the ray stepped down the axis.
@@ -5783,11 +5663,7 @@ impl ChunkWorld {
                 ReachState::Mapping(ready) if ready.load(std::sync::atomic::Ordering::Acquire) => {
                     let results: Vec<crate::engine::PickResult> = {
                         let pick_slot = &self.pick_slots[n];
-                        let data = pick_slot
-                            .buffer
-                            .slice(..)
-                            .get_mapped_range()
-                            .unwrap();
+                        let data = pick_slot.buffer.slice(..).get_mapped_range().unwrap();
                         let words: &[u32] = bytemuck::cast_slice(&data);
                         pick_slot
                             .requests
@@ -5855,20 +5731,12 @@ impl ChunkWorld {
                         ms(t[9], t[1]),
                         ms(t[1], t[10]),
                     ];
-                    let shadow_stages = [
-                        ms(t[4], t[12]),
-                        ms(t[12], t[13]),
-                        ms(t[13], t[14]),
-                        ms(t[14], t[7]),
-                    ];
                     let timing = FrameTimings {
                         frame,
                         draw: ms(t[2], t[4]),
                         seed: ms(t[2], t[3]),
-                        shadow: ms(t[4], t[7]),
-                        shadow_stages,
-                        fallbacks: ms(t[17], t[14]),
-                        occlusion: ms(t[15], t[16]),
+                        shade: ms(t[4], t[7]),
+                        occlusion: ms(t[12], t[13]),
                         denoise: ms(t[7], t[11]),
                         generate: ms(t[0], t[6]),
                         tiles,
@@ -6252,8 +6120,12 @@ impl ChunkWorld {
             sun: sun.normalize().extend(near).to_array(),
             debug: [
                 self.debug_mode
-                    | (u32::from(self.plain_colour && v.ortho.is_none() && !v.mirrored && v.clip_plane[..3] == [0.0; 3]) << 8)
-                    | (u32::from(self.steady_shadows) << 12)
+                    | (u32::from(
+                        self.plain_colour
+                            && v.ortho.is_none()
+                            && !v.mirrored
+                            && v.clip_plane[..3] == [0.0; 3],
+                    ) << 8)
                     | (u32::from(v.mirrored && v.ortho.is_none()) << 13),
                 u32::from(self.counting),
                 self.debug_pixel.map_or(u32::MAX, |p| p[0]),
@@ -6319,7 +6191,6 @@ impl ChunkWorld {
                     .copied()
                     .unwrap_or(u32::MAX),
             ],
-            light_eye: v.light_eye.map_or([0.0; 4], |e| e.extend(1.0).to_array()),
             // A camera's pixels' sky rays (`set_sky_reach`).
             sky: [
                 self.sky_reach.filter(|_| v.ortho.is_none()).unwrap_or(0.0),
@@ -6373,8 +6244,7 @@ impl ChunkWorld {
                 Some((vol, _)) if pass > 0 && v.ortho.is_none() => screen_rect(v, vol),
                 _ => [0, 0, v.size[0], v.size[1]],
             },
-            lighting: self.lighting.gpu().0,
-            lights: self.lighting.gpu().1,
+            lighting: self.lighting.gpu(),
             cull: match vol {
                 Some((vol, _)) => {
                     let (offset, count) = self
@@ -6543,9 +6413,11 @@ impl ChunkWorld {
                 else {
                     continue;
                 };
-                let scene = draw.scene_module.as_ref().zip(self.scene.as_ref()).map(
-                    |(module, state)| (module, &state.layout, &state.shore_params_layout),
-                );
+                let scene = draw
+                    .scene_module
+                    .as_ref()
+                    .zip(self.scene.as_ref())
+                    .map(|(module, state)| (module, &state.layout, &state.shore_params_layout));
                 self.ray_pipelines[form].start(
                     &self.device,
                     &self.layouts,
@@ -6788,12 +6660,21 @@ impl ChunkWorld {
             params.volume[3] = if vol.movable { RAY_VOLUME_MOVABLE } else { 0 }
                 | ((vol.space & 0xff) << RAY_VOLUME_SPACE_SHIFT)
                 | (pages_space << RAY_VOLUME_PAGES_SHIFT)
-                | if volumes.is_empty() { RAY_VOLUME_FIRST } else { 0 };
+                | if volumes.is_empty() {
+                    RAY_VOLUME_FIRST
+                } else {
+                    0
+                };
             self.uploads
                 .write(encoder, &vol.views.rays, 0, bytemuck::bytes_of(&params));
             volumes.push(rays::RayVolume {
                 plane: vol.grid.is_plane(),
-                group: self.draw_group(&self.gpu_cache, &vol.views.rays, vol, self.camera_view(vol)),
+                group: self.draw_group(
+                    &self.gpu_cache,
+                    &vol.views.rays,
+                    vol,
+                    self.camera_view(vol),
+                ),
             });
         }
         // The sun's occlusion pages: occlusion rays along the sun read them
@@ -6821,13 +6702,10 @@ impl ChunkWorld {
         }));
     }
 
-    /// The volumes that light the other volumes' points in view `v` (those
-    /// with drawn chunks, `drawn_in`, when more than one is held): those
-    /// whose sun shadow can fall on another traced volume (`order`,
-    /// `shadow_reaches`), over the rectangle it can fall in (`shadow_rect`);
-    /// those foliage's probes may meet, but the primary (whose own passes
-    /// walk them); with their parameters for it (the camera's, placed by `prev`
-    /// a frame ago, over the shadow's rectangle) and bind group.
+    /// The volumes besides the primary that foliage's probes may meet in view
+    /// `v` (those with drawn chunks, `drawn_in`, when more than one is held):
+    /// with their parameters for it (the camera's, placed by `prev` a frame
+    /// ago) and bind group.
     #[allow(clippy::too_many_arguments)]
     fn cross_volumes<'a>(
         &'a self,
@@ -6839,12 +6717,11 @@ impl ChunkWorld {
         prev: &[(u16, crate::volume::VolumeTransform)],
         cross_param: impl Fn(usize, &'a volumes::Volume) -> &'a wgpu::Buffer,
         vb_for: impl Fn(usize, &'a volumes::Volume) -> ViewBuffers<'a>,
-    ) -> Vec<CrossVolume> {
+    ) -> Vec<(u16, wgpu::BindGroup)> {
         let mut out = Vec::new();
         if self.volumes.iter().flatten().count() < 2 {
             return out;
         }
-        let sun = v.sun.as_dvec3().normalize_or_zero();
         let mut pending = Vec::new();
         for vol in self
             .volumes
@@ -6856,19 +6733,10 @@ impl ChunkWorld {
                 vol.bounds
                     .is_none_or(|b| (vol.transform.position - v.eye).length() - b < reach)
             };
-            let casts = sun != DVec3::ZERO
-                && order.iter().any(|&r| {
-                    r != vol.index
-                        && self.volumes[usize::from(r)]
-                            .as_ref()
-                            .is_some_and(|rv| shadow_reaches(vol, rv, sun))
-                });
-            let others = Some(vol.index) != self.primary;
-            let ground = others && within(FOLIAGE_REACH);
-            if !(casts || ground) {
+            let ground = Some(vol.index) != self.primary && within(FOLIAGE_REACH);
+            if !ground {
                 continue;
             }
-            // Its pass in the view (past the traced where it is not one).
             let pass = order
                 .iter()
                 .position(|&i| i == vol.index)
@@ -6878,24 +6746,19 @@ impl ChunkWorld {
                 .iter()
                 .find(|(i, _)| *i == vol.index)
                 .map_or(vol.transform, |(_, t)| *t);
-            let mut params = self.draw_params(v, Some((vol, last)), pass as u32, traced as u32, 0);
-            if casts {
-                params.rect = shadow_rect(v, vol);
-            }
-            pending.push((vol.index, params, casts, ground));
+            let params = self.draw_params(v, Some((vol, last)), pass as u32, traced as u32, 0);
+            pending.push((vol.index, params));
         }
-        for (index, params, casts, ground) in pending {
+        for (index, params) in pending {
             let slot_idx = usize::from(index);
             let vol = self.volumes[slot_idx].as_ref().unwrap();
             let param_buf = cross_param(slot_idx, vol);
             self.uploads
                 .write(encoder, param_buf, 0, bytemuck::bytes_of(&params));
-            out.push(CrossVolume {
+            out.push((
                 index,
-                group: self.draw_group(cache, param_buf, vol, vb_for(slot_idx, vol)),
-                shadow: casts.then_some(params.rect),
-                ground,
-            });
+                self.draw_group(cache, param_buf, vol, vb_for(slot_idx, vol)),
+            ));
         }
         out
     }
@@ -6950,7 +6813,10 @@ impl ChunkWorld {
         eye: DVec3,
         sun: Vec3,
     ) {
-        use helio_light_api::SUN_OCCLUSION_TABLE_WORDS;
+        use helio_light_api::{
+            SunOcclusionRequestHeader, SUN_OCCLUSION_REQUEST_BYTES,
+            SUN_OCCLUSION_REQUEST_HEADER_BYTES, SUN_OCCLUSION_TABLE_WORDS,
+        };
         if !self.drawable {
             return;
         }
@@ -6984,7 +6850,7 @@ impl ChunkWorld {
                 }));
             }
         };
-        stamp(self, encoder, 15);
+        stamp(self, encoder, 12);
         let clock = std::time::Instant::now();
         let changes = std::mem::take(&mut self.occluder_changes);
         let refined = std::mem::take(&mut self.occluder_refined);
@@ -7016,16 +6882,25 @@ impl ChunkWorld {
                 }
             }
         }
-        // The pages asked for, back (copied for the planner's thread).
+        // The pages asked for, back (self-describing header + bitset copied for
+        // the planner's thread).
+        let hdr_bytes = SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize;
         for r in &mut o.request_slots {
             if let ReachState::Mapping(ready) = &r.slot.state {
                 if ready.load(std::sync::atomic::Ordering::Acquire) {
                     {
                         let data = r.slot.buffer.slice(..).get_mapped_range().unwrap();
-                        if let Some(asking) = r.asking {
+                        let header: &SunOcclusionRequestHeader =
+                            bytemuck::from_bytes(&data[..hdr_bytes]);
+                        if header.is_valid() {
+                            let asking = sun_pages::Asking {
+                                epoch: header.epoch_id(),
+                                frame: header.frame_num(),
+                                eye_pages: header.eye_pages,
+                            };
                             let mut words = o.pages.spare.pop().unwrap_or_default();
                             words.clear();
-                            words.extend_from_slice(bytemuck::cast_slice(&data));
+                            words.extend_from_slice(bytemuck::cast_slice(&data[hdr_bytes..]));
                             job.asked.push((asking, words));
                         }
                     }
@@ -7054,12 +6929,6 @@ impl ChunkWorld {
             .try_take()
             .map_or_else(Default::default, |p| (p.windows, p.rows, Some(p.parts)));
         laps[2] = clock.elapsed().as_secs_f64() * 1e3;
-        // (No epoch before the first plan: nothing is read against one.)
-        o.asking = o.pages.current().map(|current| sun_pages::Asking {
-            epoch: current.id,
-            frame,
-            eye_pages: o.pages.eye_pages(eye),
-        });
         // Room in the ring for every view's every volume.
         let passes = (windows.len() * self.volumes.iter().flatten().count()) as u64;
         if passes > o.ring_passes {
@@ -7078,8 +6947,11 @@ impl ChunkWorld {
                 .traced(window, near);
         }
         laps[3] = clock.elapsed().as_secs_f64() * 1e3;
-        // The tables' changed rows (runs of them a write), the near
-        // planes, the frame (the draw clears the requests as it copies them).
+        // The tables' changed rows (runs of them a write), the near planes, the
+        // frame, and the self-describing request buffer (copy the previous
+        // frame's marks to a readback slot, clear the bitset, and stamp this
+        // frame's header so GPU writers validate against the exact epoch and
+        // eye pages).
         let o = self.sun_occlusion.as_mut().unwrap();
         for (from, words) in &rows {
             self.uploads.write(
@@ -7098,6 +6970,27 @@ impl ChunkWorld {
         );
         self.uploads
             .write(encoder, &o.frame, 0, bytemuck::bytes_of(&gpu));
+        if o.requests_stamped {
+            if let Some(r) = o
+                .request_slots
+                .iter_mut()
+                .find(|r| matches!(r.slot.state, ReachState::Free))
+            {
+                encoder.copy_buffer_to_buffer(
+                    &o.requests,
+                    0,
+                    &r.slot.buffer,
+                    0,
+                    SUN_OCCLUSION_REQUEST_BYTES,
+                );
+                r.slot.state = ReachState::Copied;
+            }
+        }
+        encoder.clear_buffer(&o.requests, SUN_OCCLUSION_REQUEST_HEADER_BYTES, None);
+        let header = SunOcclusionRequestHeader::for_frame(&gpu, frame);
+        self.uploads
+            .write(encoder, &o.requests, 0, bytemuck::bytes_of(&header));
+        o.requests_stamped = header.is_valid();
         self.uploads.flush();
         // The render thread's CPU time, by part (the update's occluder
         // boxes; readback; handing over and taking plans; recording;
@@ -7121,7 +7014,7 @@ impl ChunkWorld {
         {
             eprintln!("SUNPAGES frame {frame}: {stats:?}, planner parts {parts:?}");
         }
-        stamp(self, encoder, 16);
+        stamp(self, encoder, 13);
     }
 
     /// The world distances along the current epoch's sun of the near plane
@@ -7276,7 +7169,6 @@ impl ChunkWorld {
             near: 0.0,
             sun: e.sun.as_vec3(),
             drawn,
-            light_eye: None,
             ortho: Some((forward.as_vec3(), rel.dot(forward.as_vec3()))),
             mirrored: false,
             clip_plane: [0.0; 4],
@@ -7414,12 +7306,22 @@ impl ChunkWorld {
         })
     }
 
-    /// The sun's occlusion pages asked for since the last draw copied them
-    /// (a bit a page of each level's window, `ask_sun_pages`), read back
-    /// (tests; waits on the device).
-    pub fn read_sun_requests(&self) -> Option<Vec<u32>> {
+    /// The sun's occlusion request buffer's header and bitset (a bit a page of
+    /// each level's window, `sun_occlusion_request`), read back (tests; waits on
+    /// the device).
+    pub fn read_sun_requests(
+        &self,
+    ) -> Option<(helio_light_api::SunOcclusionRequestHeader, Vec<u32>)> {
+        use helio_light_api::{
+            SunOcclusionRequestHeader, SUN_OCCLUSION_REQUEST_BYTES,
+            SUN_OCCLUSION_REQUEST_HEADER_WORDS,
+        };
         let o = self.sun_occlusion.as_ref()?;
-        Some(self.read(&o.requests, (SUN_REQUEST_BYTES / 4) as usize))
+        let words: Vec<u32> = self.read(&o.requests, (SUN_OCCLUSION_REQUEST_BYTES / 4) as usize);
+        let hdr_words = SUN_OCCLUSION_REQUEST_HEADER_WORDS as usize;
+        let header: SunOcclusionRequestHeader =
+            *bytemuck::from_bytes(bytemuck::cast_slice(&words[..hdr_words]));
+        Some((header, words[hdr_words..].to_vec()))
     }
 
     /// The camera's view buffers (`trace_view`), its parameters volume
@@ -7756,7 +7658,6 @@ impl ChunkWorld {
         sun: Vec3,
         size: [u32; 2],
         scene_depth: Option<&wgpu::TextureView>,
-        lights: Option<&SceneLights<'_>>,
     ) {
         self.draw_for_eye(
             encoder,
@@ -7769,7 +7670,6 @@ impl ChunkWorld {
             sun,
             size,
             scene_depth,
-            lights,
             0,
             None,
         );
@@ -7801,10 +7701,6 @@ impl ChunkWorld {
             ),
             self.volumes.len(),
         );
-        if view.lights.is_some() && capture.targets.local.is_none() {
-            capture.targets.local = Some(LocalTargets::new(&self.device, size));
-            capture.gpu_cache.clear();
-        }
         let drawn_in = self.volumes_drawn();
         let order = self.traced_volumes(view.eye, view.view_proj, &drawn_in, view.space);
         if order.is_empty() {
@@ -7824,7 +7720,6 @@ impl ChunkWorld {
             near: view.near,
             sun: view.sun,
             drawn,
-            light_eye: view.lights.map(|l| l.eye),
             ortho: None,
             mirrored: view.mirrored,
             clip_plane: eye_relative_clip_plane(view.clip_plane, view.eye_frame),
@@ -7922,29 +7817,15 @@ impl ChunkWorld {
             );
             groups.push((index, group, params.rect));
         }
-        let capture_ro: &CaptureState = capture;
-        let cross = self.cross_volumes(
-            &capture_ro.gpu_cache,
-            encoder,
-            &input,
-            &order,
-            &drawn_in,
-            &prev,
-            |slot_idx, _| &capture_ro.cross_params[slot_idx],
-            |slot_idx, _| make_vb(capture_ro, &self.counters, &capture_ro.cross_params[slot_idx]),
-        );
         self.shade_and_denoise(
             encoder,
             &capture.gpu_cache,
             &capture.targets,
-            &capture.sun_requests,
             &camera_group,
             &groups,
-            &cross,
             form_index,
             size,
             scene_depth,
-            view.lights,
             0,
             None,
         );
@@ -7981,60 +7862,20 @@ impl ChunkWorld {
         encoder: &mut helio_core::CommandRecorder<'_>,
         cache: &helio_core::gpu_cache::GpuCache,
         targets: &Targets,
-        sun_requests: &wgpu::Buffer,
         camera_group: &wgpu::BindGroup,
         groups: &[(u16, wgpu::BindGroup, [u32; 4])],
-        cross: &[CrossVolume],
         form_index: u16,
         size: [u32; 2],
         scene_depth: &wgpu::TextureView,
-        lights: Option<&SceneLights<'_>>,
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
-        let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: shadows");
-        let occlusion = self.sun_occlusion.as_ref().unwrap();
-        let (distance, visibility, samples, normal, sky) = (
+        let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: sky & normals");
+        let (distance, visibility, normal, sky) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
-            cache.view(&targets.sun_samples),
             cache.view(&targets.normal),
             cache.view(&targets.sky_samples),
-        );
-        let sample_group = cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk sun samples"),
-                layout: &self.layouts.shadow_sample,
-                entries: &[
-                    view_entry(4, &distance),
-                    view_entry(7, &visibility),
-                    view_entry(9, &samples),
-                ],
-            },
-        );
-        let shadow_group = cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk shadow"),
-                layout: &self.layouts.shadow,
-                entries: &[
-                    view_entry(4, &distance),
-                    view_entry(7, &visibility),
-                    entry(41, &targets.sun_walked),
-                    view_entry(10, &samples),
-                    entry(11, &targets.fallbacks),
-                    entry(12, &targets.fallback_groups),
-                    view_entry(13, &normal),
-                    view_entry(16, &sky),
-                    view_entry(27, scene_depth),
-                    entry(62, &occlusion.frame),
-                    view_entry(63, &occlusion.atlas_view),
-                    view_entry(64, &targets.stochastic_view),
-                    entry(65, &occlusion.pages_buffer),
-                    entry(66, sun_requests),
-                ],
-            },
         );
         let sky_group = cache.bind_group(
             &self.device,
@@ -8048,31 +7889,19 @@ impl ChunkWorld {
                 ],
             },
         );
-        let fallback_group = cache.bind_group(
+        let shade_normals_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("chunk shadow fallbacks"),
-                layout: &self.layouts.shadow_fallback,
+                label: Some("chunk shade normals"),
+                layout: &self.layouts.shade_normals,
                 entries: &[
                     view_entry(4, &distance),
                     view_entry(7, &visibility),
-                    entry(41, &targets.sun_walked),
-                    entry(11, &targets.fallbacks),
+                    view_entry(13, &normal),
+                    view_entry(16, &sky),
                     view_entry(27, scene_depth),
                 ],
             },
-        );
-        self.uploads.write(
-            encoder,
-            &targets.fallbacks,
-            0,
-            bytemuck::cast_slice(&[0u32]),
-        );
-        self.uploads.write(
-            encoder,
-            &targets.fallback_groups,
-            0,
-            bytemuck::cast_slice(&[0u32, 1, 1]),
         );
         let end = |index: u32| {
             timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
@@ -8083,24 +7912,8 @@ impl ChunkWorld {
         };
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("chunk sun samples"),
-                timestamp_writes: end(12),
-            });
-            pass.set_bind_group(1, &sample_group, &[]);
-            for (index, group, rect) in groups {
-                let p = self.pipelines_of(*index);
-                pass.set_bind_group(0, group, &[]);
-                for pipeline in [&p.shadow_sample, &p.shadow_sample_far] {
-                    pass.set_pipeline(pipeline);
-                    let (x, y) = rect_groups(*rect, 16);
-                    pass.dispatch_workgroups(x, y, 1);
-                }
-            }
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("chunk sky samples"),
-                timestamp_writes: end(13),
+                timestamp_writes: None,
             });
             pass.set_bind_group(1, &sky_group, &[]);
             for (index, group, rect) in groups {
@@ -8113,78 +7926,19 @@ impl ChunkWorld {
                 }
             }
         }
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("chunk shadow"),
-            timestamp_writes: end(17),
-        });
-        pass.set_bind_group(1, &shadow_group, &[]);
-        for (index, group, rect) in groups {
-            pass.set_pipeline(&self.pipelines_of(*index).shadow);
-            pass.set_bind_group(0, group, &[]);
-            let (x, y) = rect_groups(*rect, 8);
-            pass.dispatch_workgroups(x, y, 1);
-        }
-        drop(pass);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("chunk shadow fallbacks"),
-            timestamp_writes: end(14),
-        });
-        pass.set_bind_group(1, &fallback_group, &[]);
-        for (index, group, _) in groups {
-            pass.set_pipeline(&self.pipelines_of(*index).shadow_fallback);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups_indirect(&targets.fallback_groups, 0);
-        }
-        for c in cross {
-            let Some(rect) = c.shadow else { continue };
-            pass.set_pipeline(&self.cross_pipelines(c.index).shadow);
-            pass.set_bind_group(0, &c.group, &[]);
-            let (x, y) = rect_groups(rect, 8);
-            pass.dispatch_workgroups(x, y, 1);
-        }
-        drop(pass);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("chunk local shadows"),
-            timestamp_writes: end(7),
-        });
-        let local_group = cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk local shadows"),
-                layout: &self.layouts.local,
-                entries: &[
-                    view_entry(4, &distance),
-                    view_entry(7, &visibility),
-                    view_entry(27, scene_depth),
-                    view_entry(29, &normal),
-                    entry(30, &targets.local_seen),
-                    entry(31, lights.map_or(&self.no_lights, |l| l.lights)),
-                    entry(32, lights.map_or(&self.no_lights, |l| l.tile_lists)),
-                    entry(33, lights.map_or(&self.no_lights, |l| l.tile_counts)),
-                    entry(34, &targets.local_samples),
-                ],
-            },
-        );
-        pass.set_bind_group(1, &local_group, &[]);
-        for (index, group, rect) in groups {
-            let p = self.pipelines_of(*index);
-            pass.set_bind_group(0, group, &[]);
-            for pipeline in [&p.local_sample, &p.local_sample_far] {
-                pass.set_pipeline(pipeline);
-                let (x, y) = rect_groups(*rect, 16);
-                pass.dispatch_workgroups(x, y, 1);
-            }
-        }
-        for (index, group, rect) in groups {
-            let p = self.pipelines_of(*index);
-            pass.set_bind_group(0, group, &[]);
-            for pipeline in [&p.local_shadow, &p.local_shadow_far] {
-                pass.set_pipeline(pipeline);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("chunk shade normals"),
+                timestamp_writes: end(7),
+            });
+            pass.set_bind_group(1, &shade_normals_group, &[]);
+            for (index, group, rect) in groups {
+                pass.set_pipeline(&self.pipelines_of(*index).shade_normals);
+                pass.set_bind_group(0, group, &[]);
                 let (x, y) = rect_groups(*rect, 8);
                 pass.dispatch_workgroups(x, y, 1);
             }
         }
-        drop(pass);
         drop(lighting_scope);
         helio_core::cpu_scope!("VoxelChunks: draw: denoise");
         self.denoise(
@@ -8194,7 +7948,6 @@ impl ChunkWorld {
             camera_group,
             self.pipelines_of(form_index),
             size,
-            lights,
             eye_index,
             timing,
         );
@@ -8215,7 +7968,6 @@ impl ChunkWorld {
         sun: Vec3,
         size: [u32; 2],
         scene_depth: Option<&wgpu::TextureView>,
-        lights: Option<&SceneLights<'_>>,
         eye_index: usize,
         space: Option<u32>,
     ) {
@@ -8233,7 +7985,6 @@ impl ChunkWorld {
             sun,
             size,
             scene_depth,
-            lights,
             eye_index,
             space,
         );
@@ -8254,7 +8005,6 @@ impl ChunkWorld {
         sun: Vec3,
         size: [u32; 2],
         scene_depth: Option<&wgpu::TextureView>,
-        lights: Option<&SceneLights<'_>>,
         eye_index: usize,
         space: Option<u32>,
     ) {
@@ -8282,16 +8032,9 @@ impl ChunkWorld {
         if targets.sync_plain_colour(&self.device, self.plain_colour) {
             self.gpu_cache.clear();
         }
-        if lights.is_some() && targets.local.is_none() {
-            targets.local = Some(LocalTargets::new(&self.device, size));
-            self.gpu_cache.clear();
-        }
         let eye_index = eye_index.min(1);
         if eye_index == 1 {
             targets.ensure_right_history(&self.device);
-            if let Some(local) = &mut targets.local {
-                local.ensure_right_history(&self.device, size);
-            }
         }
         targets.denoised[eye_index] += 1;
         if self.timing_now.is_none() {
@@ -8311,7 +8054,6 @@ impl ChunkWorld {
             near,
             sun,
             drawn,
-            light_eye: lights.map(|l| l.eye),
             ortho: None,
             mirrored: false,
             clip_plane: [0.0; 4],
@@ -8351,13 +8093,16 @@ impl ChunkWorld {
                 4,
             );
         }
-        // The meshes' depth (the frame's size): the rays end there, and
-        // meshes in front of the terrain walk to the sun from it.
+        // The meshes' depth (the frame's size): the rays end there.
         let scene_depth_in = scene_depth;
         let form_index = order[0];
         let form_vol = self.volumes[usize::from(form_index)].as_ref().unwrap();
-        let camera_group =
-            self.draw_group(&self.gpu_cache, &self.params, form_vol, self.camera_view(form_vol));
+        let camera_group = self.draw_group(
+            &self.gpu_cache,
+            &self.params,
+            form_vol,
+            self.camera_view(form_vol),
+        );
         drop(setup_scope);
         let trace_scope = helio_core::CpuScope::new("VoxelChunks: draw: trace");
         let mut groups: Vec<(u16, wgpu::BindGroup, [u32; 4])> = Vec::with_capacity(order.len());
@@ -8389,7 +8134,7 @@ impl ChunkWorld {
             groups.push((index, group, params.rect));
         }
         drop(trace_scope);
-        let cross = {
+        let ground = {
             helio_core::cpu_scope!("VoxelChunks: draw: cross volumes");
             self.cross_volumes(
                 &self.gpu_cache,
@@ -8409,49 +8154,19 @@ impl ChunkWorld {
             .zip(timing_ring)
             .map(|((set, resolve), ring)| (set, resolve, ring));
         let targets = self.targets.as_ref().unwrap();
-        let sun_requests = &self.sun_occlusion.as_ref().unwrap().requests;
         self.shade_and_denoise(
             encoder,
             &self.gpu_cache,
             targets,
-            sun_requests,
             &camera_group,
             &groups,
-            &cross,
             form_index,
             size,
             scene_depth,
-            lights,
             eye_index,
             timing,
         );
         helio_core::cpu_scope!("VoxelChunks: draw: reports");
-        // The sun's occlusion pages this frame's pixels and the last frame's
-        // rays asked for, back without waiting (when a slot is free).
-        if let Some(o) = &mut self.sun_occlusion {
-            if let Some(asking) = o.asking.take() {
-                if let Some(r) = o
-                    .request_slots
-                    .iter_mut()
-                    .find(|r| matches!(r.slot.state, ReachState::Free))
-                {
-                    encoder.copy_buffer_to_buffer(
-                        &o.requests,
-                        0,
-                        &r.slot.buffer,
-                        0,
-                        SUN_REQUEST_BYTES,
-                    );
-                    r.slot.state = ReachState::Copied;
-                    r.asking = Some(asking);
-                }
-            }
-            // Cleared once copied, not as the next frame's draw starts: the
-            // rays of the pixels' visibility, traced after this draw, mark
-            // the pages they read (chunk_draw.wgsl `ask_ray_pages`) into the
-            // next frame's copy.
-            encoder.clear_buffer(&o.requests, 0, None);
-        }
         // Ray reports, back without waiting (a frame's copy when a slot is
         // free): the nodes the sampled hits want, and the Buried nodes rays
         // met.
@@ -8520,11 +8235,7 @@ impl ChunkWorld {
         }
         self.last_groups = Some(DrawGroups {
             volumes: groups,
-            ground: cross
-                .into_iter()
-                .filter(|c| c.ground)
-                .map(|c| (c.index, c.group))
-                .collect(),
+            ground,
         });
         // The cut ray streams walk until the next draw: the camera's
         // (a stereo pair's left eye).
@@ -8770,33 +8481,6 @@ impl ChunkWorld {
         );
     }
 
-    /// The share of each pixel's light the last draw's sun samples gave
-    /// stochastically (helio-pass-tsr's `tsr_stochastic`).
-    pub fn stochastic_view(&self) -> Option<&wgpu::TextureView> {
-        self.targets.as_ref().map(|t| &t.stochastic_view)
-    }
-
-    /// The last draw's sun visibility (Helio's `directional_visibility`).
-    pub fn sun_view(&self) -> Option<&wgpu::TextureView> {
-        self.targets.as_ref().map(|t| &t.sun_view)
-    }
-
-    /// The last draw's local light visibility (Helio's `local_visibility`).
-    /// None before a draw with lights (every light seen).
-    pub fn local_visibility(&self) -> Option<&wgpu::Buffer> {
-        self.targets
-            .as_ref()
-            .and_then(|t| t.local.as_ref())
-            .map(|l| &l.visibility)
-    }
-
-    /// The local lights the last draw's walks saw past the terrain, before
-    /// denoising: two words a pixel, bit i of the first the tile list's
-    /// light i, the second 1 where they are its own walks'.
-    pub fn local_walked(&self) -> Option<&wgpu::Buffer> {
-        self.targets.as_ref().map(|t| &t.local_seen)
-    }
-
     /// The last draw's hits into Helio's gbuffer (`helio_frame_api::gbuffer::TARGET_FORMATS`)
     /// and depth (Depth32Float, tested against what is there).
     pub fn publish(
@@ -8819,9 +8503,8 @@ impl ChunkWorld {
         }
     }
 
-    /// 4c. The shadows' denoiser (`chunk_draw.wgsl`): the sun's and the
-    /// sky's history and two filter passes into `directional_visibility`
-    /// and the gbuffer's sky; with lights, theirs into `local_visibility`.
+    /// 4c. The sky denoiser (`chunk_draw.wgsl`): the sky's history and two
+    /// filter passes into the gbuffer's sky visibility target.
     #[allow(clippy::too_many_arguments)]
     fn denoise(
         &self,
@@ -8831,7 +8514,6 @@ impl ChunkWorld {
         group: &wgpu::BindGroup,
         pipelines: &volumes::DrawPipelines,
         size: [u32; 2],
-        lights: Option<&SceneLights<'_>>,
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
@@ -8840,20 +8522,18 @@ impl ChunkWorld {
             (targets.denoised[eye_index] & 1) as usize,
             (!targets.denoised[eye_index] & 1) as usize,
         );
-        let (distance, visibility, normal, sun_walked) = (
+        let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
             cache.view(&targets.normal),
-            &targets.sun_walked,
         );
-        let (history_pair, geometry_pair, short_pair) = if eye_index == 1 {
+        let (history_pair, geometry_pair) = if eye_index == 1 {
             (
                 targets.right_history.as_ref().unwrap(),
                 targets.right_geometry.as_ref().unwrap(),
-                targets.right_history_short.as_ref().unwrap(),
             )
         } else {
-            (&targets.history, &targets.geometry, &targets.history_short)
+            (&targets.history, &targets.geometry)
         };
         let (history, history_last, geometry, geometry_last) = (
             &history_pair[now],
@@ -8861,24 +8541,20 @@ impl ChunkWorld {
             &geometry_pair[now],
             &geometry_pair[last],
         );
-        let (short, short_last) = (&short_pair[now], &short_pair[last]);
         let filtered = &targets.filtered;
         let temporal = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("chunk shadow history"),
+                label: Some("chunk sky history"),
                 layout: &self.layouts.temporal,
                 entries: &[
                     view_entry(4, &distance),
                     view_entry(7, &visibility),
                     view_entry(29, &normal),
-                    entry(40, sun_walked),
                     entry(42, history_last),
                     entry(43, geometry_last),
-                    entry(54, short_last),
                     entry(44, history),
                     entry(45, geometry),
-                    entry(55, short),
                     entry(48, &filtered[0]),
                 ],
             },
@@ -8886,7 +8562,7 @@ impl ChunkWorld {
         let first = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("chunk shadow filter"),
+                label: Some("chunk sky filter"),
                 layout: &self.layouts.filter,
                 entries: &[
                     view_entry(4, &distance),
@@ -8899,7 +8575,7 @@ impl ChunkWorld {
         let second = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("chunk shadow filter"),
+                label: Some("chunk sky filter"),
                 layout: &self.layouts.filter,
                 entries: &[
                     view_entry(4, &distance),
@@ -8912,122 +8588,38 @@ impl ChunkWorld {
         let resolve = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("chunk shadow resolve"),
-                layout: &self.layouts.resolve_shadows,
+                label: Some("chunk sky resolve"),
+                layout: &self.layouts.resolve_sky,
                 entries: &[
                     view_entry(4, &distance),
                     view_entry(7, &visibility),
                     view_entry(29, &normal),
-                    entry(40, sun_walked),
                     entry(46, &filtered[0]),
                     entry(47, geometry),
                     view_entry(2, &cache.view(&targets.colour)),
-                    view_entry(8, &targets.sun_view),
                     view_entry(49, &cache.view(&targets.sky)),
                 ],
             },
         );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("chunk shadow denoise"),
+            label: Some("chunk sky denoise"),
             timestamp_writes: timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
                 query_set: set,
                 beginning_of_pass_write_index: None,
                 end_of_pass_write_index: Some(QUERIES * ring + 11),
             }),
         });
-        // 16x16 pixels a workgroup (the local lights': 8x8, in a light tile).
+        // 16x16 pixels a workgroup.
         pass.set_bind_group(0, group, &[]);
         for (pipeline, bind) in [
             (&pipelines.temporal, &temporal),
             (&pipelines.filter[0], &first),
             (&pipelines.filter[1], &second),
-            (&pipelines.resolve_shadows, &resolve),
+            (&pipelines.resolve_sky, &resolve),
         ] {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(1, bind, &[]);
             pass.dispatch_workgroups(size[0].div_ceil(16), size[1].div_ceil(16), 1);
-        }
-        if let (Some(lights), Some(local)) = (lights, &targets.local) {
-            let history = cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk local light history"),
-                    layout: &self.layouts.local_denoise[0],
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        view_entry(29, &normal),
-                        entry(40, sun_walked),
-                        entry(43, geometry_last),
-                        entry(30, &targets.local_seen),
-                        entry(31, lights.lights),
-                        entry(32, lights.tile_lists),
-                        entry(33, lights.tile_counts),
-                        entry(
-                            51,
-                            if eye_index == 1 {
-                                &local.right_history.as_ref().unwrap()[last]
-                            } else {
-                                &local.history[last]
-                            },
-                        ),
-                        entry(
-                            52,
-                            if eye_index == 1 {
-                                &local.right_history.as_ref().unwrap()[now]
-                            } else {
-                                &local.history[now]
-                            },
-                        ),
-                        entry(53, &local.visibility),
-                        entry(57, &local.dispatch),
-                    ],
-                },
-            );
-            let gate = cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk local light gate"),
-                    layout: &self.layouts.local_denoise[2],
-                    entries: &[
-                        view_entry(4, &distance),
-                        entry(31, lights.lights),
-                        entry(56, &local.dispatch),
-                    ],
-                },
-            );
-            // None without local lights in the scene.
-            pass.set_pipeline(&pipelines.local_gate);
-            pass.set_bind_group(1, &gate, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-            let filter = cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk local light filter"),
-                    layout: &self.layouts.local_denoise[1],
-                    entries: &[
-                        view_entry(4, &distance),
-                        entry(47, geometry),
-                        entry(
-                            52,
-                            if eye_index == 1 {
-                                &local.right_history.as_ref().unwrap()[now]
-                            } else {
-                                &local.history[now]
-                            },
-                        ),
-                        entry(53, &local.visibility),
-                    ],
-                },
-            );
-            for (pipeline, bind) in [
-                (&pipelines.local_temporal, &history),
-                (&pipelines.local_filter, &filter),
-            ] {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, bind, &[]);
-                pass.dispatch_workgroups_indirect(&local.dispatch, 0);
-            }
         }
     }
 
@@ -9042,13 +8634,6 @@ impl ChunkWorld {
     /// penumbrae.
     pub fn set_atmosphere_frame(&mut self, frame: Option<wgpu::Buffer>) {
         self.atmosphere_frame = frame;
-    }
-
-    /// Every hit walks the sun's disk (SUN_DISK_RAYS rays) and the sky rays
-    /// hold still (steady shadows, dearer: the reference) instead of
-    /// samples that move each frame; the denoiser passes the walks' own on.
-    pub fn set_steady_shadows(&mut self, on: bool) {
-        self.steady_shadows = on;
     }
 
     /// How far each pixel's sky rays walk (metres: where the frame's
@@ -9289,9 +8874,7 @@ impl ChunkWorld {
                     },
                     wgpu::BindGroupEntry {
                         binding: 14,
-                        resource: wgpu::BindingResource::TextureView(
-                            &cache.view(&targets.normal),
-                        ),
+                        resource: wgpu::BindingResource::TextureView(&cache.view(&targets.normal)),
                     },
                     view_entry(28, &cache.view(&targets.sky)),
                     view_entry(25, &self.uv_grid_view),
@@ -9670,16 +9253,19 @@ mod tests {
             let source = [
                 "head",
                 "// WALK {",
-                "fn hit_walk() { walk(Walk(0)); }",
+                "fn sky_visibility() { walk(Walk(0)); }",
                 "// } WALK",
                 "tail",
                 "",
             ]
             .join(end);
             let out = walk_templates(&source);
-            assert!(out.contains("fn hit_walk() { walk(Walk(0)); }"), "{out:?}");
             assert!(
-                out.contains("fn hit_walk_fine() { walk_fine(Walk(0)); }"),
+                out.contains("fn sky_visibility() { walk(Walk(0)); }"),
+                "{out:?}"
+            );
+            assert!(
+                out.contains("fn sky_visibility_fine() { walk_fine(Walk(0)); }"),
                 "{out:?}"
             );
             assert!(
@@ -9744,9 +9330,17 @@ mod tests {
         assert_eq!(hit.volume, 42);
         assert_eq!(hit.level, 3);
         assert_eq!(hit.material, 11);
-        assert_eq!(hit.cell, crate::grid::Cell::new(2, 4 * 64 + 5, -5 * 64 + 6, 6 * 64 + 7));
-        assert!(super::ChunkWorld::resolve_pick_hit(&live_slot_keys, &live_volume_tags, [1, cell], 12.5)
-            .is_some_and(|wrong| wrong.volume != 42));
+        assert_eq!(
+            hit.cell,
+            crate::grid::Cell::new(2, 4 * 64 + 5, -5 * 64 + 6, 6 * 64 + 7)
+        );
+        assert!(super::ChunkWorld::resolve_pick_hit(
+            &live_slot_keys,
+            &live_volume_tags,
+            [1, cell],
+            12.5
+        )
+        .is_some_and(|wrong| wrong.volume != 42));
     }
 
     #[test]
@@ -9764,15 +9358,9 @@ mod tests {
         let mut streak = 0u8;
         let mut picked = Vec::new();
         for _ in 0..9 {
-            let (v, next_turn, next_streak) = super::pick_generating_volume(
-                &indices,
-                Some(0),
-                turn,
-                streak,
-                |_| false,
-                |_| true,
-            )
-            .unwrap();
+            let (v, next_turn, next_streak) =
+                super::pick_generating_volume(&indices, Some(0), turn, streak, |_| false, |_| true)
+                    .unwrap();
             picked.push(v);
             turn = next_turn;
             streak = next_streak;
@@ -9780,15 +9368,8 @@ mod tests {
         assert_eq!(picked, vec![0, 0, 1, 0, 0, 2, 0, 0, 3]);
 
         // 3. Urgent edits on a background volume preempt normal primary generation.
-        let (v, _, next_streak) = super::pick_generating_volume(
-            &indices,
-            Some(0),
-            1,
-            0,
-            |i| i == 2,
-            |_| true,
-        )
-        .unwrap();
+        let (v, _, next_streak) =
+            super::pick_generating_volume(&indices, Some(0), 1, 0, |i| i == 2, |_| true).unwrap();
         assert_eq!((v, next_streak), (2, 0));
 
         // 4. When primary is idle, background volumes get every turn in round-robin.
@@ -9833,10 +9414,7 @@ mod tests {
             let actual = Vec3::from_slice(&local[..3]).dot(p_local) + local[3];
             assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
         }
-        assert_eq!(
-            super::local_clip_plane([0.0; 4], eye_frame, rot),
-            [0.0; 4]
-        );
+        assert_eq!(super::local_clip_plane([0.0; 4], eye_frame, rot), [0.0; 4]);
     }
 
     #[test]

@@ -90,8 +90,9 @@ struct PassTimings {
     total: f64,
     passes: std::collections::BTreeMap<&'static str, f64>,
     /// The voxel pass's stages over the window: frames, then draw (seed and
-    /// trace), seed, sun shadows, denoiser, generation (ms summed).
-    voxel: (u32, [f64; 11]),
+    /// trace), seed, shade (sky samples + shading normals), denoiser,
+    /// generation, sun occlusion (ms summed).
+    voxel: (u32, [f64; 6]),
     /// Generation by kernel over the window (`FrameTimings::stages`,
     /// `tile_stages`), summed ms.
     generation: [f64; 7],
@@ -140,19 +141,13 @@ impl PassTimings {
         }
         for t in voxel {
             self.voxel.0 += 1;
-            let [a, b, c, d] = t.shadow_stages;
             for (sum, ms) in self.voxel.1.iter_mut().zip([
                 t.draw,
                 t.seed,
-                t.shadow,
+                t.shade,
                 t.denoise,
                 t.generate,
-                a,
-                b,
-                c,
-                d,
                 t.occlusion,
-                t.fallbacks,
             ]) {
                 *sum += ms;
             }
@@ -199,10 +194,10 @@ impl PassTimings {
             list.join(", ")
         );
         if self.voxel.0 > 0 {
-            let [draw, seed, shadow, denoise, generate, sun, sky, hits, local, occlusion, fallbacks] =
+            let [draw, seed, shade, denoise, generate, occlusion] =
                 self.voxel.1.map(|ms| ms / f64::from(self.voxel.0));
             log::info!(
-                "[timings] voxel stages over {} frames: draw {draw:.3} (seed {seed:.3}), shadow {shadow:.3} (sun samples {sun:.3}, sky samples {sky:.3}, hits {hits:.3} (fallbacks {fallbacks:.3}), local {local:.3}), denoise {denoise:.3}, generate {generate:.3}, sun occlusion {occlusion:.3}",
+                "[timings] voxel stages over {} frames: draw {draw:.3} (seed {seed:.3}), shade {shade:.3}, denoise {denoise:.3}, generate {generate:.3}, sun occlusion {occlusion:.3}",
                 self.voxel.0
             );
         }
@@ -260,7 +255,7 @@ impl PassTimings {
             );
         }
         self.residency = [0; 4];
-        self.voxel = (0, [0.0; 11]);
+        self.voxel = (0, [0.0; 6]);
         self.frames = 0;
         self.total = 0.0;
         self.passes.clear();
@@ -563,7 +558,7 @@ impl Gfx {
                 last: u64::MAX,
                 total: 0.0,
                 passes: Default::default(),
-                voxel: (0, [0.0; 11]),
+                voxel: (0, [0.0; 6]),
                 cpu: Vec::new(),
                 cycles: Vec::new(),
                 residency: [0; 4],

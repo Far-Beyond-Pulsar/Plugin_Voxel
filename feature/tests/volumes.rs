@@ -206,7 +206,6 @@ impl Scene {
             self.sun,
             camera.size,
             None,
-            None,
         );
         if let Some(picks) = picks {
             let taken = self
@@ -717,12 +716,13 @@ fn read_rgba16(gpu: &Gpu, texture: &wgpu::Texture, channel: usize) -> Vec<f32> {
 }
 
 /// A volume turned and moved is lit as in its own frame: the same ground
+/// A volume turned and moved is lit as in its own frame: a settled ground
 /// view of a planet at the origin, sun `s`, and of the planet turned and
-/// moved, sun turned with it, shows the same hits, the same sun (steady
-/// shadows: every hit's own walks over the sun's disk) and normals turned
-/// with it.
+/// moved, sun turned with it, shows the same hits, the same `RayClass::Occlusion`
+/// sun visibility, and normals turned with it.
 #[test]
 fn a_turned_volume_is_lit_as_in_its_own_frame() {
+    use helio_frame_api::rays::stream::{RayClass, SceneHit, SceneRay, MASK_ALL};
     let Some(gpu) = gpu() else { return };
     let planet = Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
     let dir = land(&planet, 2, 0.41, 0.33);
@@ -736,17 +736,57 @@ fn a_turned_volume_is_lit_as_in_its_own_frame() {
         let volumes = Volumes::new(vec![VoxelVolume::new(1, planet.clone(), t)]);
         let camera = Camera::placed(&t, eye, forward, up, [256, 160]);
         let mut scene = Scene::new(gpu, &volumes);
-        scene.sun = t.dir_to_world(sun).as_vec3();
-        scene.world.set_steady_shadows(true);
+        scene
+            .world
+            .want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
+        scene
+            .world
+            .wait_for_pipelines()
+            .expect("the ray kernels compile");
+        let world_sun = t.dir_to_world(sun).normalize();
+        scene.sun = world_sun.as_vec3();
         let hits = scene.settle(gpu, &camera);
         let targets = scene.world.targets().unwrap();
-        let lit = read_rgba16(gpu, &targets.sun, 0);
-        let normals: Vec<DVec3> = (0..3)
+        let world_normals: Vec<DVec3> = (0..3)
             .map(|c| read_rgba16(gpu, &targets.normal, c))
             .collect::<Vec<_>>()
             .chain_normals();
+        let view_proj = camera.view_proj();
+        let mut rays = Vec::new();
+        let mut ray_pixels = Vec::new();
+        for y in 0..camera.size[1] {
+            for x in 0..camera.size[0] {
+                let i = (y * camera.size[0] + x) as usize;
+                let Some(h) = hits[i] else { continue };
+                let p = camera.eye + camera.pixel_dir(view_proj, x, y) * h.distance;
+                let n = world_normals[i].normalize_or_zero();
+                let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+                    (p - camera.eye).as_vec3().to_array(),
+                    0.0,
+                ));
+                let mut r = common::scene_ray(camera.eye, p + n * off, world_sun, 1000.0, 0.0);
+                r.cone = SceneRay::cone(0.0, 0.0, MASK_ALL);
+                rays.push(r);
+                ray_pixels.push(i);
+            }
+        }
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        let gpu_hits = common::trace_stream(
+            gpu,
+            &scene.world,
+            RayClass::Occlusion,
+            camera.eye,
+            &rays,
+            Some(&rows),
+            0,
+        )
+        .0;
+        let mut lit = vec![false; hits.len()];
+        for (k, &px) in ray_pixels.iter().enumerate() {
+            lit[px] = gpu_hits[k].t <= 0.0;
+        }
         // Back into the volume's frame.
-        let normals: Vec<DVec3> = normals.iter().map(|n| t.dir_to_local(*n)).collect();
+        let normals: Vec<DVec3> = world_normals.iter().map(|n| t.dir_to_local(*n)).collect();
         images.push((hits, lit, normals));
     }
     let (a, b) = (&images[0], &images[1]);
@@ -757,7 +797,7 @@ fn a_turned_volume_is_lit_as_in_its_own_frame() {
         };
         hits += 1;
         same_hit += usize::from(ha.cell == hb.cell && (ha.distance - hb.distance).abs() < 1e-2);
-        same_sun += usize::from((a.1[i] - b.1[i]).abs() < 0.05);
+        same_sun += usize::from(a.1[i] == b.1[i]);
         same_normal += usize::from(a.2[i].dot(b.2[i]) > 0.999);
     }
     eprintln!("hits {hits}: same hit {same_hit}, sun {same_sun}, normal {same_normal}");
@@ -843,6 +883,7 @@ fn cross_shadows(
     sun: DVec3,
     reach: f64,
 ) -> CrossShadows {
+    use helio_frame_api::rays::stream::{RayClass, SceneHit, SceneRay, MASK_ALL};
     let mut scene = Scene::with_capacity(
         gpu,
         volumes,
@@ -851,10 +892,15 @@ fn cross_shadows(
             ..CAPACITY
         },
     );
+    scene
+        .world
+        .want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
+    scene
+        .world
+        .wait_for_pipelines()
+        .expect("the ray kernels compile");
     scene.sun = sun.as_vec3();
-    scene.world.set_steady_shadows(true);
     let hits = scene.settle(gpu, camera);
-    let lit = read_rgba16(gpu, &scene.world.targets().unwrap().sun, 0);
     let view_proj = camera.view_proj();
     let near = 0.7 * 0.1 / camera.pixel_angle();
     let mut out = CrossShadows {
@@ -862,6 +908,8 @@ fn cross_shadows(
         shadowed_by_other: vec![0; volumes.volumes.len()],
         ..Default::default()
     };
+    let mut rays = Vec::new();
+    let mut samples = Vec::new();
     for y in (0..camera.size[1]).step_by(2) {
         for x in (0..camera.size[0]).step_by(2) {
             let i = (y * camera.size[0] + x) as usize;
@@ -877,40 +925,70 @@ fn cross_shadows(
             {
                 continue;
             }
-            let at = camera.eye + dir * cpu.hit.distance + cpu.normal * 1e-3;
+            let p = camera.eye + dir * cpu.hit.distance;
+            let at = p + cpu.normal * 1e-3;
             let blocker = volumes.raycast(at, sun, 1000.0, Matter::All);
             if blocker.is_some_and(|b| b.hit.distance > reach) {
                 continue;
             }
             let cpu_lit = blocker.is_none();
-            out.compared += 1;
             let by = blocker.map_or(0, |b| if b.index == cpu.index { 1 } else { 2 });
-            out.shadowed_by_other[cpu.index] += usize::from(by == 2);
-            if (f64::from(lit[i]) - if cpu_lit { 1.0 } else { 0.0 }).abs() > 0.5 {
-                out.wrong += 1;
-                out.wrong_by[cpu.index][by] += 1;
-                if by == 0 && out.wrong_by[cpu.index][by] <= 12 {
-                    // Where the sun ray passes the other volumes (their
-                    // frames): its nearest point to each one's origin.
-                    for v in &volumes.volumes {
-                        let (o, d) = (v.transform.to_local(at), v.transform.dir_to_local(sun));
-                        let t = (-o.dot(d)).max(0.0);
-                        eprintln!(
-                            "  vs {}: local origin {o:.2} dir {d:.3} nearest {:.2}",
-                            v.id,
-                            o + d * t
-                        );
-                    }
-                }
-                if out.wrong_by[cpu.index][by] <= 3 {
+            let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+                (p - camera.eye).as_vec3().to_array(),
+                0.0,
+            ));
+            let mut r = common::scene_ray(camera.eye, p + cpu.normal * off, sun, 1000.0, 0.0);
+            r.cone = SceneRay::cone(0.0, 0.0, MASK_ALL);
+            rays.push(r);
+            samples.push((
+                x,
+                y,
+                cpu.index,
+                cpu.id,
+                at,
+                cpu_lit,
+                by,
+                blocker.map(|b| b.id),
+            ));
+        }
+    }
+    let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+    let gpu_hits = common::trace_stream(
+        gpu,
+        &scene.world,
+        RayClass::Occlusion,
+        camera.eye,
+        &rays,
+        Some(&rows),
+        0,
+    )
+    .0;
+    for (k, &(x, y, cpu_index, cpu_id, at, cpu_lit, by, blocker_id)) in samples.iter().enumerate() {
+        out.compared += 1;
+        out.shadowed_by_other[cpu_index] += usize::from(by == 2);
+        let gpu_lit = gpu_hits[k].t <= 0.0;
+        if gpu_lit != cpu_lit {
+            out.wrong += 1;
+            out.wrong_by[cpu_index][by] += 1;
+            if by == 0 && out.wrong_by[cpu_index][by] <= 12 {
+                // Where the sun ray passes the other volumes (their
+                // frames): its nearest point to each one's origin.
+                for v in &volumes.volumes {
+                    let (o, d) = (v.transform.to_local(at), v.transform.dir_to_local(sun));
+                    let t = (-o.dot(d)).max(0.0);
                     eprintln!(
-                        "pixel {x},{y}: volume {} drawn sun {} cpu {} (blocker {:?})",
-                        cpu.id,
-                        lit[i],
-                        u8::from(cpu_lit),
-                        blocker.map(|b| b.id)
+                        "  vs {}: local origin {o:.2} dir {d:.3} nearest {:.2}",
+                        v.id,
+                        o + d * t
                     );
                 }
+            }
+            if out.wrong_by[cpu_index][by] <= 3 {
+                eprintln!(
+                    "pixel {x},{y}: volume {cpu_id} ray_occlusion {} cpu {} (blocker {blocker_id:?})",
+                    u8::from(gpu_lit),
+                    u8::from(cpu_lit),
+                );
             }
         }
     }
@@ -1313,7 +1391,11 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
             height: 18.0,
         })
         .unwrap();
-    let volumes = Volumes::new(vec![VoxelVolume::new(1, Arc::new(planet), VolumeTransform::IDENTITY)]);
+    let volumes = Volumes::new(vec![VoxelVolume::new(
+        1,
+        Arc::new(planet),
+        VolumeTransform::IDENTITY,
+    )]);
 
     let eye = ground + up * 20.0 - side * 40.0;
     let forward = (side - up * 0.35).normalize().as_vec3();
@@ -1340,7 +1422,8 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
     let reflection = glam::Mat4::from_mat3(
         glam::Mat3::IDENTITY - 2.0 * glam::Mat3::from_cols(n * n.x, n * n.y, n * n.z),
     );
-    let view_m = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, forward, up.as_vec3()) * reflection;
+    let view_m =
+        glam::camera::rh::view::look_to_mat4(Vec3::ZERO, forward, up.as_vec3()) * reflection;
     let proj_m =
         helio_core::depth::perspective(FOV_Y, cam.size[0] as f32 / cam.size[1] as f32, 0.05);
     let mirrored_vp = proj_m * view_m;
@@ -1368,7 +1451,6 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
                 clip_plane,
                 space: None,
                 scene_depth: None,
-                lights: None,
             },
         );
     }
@@ -1399,7 +1481,10 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
             }
         }
     }
-    assert!(hits > 50, "expected mirrored capture hits above clip plane, got {hits}");
+    assert!(
+        hits > 50,
+        "expected mirrored capture hits above clip plane, got {hits}"
+    );
     assert_eq!(below_plane, 0, "clipped side should have zero hits");
 
     let primary_after = read_r32f(
@@ -1430,7 +1515,6 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
                 clip_plane,
                 space: Some(99),
                 scene_depth: None,
-                lights: None,
             },
         );
     }
@@ -1441,5 +1525,5 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
         empty_dists.iter().all(|&d| d <= 0.0),
         "empty space capture should have zero hits"
     );
-    assert_eq!(empty_capture.sun_view().texture().size().width, cam.size[0]);
+    assert_eq!(empty_capture.sky_texture().size().width, cam.size[0]);
 }
