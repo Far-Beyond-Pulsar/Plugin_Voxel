@@ -308,3 +308,57 @@ frames = "shots/shot_00_*.png"
 [[case.metric]]
 type = "temporal"
 frames = "shots/shot_00_*.png"
+
+
+[[case]]
+name = "voxel_craft_pose0_no_rq"
+guards = """
+voxel_craft's first pose on the tier without hardware ray queries
+(`--no-ray-queries`, setting `hardware_ray_queries = false`): shadow atlas
+plus terrain sun occlusion clipmap and atlas occlusion tracer."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+args = ["--no-ray-queries"]
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case]]
+name = "voxel_craft_pose0_analytic"
+guards = """
+voxel_craft's first pose with `DirectQuality::Analytic`
+(`HELIO_DIRECT_QUALITY=analytic`): closed-form direct lighting with infinite
+light visibility shadowing the terrain on the main view."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+timeout_s = 1500
+env = { HELIO_DIRECT_QUALITY = "analytic", PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true

@@ -340,6 +340,7 @@ impl Gfx {
     pub fn new(window: Arc<Window>, planet: &Planet) -> Self {
         let size = window.inner_size();
         let size = [size.width.max(1), size.height.max(1)];
+        let hardware_ray_queries = !std::env::args().any(|a| a == "--no-ray-queries");
         let mut graphics = pollster::block_on(HelioGraphicsContext::new(
             window.clone(),
             size[0],
@@ -354,6 +355,7 @@ impl Gfx {
                 present_mode: wgpu::PresentMode::AutoNoVsync,
                 surface_usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC,
+                hardware_ray_queries,
                 ..Default::default()
             },
         ))
@@ -482,7 +484,12 @@ impl Gfx {
         // Open ground: GI's finest probes a metre apart (its default is
         // half a metre, for rooms); the pixels' sky rays stop where GI's
         // indirect diffuse resolves occlusion (`indirect_occlusion`).
+        let direct = helio_light_api::DirectSettings::default().with_choices(|key| {
+            std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+        });
         let renderer_config = renderer_config
+            .with_hardware_ray_queries(hardware_ray_queries)
+            .with_feature(direct)
             .with_feature(terrain)
             .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
                 probe_spacing: Some(1.0),
