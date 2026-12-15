@@ -148,6 +148,14 @@ impl Harness {
     /// nothing.
     fn frame(&mut self) -> Option<f64> {
         use std::sync::atomic::{AtomicBool, Ordering};
+        // In deterministic `still` captures, wait for background pipeline
+        // compilations before rendering so CPU compile speed does not shift
+        // the rendered frame index at which a view settles.
+        if self.still {
+            while helio_core::compile::in_flight() > 0 {
+                std::thread::yield_now();
+            }
+        }
         let started = Instant::now();
         let submitted = self.renderer.render_frame(
             &self.device,
@@ -579,6 +587,26 @@ fn main() {
     // `set:` steps: project settings, before the renderer reads them.
     let config = engine_state::settings::global_config();
     pulsar_settings::project::rendering::register(config);
+    let still = steps
+        .iter()
+        .any(|s| s == "still" || s.starts_with("still:"));
+    let explicit_generate_ms = steps
+        .iter()
+        .any(|s| s.starts_with("set:voxels.generate_ms="));
+    if still && !explicit_generate_ms {
+        // Decouple deterministic `still` captures from wall-clock GPU
+        // generation throttling (`generate_ms = 0` = unbounded within the
+        // deterministic per-frame footprint/chunk batch caps) without changing
+        // normal interactive idle residency eviction (`release_frames` /
+        // `FOOTPRINT_IDLE_SHRINK`).
+        if let Some(handle) = config.owner_handle(engine_state::settings::NS_PROJECT, "voxels") {
+            let _ = handle.set(
+                "generate_ms",
+                engine_state::settings::ConfigValue::Float(0.0),
+            );
+            println!("HARNESS still: voxels.generate_ms = 0 (unbounded per-frame generation)");
+        }
+    }
     for step in steps.iter().filter_map(|s| s.strip_prefix("set:")) {
         let (path, value) = step.split_once('=').expect("set:<group>.<key>=<value>");
         let (group, key) = path.split_once('.').expect("set:<group>.<key>=<value>");
@@ -619,7 +647,6 @@ fn main() {
     });
     println!("HARNESS pipeline: {pipeline:?}");
     renderer.editor_mailbox().set_render_pipeline(pipeline);
-    let still = steps.iter().any(|s| s == "still");
     if still {
         renderer.editor_mailbox().set_viewport_realtime(false);
         renderer.set_frame_delta_override(Some(1.0 / 60.0));

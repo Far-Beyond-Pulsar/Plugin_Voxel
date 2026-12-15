@@ -299,34 +299,86 @@ pub(super) struct DrawLayouts {
 }
 
 impl DrawLayouts {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn draw_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let c = wgpu::ShaderStages::COMPUTE;
         let all =
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
+        vec![
+            uniform(0, all),
+            storage(1, true, all),
+            storage(2, true, all),
+            storage(3, true, all),
+            storage(4, true, all),
+            storage(5, true, all),
+            storage(6, true, all),
+            uniform(7, all),
+            storage(8, true, all),
+            storage(9, false, c),
+            storage(10, true, all),
+            storage(11, true, all),
+            storage(12, true, all),
+            storage(13, false, c),
+            storage(14, true, all),
+            storage(15, true, all),
+            storage(16, true, all),
+            storage(17, true, all),
+            storage(18, true, all),
+            storage(19, true, all),
+        ]
+    }
+
+    pub(crate) fn rays_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let read = |binding| storage(binding, true, c);
+        let write = |binding| storage(binding, false, c);
+        vec![
+            read(67),
+            read(68),
+            write(69),
+            uniform(71, c),
+            uniform(72, c),
+            write(73),
+            write(74),
+            read(75),
+        ]
+    }
+
+    pub(crate) fn ray_occlusion_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let read = |binding| storage(binding, true, c);
+        let write = |binding| storage(binding, false, c);
+        vec![
+            read(67),
+            read(68),
+            write(69),
+            uniform(71, c),
+            uniform(72, c),
+            uniform(62, c),
+            super::sun_occlusion_maps_entry(63),
+            read(65),
+            write(66),
+        ]
+    }
+
+    pub(crate) fn ray_surfaces_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let read = |binding| storage(binding, true, c);
+        let write = |binding| storage(binding, false, c);
+        vec![
+            read(67),
+            read(68),
+            write(69),
+            write(70),
+            uniform(71, c),
+            uniform(72, c),
+        ]
+    }
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        let c = wgpu::ShaderStages::COMPUTE;
         let draw = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk draw"),
-            entries: &[
-                uniform(0, all),
-                storage(1, true, all),
-                storage(2, true, all),
-                storage(3, true, all),
-                storage(4, true, all),
-                storage(5, true, all),
-                storage(6, true, all),
-                uniform(7, all),
-                storage(8, true, all),
-                storage(9, false, c),
-                storage(10, true, all),
-                storage(11, true, all),
-                storage(12, true, all),
-                storage(13, false, c),
-                storage(14, true, all),
-                storage(15, true, all),
-                storage(16, true, all),
-                storage(17, true, all),
-                storage(18, true, all),
-                storage(19, true, all),
-            ],
+            entries: &Self::draw_entries(),
         });
         let trace = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk trace"),
@@ -493,41 +545,15 @@ impl DrawLayouts {
             // surfaces' passes: no starts.
             rays: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel rays"),
-                entries: &[
-                    read(67),
-                    read(68),
-                    write(69),
-                    uniform(71, c),
-                    uniform(72, c),
-                    write(73),
-                    write(74),
-                    read(75),
-                ],
+                entries: &Self::rays_entries(),
             }),
             ray_occlusion: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel occlusion rays"),
-                entries: &[
-                    read(67),
-                    read(68),
-                    write(69),
-                    uniform(71, c),
-                    uniform(72, c),
-                    uniform(62, c),
-                    super::sun_occlusion_maps_entry(63),
-                    read(65),
-                    write(66),
-                ],
+                entries: &Self::ray_occlusion_entries(),
             }),
             ray_surfaces: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel ray surfaces"),
-                entries: &[
-                    read(67),
-                    read(68),
-                    write(69),
-                    write(70),
-                    uniform(71, c),
-                    uniform(72, c),
-                ],
+                entries: &Self::ray_surfaces_entries(),
             }),
             // Ray reports: the hits of a pixel of each 2x2, as the nodes
             // they want.
@@ -1561,5 +1587,41 @@ impl ChunkWorld {
     /// Indices of the volumes held.
     pub(super) fn volume_indices(&self) -> Vec<u16> {
         self.volumes.iter().flatten().map(|v| v.index).collect()
+    }
+}
+
+#[cfg(test)]
+mod ray_layout_tests {
+    use super::*;
+
+    #[test]
+    fn voxel_ray_kernels_match_hand_written_layouts() {
+        let source = super::draw_source(false, false);
+        let draw = DrawLayouts::draw_entries();
+        let rays = DrawLayouts::rays_entries();
+        let occ = DrawLayouts::ray_occlusion_entries();
+        let surf = DrawLayouts::ray_surfaces_entries();
+        for entry in ["ray_enter_nearest", "ray_nearest", "ray_enter_runs"] {
+            helio_core::shader::reflection::verify_entry_layout(
+                &source,
+                entry,
+                &[(0, &draw), (1, &rays)],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "ray_occlusion",
+            &[(0, &draw), (1, &occ)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        for entry in ["ray_surface", "ray_surface_full"] {
+            helio_core::shader::reflection::verify_entry_layout(
+                &source,
+                entry,
+                &[(0, &draw), (1, &surf)],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
     }
 }

@@ -719,6 +719,14 @@ impl Tour {
         if self.waited == u32::MAX {
             self.set_pose(player, world);
         }
+        // Do not advance the measured wait while deferred pipeline compilation
+        // is still in flight (matching `helio_capture::SurfaceCapture`): a cold
+        // compile of `voxel occlusion rays` can otherwise burn thousands of wait
+        // frames before the terrain's tracer is ready.
+        if self.shots == 0 && self.swung == 0 && helio_core::compile::in_flight() > 0 {
+            self.settled_for = 0;
+            return None;
+        }
         self.waited += 1;
         self.settled_for = if settled { self.settled_for + 1 } else { 0 };
         // A pose is shot once the terrain has settled (generated, and seen
