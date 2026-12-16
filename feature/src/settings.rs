@@ -2,7 +2,7 @@
 //! `helio_settings` describes the renderer's): engines build their settings
 //! UI and read the values back through it.
 
-use helio_settings::{choice, integer, number, pick, toggle, Group};
+use helio_settings::{choice, integer, number, pick, Group};
 
 /// Voxel worlds' host settings ([`crate::VoxelSettings`]): which chunks are
 /// generated and kept and the time generation gets
@@ -218,15 +218,6 @@ pub static VOXELS: Group = Group {
              illumination resolves occlusion nearer than this, the rays stop there",
         ),
         number(
-            "sun_history_frames",
-            "Sun Shadow History (frames)",
-            "Lighting",
-            (4.0, 64.0, 1.0),
-            32.0,
-            "Most frames the sun's shadow samples accumulate: more are smoother, and slower to \
-             follow a moving sun or occluder",
-        ),
-        number(
             "sky_history_frames",
             "Sky Occlusion History (frames)",
             "Lighting",
@@ -234,36 +225,6 @@ pub static VOXELS: Group = Group {
             64.0,
             "Most frames sky occlusion samples accumulate: more are smoother, and slower to \
              follow changes",
-        ),
-        toggle(
-            "local_light_shadows",
-            "Local Light Shadows",
-            "Lighting",
-            true,
-            "The terrain shadows the point and spot lights that cast shadows",
-        ),
-        pick(
-            "local_lights",
-            "Shadowed Lights per Tile",
-            "Lighting",
-            &[
-                choice("4", "4"),
-                choice("8", "8"),
-                choice("16", "16"),
-                choice("32", "32"),
-            ],
-            "32",
-            "Most local lights of a screen tile the terrain traces shadows to, while Local Light \
-             Shadows is on",
-        ),
-        toggle(
-            "reference_shadows",
-            "Reference Shadows",
-            "Debug",
-            false,
-            "Every pixel traces its own sun shadow rays and the sky rays hold still, with no \
-             accumulation noise: about three times dearer, for judging the denoised shadows \
-             against",
         ),
     ],
 };

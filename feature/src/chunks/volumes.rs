@@ -281,15 +281,11 @@ pub(super) struct DrawLayouts {
     pub resolve: wgpu::BindGroupLayout,
     /// The cull writes the draw list the draw layout reads: its own layouts.
     pub cull: [wgpu::BindGroupLayout; 2],
-    pub shadow_sample: wgpu::BindGroupLayout,
     pub sky_sample: wgpu::BindGroupLayout,
-    pub shadow: wgpu::BindGroupLayout,
-    pub shadow_fallback: wgpu::BindGroupLayout,
-    pub local: wgpu::BindGroupLayout,
+    pub shade_normals: wgpu::BindGroupLayout,
     pub temporal: wgpu::BindGroupLayout,
     pub filter: wgpu::BindGroupLayout,
-    pub resolve_shadows: wgpu::BindGroupLayout,
-    pub local_denoise: [wgpu::BindGroupLayout; 3],
+    pub resolve_sky: wgpu::BindGroupLayout,
     pub ground: wgpu::BindGroupLayout,
     pub feedback: wgpu::BindGroupLayout,
     /// The hits the texture demand reads (`scene_demand`), and the buffer it notes
@@ -303,34 +299,86 @@ pub(super) struct DrawLayouts {
 }
 
 impl DrawLayouts {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn draw_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let c = wgpu::ShaderStages::COMPUTE;
         let all =
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
+        vec![
+            uniform(0, all),
+            storage(1, true, all),
+            storage(2, true, all),
+            storage(3, true, all),
+            storage(4, true, all),
+            storage(5, true, all),
+            storage(6, true, all),
+            uniform(7, all),
+            storage(8, true, all),
+            storage(9, false, c),
+            storage(10, true, all),
+            storage(11, true, all),
+            storage(12, true, all),
+            storage(13, false, c),
+            storage(14, true, all),
+            storage(15, true, all),
+            storage(16, true, all),
+            storage(17, true, all),
+            storage(18, true, all),
+            storage(19, true, all),
+        ]
+    }
+
+    pub(crate) fn rays_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let read = |binding| storage(binding, true, c);
+        let write = |binding| storage(binding, false, c);
+        vec![
+            read(67),
+            read(68),
+            write(69),
+            uniform(71, c),
+            uniform(72, c),
+            write(73),
+            write(74),
+            read(75),
+        ]
+    }
+
+    pub(crate) fn ray_occlusion_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let read = |binding| storage(binding, true, c);
+        let write = |binding| storage(binding, false, c);
+        vec![
+            read(67),
+            read(68),
+            write(69),
+            uniform(71, c),
+            uniform(72, c),
+            uniform(62, c),
+            super::sun_occlusion_maps_entry(63),
+            read(65),
+            write(66),
+        ]
+    }
+
+    pub(crate) fn ray_surfaces_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let read = |binding| storage(binding, true, c);
+        let write = |binding| storage(binding, false, c);
+        vec![
+            read(67),
+            read(68),
+            write(69),
+            write(70),
+            uniform(71, c),
+            uniform(72, c),
+        ]
+    }
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        let c = wgpu::ShaderStages::COMPUTE;
         let draw = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk draw"),
-            entries: &[
-                uniform(0, all),
-                storage(1, true, all),
-                storage(2, true, all),
-                storage(3, true, all),
-                storage(4, true, all),
-                storage(5, true, all),
-                storage(6, true, all),
-                uniform(7, all),
-                storage(8, true, all),
-                storage(9, false, c),
-                storage(10, true, all),
-                storage(11, true, all),
-                storage(12, true, all),
-                storage(13, false, c),
-                storage(14, true, all),
-                storage(15, true, all),
-                storage(16, true, all),
-                storage(17, true, all),
-                storage(18, true, all),
-                storage(19, true, all),
-            ],
+            entries: &Self::draw_entries(),
         });
         let trace = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk trace"),
@@ -434,31 +482,14 @@ impl DrawLayouts {
         let read = |binding| storage(binding, true, c);
         let write = |binding| storage(binding, false, c);
         Self {
-            shadow_sample: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk sun samples"),
+            shade_normals: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("chunk shade normals"),
                 entries: &[
                     hits[0],
                     hits[1],
-                    storage_texture(9, wgpu::TextureFormat::Rgba32Uint),
-                ],
-            }),
-            shadow: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk shadow"),
-                entries: &[
-                    hits[0],
-                    hits[1],
-                    write(41),
-                    texture_entry(10, wgpu::TextureSampleType::Uint, c),
-                    write(11),
-                    write(12),
                     storage_texture(13, wgpu::TextureFormat::Rgba16Float),
                     float(16),
                     scene_depth,
-                    uniform(62, c),
-                    sun_occlusion_maps_entry(63),
-                    storage_texture(64, wgpu::TextureFormat::Rgba8Unorm),
-                    read(65),
-                    write(66),
                 ],
             }),
             sky_sample: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -469,92 +500,37 @@ impl DrawLayouts {
                     storage_texture(15, wgpu::TextureFormat::Rg32Float),
                 ],
             }),
-            // The fallbacks' walks: their workgroups are the dispatch's.
-            shadow_fallback: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk shadow fallbacks"),
-                entries: &[hits[0], hits[1], write(41), write(11), scene_depth],
-            }),
-            // Local lights' terrain shadows: the hits' normals, the scene's
-            // lights and tile lists, a light mask a pixel.
-            local: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk local shadows"),
-                entries: &[
-                    hits[0],
-                    hits[1],
-                    scene_depth,
-                    float(29),
-                    write(30),
-                    read(31),
-                    read(32),
-                    read(33),
-                    write(34),
-                ],
-            }),
-            // The denoiser: the hits, their normals and sky samples, the
-            // walked sun, the history (the last frame's read, this frame's
-            // written).
+            // The sky denoiser: the hits, their normals and sky samples, and
+            // the sky history (the last frame's read, this frame's written).
             temporal: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk shadow history"),
+                label: Some("chunk sky history"),
                 entries: &[
                     hits[0],
                     hits[1],
                     float(29),
-                    read(40),
                     read(42),
                     read(43),
-                    read(54),
                     write(44),
                     write(45),
-                    write(55),
                     write(48),
                 ],
             }),
             filter: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk shadow filter"),
+                label: Some("chunk sky filter"),
                 entries: &[hits[0], read(46), read(47), write(48)],
             }),
-            resolve_shadows: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk shadow resolve"),
+            resolve_sky: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("chunk sky resolve"),
                 entries: &[
                     hits[0],
                     hits[1],
                     float(29),
-                    read(40),
                     read(46),
                     read(47),
                     storage_texture(2, wgpu::TextureFormat::Rgba8Unorm),
-                    storage_texture(8, wgpu::TextureFormat::Rgba16Float),
                     storage_texture(49, wgpu::TextureFormat::R32Float),
                 ],
             }),
-            local_denoise: [
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("chunk local light history"),
-                    entries: &[
-                        hits[0],
-                        hits[1],
-                        float(29),
-                        read(40),
-                        read(43),
-                        write(30),
-                        read(31),
-                        read(32),
-                        read(33),
-                        read(51),
-                        write(52),
-                        write(53),
-                        read(57),
-                    ],
-                }),
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("chunk local light filter"),
-                    entries: &[hits[0], read(47), write(52), write(53)],
-                }),
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("chunk local light gate"),
-                    entries: &[hits[0], read(31), write(56)],
-                }),
-            ],
             // Foliage ground probes: the probe frame, queries, hits, the
             // tiles.
             ground: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -569,39 +545,15 @@ impl DrawLayouts {
             // surfaces' passes: no starts.
             rays: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel rays"),
-                entries: &[
-                    read(67),
-                    read(68),
-                    write(69),
-                    uniform(71, c),
-                    uniform(72, c),
-                    write(73),
-                    write(74),
-                ],
+                entries: &Self::rays_entries(),
             }),
             ray_occlusion: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel occlusion rays"),
-                entries: &[
-                    read(67),
-                    read(68),
-                    write(69),
-                    uniform(71, c),
-                    uniform(72, c),
-                    uniform(62, c),
-                    super::sun_occlusion_maps_entry(63),
-                    read(65),
-                ],
+                entries: &Self::ray_occlusion_entries(),
             }),
             ray_surfaces: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel ray surfaces"),
-                entries: &[
-                    read(67),
-                    read(68),
-                    write(69),
-                    write(70),
-                    uniform(71, c),
-                    uniform(72, c),
-                ],
+                entries: &Self::ray_surfaces_entries(),
             }),
             // Ray reports: the hits of a pixel of each 2x2, as the nodes
             // they want.
@@ -711,26 +663,14 @@ pub(super) struct DrawPipelines {
     pub trace: wgpu::ComputePipeline,
     pub trace_ortho: wgpu::ComputePipeline,
     pub trace_heat: wgpu::ComputePipeline,
-    pub shadow_sample: wgpu::ComputePipeline,
-    /// `shadow_sample` and `sky_sample` for hits of exact levels.
-    pub shadow_sample_far: wgpu::ComputePipeline,
     pub sky_sample: wgpu::ComputePipeline,
     pub sky_sample_far: wgpu::ComputePipeline,
-    pub shadow: wgpu::ComputePipeline,
-    pub shadow_fallback: wgpu::ComputePipeline,
-    pub local_sample: wgpu::ComputePipeline,
-    pub local_sample_far: wgpu::ComputePipeline,
-    pub local_shadow: wgpu::ComputePipeline,
-    pub local_shadow_far: wgpu::ComputePipeline,
-    /// The shadows' denoiser (`chunk_draw.wgsl` 4c): the sun's and the
-    /// sky's history, two filter passes, their resolve; the local lights'
-    /// history, a filter pass.
+    pub shade_normals: wgpu::ComputePipeline,
+    /// The sky occlusion denoiser (`chunk_draw.wgsl` 4b): history, two
+    /// filter passes, and jitter-aware resolve into `out_sky`.
     pub temporal: wgpu::ComputePipeline,
     pub filter: [wgpu::ComputePipeline; 2],
-    pub resolve_shadows: wgpu::ComputePipeline,
-    pub local_gate: wgpu::ComputePipeline,
-    pub local_temporal: wgpu::ComputePipeline,
-    pub local_filter: wgpu::ComputePipeline,
+    pub resolve_sky: wgpu::ComputePipeline,
     /// Foliage ground probes (the primary volume's, from where they are).
     pub ground_probe: wgpu::ComputePipeline,
     /// The draw source's module, for the passes lighting across volumes
@@ -852,9 +792,7 @@ impl DrawPipelines {
             )
         };
         let trace_layout = layout(&layouts.trace);
-        let sample_layout = layout(&layouts.shadow_sample);
         let sky_layout = layout(&layouts.sky_sample);
-        let local_layout = layout(&layouts.local);
         let filter_layout = layout(&layouts.filter);
         let gbuffer_targets = helio_frame_api::gbuffer::TARGET_FORMATS.map(|format| {
             Some(wgpu::ColorTargetState {
@@ -1010,16 +948,6 @@ impl DrawPipelines {
         let trace_ortho =
             kernels.add(|| compute("chunk ortho trace", &trace_layout, "trace_ortho", false));
         let trace_heat = kernels.add(|| compute("chunk heat trace", &trace_layout, "trace", true));
-        let shadow_sample =
-            kernels.add(|| compute("chunk sun samples", &sample_layout, "shadow_sample", false));
-        let shadow_sample_far = kernels.add(|| {
-            compute(
-                "chunk far sun samples",
-                &sample_layout,
-                "shadow_sample_far",
-                false,
-            )
-        });
         let sky_sample =
             kernels.add(|| compute("chunk sky samples", &sky_layout, "sky_sample", false));
         let sky_sample_far = kernels.add(|| {
@@ -1030,83 +958,33 @@ impl DrawPipelines {
                 false,
             )
         });
-        let shadow =
-            kernels.add(|| compute("chunk shadow", &layout(&layouts.shadow), "shadow", false));
-        let shadow_fallback = kernels.add(|| {
+        let shade_normals = kernels.add(|| {
             compute(
-                "chunk shadow fallbacks",
-                &layout(&layouts.shadow_fallback),
-                "shadow_fallback",
-                false,
-            )
-        });
-        let local_sample = kernels.add(|| {
-            compute(
-                "chunk local light samples",
-                &local_layout,
-                "local_sample",
-                false,
-            )
-        });
-        let local_sample_far = kernels.add(|| {
-            compute(
-                "chunk far local light samples",
-                &local_layout,
-                "local_sample_far",
-                false,
-            )
-        });
-        let local_shadow =
-            kernels.add(|| compute("chunk local shadows", &local_layout, "local_shadow", false));
-        let local_shadow_far = kernels.add(|| {
-            compute(
-                "chunk far local shadows",
-                &local_layout,
-                "local_shadow_far",
+                "chunk shade normals",
+                &layout(&layouts.shade_normals),
+                "shade_normals",
                 false,
             )
         });
         let temporal = kernels.add(|| {
-            tiled(
-                "chunk shadow history",
+            compute(
+                "chunk sky history",
                 &layout(&layouts.temporal),
                 "temporal",
+                false,
             )
         });
         let filter = kernels.add(|| {
             [
-                tiled("chunk shadow filter", &filter_layout, "filter_first"),
-                tiled("chunk shadow filter", &filter_layout, "filter_second"),
+                tiled("chunk sky filter", &filter_layout, "filter_first"),
+                tiled("chunk sky filter", &filter_layout, "filter_second"),
             ]
         });
-        let resolve_shadows = kernels.add(|| {
+        let resolve_sky = kernels.add(|| {
             tiled(
-                "chunk shadow resolve",
-                &layout(&layouts.resolve_shadows),
+                "chunk sky resolve",
+                &layout(&layouts.resolve_sky),
                 "resolve",
-            )
-        });
-        let local_gate = kernels.add(|| {
-            compute(
-                "chunk local light gate",
-                &layout(&layouts.local_denoise[2]),
-                "local_gate",
-                false,
-            )
-        });
-        let local_temporal = kernels.add(|| {
-            tiled(
-                "chunk local light history",
-                &layout(&layouts.local_denoise[0]),
-                "local_temporal",
-            )
-        });
-        let local_filter = kernels.add(|| {
-            compute(
-                "chunk local light filter",
-                &layout(&layouts.local_denoise[1]),
-                "local_filter",
-                false,
             )
         });
         let ground_probe = kernels.add(|| {
@@ -1133,22 +1011,12 @@ impl DrawPipelines {
             trace: trace.take(),
             trace_ortho: trace_ortho.take(),
             trace_heat: trace_heat.take(),
-            shadow_sample: shadow_sample.take(),
-            shadow_sample_far: shadow_sample_far.take(),
             sky_sample: sky_sample.take(),
             sky_sample_far: sky_sample_far.take(),
-            shadow: shadow.take(),
-            shadow_fallback: shadow_fallback.take(),
-            local_sample: local_sample.take(),
-            local_sample_far: local_sample_far.take(),
-            local_shadow: local_shadow.take(),
-            local_shadow_far: local_shadow_far.take(),
+            shade_normals: shade_normals.take(),
             temporal: temporal.take(),
             filter: filter.take(),
-            resolve_shadows: resolve_shadows.take(),
-            local_gate: local_gate.take(),
-            local_temporal: local_temporal.take(),
-            local_filter: local_filter.take(),
+            resolve_sky: resolve_sky.take(),
             ground_probe: ground_probe.take(),
             feedback: feedback.take(),
             publish: publish.take(),
@@ -1186,13 +1054,6 @@ impl CrossPipelines {
             )
         };
         let mut kernels = super::kernels::Kernels::new(device);
-        let shadow = kernels.add(|| {
-            compute(
-                "chunk shadows across volumes",
-                &layouts.shadow_fallback,
-                "shadow_cross",
-            )
-        });
         let ground_probe = kernels.add(|| {
             compute(
                 "chunk ground probes across volumes",
@@ -1202,17 +1063,14 @@ impl CrossPipelines {
         });
         kernels.compile();
         Self {
-            shadow: shadow.take(),
             ground_probe: ground_probe.take(),
         }
     }
 }
 
-/// A volume's passes lighting the other volumes' points: its sun shadow on
-/// their hits and the meshes, and foliage's probes entering it
-/// (`ChunkWorld::cross_volumes`).
+/// A volume's passes answering other volumes' queries: foliage's probes
+/// entering it (`ChunkWorld::cross_volumes`).
 pub(super) struct CrossPipelines {
-    pub shadow: wgpu::ComputePipeline,
     pub ground_probe: wgpu::ComputePipeline,
 }
 
@@ -1729,5 +1587,41 @@ impl ChunkWorld {
     /// Indices of the volumes held.
     pub(super) fn volume_indices(&self) -> Vec<u16> {
         self.volumes.iter().flatten().map(|v| v.index).collect()
+    }
+}
+
+#[cfg(test)]
+mod ray_layout_tests {
+    use super::*;
+
+    #[test]
+    fn voxel_ray_kernels_match_hand_written_layouts() {
+        let source = super::draw_source(false, false);
+        let draw = DrawLayouts::draw_entries();
+        let rays = DrawLayouts::rays_entries();
+        let occ = DrawLayouts::ray_occlusion_entries();
+        let surf = DrawLayouts::ray_surfaces_entries();
+        for entry in ["ray_enter_nearest", "ray_nearest", "ray_enter_runs"] {
+            helio_core::shader::reflection::verify_entry_layout(
+                &source,
+                entry,
+                &[(0, &draw), (1, &rays)],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "ray_occlusion",
+            &[(0, &draw), (1, &occ)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        for entry in ["ray_surface", "ray_surface_full"] {
+            helio_core::shader::reflection::verify_entry_layout(
+                &source,
+                entry,
+                &[(0, &draw), (1, &surf)],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
     }
 }

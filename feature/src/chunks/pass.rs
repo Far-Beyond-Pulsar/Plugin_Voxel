@@ -94,8 +94,6 @@ pub struct ChunkPass {
         super::scene::VoxelMaterialMap,
         super::scene::SceneMaterialSource,
     )>,
-    /// Every hit walks its own sun ray (`set_steady_shadows`).
-    steady_shadows: bool,
     /// How far each pixel's sky rays walk (`set_sky_reach`).
     sky_reach: Option<f32>,
     /// The last frame's projection jitter (NDC).
@@ -148,7 +146,6 @@ impl ChunkPass {
             budget_ms: None,
             cpu_ms: [0.0; 2],
             scene: None,
-            steady_shadows: false,
             sky_reach: None,
             last_jitter: [Vec2::ZERO; 2],
             xr_mode: false,
@@ -182,14 +179,6 @@ impl ChunkPass {
         source: super::scene::SceneMaterialSource,
     ) {
         self.scene = Some((map, source));
-    }
-
-    /// Steady shadows: every hit walks its own sun ray and the sky rays hold
-    /// still, instead of samples that move each frame for the denoiser to
-    /// gather (about three times dearer; a reference for the denoised
-    /// shadows).
-    pub fn set_steady_shadows(&mut self, on: bool) {
-        self.steady_shadows = on;
     }
 
     /// How far each pixel's sky rays walk (metres): the distance at which
@@ -296,7 +285,7 @@ impl ChunkPass {
         let s = &self.stats;
         let gpu = self.timings.last();
         format!(
-            "chunks settled={} kept_loaded={:?} kept_chunks={} kept_bytes={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} deferred={} fading={} waiting={} footprints={} chunks={} reports={} seen={} reached={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} switch_px={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shadow_ms={:?} denoise_ms={:?} generate_ms={:?}",
+            "chunks settled={} kept_loaded={:?} kept_chunks={} kept_bytes={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} deferred={} fading={} waiting={} footprints={} chunks={} reports={} seen={} reached={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} switch_px={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
             self.settled(),
             self.kept_loaded,
             s.kept_chunks,
@@ -342,7 +331,7 @@ impl ChunkPass {
             s.out_of_leaves,
             s.cpu_ms,
             gpu.map(|t| t.draw),
-            gpu.map(|t| t.shadow),
+            gpu.map(|t| t.shade),
             gpu.map(|t| t.denoise),
             gpu.map(|t| t.generate),
         )
@@ -361,8 +350,6 @@ const OPTIONAL_READS: &[&str] = &[
     // Shared coast/travel field read by the terrain scene-material swash.
     "water_shore_fields",
     "water_shore_params",
-    helio_light_api::TILE_LIGHT_LISTS,
-    helio_light_api::TILE_LIGHT_COUNTS,
     SKY_FRAME,
 ];
 const READS: &[&str] = &[
@@ -375,8 +362,6 @@ const READS: &[&str] = &[
     // Shared coast/travel field read by the terrain scene-material swash.
     "water_shore_fields",
     "water_shore_params",
-    helio_light_api::TILE_LIGHT_LISTS,
-    helio_light_api::TILE_LIGHT_COUNTS,
     SKY_FRAME,
 ];
 const WRITES: &[&str] = &[
@@ -385,10 +370,6 @@ const WRITES: &[&str] = &[
     helio_frame_api::gbuffer::SSS,
     helio_frame_api::gbuffer::EXTRA,
     helio_frame_api::gbuffer::VELOCITY,
-    helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
-    "local_visibility",
-    // helio-pass-tsr's STOCHASTIC_MASK.
-    helio_pass_tsr::STOCHASTIC_MASK,
     helio_light_api::SUN_OCCLUSION_MAPS,
     helio_light_api::SUN_OCCLUSION_PAGES,
     helio_light_api::SUN_OCCLUSION_FRAME,
@@ -430,7 +411,6 @@ impl RenderPass for ChunkPass {
         if self.scene.is_none() {
             self.scene = previous.scene.take();
         }
-        self.steady_shadows |= previous.steady_shadows;
         self.residency_eye = previous.residency_eye;
         self.world.is_some()
     }
@@ -470,19 +450,6 @@ impl RenderPass for ChunkPass {
         result
     }
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let Some(view) = self.world.as_ref().and_then(ChunkWorld::stochastic_view) {
-            frame.write_texture_binding(helio_pass_tsr::STOCHASTIC_MASK, view, self.name());
-        }
-        if let Some(view) = self.world.as_ref().and_then(ChunkWorld::sun_view) {
-            frame.write_texture_binding(
-                helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
-                view,
-                self.name(),
-            );
-        }
-        if let Some(buffer) = self.world.as_ref().and_then(ChunkWorld::local_visibility) {
-            frame.write_buffer_binding("local_visibility", buffer, self.name());
-        }
         if let Some((maps, pages, sun_frame)) =
             self.world.as_ref().and_then(ChunkWorld::sun_occlusion)
         {
@@ -787,24 +754,6 @@ impl ChunkPass {
         };
         self.config.plan.pixel_angle = 2.0 * tan_y / f64::from(ctx.height.max(1));
         let near = camera.position_near[3];
-        // The scene's lights and their tile lists (light culling's), for
-        // the terrain's shadows of them.
-        let lights = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST))
-            .map(|h| h.buffer.clone());
-        let tile_lists = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::TILE_LIGHT_LISTS,
-            ))
-            .map(|b| (*b).clone());
-        let tile_counts = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::TILE_LIGHT_COUNTS,
-            ))
-            .map(|b| (*b).clone());
         let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
         // The graph traces ray streams through the terrain: its draws keep
         // a cut for them and their kernels compile.
@@ -857,7 +806,6 @@ impl ChunkPass {
         if let Some((map, _)) = &self.scene {
             world.set_material_map(map);
         }
-        world.set_steady_shadows(self.steady_shadows || self.lighting.reference_shadows);
         world.set_sky_reach(self.sky_reach);
         world.set_lighting(self.lighting);
         // The atmosphere's sun disk sizes the shadows' penumbrae.
@@ -885,16 +833,6 @@ impl ChunkPass {
             frame.sun,
             [ctx.width, ctx.height],
             Some(ctx.depth),
-            match (&lights, &tile_lists, &tile_counts) {
-                (Some(lights), Some(tile_lists), Some(tile_counts)) => Some(super::SceneLights {
-                    lights,
-                    tile_lists,
-                    tile_counts,
-                    eye: at,
-                }),
-                _ => None,
-            }
-            .as_ref(),
             eye_index,
             camera.coordinate_space(),
         );
@@ -970,9 +908,6 @@ const CAPTURE_WRITES: &[&str] = &[
     helio_frame_api::gbuffer::SSS,
     helio_frame_api::gbuffer::EXTRA,
     helio_frame_api::gbuffer::VELOCITY,
-    helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
-    "local_visibility",
-    helio_pass_tsr::STOCHASTIC_MASK,
 ];
 
 /// Secondary-view G-buffer drawer (`ViewKind::Capture`): traces and shades voxel
@@ -985,11 +920,7 @@ pub struct VoxelCapturePass {
 }
 
 impl VoxelCapturePass {
-    pub fn new(
-        device: &wgpu::Device,
-        size: [u32; 2],
-        view: helio_core::ViewDescription,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, size: [u32; 2], view: helio_core::ViewDescription) -> Self {
         Self {
             view,
             state: CaptureState::new(device, size),
@@ -1033,21 +964,7 @@ impl RenderPass for VoxelCapturePass {
         self.state.resize(device, size.internal);
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_texture_binding(
-            helio_pass_tsr::STOCHASTIC_MASK,
-            self.state.stochastic_view(),
-            self.name(),
-        );
-        frame.write_texture_binding(
-            helio_frame_api::lighting::DIRECTIONAL_VISIBILITY,
-            self.state.sun_view(),
-            self.name(),
-        );
-        if let Some(buffer) = self.state.local_visibility() {
-            frame.write_buffer_binding("local_visibility", buffer, self.name());
-        }
-    }
+    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let Some(world_ref) = ctx
@@ -1091,32 +1008,10 @@ impl RenderPass for VoxelCapturePass {
         let at = Vec3::from_slice(&camera.position_near[..3]);
         let (trace_eye, view_proj, prev_view_proj) = trace_camera(camera, ctx.world_origin);
         let jitter_now = Vec2::from_slice(&camera.jitter_frame[..2]);
-        let jitter = [jitter_now, std::mem::replace(&mut self.last_jitter, jitter_now)];
-        let lights = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST))
-            .map(|h| h.buffer.clone());
-        let tile_lists = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::TILE_LIGHT_LISTS,
-            ))
-            .map(|b| (*b).clone());
-        let tile_counts = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::TILE_LIGHT_COUNTS,
-            ))
-            .map(|b| (*b).clone());
-        let scene_lights = match (&lights, &tile_lists, &tile_counts) {
-            (Some(lights), Some(tile_lists), Some(tile_counts)) => Some(super::SceneLights {
-                lights,
-                tile_lists,
-                tile_counts,
-                eye: at,
-            }),
-            _ => None,
-        };
+        let jitter = [
+            jitter_now,
+            std::mem::replace(&mut self.last_jitter, jitter_now),
+        ];
         let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
 
         let mut cmds = ctx.graphics_cmds();
@@ -1138,7 +1033,6 @@ impl RenderPass for VoxelCapturePass {
                 clip_plane: camera.clip_plane,
                 space: camera.coordinate_space(),
                 scene_depth: Some(ctx.depth),
-                lights: scene_lights.as_ref(),
             },
         );
         world_ref

@@ -90,8 +90,9 @@ struct PassTimings {
     total: f64,
     passes: std::collections::BTreeMap<&'static str, f64>,
     /// The voxel pass's stages over the window: frames, then draw (seed and
-    /// trace), seed, sun shadows, denoiser, generation (ms summed).
-    voxel: (u32, [f64; 11]),
+    /// trace), seed, shade (sky samples + shading normals), denoiser,
+    /// generation, sun occlusion (ms summed).
+    voxel: (u32, [f64; 6]),
     /// Generation by kernel over the window (`FrameTimings::stages`,
     /// `tile_stages`), summed ms.
     generation: [f64; 7],
@@ -140,19 +141,13 @@ impl PassTimings {
         }
         for t in voxel {
             self.voxel.0 += 1;
-            let [a, b, c, d] = t.shadow_stages;
             for (sum, ms) in self.voxel.1.iter_mut().zip([
                 t.draw,
                 t.seed,
-                t.shadow,
+                t.shade,
                 t.denoise,
                 t.generate,
-                a,
-                b,
-                c,
-                d,
                 t.occlusion,
-                t.fallbacks,
             ]) {
                 *sum += ms;
             }
@@ -199,10 +194,10 @@ impl PassTimings {
             list.join(", ")
         );
         if self.voxel.0 > 0 {
-            let [draw, seed, shadow, denoise, generate, sun, sky, hits, local, occlusion, fallbacks] =
+            let [draw, seed, shade, denoise, generate, occlusion] =
                 self.voxel.1.map(|ms| ms / f64::from(self.voxel.0));
             log::info!(
-                "[timings] voxel stages over {} frames: draw {draw:.3} (seed {seed:.3}), shadow {shadow:.3} (sun samples {sun:.3}, sky samples {sky:.3}, hits {hits:.3} (fallbacks {fallbacks:.3}), local {local:.3}), denoise {denoise:.3}, generate {generate:.3}, sun occlusion {occlusion:.3}",
+                "[timings] voxel stages over {} frames: draw {draw:.3} (seed {seed:.3}), shade {shade:.3}, denoise {denoise:.3}, generate {generate:.3}, sun occlusion {occlusion:.3}",
                 self.voxel.0
             );
         }
@@ -260,7 +255,7 @@ impl PassTimings {
             );
         }
         self.residency = [0; 4];
-        self.voxel = (0, [0.0; 11]);
+        self.voxel = (0, [0.0; 6]);
         self.frames = 0;
         self.total = 0.0;
         self.passes.clear();
@@ -345,6 +340,7 @@ impl Gfx {
     pub fn new(window: Arc<Window>, planet: &Planet) -> Self {
         let size = window.inner_size();
         let size = [size.width.max(1), size.height.max(1)];
+        let hardware_ray_queries = !std::env::args().any(|a| a == "--no-ray-queries");
         let mut graphics = pollster::block_on(HelioGraphicsContext::new(
             window.clone(),
             size[0],
@@ -359,6 +355,7 @@ impl Gfx {
                 present_mode: wgpu::PresentMode::AutoNoVsync,
                 surface_usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC,
+                hardware_ray_queries,
                 ..Default::default()
             },
         ))
@@ -487,13 +484,22 @@ impl Gfx {
         // Open ground: GI's finest probes a metre apart (its default is
         // half a metre, for rooms); the pixels' sky rays stop where GI's
         // indirect diffuse resolves occlusion (`indirect_occlusion`).
-        let renderer_config =
-            renderer_config
-                .with_feature(terrain)
-                .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
-                    probe_spacing: Some(1.0),
-                    ..Default::default()
-                }));
+        let direct = helio_light_api::DirectSettings::default().with_choices(|key| {
+            std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+        });
+        let renderer_config = renderer_config
+            .with_hardware_ray_queries(hardware_ray_queries)
+            .with_feature(direct)
+            .with_feature(terrain)
+            .with_feature(crate::gi_ab::gi_settings(helio_pass_gi::GiSettings {
+                probe_spacing: Some(1.0),
+                ..Default::default()
+            }))
+            // `HELIO_REFERENCE_<KEY>`: the reference path tracer's
+            // settings for a run (`MAX_DEPTH=1`: direct light only).
+            .with_feature(helio_capture::reference_settings(
+                helio_pass_reference::ReferenceSettings::default(),
+            ));
         let handle = scene_db_handle(&scene);
         let builder = RendererBuilder::new(renderer_config.clone(), handle).with_graph(
             // The voxel world, the leaf kinds (particles, sprites, decals,
@@ -559,7 +565,7 @@ impl Gfx {
                 last: u64::MAX,
                 total: 0.0,
                 passes: Default::default(),
-                voxel: (0, [0.0; 11]),
+                voxel: (0, [0.0; 6]),
                 cpu: Vec::new(),
                 cycles: Vec::new(),
                 residency: [0; 4],
@@ -674,7 +680,12 @@ impl Gfx {
     }
 
     /// Draws a frame of `view`.
-    pub fn draw(&mut self, view: &View) {
+    /// Draws a frame; whether one was drawn. A measured frame (a tour's) the
+    /// window's surface gave no texture for (the window occluded, a timeout
+    /// while another program holds the GPU) is not drawn. The renderer's
+    /// `render_window_frame` skips such a frame without saying so, which is
+    /// right for a game and wrong for a count of frames.
+    pub fn draw(&mut self, view: &View) -> bool {
         let (planet, eye, forward) = (view.planet, view.eye, view.look);
         // The planet pass draws from the camera's eye and streams around the
         // residency eye. In VR both must be the tracked head position, not
@@ -815,9 +826,10 @@ impl Gfx {
             40_000_000.0,
         );
 
-        // Let Helio own the ordinary window frame and its XR mirror. Screenshot
-        // capture is the sole path that needs the acquired surface texture.
-        let output = if view.screenshot.is_some() {
+        // Let Helio own the ordinary window frame and its XR mirror. A
+        // screenshot needs the acquired surface texture, and a tour's frame
+        // needs to know it had one.
+        let output = if view.screenshot.is_some() || view.measured {
             match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(texture)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
@@ -829,10 +841,12 @@ impl Gfx {
                         wgpu::CurrentSurfaceTexture::Lost => "lost",
                         _ => "validation",
                     };
-                    log::error!(
-                        "screenshot {:?}: no surface texture ({why})",
-                        view.screenshot
-                    );
+                    if view.screenshot.is_some() {
+                        log::warn!(
+                            "screenshot {:?}: no surface texture ({why}); asked again",
+                            view.screenshot
+                        );
+                    }
                     // A surface out of date or lost is configured again
                     // (wgpu's rule); the next frame draws to it.
                     if why == "outdated" || why == "lost" {
@@ -840,7 +854,7 @@ impl Gfx {
                         self.configured = None;
                         self.configure(size);
                     }
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -893,6 +907,14 @@ impl Gfx {
         }
         if let (Some(path), Some(output)) = (view.screenshot, output.as_ref()) {
             self.save_screenshot(&output.texture, path);
+            if self.timings.is_some() {
+                // Log the frame's statistics at each captured shot so regression
+                // cases read the burst's own frame rather than a modulo-window
+                // sample that can fall before or after a pre-burst camera swing.
+                for (name, value) in self.renderer.frame_stats().latest().iter() {
+                    log::info!("[stats] {name} {value}");
+                }
+            }
             let image = self
                 .renderer
                 .find_pass::<helio_pass_reference::ReferenceDisplay>()
@@ -911,6 +933,7 @@ impl Gfx {
             self.queue.present(output);
         }
         self.collect_screenshots(false);
+        true
     }
 
     /// Starts writing the frame just drawn to `path` (PNG): its copy is
@@ -1028,4 +1051,8 @@ pub struct View<'a> {
     pub weather: f64,
     /// Save this frame to a PNG at this path.
     pub screenshot: Option<&'a str>,
+    /// A frame of a tour: it counts only if it was drawn (`Gfx::draw`'s
+    /// answer), so the window's surface texture is taken here, where a
+    /// frame without one is known.
+    pub measured: bool,
 }

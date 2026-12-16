@@ -1,4 +1,7 @@
-use super::{sun_pages, BURIED_BYTES, CHUNKS_START, CULL_BYTES, DrawParams, MAX_VOLUMES, ReachSlot, ReachState};
+use super::{
+    sun_pages, DrawParams, ReachSlot, ReachState, BURIED_BYTES, CHUNKS_START, CULL_BYTES,
+    MAX_VOLUMES,
+};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use rustc_hash::FxHashMap;
 
@@ -6,12 +9,6 @@ use rustc_hash::FxHashMap;
 /// pages).
 pub(super) const OCCLUSION_VIEW: u32 =
     sun_pages::VIEW_PAGES as u32 * helio_light_api::SUN_OCCLUSION_PAGE;
-/// Bytes of the pages a frame's shadow pass asks for: a bit a window page
-/// of every level.
-pub(super) const SUN_REQUEST_BYTES: u64 = (sun_pages::LEVELS as u64
-    * helio_light_api::SUN_OCCLUSION_WINDOW as u64
-    * helio_light_api::SUN_OCCLUSION_WINDOW as u64)
-    / 8;
 /// Bytes of a trace view's parameters in the ring (aligned for copies).
 pub(super) const OCCLUSION_PARAMS_STRIDE: u64 =
     (std::mem::size_of::<DrawParams>() as u64).next_multiple_of(256);
@@ -19,11 +16,9 @@ pub(super) const OCCLUSION_PARAMS_STRIDE: u64 =
 pub(super) const SEED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// A frame's page requests on their way back, and what they were asked
-/// against.
+/// A frame's self-describing page request buffer on its way back.
 pub(super) struct RequestSlot {
     pub(super) slot: ReachSlot,
-    pub(super) asking: Option<sun_pages::Asking>,
 }
 
 /// The sun's occlusion by the terrain (`ChunkWorld::draw_sun_occlusion`,
@@ -31,7 +26,7 @@ pub(super) struct RequestSlot {
 /// (their volumes' parameters a pass each in a ring, copied in order into
 /// each volume's sun view; the ring's room in passes) and targets,
 /// the atlas of physical pages, the page tables and near planes, the frame,
-/// the pages the shadow pass asks for and their copies back, and the pages
+/// the pages occlusion rays ask for and their copies back, and the pages
 /// planned on the CPU.
 pub(super) struct SunOcclusion {
     pub(super) params_ring: wgpu::Buffer,
@@ -49,8 +44,8 @@ pub(super) struct SunOcclusion {
     pub(super) frame: wgpu::Buffer,
     pub(super) requests: wgpu::Buffer,
     pub(super) request_slots: Vec<RequestSlot>,
-    /// What this frame's shadow pass asks against (`draw_sun_occlusion`).
-    pub(super) asking: Option<sun_pages::Asking>,
+    /// Whether `requests`'s header currently carries a live epoch/window.
+    pub(super) requests_stamped: bool,
     /// A page of zeros: pages with no terrain under them.
     pub(super) empty: wgpu::Buffer,
     /// The pages' planner, on its own thread a frame ahead.
@@ -119,26 +114,32 @@ impl SunOcclusion {
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
             ),
-            requests: buffer(
-                "chunk sun occlusion requests",
-                SUN_REQUEST_BYTES,
-                s | wgpu::BufferUsages::COPY_SRC,
-            ),
+            requests: {
+                use wgpu::util::DeviceExt;
+                let mut init = vec![0u8; so::SUN_OCCLUSION_REQUEST_BYTES as usize];
+                let header = so::SunOcclusionRequestHeader::empty();
+                let hdr_len = so::SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize;
+                init[..hdr_len].copy_from_slice(bytemuck::bytes_of(&header));
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("chunk sun occlusion requests"),
+                    contents: &init,
+                    usage: s | wgpu::BufferUsages::COPY_SRC,
+                })
+            },
             request_slots: (0..3)
                 .map(|_| RequestSlot {
                     slot: ReachSlot {
                         buffer: buffer(
                             "chunk sun occlusion requests read",
-                            SUN_REQUEST_BYTES,
+                            so::SUN_OCCLUSION_REQUEST_BYTES,
                             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                         ),
                         state: ReachState::Free,
-                        bytes: SUN_REQUEST_BYTES,
+                        bytes: so::SUN_OCCLUSION_REQUEST_BYTES,
                     },
-                    asking: None,
                 })
                 .collect(),
-            asking: None,
+            requests_stamped: false,
             empty: buffer(
                 "chunk sun occlusion empty page",
                 u64::from(so::SUN_OCCLUSION_PAGE * so::SUN_OCCLUSION_PAGE * 4),
@@ -199,8 +200,18 @@ impl OrthoTargets {
         Self {
             seed: texture("chunk sun seed", size, SEED_FORMAT, a),
             depth: texture("chunk sun depth", size, DEPTH_FORMAT, a),
-            visibility: texture("chunk sun visibility", size, wgpu::TextureFormat::Rg32Uint, s),
-            colour: texture("chunk sun colour", [1, 1], wgpu::TextureFormat::Rgba8Unorm, s),
+            visibility: texture(
+                "chunk sun visibility",
+                size,
+                wgpu::TextureFormat::Rg32Uint,
+                s,
+            ),
+            colour: texture(
+                "chunk sun colour",
+                [1, 1],
+                wgpu::TextureFormat::Rgba8Unorm,
+                s,
+            ),
             distance: texture("chunk sun distance", size, wgpu::TextureFormat::R32Float, s),
             exits: texture(
                 "chunk sun exits",
@@ -250,20 +261,9 @@ pub(super) struct ViewBuffers<'a> {
     pub(super) motions: &'a wgpu::Buffer,
 }
 
-/// A frame's scene lights, for the terrain's shadows of them
-/// (`local_visibility`): Helio's lights (`GpuLight`, 128 bytes each), its
-/// tile light lists and counts (16 px tiles, 64 lights a tile), and the
-/// eye in the lights' coordinates.
-pub struct SceneLights<'a> {
-    pub lights: &'a wgpu::Buffer,
-    pub tile_lists: &'a wgpu::Buffer,
-    pub tile_counts: &'a wgpu::Buffer,
-    pub eye: Vec3,
-}
-
 /// The targets [`ChunkWorld::draw`] traces into and publishes: its per-pixel
-/// visibility, normal, sun and sky visibility, local lights, plain colour
-/// output, and the buffers the denoiser keeps.
+/// visibility, normal, sky occlusion, plain colour output, and the buffers
+/// the sky denoiser keeps.
 pub struct Targets {
     pub size: [u32; 2],
     pub(super) seed: wgpu::Texture,
@@ -277,120 +277,28 @@ pub struct Targets {
     pub distance: wgpu::Texture,
     /// Where each ray left its last box without a hit (R32Float).
     pub(super) exits: wgpu::Texture,
-    /// The sun's visibility at each hit, denoised, and the sun's direction
-    /// (Rgba16Float, Helio's `directional_visibility`), and its view.
-    pub sun: wgpu::Texture,
-    pub(super) sun_view: wgpu::TextureView,
-    /// The share of each pixel's light its sun samples give stochastically
-    /// (helio-pass-tsr's `tsr_stochastic`; r, the rest unused). The view
-    /// keeps its texture alive.
-    pub(super) stochastic_view: wgpu::TextureView,
-    /// Each pixel's sun as the walks found it, 0 or 1; whether it is its
-    /// own walk's (1) or a neighbour's (0); whether a terrain hit is shown
-    /// (bytes of a word a pixel, rows of the frame).
-    pub sun_walked: wgpu::Buffer,
     /// The sky's visibility at each hit, denoised, for the gbuffer
     /// (R32Float).
     pub sky: wgpu::Texture,
-    /// The local lights each pixel's walks see past the terrain: two words
-    /// a pixel, row by row: bit i the tile list's light i; 1 where they are
-    /// its own walks', 0 a neighbour's.
-    pub(super) local_seen: wgpu::Buffer,
-    /// The denoised local lights (`LocalTargets`), made with the first
-    /// draw that has lights.
-    pub(super) local: Option<LocalTargets>,
-    /// A local lights' sample a 2x2 block: word, distance.
-    pub(super) local_samples: wgpu::Buffer,
     /// The normal each hit is lit with and its sky sample (Rgba16Float;
     /// zero where no terrain hit is shown).
     pub normal: wgpu::Texture,
-    /// The denoiser's history, this frame's and the last in turn
+    /// The sky denoiser's history, this frame's and the last in turn
     /// (`denoised`'s parity), two words a pixel (rows of the frame): the
-    /// sun's mean, the sky's mean and second moment, the sky's frames
-    /// accumulated; the short histories, the sun's samples' weight
-    /// accumulated (halves); the hits they are for: view depth, packed
-    /// normal.
+    /// sky's long mean, second moment, short mean and frames accumulated
+    /// (four halves); the hits they are for: view depth, packed normal.
     pub(super) history: [wgpu::Buffer; 2],
-    pub(super) history_short: [wgpu::Buffer; 2],
     pub(super) geometry: [wgpu::Buffer; 2],
     pub(super) right_history: Option<[wgpu::Buffer; 2]>,
-    pub(super) right_history_short: Option<[wgpu::Buffer; 2]>,
     pub(super) right_geometry: Option<[wgpu::Buffer; 2]>,
-    /// The filters' sun and sky and their variance (halves), in turn: the
-    /// history's, the first pass's, the second's.
+    /// The filters' sky mean and variance (two halves = 1 u32/px), in turn:
+    /// the history's, the first pass's, the second's.
     pub(super) filtered: [wgpu::Buffer; 2],
     /// Frames denoised into these targets.
     pub(super) denoised: [u64; 2],
-    /// A sun sample a 2x2 block: flags, distance, slope (Rgba32Uint).
-    pub(super) sun_samples: wgpu::Texture,
     /// A sky visibility sample a 4x4 block: visibility, distance
     /// (Rg32Float).
     pub(super) sky_samples: wgpu::Texture,
-    /// Hits no sample serves: count, pixels; their indirect workgroups.
-    pub(super) fallbacks: wgpu::Buffer,
-    pub(super) fallback_groups: wgpu::Buffer,
-}
-
-/// The denoised local lights: Helio's `local_visibility` (three words a
-/// pixel: the tracked lights' tile slots, their visibility, a byte each;
-/// the other slots' bits) and the tracked lights' history, this frame's
-/// and the last in turn (four words a pixel).
-pub struct LocalTargets {
-    pub visibility: wgpu::Buffer,
-    pub(super) history: [wgpu::Buffer; 2],
-    pub(super) right_history: Option<[wgpu::Buffer; 2]>,
-    /// The local lights' passes' indirect dispatch, and whether the scene
-    /// had local lights this frame and the last (`local_gate`).
-    pub(super) dispatch: wgpu::Buffer,
-}
-
-impl LocalTargets {
-    pub(super) fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let buffer = |label: &str, bytes: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: pixels * bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        let history = [
-            buffer("chunk local light history", 16),
-            buffer("chunk local light history", 16),
-        ];
-        let dispatch = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("chunk local light dispatch"),
-            size: 20,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
-            mapped_at_creation: false,
-        });
-        Self {
-            visibility: buffer("chunk local lights", 12),
-            history,
-            right_history: None,
-            dispatch,
-        }
-    }
-
-    pub(super) fn ensure_right_history(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        if self.right_history.is_some() {
-            return;
-        }
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let buffer = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: pixels * 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        self.right_history = Some([
-            buffer("chunk local light history right"),
-            buffer("chunk local light history right"),
-        ]);
-    }
 }
 
 impl Targets {
@@ -427,13 +335,6 @@ impl Targets {
         };
         let a = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let s = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let sun = texture("chunk sun", size, wgpu::TextureFormat::Rgba16Float, s);
-        let stochastic = texture(
-            "chunk stochastic sun",
-            size,
-            wgpu::TextureFormat::Rgba8Unorm,
-            s,
-        );
         let pixels = u64::from(size[0]) * u64::from(size[1]);
         let buffer = |label: &str, bytes: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -443,7 +344,7 @@ impl Targets {
                 mapped_at_creation: false,
             })
         };
-        let pair = |label: &str| [buffer(label, 8), buffer(label, 8)];
+        let pair = |label: &str, bytes: u64| [buffer(label, bytes), buffer(label, bytes)];
         let colour_extent = if plain_colour { size } else { [1, 1] };
         Self {
             size,
@@ -463,47 +364,14 @@ impl Targets {
                 wgpu::TextureFormat::R32Float,
                 s | wgpu::TextureUsages::RENDER_ATTACHMENT,
             ),
-            sun_view: view(&sun),
-            sun,
-            stochastic_view: view(&stochastic),
-            sun_walked: buffer("chunk walked sun", 4),
             sky: texture("chunk sky", size, wgpu::TextureFormat::R32Float, s),
-            local_seen: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk local lights walked"),
-                size: u64::from(size[0]) * u64::from(size[1]) * 8,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            local: None,
-            history: pair("chunk shadow history"),
-            history_short: pair("chunk shadow short history"),
-            geometry: pair("chunk shadow history hits"),
+            history: pair("chunk sky history", 8),
+            geometry: pair("chunk sky history hits", 8),
             right_history: None,
-            right_history_short: None,
             right_geometry: None,
-            filtered: pair("chunk shadow filtered"),
+            filtered: pair("chunk sky filtered", 4),
             denoised: [0; 2],
-            local_samples: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk local light samples"),
-                size: u64::from(size[0].div_ceil(2)) * u64::from(size[1].div_ceil(2)) * 8,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
             normal: texture("chunk normal", size, wgpu::TextureFormat::Rgba16Float, s),
-            sun_samples: device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("chunk sun samples"),
-                size: wgpu::Extent3d {
-                    width: size[0].div_ceil(2),
-                    height: size[1].div_ceil(2),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Uint,
-                usage: s,
-                view_formats: &[],
-            }),
             sky_samples: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("chunk sky samples"),
                 size: wgpu::Extent3d {
@@ -517,20 +385,6 @@ impl Targets {
                 format: wgpu::TextureFormat::Rg32Float,
                 usage: s,
                 view_formats: &[],
-            }),
-            fallbacks: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk sun fallbacks"),
-                size: 4 + 4 * u64::from(size[0]) * u64::from(size[1]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            fallback_groups: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk sun fallback workgroups"),
-                size: 12,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::INDIRECT
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
             }),
         }
     }
@@ -573,9 +427,8 @@ impl Targets {
                 })
             })
         };
-        self.right_history = Some(pair("chunk shadow history right"));
-        self.right_history_short = Some(pair("chunk shadow short history right"));
-        self.right_geometry = Some(pair("chunk shadow history hits right"));
+        self.right_history = Some(pair("chunk sky history right"));
+        self.right_geometry = Some(pair("chunk sky history hits right"));
     }
 }
 
@@ -583,21 +436,19 @@ pub(super) fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&Default::default())
 }
 
-/// Per-view GPU targets, cull/parameter scratch, and denoiser history for a
+/// Per-view GPU targets, cull/parameter scratch, and sky denoiser history for a
 /// secondary [`RenderView`](helio_core::ViewKind::Capture) (e.g. a planar
 /// reflection) reading from a shared [`super::ChunkWorld`].
 pub struct CaptureState {
     pub(super) targets: Targets,
     pub(super) params: wgpu::Buffer,
     pub(super) vol_params: Vec<wgpu::Buffer>,
-    pub(super) cross_params: Vec<wgpu::Buffer>,
     pub(super) cull_state: wgpu::Buffer,
     pub(super) cull_bins: wgpu::Buffer,
     pub(super) draw_list: wgpu::Buffer,
     pub(super) seed_args: wgpu::Buffer,
     pub(super) buried: wgpu::Buffer,
     pub(super) motions: wgpu::Buffer,
-    pub(super) sun_requests: wgpu::Buffer,
     pub(super) slot_capacity: usize,
     pub(super) pool_version: (usize, u32, u64, u64),
     pub(super) drawn_transform: Vec<Option<crate::volume::VolumeTransform>>,
@@ -626,7 +477,6 @@ impl CaptureState {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
             vol_params: Vec::new(),
-            cross_params: Vec::new(),
             cull_state: buffer("voxel capture cull state", CULL_BYTES, s),
             cull_bins: buffer("voxel capture cull bins", slot_capacity as u64 * 4, s),
             draw_list: buffer("voxel capture draw list", slot_capacity as u64 * 4, s),
@@ -637,11 +487,6 @@ impl CaptureState {
             ),
             buried: buffer("voxel capture buried", 32, s),
             motions: buffer("voxel capture motions", MAX_VOLUMES as u64 * 64, s),
-            sun_requests: buffer(
-                "voxel capture sun requests",
-                SUN_REQUEST_BYTES,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            ),
             slot_capacity,
             pool_version: (0, 0, 0, 0),
             drawn_transform: Vec::new(),
@@ -658,21 +503,14 @@ impl CaptureState {
         }
     }
 
-    pub fn sun_view(&self) -> &wgpu::TextureView {
-        &self.targets.sun_view
-    }
-
-    pub fn stochastic_view(&self) -> &wgpu::TextureView {
-        &self.targets.stochastic_view
-    }
-
-    pub fn local_visibility(&self) -> Option<&wgpu::Buffer> {
-        self.targets.local.as_ref().map(|l| &l.visibility)
-    }
-
     /// Distance texture from the most recent [`super::ChunkWorld::draw_capture`] pass.
     pub fn distance_texture(&self) -> &wgpu::Texture {
         &self.targets.distance
+    }
+
+    /// Sky occlusion texture from the most recent [`super::ChunkWorld::draw_capture`] pass.
+    pub fn sky_texture(&self) -> &wgpu::Texture {
+        &self.targets.sky
     }
 
     pub(super) fn ensure_buffers(
@@ -715,10 +553,6 @@ impl CaptureState {
             self.vol_params
                 .push(make_param("voxel capture volume params"));
         }
-        while self.cross_params.len() < volume_count {
-            self.cross_params
-                .push(make_param("voxel capture cross params"));
-        }
         if self.drawn_transform.len() < volume_count {
             self.drawn_transform.resize(volume_count, None);
         }
@@ -743,5 +577,4 @@ pub struct CaptureView<'a> {
     pub clip_plane: [f32; 4],
     pub space: Option<u32>,
     pub scene_depth: Option<&'a wgpu::TextureView>,
-    pub lights: Option<&'a SceneLights<'a>>,
 }

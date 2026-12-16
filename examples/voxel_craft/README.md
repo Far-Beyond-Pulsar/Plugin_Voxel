@@ -97,6 +97,11 @@ VOXEL_CRAFT_SHOTS=shots cargo run -p helio-voxel-examples --release --bin voxel_
 * `VOXEL_CRAFT_WAIT_MAX=<frames>`: the frames after which a pose is shot
   settled or not (default 900; with `VOXEL_CRAFT_WAIT=1`, the shot's log
   line gives the frames the view took to settle).
+* `VOXEL_CRAFT_SHOT_AT=<frame>`: shoot each pose at that frame of its wait
+  exactly, for shots that are compared between runs (the frame a view
+  settles at differs from run to run, and the frame's sampling follows the
+  frame index). A pose not settled for `VOXEL_CRAFT_WAIT` frames by then is
+  not shot: the run ends with exit code 3.
 * `VOXEL_CRAFT_BURST=<n>`: save `n` consecutive frames a pose
   (`shot_PP_FFF.png`), the camera still: flicker shows as frame-to-frame
   differences. The render regression suite measures it per pose

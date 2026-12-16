@@ -6,7 +6,7 @@ mod common;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{
-    residency, Capacity, ChunkWorld, KeptChunks, ResidencyConfig, SceneLights, VolumeId,
+    residency, Capacity, ChunkWorld, KeptChunks, ResidencyConfig, VolumeId,
 };
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswer, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
@@ -128,9 +128,6 @@ struct World {
     sun: Vec3,
     /// The meshes' depth the draws shade (none: no meshes).
     scene_depth: Option<wgpu::TextureView>,
-    /// Scene lights the draws shadow (`SceneLights`, eye-relative: lights,
-    /// tile lists, tile counts).
-    lights: Option<[wgpu::Buffer; 3]>,
     /// Whether each frame draws the sun's occlusion pages it lacks.
     sun_occlusion: bool,
     /// The projection jittered each frame as Helio's (`r1_r2_jitter`): the
@@ -151,7 +148,6 @@ impl World {
             frame: 0,
             sun: Vec3::new(0.3, 0.8, 0.4).normalize(),
             scene_depth: None,
-            lights: None,
             sun_occlusion: false,
             jitter: None,
             last: None,
@@ -223,15 +219,6 @@ impl World {
             self.frame,
             config,
         );
-        let lights = self
-            .lights
-            .as_ref()
-            .map(|[lights, tile_lists, tile_counts]| SceneLights {
-                lights,
-                tile_lists,
-                tile_counts,
-                eye: Vec3::ZERO,
-            });
         // As the pass: the sun's occlusion before the draw.
         if self.sun_occlusion {
             self.chunks
@@ -248,7 +235,6 @@ impl World {
             self.sun,
             view.size,
             self.scene_depth.as_ref(),
-            lights.as_ref(),
         );
         if let Some(picks) = picks {
             let taken = self
@@ -2509,58 +2495,13 @@ fn orbital_view_has_complete_coverage() {
     assert_eq!(wrong, 0);
 }
 
-/// The sun at each pixel (`directional_visibility`'s x): lit (1) or not.
-fn read_sun(gpu: &Gpu, world: &World) -> Vec<bool> {
-    let targets = world.chunks.targets().expect("drawn");
-    let [w, h] = [targets.sun.width(), targets.sun.height()];
-    let row = (w * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(row * h),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        targets.sun.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: None,
-            },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
-    gpu.queue.submit([encoder.finish()]);
-    staging
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    let bytes = staging.slice(..).get_mapped_range().unwrap().to_vec();
-    // x as f16: lit is 1.0 (0x3c00), shaded 0.
-    (0..h)
-        .flat_map(|y| (0..w).map(move |x| (y, x)))
-        .map(|(y, x)| {
-            let at = (y * row + x * 8) as usize;
-            u16::from_le_bytes([bytes[at], bytes[at + 1]]) >= 0x3800
-        })
-        .collect()
-}
-
-/// Terrain shades the meshes in front of it: a mesh wall across a ground
-/// view (the scene's depth one view depth everywhere, as a mesh pass leaves
-/// it), with a raised ball between it and the sun, is in the sun where a
-/// CPU ray from its point towards the sun reaches the sky, at points before
-/// hits and before the sky alike; and sees a point light past the ball
-/// where a CPU ray from its point reaches the light.
+/// Terrain shades the meshes in front of it through the scene occlusion ray
+/// stream (`RayClass::Occlusion`): a mesh wall across a ground view (the
+/// scene's depth one view depth everywhere, as a mesh pass leaves it), with a
+/// raised ball between it and the sun, is in the sun where a CPU ray from its
+/// point towards the sun reaches the sky, at points before hits and before the
+/// sky alike; and sees a point light past the ball where a CPU ray from its
+/// point reaches the light.
 #[test]
 fn terrain_shadows_fall_on_meshes_in_front_of_it() {
     let Some(gpu) = gpu() else { return };
@@ -2617,26 +2558,17 @@ fn terrain_shadows_fall_on_meshes_in_front_of_it() {
         multiview_mask: None,
     });
     gpu.queue.submit([encoder.finish()]);
-    let mut world = World::new(gpu, &planet);
+    let mut world = ray_world(gpu, &planet);
     world.sun = sun.as_vec3();
     world.scene_depth = Some(depth_view);
     let light = ball + sun * 4.0;
-    world.lights = Some(one_light(
-        gpu,
-        (light - view.eye).as_vec3(),
-        40.0,
-        view.size,
-    ));
-    world.chunks.set_steady_shadows(true);
     let hits = world.settle(gpu, &planet, &view);
-    let lit = read_sun(gpu, &world);
-    let seen = read_local(gpu, &world);
-    let (mut light_mismatched, mut light_blocked_points) = (0, 0);
 
     let view_proj = view.view_proj(&planet);
     let voxel = planet.grid().voxel_size();
-    let (mut before_hits, mut before_sky, mut shaded, mut sunny, mut shaded_sky, mut mismatched) =
-        (0, 0, 0, 0, 0, 0);
+    let mut sun_rays = Vec::new();
+    let mut light_rays = Vec::new();
+    let mut points = Vec::new();
     for y in (0..view.size[1]).step_by(4) {
         for x in (0..view.size[0]).step_by(4) {
             let dir = view.pixel_dir(view_proj, x, y);
@@ -2652,42 +2584,77 @@ fn terrain_shadows_fall_on_meshes_in_front_of_it() {
             if blocked.is_some_and(|b| b.distance < voxel) {
                 continue;
             }
-            // Rays end at the wall: the terrain past it is the CPU's.
             let terrain_behind = planet.raycast(point, dir, 600.0).is_some();
-            if terrain_behind {
-                before_hits += 1
-            } else {
-                before_sky += 1
-            }
-            if blocked.is_some() {
-                shaded += 1
-            } else {
-                sunny += 1
-            }
-            if !terrain_behind && blocked.is_some() {
-                shaded_sky += 1
-            }
-            if lit[(y * view.size[0] + x) as usize] == blocked.is_some() {
-                mismatched += 1;
-                if mismatched < 8 {
-                    eprintln!(
-                        "pixel {x},{y}: gpu lit {}, cpu {blocked:?}",
-                        lit[(y * view.size[0] + x) as usize]
-                    );
-                }
-            }
             let to = light - point;
+            let to_dir = to.normalize();
             let light_blocked = planet
-                .raycast(
-                    point + to.normalize() * (0.05 * voxel),
-                    to.normalize(),
-                    to.length() - voxel,
-                )
+                .raycast(point + to_dir * (0.05 * voxel), to_dir, to.length() - voxel)
                 .is_some();
-            light_blocked_points += usize::from(light_blocked);
-            light_mismatched +=
-                usize::from((seen[(y * view.size[0] + x) as usize] > 0.5) == light_blocked);
+            sun_rays.push(common::scene_ray(
+                view.eye,
+                point + sun * (0.05 * voxel),
+                sun,
+                600.0,
+                0.0,
+            ));
+            light_rays.push(common::scene_ray(
+                view.eye,
+                point + to_dir * (0.05 * voxel),
+                to_dir,
+                (to.length() - voxel).max(0.0) as f32,
+                0.0,
+            ));
+            points.push((x, y, terrain_behind, blocked.is_some(), light_blocked));
         }
+    }
+    let sun_hits = common::trace_stream(
+        gpu,
+        &world.chunks,
+        RayClass::Occlusion,
+        view.eye,
+        &sun_rays,
+        None,
+        0,
+    )
+    .0;
+    let light_hits = common::trace_stream(
+        gpu,
+        &world.chunks,
+        RayClass::Occlusion,
+        view.eye,
+        &light_rays,
+        None,
+        0,
+    )
+    .0;
+
+    let (mut light_mismatched, mut light_blocked_points) = (0, 0);
+    let (mut before_hits, mut before_sky, mut shaded, mut sunny, mut shaded_sky, mut mismatched) =
+        (0, 0, 0, 0, 0, 0);
+    for (k, &(x, y, terrain_behind, blocked, light_blocked)) in points.iter().enumerate() {
+        if terrain_behind {
+            before_hits += 1;
+        } else {
+            before_sky += 1;
+        }
+        if blocked {
+            shaded += 1;
+        } else {
+            sunny += 1;
+        }
+        if !terrain_behind && blocked {
+            shaded_sky += 1;
+        }
+        let gpu_lit = sun_hits[k].t <= 0.0;
+        if gpu_lit == blocked {
+            mismatched += 1;
+            if mismatched < 8 {
+                eprintln!("pixel {x},{y}: gpu lit {gpu_lit}, cpu blocked {blocked}");
+            }
+        }
+        light_blocked_points += usize::from(light_blocked);
+        let gpu_seen = light_hits[k].t <= 0.0;
+        light_mismatched += usize::from(gpu_seen == light_blocked);
     }
     eprintln!("the light: {light_blocked_points} blocked, {light_mismatched} mismatched");
     assert!(
@@ -3109,19 +3076,6 @@ fn read_rgba16(gpu: &Gpu, texture: &wgpu::Texture, channel: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The sun's visibility as lighting takes it (`directional_visibility`'s x).
-fn read_sun_visibility(gpu: &Gpu, world: &World) -> Vec<f32> {
-    read_rgba16(gpu, &world.chunks.targets().expect("drawn").sun, 0)
-}
-
-/// The sun as the walks found it (each pixel's or its block's sample).
-fn read_sun_walked(gpu: &Gpu, world: &World) -> Vec<f32> {
-    read_words(gpu, &world.chunks.targets().expect("drawn").sun_walked)
-        .iter()
-        .map(|w| (w & 0xff) as f32 / 255.0)
-        .collect()
-}
-
 /// The sky's visibility as the gbuffer takes it, and the walks' own
 /// (each pixel's block's sample).
 fn read_sky_visibility(gpu: &Gpu, world: &World) -> Vec<f32> {
@@ -3230,51 +3184,22 @@ fn shadowed_ground() -> (Planet, View, Vec3) {
     (planet, view, sun.as_vec3())
 }
 
-/// The sun's and the sky's visibility as lighting takes them (denoised),
-/// against steady shadows (every hit walking SUN_DISK_RAYS rays over the
-/// sun's disk: the sun's truth, penumbrae included) and the walks' own sky samples averaged over many frames (the
-/// sky's), with a still camera: within a small error, and steadier from
-/// frame to frame than the walks' own by far. A sudden turn of the sun
-/// shows within a few frames. Then with the projection jittered as a
-/// host's TSR jitters it: on pixels whose hits the jitter leaves alone,
-/// the denoised sun (read where each frame's jitter puts the pixel's
-/// sample) follows steady shadows frame by frame (the same jitter),
-/// changing no more than they do, and the sky stays near steady.
-/// Then the shadow stage's and the denoiser's GPU time.
+/// The sky's visibility as the gbuffer takes it (denoised), against the
+/// walks' own sky samples averaged over 256 frames, with a still camera:
+/// within a small error, and steadier from frame to frame than the walks'
+/// own by far. Then with the projection jittered as a host's TSR jitters
+/// it: on pixels whose hits the jitter leaves alone, the sky stays near
+/// steady.
 #[test]
 fn terrain_shadows_match_steady_shadows() {
     let Some(gpu) = gpu() else { return };
     let (planet, view, sun) = shadowed_ground();
-    // Later the sun turns 20 degrees about the vertical and sinks a little.
-    let up = planet.grid().up(view.eye).as_vec3();
-    let turned =
-        (glam::Quat::from_axis_angle(up, 20f32.to_radians()) * sun - up * 0.08).normalize();
     let mut world = World::new(gpu, &planet);
-    world.sun = turned;
-    world.chunks.set_steady_shadows(true);
-    let hits = world.settle(gpu, &planet, &view);
-    for _ in 0..4 {
-        world.frame(gpu, &planet, &view, None);
-    }
-    let truth_turned = read_sun_visibility(gpu, &world);
     world.sun = sun;
-    for _ in 0..4 {
-        world.frame(gpu, &planet, &view, None);
-    }
-    let truth = read_sun_visibility(gpu, &world);
+    let hits = world.settle(gpu, &planet, &view);
     let terrain: Vec<bool> = hits.iter().map(|h| h.is_some()).collect();
-    let lit = terrain
-        .iter()
-        .zip(&truth)
-        .filter(|(t, s)| **t && **s > 0.5)
-        .count();
     let terrain_count = terrain.iter().filter(|t| **t).count();
-    eprintln!("terrain pixels {terrain_count}, lit {lit}");
-    assert!(
-        lit > terrain_count / 5 && lit * 5 < terrain_count * 4,
-        "{lit} of {terrain_count} lit"
-    );
-    world.chunks.set_steady_shadows(false);
+    assert!(terrain_count > 10_000, "{terrain_count} terrain pixels");
     // The sky's reference: the walks' samples over 256 frames.
     let mut reference = vec![0.0f32; terrain.len()];
     for _ in 0..256 {
@@ -3283,13 +3208,10 @@ fn terrain_shadows_match_steady_shadows() {
             *r += s / 256.0;
         }
     }
-    let (mut suns, mut skies, mut walked_suns, mut walked_skies) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut skies, mut walked_skies) = (Vec::new(), Vec::new());
     for _ in 0..16 {
         world.frame(gpu, &planet, &view, None);
-        suns.push(read_sun_visibility(gpu, &world));
         skies.push(read_sky_visibility(gpu, &world));
-        walked_suns.push(read_sun_walked(gpu, &world));
         walked_skies.push(read_sky_samples(gpu, &world));
     }
     let report = |name: &str, frames: &[Vec<f32>], truth: &[f32], mask: &[bool]| {
@@ -3302,118 +3224,41 @@ fn terrain_shadows_match_steady_shadows() {
         );
         (e, w, f, j)
     };
-    let sun_before = report("sun, walked", &walked_suns, &truth, &terrain);
-    let sun_after = report("sun, denoised", &suns, &truth, &terrain);
-    let in_penumbra: Vec<bool> = terrain
-        .iter()
-        .zip(&truth)
-        .map(|(t, s)| *t && *s > 0.05 && *s < 0.95)
-        .collect();
-    report(
-        "sun in penumbrae, walked",
-        &walked_suns,
-        &truth,
-        &in_penumbra,
-    );
-    report("sun in penumbrae, denoised", &suns, &truth, &in_penumbra);
     let sky_before = report("sky, walked", &walked_skies, &reference, &terrain);
     let sky_after = report("sky, denoised", &skies, &reference, &terrain);
-    assert!(
-        sun_after.0 <= 0.01 && sun_after.1 <= 0.002,
-        "sun against steady shadows: {sun_after:?}"
-    );
-    assert!(
-        sun_after.2 * 10.0 <= sun_before.2 && sun_after.3 * 10.0 <= sun_before.3,
-        "sun flicker {sun_after:?} against the walks' {sun_before:?}"
-    );
     assert!(
         sky_after.0 <= 0.03
             && sky_after.2 * 10.0 <= sky_before.2
             && sky_after.3 * 10.0 <= sky_before.3,
         "sky {sky_after:?} against the walks' {sky_before:?}"
     );
-    // A sudden turn of the sun: the error frame by frame after it.
-    world.sun = turned;
-    let (mut after, mut walked) = (Vec::new(), Vec::new());
+    // Jittered: denoised sky on the pixels whose hits (level, face, distance
+    // within 2%) hold through every jittered frame.
+    world.jitter = Some(0);
+    for _ in 0..64 {
+        world.frame(gpu, &planet, &view, None);
+    }
+    let mut stable = terrain.clone();
+    let mut skies = Vec::new();
     for _ in 0..16 {
         world.frame(gpu, &planet, &view, None);
-        after.push(error(
-            &[read_sun_visibility(gpu, &world)],
-            &truth_turned,
-            &terrain,
-        ));
-        walked.push(read_sun_walked(gpu, &world));
-    }
-    for _ in 0..48 {
-        world.frame(gpu, &planet, &view, None);
-    }
-    let settled = error(&[read_sun_visibility(gpu, &world)], &truth_turned, &terrain);
-    let walked = error(&walked, &truth_turned, &terrain);
-    let line: Vec<String> = after
-        .iter()
-        .enumerate()
-        .map(|(k, (e, w))| format!("{}: {e:.4}/{:.2}%", k + 1, w * 100.0))
-        .collect();
-    eprintln!("sun turned 20 degrees, error (mean/off by > 0.5) by frames after: {}; 64 frames after: {:.4}/{:.2}%; the walks' own: {:.4}/{:.2}%", line.join(", "), settled.0, settled.1 * 100.0, walked.0, walked.1 * 100.0);
-    // Within a few frames as near as the walks themselves, and settling.
-    assert!(
-        after[3].1 <= walked.1 && after[3].1 <= settled.1 + 0.01,
-        "4 frames after the sun turned: {:?}, the walks' {walked:?}, settled {settled:?}",
-        after[3]
-    );
-    // Jittered: steady shadows, then denoised, on the pixels whose hits
-    // (level, face, distance within 2%) hold through every jittered frame.
-    world.sun = sun;
-    world.jitter = Some(0);
-    let mut stable = terrain.clone();
-    let jittered = |world: &mut World, stable: &mut Vec<bool>, steady: bool| {
-        world.chunks.set_steady_shadows(steady);
-        for _ in 0..64 {
-            world.frame(gpu, &planet, &view, None);
+        skies.push(read_sky_visibility(gpu, &world));
+        for (s, (now, then)) in stable
+            .iter_mut()
+            .zip(world.chunks.read_hits().iter().zip(&hits))
+        {
+            *s &= now.zip(*then).is_some_and(|(a, b)| {
+                a.level == b.level
+                    && a.entered == b.entered
+                    && (a.distance - b.distance).abs() < 0.02 * b.distance
+            });
         }
-        // Both runs measured over the same jitter.
-        world.jitter = Some(0);
-        let (mut suns, mut skies) = (Vec::new(), Vec::new());
-        for _ in 0..16 {
-            world.frame(gpu, &planet, &view, None);
-            suns.push(read_sun_visibility(gpu, &world));
-            skies.push(read_sky_visibility(gpu, &world));
-            for (s, (now, then)) in stable
-                .iter_mut()
-                .zip(world.chunks.read_hits().iter().zip(&hits))
-            {
-                *s &= now.zip(*then).is_some_and(|(a, b)| {
-                    a.level == b.level
-                        && a.entered == b.entered
-                        && (a.distance - b.distance).abs() < 0.02 * b.distance
-                });
-            }
-        }
-        (suns, skies)
-    };
-    let (steady_suns, _) = jittered(&mut world, &mut stable, true);
-    let (suns, skies) = jittered(&mut world, &mut stable, false);
+    }
     eprintln!(
         "jittered: {} of {terrain_count} pixels' hits hold",
         stable.iter().filter(|s| **s).count()
     );
-    let (mut e, mut w, mut n) = (0.0, 0usize, 0usize);
-    for (a, b) in suns.iter().zip(&steady_suns) {
-        for i in (0..a.len()).filter(|i| stable[*i]) {
-            let d = f64::from((a[i] - b[i]).abs());
-            e += d;
-            w += usize::from(d > 0.5);
-            n += 1;
-        }
-    }
-    let (sun_error, sun_wrong) = (e / n.max(1) as f64, w as f64 / n.max(1) as f64);
-    let (steady_flicker, steady_jumps) = flicker(&steady_suns, &stable);
-    let (sun_flicker, sun_jumps) = flicker(&suns, &stable);
-    eprintln!("sun, jittered, frame by frame against steady shadows: error {sun_error:.4} (off by > 0.5: {:.2}%); flicker {sun_flicker:.4} (> 0.1: {:.2}%), steady shadows' {steady_flicker:.4} (> 0.1: {:.2}%)", sun_wrong * 100.0, sun_jumps * 100.0, steady_jumps * 100.0);
     let sky_jittered = report("sky, denoised, jittered", &skies, &reference, &stable);
-    // (Read at the jittered points, both change with the jitter at edges:
-    // TSR gathers that as it does the edges of the hits themselves.)
-    assert!(sun_error <= 0.02 && sun_wrong <= 0.01 && sun_flicker <= steady_flicker, "jittered sun: error {sun_error}, wrong {sun_wrong}, flicker {sun_flicker} (steady {steady_flicker})");
     assert!(
         sky_jittered.0 <= 0.03 && sky_jittered.2 <= 0.01,
         "jittered sky {sky_jittered:?}"
@@ -3425,47 +3270,11 @@ fn terrain_shadows_match_steady_shadows() {
     let t = world.chunks.take_timings();
     let n = t.len().max(1) as f64;
     eprintln!(
-        "shadow stage {:.3} ms, denoiser {:.3} ms ({} frames timed)",
-        t.iter().map(|f| f.shadow).sum::<f64>() / n,
+        "shade stage {:.3} ms, sky denoiser {:.3} ms ({} frames timed)",
+        t.iter().map(|f| f.shade).sum::<f64>() / n,
         t.iter().map(|f| f.denoise).sum::<f64>() / n,
         t.len()
     );
-}
-
-/// The shadow stage's and the denoiser's GPU time at 1920x1080 over the
-/// shadowed ground (`cargo test --release --test chunks -- --ignored
-/// shadow_denoise_cost --nocapture`): steady shadows (every hit walking),
-/// samples shared and denoised.
-#[test]
-#[ignore]
-fn shadow_denoise_cost() {
-    let Some(gpu) = gpu() else { return };
-    let (planet, mut view, sun) = shadowed_ground();
-    view.size = [1920, 1080];
-    let mut world = World::new(gpu, &planet);
-    world.sun = sun;
-    // Residency fills most of the view (a full one outgrows the tests'
-    // capacity), then the stages are timed.
-    for _ in 0..400 {
-        world.frame(gpu, &planet, &view, None);
-    }
-    let stage = |world: &mut World| {
-        for _ in 0..30 {
-            world.frame(gpu, &planet, &view, None);
-        }
-        world.chunks.take_timings();
-        for _ in 0..240 {
-            world.frame(gpu, &planet, &view, None);
-        }
-        let mut t = world.chunks.take_timings();
-        t.sort_by(|a, b| (a.shadow + a.denoise).total_cmp(&(b.shadow + b.denoise)));
-        let mid = t[t.len() / 2];
-        (mid.shadow, mid.denoise)
-    };
-    let sampled = stage(&mut world);
-    world.chunks.set_steady_shadows(true);
-    let steady = stage(&mut world);
-    eprintln!("1920x1080, median frame: samples shared: shadow stage {:.3} ms, denoiser {:.3} ms; every hit walking: shadow stage {:.3} ms", sampled.0, sampled.1, steady.0);
 }
 
 /// Tools ask for the terrain hit under a view point (the editor's brush):
@@ -3947,74 +3756,12 @@ fn feature_generation_cost() {
     }
 }
 
-/// How much of a tile's light 0 each pixel sees past the terrain, as
-/// lighting takes it (`local_visibility`: the tracked lights' slots, their
-/// visibility, the other slots' bits).
-fn read_local(gpu: &Gpu, world: &World) -> Vec<f32> {
-    let words = read_words(
-        gpu,
-        world.chunks.local_visibility().expect("drawn with lights"),
-    );
-    words
-        .chunks(3)
-        .map(|w| match (0..4).find(|k| (w[0] >> (8 * k)) & 0xff == 0) {
-            Some(k) => ((w[1] >> (8 * k)) & 0xff) as f32 / 255.0,
-            None => (w[2] & 1) as f32,
-        })
-        .collect()
-}
-
-/// The same as the walks found it (each pixel's or its block's).
-fn read_local_walked(gpu: &Gpu, world: &World) -> Vec<f32> {
-    read_words(gpu, world.chunks.local_walked().expect("drawn"))
-        .chunks(2)
-        .map(|w| (w[0] & 1) as f32)
-        .collect()
-}
-
-/// Helio's lights and tile lists for one point light at `at`
-/// (eye-relative) of range `range`, in every 16 px tile of `size`.
-fn one_light(gpu: &Gpu, at: Vec3, range: f32, size: [u32; 2]) -> [wgpu::Buffer; 3] {
-    use wgpu::util::DeviceExt;
-    let mut light = [0u32; 32];
-    light[..4].copy_from_slice(&[
-        at.x.to_bits(),
-        at.y.to_bits(),
-        at.z.to_bits(),
-        range.to_bits(),
-    ]);
-    light[8..12].copy_from_slice(&[
-        1f32.to_bits(),
-        1f32.to_bits(),
-        1f32.to_bits(),
-        10f32.to_bits(),
-    ]);
-    // Shadowed (shadow index 0), a point light.
-    light[12] = 0;
-    light[13] = 1;
-    let tiles = (size[0].div_ceil(16) * size[1].div_ceil(16)) as usize;
-    let init = |label, contents: &[u32]| {
-        gpu.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(contents),
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-    };
-    [
-        init("lights", &light),
-        init("tile lists", &vec![0u32; tiles * 64]),
-        init("tile counts", &vec![1u32; tiles]),
-    ]
-}
-
 /// A local light behind two-sided foliage reaches its back faces through
-/// the leaf cell, as the sun does: a slab of leaves a cell or two thick
-/// stands between the eye and a point light, a brick block hides the light
-/// from part of it. Every leaf pixel turned away from the light sees it (in
-/// `local_visibility`, steady shadows) where a CPU ray from the far side of
-/// its cell reaches it; a few may differ (grazing cells). Before, a back
-/// face skipped its walk and saw every light, through walls too.
+/// the leaf cell via `RayClass::Occlusion` (`THROUGH`), as the sun does: a
+/// slab of leaves a cell or two thick stands between the eye and a point
+/// light, a brick block hides the light from part of it. Every leaf pixel
+/// turned away from the light sees it where a CPU ray from the far side of
+/// its cell reaches it; a few may differ (grazing cells).
 #[test]
 fn local_lights_reach_leaves_through_their_cells() {
     let Some(gpu) = gpu() else { return };
@@ -4057,14 +3804,12 @@ fn local_lights_reach_leaves_through_their_cells() {
         .unwrap();
     let eye = centre - fwd * 3.0 + up * 0.3;
     let view = View::new(eye, (centre - eye).normalize().as_vec3(), [320, 180]);
-    let mut world = World::new(&gpu, &planet);
+    let mut world = ray_world(gpu, &planet);
     let range = 8.0;
-    world.lights = Some(one_light(&gpu, (light - eye).as_vec3(), range, view.size));
-    world.chunks.set_steady_shadows(true);
-    let hits = world.settle(&gpu, &planet, &view);
-    let mask = read_local(&gpu, &world);
+    let hits = world.settle(gpu, &planet, &view);
     let view_proj = view.view_proj(&planet);
-    let (mut compared, mut lit, mut shadowed, mut wrong) = (0, 0, 0, 0);
+    let mut rays = Vec::new();
+    let mut expected = Vec::new();
     for y in (0..view.size[1]).step_by(2) {
         for x in (0..view.size[0]).step_by(2) {
             let ray = view.pixel_dir(view_proj, x, y);
@@ -4081,23 +3826,55 @@ fn local_lights_reach_leaves_through_their_cells() {
             if to.length() > f64::from(range) - cell || cpu.normal.dot(to.normalize()) > -0.3 {
                 continue;
             }
-            // From the far side of the hit's cell, as the walk starts.
-            let from = at - cpu.normal * (1.01 * cell);
+            let dir = to.normalize();
+            let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+                (at - view.eye).as_vec3().to_array(),
+                0.0,
+            ));
+            // `RayClass::Occlusion` starts a back-lit two-sided ray at
+            // `at - normal * off` (as `DirectInfinite`/`DirectLight` do) and
+            // `THROUGH` (`cell_exit`) steps along `dir` out of `cpu.cell`.
+            let origin = at - cpu.normal * off;
+            let mut past = 0.0;
+            while past < 2.0 * cell && planet.grid().locate(origin + dir * past).0 == cpu.cell {
+                past += 0.02 * cell;
+            }
+            let from = origin + dir * (past + 0.01 * cell);
             let rest = light - from;
-            let seen = planet
-                .raycast(from, rest.normalize(), rest.length() - cell)
-                .is_none();
-            compared += 1;
-            lit += usize::from(seen);
-            shadowed += usize::from(!seen);
-            if seen != (mask[(y * view.size[0] + x) as usize] > 0.5) {
-                wrong += 1;
-                if wrong < 8 {
-                    eprintln!(
-                        "pixel {x},{y}: cpu {}, drawn otherwise",
-                        if seen { "lit" } else { "shadowed" }
-                    );
-                }
+            let seen = !planet.solid(planet.grid().locate(from).0)
+                && planet
+                    .raycast(from, rest.normalize(), (rest.length() - cell).max(0.0))
+                    .is_none();
+            let mut r = leaving(view.eye, at, -cpu.normal, dir, 0.0);
+            r.t_max = (to.length() - cell).max(0.0) as f32;
+            rays.push(r);
+            expected.push((x, y, seen));
+        }
+    }
+    let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+    let gpu_hits = common::trace_stream(
+        gpu,
+        &world.chunks,
+        RayClass::Occlusion,
+        view.eye,
+        &rays,
+        Some(&rows),
+        0,
+    )
+    .0;
+    let (mut compared, mut lit, mut shadowed, mut wrong) = (0, 0, 0, 0);
+    for (k, &(x, y, seen)) in expected.iter().enumerate() {
+        compared += 1;
+        lit += usize::from(seen);
+        shadowed += usize::from(!seen);
+        let gpu_seen = gpu_hits[k].t <= 0.0;
+        if seen != gpu_seen {
+            wrong += 1;
+            if wrong < 8 {
+                eprintln!(
+                    "pixel {x},{y}: cpu {}, ray_occlusion otherwise",
+                    if seen { "lit" } else { "shadowed" }
+                );
             }
         }
     }
@@ -4107,178 +3884,6 @@ fn local_lights_reach_leaves_through_their_cells() {
         "{compared} compared, {lit} lit, {shadowed} shadowed"
     );
     assert!(wrong * 50 <= compared, "{wrong} of {compared} wrong");
-}
-
-/// The terrain shadows local lights: a point light 1 m over the ground
-/// beside a raised ball, seen from above. With steady shadows (every hit
-/// walks its own), every pixel facing the light sees it (in
-/// `local_visibility`) where a CPU ray from its hit to the light reaches
-/// it; a hundredth may differ (grazing cells). Denoised (samples shared,
-/// turning each frame), the same within a small error and steady from
-/// frame to frame; moved, its shadow follows within a few frames. Then the
-/// shadow stage's and the denoiser's GPU time: every hit walking, a 2x2
-/// block's sample shared, no light.
-#[test]
-fn terrain_shadows_local_lights() {
-    let Some(gpu) = gpu() else { return };
-    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
-    let dir = land(&planet, 4, 0.37, 0.61);
-    let ground = planet.surface_point(dir, 0.0);
-    let up = planet.grid().up(ground);
-    let side = up.any_orthonormal_vector();
-    let fwd = up.cross(side);
-    let light = ground + up * 1.0;
-    planet
-        .apply(Brush {
-            center: (ground + fwd * 2.0 + up * 0.8).to_array(),
-            radius: 1.0,
-            shape: BrushShape::Sphere,
-            op: BrushOp::Add,
-            material: material::BRICK,
-            height: 0.0,
-        })
-        .unwrap();
-    let eye = ground + up * 7.0 - fwd * 4.0 + side * 1.5;
-    let view = View::new(
-        eye,
-        ((ground + fwd * 2.5) - eye).normalize().as_vec3(),
-        [320, 180],
-    );
-    let mut world = World::new(&gpu, &planet);
-    let range = 12.0;
-    world.lights = Some(one_light(&gpu, (light - eye).as_vec3(), range, view.size));
-    world.chunks.set_steady_shadows(true);
-    let hits = world.settle(&gpu, &planet, &view);
-    let mask = read_local(&gpu, &world);
-    let view_proj = view.view_proj(&planet);
-    let cell = planet.grid().voxel_size();
-    let (mut compared, mut wrong, mut shadowed) = (0, 0, 0);
-    let mut lit_pixels = vec![false; mask.len()];
-    for y in (0..view.size[1]).step_by(2) {
-        for x in (0..view.size[0]).step_by(2) {
-            let ray = view.pixel_dir(view_proj, x, y);
-            let Some(cpu) = planet.raycast(view.eye, ray, 60.0) else {
-                continue;
-            };
-            if hits[(y * view.size[0] + x) as usize].is_none_or(|h| h.level != 0) {
-                continue;
-            }
-            let at = view.eye + ray * cpu.distance;
-            let to = light - at;
-            if to.length() > f64::from(range) - cell || cpu.normal.dot(to.normalize()) < 0.3 {
-                continue;
-            }
-            let seen = planet
-                .raycast(at + cpu.normal * 1e-3, to.normalize(), to.length() - cell)
-                .is_none();
-            compared += 1;
-            shadowed += usize::from(!seen);
-            lit_pixels[(y * view.size[0] + x) as usize] = true;
-            if seen != (mask[(y * view.size[0] + x) as usize] > 0.5) {
-                wrong += 1;
-                if wrong < 8 {
-                    eprintln!(
-                        "pixel {x},{y}: cpu {}, drawn {}",
-                        if seen { "lit" } else { "shadowed" },
-                        if seen { "shadowed" } else { "lit" }
-                    );
-                }
-            }
-        }
-    }
-    eprintln!("compared {compared}, shadowed {shadowed}, wrong {wrong}");
-    assert!(
-        compared > 2000 && shadowed > 200,
-        "{compared} compared, {shadowed} shadowed"
-    );
-    assert!(wrong * 100 <= compared, "{wrong} of {compared} wrong");
-    // Against steady shadows: the walks' own (each pixel taking its
-    // block's sample) and denoised.
-    world.chunks.set_steady_shadows(false);
-    for _ in 0..64 {
-        world.frame(&gpu, &planet, &view, None);
-    }
-    let (mut walked, mut denoised) = (Vec::new(), Vec::new());
-    for _ in 0..16 {
-        world.frame(&gpu, &planet, &view, None);
-        walked.push(read_local_walked(&gpu, &world));
-        denoised.push(read_local(&gpu, &world));
-    }
-    let report = |name: &str, frames: &[Vec<f32>]| {
-        let (e, w) = error(frames, &mask, &lit_pixels);
-        let (f, j) = flicker(frames, &lit_pixels);
-        eprintln!(
-            "light, {name}: error {e:.4} (off by > 0.5: {:.2}%), flicker {f:.4} (> 0.1: {:.2}%)",
-            w * 100.0,
-            j * 100.0
-        );
-        (e, w, f, j)
-    };
-    let before = report("walked", &walked);
-    let after = report("denoised", &denoised);
-    assert!(
-        after.0 <= 0.01 && after.1 <= 0.005,
-        "denoised against steady: {after:?}"
-    );
-    assert!(
-        after.2 * 10.0 <= before.2 && after.3 * 10.0 <= before.3,
-        "denoised flicker {after:?} against the walks' {before:?}"
-    );
-    // The light moves a metre aside: the steady shadows there, then frames
-    // until the denoised ones follow.
-    let moved = light + side * 1.0;
-    world.lights = Some(one_light(&gpu, (moved - eye).as_vec3(), range, view.size));
-    world.chunks.set_steady_shadows(true);
-    for _ in 0..2 {
-        world.frame(&gpu, &planet, &view, None);
-    }
-    let truth = read_local(&gpu, &world);
-    world.chunks.set_steady_shadows(false);
-    world.lights = Some(one_light(&gpu, (light - eye).as_vec3(), range, view.size));
-    for _ in 0..64 {
-        world.frame(&gpu, &planet, &view, None);
-    }
-    world.lights = Some(one_light(&gpu, (moved - eye).as_vec3(), range, view.size));
-    let mut after_move = Vec::new();
-    for _ in 0..8 {
-        world.frame(&gpu, &planet, &view, None);
-        after_move.push(error(&[read_local(&gpu, &world)], &truth, &lit_pixels));
-    }
-    let line: Vec<String> = after_move
-        .iter()
-        .enumerate()
-        .map(|(k, (e, w))| format!("{}: {e:.4}/{:.2}%", k + 1, w * 100.0))
-        .collect();
-    eprintln!(
-        "light moved 1 m, error (mean/off by > 0.5) by frames after: {}",
-        line.join(", ")
-    );
-    assert!(
-        after_move[3].1 <= 0.02,
-        "4 frames after the light moved: {:?}",
-        after_move[3]
-    );
-    // The shadow stage's and the denoiser's GPU time with the light and
-    // without.
-    let stage = |world: &mut World| {
-        world.chunks.take_timings();
-        for _ in 0..60 {
-            world.frame(&gpu, &planet, &view, None);
-        }
-        let t = world.chunks.take_timings();
-        let n = t.len().max(1) as f64;
-        (
-            t.iter().map(|f| f.shadow).sum::<f64>() / n,
-            t.iter().map(|f| f.denoise).sum::<f64>() / n,
-        )
-    };
-    world.chunks.set_steady_shadows(true);
-    let steady = stage(&mut world);
-    world.chunks.set_steady_shadows(false);
-    let sampled = stage(&mut world);
-    world.lights = None;
-    let unlit = stage(&mut world);
-    eprintln!("shadow stage, denoiser: {:.3}, {:.3} ms with the light (every hit walking); {:.3}, {:.3} ms (samples shared); {:.3}, {:.3} ms without", steady.0, steady.1, sampled.0, sampled.1, unlit.0, unlit.1);
 }
 
 fn read_words(gpu: &Gpu, buffer: &wgpu::Buffer) -> Vec<u32> {
@@ -4430,9 +4035,11 @@ fn sun_occlusion_matches_cpu_rays_to_the_sun() {
 /// at any eye height: at the Moon's pole 700 m up, and over the Earth from
 /// orbit to the ground, hits of cells under a pixel and a half (those the
 /// pages light) read texels no wider than two of their pixels' footprints
-/// once the pages they asked for are traced.
+/// once the pages their pixel occlusion rays asked for (`ask_ray_pages`) are
+/// traced.
 #[test]
 fn sun_occlusion_texels_follow_pixel_footprints() {
+    use helio_frame_api::rays::stream::{RayClass, SceneHit, SceneRay, MASK_ALL};
     let Some(gpu) = gpu() else { return };
     let clock = std::time::Instant::now();
     let voxel = 0.1;
@@ -4471,7 +4078,7 @@ fn sun_occlusion_texels_follow_pixel_footprints() {
         ));
     }
     for (name, planet, view) in poses {
-        let mut world = World::new(gpu, planet);
+        let mut world = ray_world(gpu, planet);
         world.sun_occlusion = true;
         // The sun 50 degrees over the eye's horizon.
         let up = view.eye.normalize();
@@ -4480,10 +4087,44 @@ fn sun_occlusion_texels_follow_pixel_footprints() {
             .normalize()
             .as_vec3();
         let hits = world.settle(gpu, planet, &view);
+        let view_proj = view.view_proj(planet);
+        // Pixel occlusion rays (`SCENE_ORIGIN_SURFACE`, `DirectInfinite`'s
+        // path) mark the sun occlusion pages they read (`ask_ray_pages`, 1 in
+        // 4 rays per frame so 4+ frames visit every ray).
+        let sun = world.sun.as_dvec3().normalize();
+        let mut rays = Vec::new();
+        for y in (0..view.size[1]).step_by(2) {
+            for x in (0..view.size[0]).step_by(2) {
+                let Some(hit) = hits[(y * view.size[0] + x) as usize] else {
+                    continue;
+                };
+                let d = view.pixel_dir(view_proj, x, y);
+                let footprint = hit.distance * (view.pixel_dir(view_proj, x + 1, y) - d).length();
+                if planet.grid().voxel_size() * f64::from(1u32 << hit.level) >= 1.5 * footprint {
+                    continue;
+                }
+                let p = view.eye + d * hit.distance;
+                let mut ray = common::scene_ray(view.eye, p, sun, 1e30, footprint as f32);
+                ray.cone = SceneRay::cone(footprint as f32, 0.0, MASK_ALL);
+                rays.push(ray);
+            }
+        }
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        for _ in 0..8 {
+            common::trace_stream(
+                gpu,
+                &world.chunks,
+                RayClass::Occlusion,
+                view.eye,
+                &rays,
+                Some(&rows),
+                0,
+            );
+            world.frame(gpu, planet, &view, None);
+        }
         world.settle_sun_pages(gpu, planet, &view);
         eprintln!("{name}: settled at {:.1} s", clock.elapsed().as_secs_f64());
         let pages = world.chunks.read_sun_occlusion().expect("drawn");
-        let view_proj = view.view_proj(planet);
         let (mut read, mut wide, mut none, mut worst) = (0usize, 0usize, 0usize, 0.0f64);
         for y in (0..view.size[1]).step_by(2) {
             for x in (0..view.size[0]).step_by(2) {
@@ -4499,7 +4140,11 @@ fn sun_occlusion_texels_follow_pixel_footprints() {
                     continue;
                 }
                 let p = d * hit.distance;
-                let Some(r) = pages.read(p.as_vec3().to_array(), [0.0; 3], footprint as f32) else {
+                // `ask_ray_pages` and `paged_occlusion` select `0.5 * footprint`
+                // so the 2x2 filter spans the pixel's footprint.
+                let Some(r) =
+                    pages.read(p.as_vec3().to_array(), [0.0; 3], (0.5 * footprint) as f32)
+                else {
                     none += 1;
                     continue;
                 };
@@ -5194,12 +4839,12 @@ fn desert_steps() -> (Planet, DVec3, DVec3, DVec3) {
 
 /// Every second pixel's hit (each way) of cells three pixels wide or more
 /// in `view`, under each of `suns` (10 degrees up toward each direction),
-/// with step softness 0 (each step lit by its own faces, as levels storing
-/// `detail[3] = 0` draw), a point sun and steady shadows: its walked sun
-/// against the CPU's ray from a hundredth of a cell off its face, wherever
-/// the CPU's rays from points a few thousandths of a cell around that agree
-/// (a ray along an edge meets either side of it). The suns with wrong hits,
-/// and how many.
+/// Sun rays from drawn hits against CPU rays through `RayClass::Occlusion`:
+/// for each sun, each hit's occlusion ray (zero width, `ORIGIN_SURFACE`,
+/// offset by `surface_offset`) against the CPU's ray from a hundredth of a
+/// cell off its face, wherever the CPU's rays from points a few thousandths
+/// of a cell around that agree (a ray along an edge meets either side of
+/// it). The suns with wrong hits, and how many.
 fn sun_rays_against_cpu(
     gpu: &Gpu,
     planet: &Planet,
@@ -5209,29 +4854,23 @@ fn sun_rays_against_cpu(
     use rayon::prelude::*;
     let grid = planet.grid();
     let up = grid.up(view.eye);
-    let mut world = World::new(gpu, planet);
+    let mut world = ray_world(gpu, planet);
     let appearance = helio_pass_voxel_planet::engine::TerrainAppearance {
         detail: [0.3, 0.4, 0.08, 0.0],
         ..Default::default()
     };
     world.chunks.set_appearance(VolumeId(0), &appearance);
     world.chunks.set_sun_angular_radius(0.0);
-    world.chunks.set_steady_shadows(true);
+    let hits = world.settle(gpu, planet, view);
     let low = 10f64.to_radians();
     let view_proj = view.view_proj(planet);
     let [w, h] = view.size;
     let mut failed = Vec::new();
     for &(name, toward) in suns {
         let toward = (toward.normalize() * low.cos() + up * low.sin()).normalize();
-        world.sun = toward.as_vec3();
-        let hits = world.settle(gpu, planet, view);
-        for _ in 0..3 {
-            world.frame(gpu, planet, view, None);
-        }
-        let walked = read_sun_walked(gpu, &world);
         let ties = std::sync::atomic::AtomicUsize::new(0);
         // Every second pixel each way.
-        let checked: Vec<_> = (0..(w / 2) * (h / 2))
+        let samples: Vec<_> = (0..(w / 2) * (h / 2))
             .into_par_iter()
             .filter_map(|n| {
                 let (x, y) = ((n % (w / 2)) * 2, (n / (w / 2)) * 2);
@@ -5256,7 +4895,11 @@ fn sun_rays_against_cpu(
                 let normal = unit(axis).normalize() * if code & 1 == 1 { -1.0 } else { 1.0 };
                 let facing = normal.dot(toward) > 0.0;
                 let lit_from = |o: DVec3| facing && planet.raycast(o, toward, 60.0).is_none();
-                let o = p + normal * (0.01 * size);
+                let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+                    (p - view.eye).as_vec3().to_array(),
+                    0.0,
+                ));
+                let o = p + normal * off;
                 let cpu = lit_from(o);
                 let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
                 let (u1, u2) = (unit(t1).normalize(), unit(t2).normalize());
@@ -5267,7 +4910,33 @@ fn sun_rays_against_cpu(
                     ties.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return None;
                 }
-                Some((x, y, hit, cpu, walked[n as usize] > 0.5))
+                Some((x, y, hit, p, normal, facing, cpu))
+            })
+            .collect();
+        let rays: Vec<SceneRay> = samples
+            .iter()
+            .map(|&(_, _, _, p, normal, _, _)| {
+                let mut r = leaving(view.eye, p, normal, toward, 0.0);
+                r.t_max = 60.0;
+                r
+            })
+            .collect();
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        let gpu_hits = common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            view.eye,
+            &rays,
+            Some(&rows),
+            0,
+        )
+        .0;
+        let checked: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(k, &(x, y, hit, _, _, facing, cpu))| {
+                (x, y, hit, cpu, facing && gpu_hits[k].t <= 0.0)
             })
             .collect();
         let wrong: Vec<_> = checked.iter().filter(|c| c.3 != c.4).collect();
@@ -5392,10 +5061,11 @@ fn sun_rays_from_walls_on_chunk_sides_match_cpu_rays() {
     assert!(failed.is_empty(), "sun rays off the CPU's: {failed:?}");
 }
 
-/// Smoothing changes how a hit is lit, not where it is: a dug bowl in the
+/// Smoothing changes how a hit is shaded, not where it is: a dug bowl in the
 /// ground (edited cells, no natural steps) drawn blocky and then smooth hits
-/// the same cells at the same distances, and its sun stays a valid
-/// visibility that smoothing changes somewhere (the shading normals).
+/// the same cells at the same distances, its shading normals stay unit-length
+/// and change somewhere, and its `RayClass::Occlusion` sun visibility is
+/// unchanged.
 #[test]
 fn smooth_surfaces_are_lit_not_moved() {
     let Some(gpu) = gpu() else { return };
@@ -5413,9 +5083,19 @@ fn smooth_surfaces_are_lit_not_moved() {
         })
         .unwrap();
     let mut world = World::new(gpu, &planet);
-    world.chunks.set_steady_shadows(true);
+    let read_normals = |world: &World| {
+        let t = &world.chunks.targets().expect("drawn").normal;
+        let (nx, ny, nz) = (
+            read_rgba16(gpu, t, 0),
+            read_rgba16(gpu, t, 1),
+            read_rgba16(gpu, t, 2),
+        );
+        (0..nx.len())
+            .map(|i| Vec3::new(nx[i], ny[i], nz[i]))
+            .collect::<Vec<_>>()
+    };
     let blocky = world.settle(gpu, &planet, &view);
-    let blocky_sun = read_sun_visibility(gpu, &world);
+    let blocky_n = read_normals(&world);
 
     let smooth_look = helio_pass_voxel_planet::engine::TerrainAppearance {
         smoothing: 1.0,
@@ -5426,24 +5106,27 @@ fn smooth_surfaces_are_lit_not_moved() {
         world.frame(gpu, &planet, &view, None);
     }
     let smooth = world.settle(gpu, &planet, &view);
-    let smooth_sun = read_sun_visibility(gpu, &world);
+    let smooth_n = read_normals(&world);
 
     assert_eq!(blocky.len(), smooth.len());
     let moved = blocky.iter().zip(&smooth).filter(|(a, b)| a != b).count();
     assert_eq!(moved, 0, "smoothing moved {moved} hits");
-    assert!(
-        smooth_sun
-            .iter()
-            .all(|v| v.is_finite() && (-1e-3..=1.001).contains(v)),
-        "smooth sun visibility is not a visibility"
-    );
-    let relit = blocky_sun
-        .iter()
-        .zip(&smooth_sun)
-        .filter(|(a, b)| (*a - *b).abs() > 1e-3)
-        .count();
-    eprintln!("smoothing relit {relit} of {} pixels", smooth_sun.len());
-    assert!(relit > 0, "smoothing changed no pixel's light");
+    let mut tilted = 0usize;
+    for (k, hit) in smooth.iter().enumerate() {
+        if hit.is_none() {
+            continue;
+        }
+        let n = smooth_n[k];
+        assert!(
+            n.is_finite() && (n.length() - 1.0).abs() < 0.05,
+            "smooth shading normal at {k} is not unit-length: {n:?}"
+        );
+        if blocky_n[k].distance(n) > 0.05 {
+            tilted += 1;
+        }
+    }
+    eprintln!("smoothing tilted {tilted} of {} pixels", smooth_n.len());
+    assert!(tilted > 0, "smoothing changed no pixel's shading normal");
 }
 
 // ---- Ray streams (`chunks::rays`) ----
@@ -5454,7 +5137,12 @@ use helio_frame_api::rays::stream::{
 
 /// A world drawn for ray streams: its ray kernels compiled.
 fn ray_world(gpu: &Gpu, planet: &Planet) -> World {
-    let mut world = World::new(gpu, planet);
+    ray_world_with(gpu, planet, TEST_CAPACITY)
+}
+
+/// [`ray_world`] of `capacity` (a counting build's: `Capacity::counters`).
+fn ray_world_with(gpu: &Gpu, planet: &Planet, capacity: Capacity) -> World {
+    let mut world = World::with_capacity(gpu, planet, capacity);
     world
         .chunks
         .want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
@@ -5582,6 +5270,172 @@ fn ball_ground() -> (Planet, DVec3, View, DVec3, DVec3) {
         [320, 180],
     );
     (planet, eye, view, up, ground)
+}
+
+/// The contract's offset on a coarse cell: on a plane of 1 m voxels (no
+/// exact levels), seen from 400 m up (the ground 1-10 km off, its cells 8 m
+/// and more), where a thousandth of a cell (`ON_FACE`) is wider than the
+/// offset a ray of no width is started off a surface
+/// (`scene_surface_offset(p, 0)`, 2 mm and a few ulps of `p`). From where a
+/// camera ray of no width meets such a cell's face, a nearest ray of no
+/// width started that offset off the face walks both ways: out over it, it
+/// is not a hit from inside; back toward it, it meets the face that far on
+/// (within half the offset: past the walk's rounding, short of a start
+/// inside). One started on the face itself is a hit from inside at once
+/// whichever way it goes (into the face or out over it), including across
+/// chunk-side boundaries into air or adjacent chunks.
+#[test]
+fn a_ray_the_contract_s_offset_off_a_coarse_face_walks() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        shape: Shape::InfinitePlane,
+        voxel_size_m: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let eye = planet.surface_point(DVec3::new(31.0, 0.0, -17.0), 400.0);
+    let up = planet.grid().up(eye);
+    let fwd = up.cross(up.any_orthonormal_vector());
+    let view = View::new(eye, (fwd - up * 0.2).normalize().as_vec3(), [160, 90]);
+    let mut world = ray_world(gpu, &planet);
+    let picks = world.settle(gpu, &planet, &view);
+    let frame = eye + DVec3::new(0.75, -0.5, 1.25);
+    // The contract's offset of a ray of no width (`scene_surface_offset`).
+    let offset = |p: DVec3| {
+        let f = p - frame;
+        0.002 + 4e-6 * f.x.abs().max(f.y.abs()).max(f.z.abs())
+    };
+    let view_proj = view.view_proj(&planet);
+    let mut dirs = Vec::new();
+    for y in 0..view.size[1] {
+        for x in 0..view.size[0] {
+            if let Some(pick) = picks[(y * view.size[0] + x) as usize] {
+                let cell = planet.grid().voxel_size() * f64::from(1u32 << pick.level);
+                dirs.push((view.pixel_dir(view_proj, x, y), cell));
+            }
+        }
+    }
+    let camera: Vec<SceneRay> = dirs
+        .iter()
+        .map(|&(d, _)| common::scene_ray(frame, eye, d, 1e30, 0.0))
+        .collect();
+    let (hits, _surfaces) = common::trace_stream(
+        gpu,
+        &world.chunks,
+        RayClass::Nearest,
+        frame,
+        &camera,
+        None,
+        0,
+    );
+    // The faces met on cells where the offset is under a thousandth of the
+    // cell, within 8 km (the volume's side 8.9 km off along x: an origin on
+    // or past it is outside the volume, `enter_volume`): the case this
+    // tests. Each face's rays go at the same row of
+    // their own streams (the camera's again among them), so a level fading
+    // in or out (`fade_dither`, by the row) draws the same cells for all.
+    let wide: Vec<DVec3> = dirs
+        .iter()
+        .enumerate()
+        .filter(|&(k, &(d, cell))| {
+            terrain_hit(&hits[k]).is_some_and(|(t, inside)| {
+                !inside && t < 8_000.0 && offset(eye + d * t) < cell / 1024.0
+            })
+        })
+        .map(|(_, &(d, _))| d)
+        .collect();
+    let trace = |rays: Vec<SceneRay>| {
+        common::trace_stream(gpu, &world.chunks, RayClass::Nearest, frame, &rays, None, 0)
+    };
+    let (seen, surfaces) = trace(
+        wide.iter()
+            .map(|&d| common::scene_ray(frame, eye, d, 1e30, 0.0))
+            .collect(),
+    );
+    // The face again as a ray from a metre over it finds it: a walk meets
+    // the cells of the level drawn where it starts, and every ray below
+    // starts there (the camera's, from far off, met the level drawn along
+    // its way).
+    let camera: Vec<(DVec3, DVec3)> = wide
+        .iter()
+        .enumerate()
+        .map(|(k, &d)| {
+            let t = terrain_hit(&seen[k]).map_or(0.0, |h| h.0);
+            let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+            (eye + d * t + n, n)
+        })
+        .collect();
+    let (over, _) = trace(
+        camera
+            .iter()
+            .map(|&(from, n)| common::scene_ray(frame, from, -n, 2.0, 0.0))
+            .collect(),
+    );
+    // Kept where it is the face the camera's ray met (a metre on: the same
+    // level's cells there); every row kept, those without a face too, so a
+    // face's rays keep its row.
+    let faces: Vec<Option<(DVec3, DVec3)>> = camera
+        .iter()
+        .enumerate()
+        .map(|(k, &(from, n))| {
+            terrain_hit(&over[k])
+                .filter(|&(t, inside)| !inside && (t - 1.0).abs() < 1e-3)
+                .map(|(t, _)| (from - n * t, n))
+        })
+        .collect();
+    let kind = |off: bool, sign: f64| {
+        trace(
+            faces
+                .iter()
+                .zip(&camera)
+                .map(|(face, &over)| {
+                    let (at, n) = face.unwrap_or(over);
+                    let from = if off { at + n * offset(at) } else { at };
+                    common::scene_ray(frame, from, n * sign, 1e30, 0.0)
+                })
+                .collect(),
+        )
+        .0
+    };
+    let (off_out, off_back, on_out, on_back) = (
+        kind(true, 1.0),
+        kind(true, -1.0),
+        kind(false, 1.0),
+        kind(false, -1.0),
+    );
+    let (mut out_inside, mut back_wrong, mut on_not_inside, mut on_out_walked) = (0, 0, 0, 0);
+    let mut found = 0;
+    for (k, face) in faces.iter().enumerate() {
+        let Some((at, _)) = *face else { continue };
+        found += 1;
+        out_inside += usize::from(terrain_hit(&off_out[k]).is_some_and(|(_, inside)| inside));
+        let off = offset(at);
+        back_wrong += usize::from(
+            !terrain_hit(&off_back[k])
+                .is_some_and(|(t, inside)| !inside && (t - off).abs() <= 0.5 * off),
+        );
+        let inside_at_once =
+            |h: &SceneHit| terrain_hit(h).is_some_and(|(t, inside)| inside && t < 1e-5);
+        on_not_inside += usize::from(!inside_at_once(&on_back[k]));
+        on_out_walked += usize::from(!inside_at_once(&on_out[k]));
+    }
+    eprintln!(
+        "{found} faces on cells over 1024 offsets wide: off them, out and inside {out_inside}, back and wrong {back_wrong}; on them, into the face not inside {on_not_inside}, out over it walked {on_out_walked}"
+    );
+    assert!(found >= 64, "{found} faces on coarse cells");
+    assert_eq!(
+        out_inside, 0,
+        "rays started the offset off a face start inside"
+    );
+    assert_eq!(back_wrong, 0, "rays started the offset off a face miss it");
+    assert_eq!(
+        on_not_inside, 0,
+        "rays started on a face are not hits from inside"
+    );
+    assert_eq!(
+        on_out_walked, 0,
+        "rays started on a face walked out instead of starting inside"
+    );
 }
 
 /// The terrain traces ray streams from anywhere on an Earth (6371 km, 10 cm
@@ -6643,6 +6497,7 @@ fn record_streams(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         let at = wgpu::ComputePassTimestampWrites {
             query_set: queries,
@@ -6869,7 +6724,6 @@ fn stream_rays_cost() {
             view.near,
             world.sun,
             view.size,
-            None,
             None,
         );
         if !before {
@@ -7210,6 +7064,870 @@ fn wide_occlusion_rays_leave_the_ground() {
     }
 }
 
+/// Occlusion rows asking about a light for a ray leaving a surface
+/// (`SceneHit::ask`, the ray-stream contract) keep the question (`a`, `c`)
+/// as the consumer seeded it, and the terrain's answer (`t`, `b`) is the
+/// unseeded rows', row for row: from ground points of a forest toward the
+/// sun, walked (zero width) and answered by the sun's pages past their
+/// walked band (a metre wide), from cleared rows, rows another tracer let
+/// half through and rows it blocked. The origins name other tracers'
+/// surfaces: a ray naming this tracer's is answered past its steps
+/// (`surface_rays_pass_the_steps_their_normal_stands_for`).
+#[test]
+fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
+    use helio_frame_api::rays::stream::{unpack_unit, RayClass, MASK_ALL};
+    let Some(gpu) = gpu() else { return };
+    let (planet, dir) = forest_planet();
+    let eye = planet.surface_point(dir, 1.7);
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    let fwd = up.cross(side);
+    let view = View::new(eye, (fwd - up * 0.25).normalize().as_vec3(), [320, 180]);
+    let mut world = ray_world(gpu, &planet);
+    world.sun_occlusion = true;
+    let elevation = 50f64.to_radians();
+    world.sun = (up * elevation.sin() + side * elevation.cos())
+        .normalize()
+        .as_vec3();
+    world.settle(gpu, &planet, &view);
+    world.settle_sun_pages(gpu, &planet, &view);
+    let pages = world.chunks.read_sun_occlusion().expect("drawn");
+    let ep = &pages.frame.epochs[0];
+    let sun = -DVec3::new(
+        f64::from(ep.forward[0]),
+        f64::from(ep.forward[1]),
+        f64::from(ep.forward[2]),
+    );
+    // Ground points under a half-metre grid 20 m about the eye.
+    let starts: Vec<DVec3> = (-40..=40)
+        .flat_map(|a| (-40..=40).map(move |b| (a, b)))
+        .map(|(a, b)| eye + side * (f64::from(a) * 0.5) + fwd * (f64::from(b) * 0.5) + up)
+        .collect();
+    let down: Vec<SceneRay> = starts
+        .iter()
+        .map(|&o| common::scene_ray(eye, o, -up, 20.0, 0.0))
+        .collect();
+    let (hits, surfaces) =
+        common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &down, None, 0);
+    let ground: Vec<DVec3> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &o)| {
+            let (t, inside) = terrain_hit(&hits[k])?;
+            let face = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+            (!inside).then(|| o - up * t + face * 0.012)
+        })
+        .collect();
+    assert!(ground.len() > 1000, "{} ground points", ground.len());
+    let half = SceneHit {
+        b: 512 | (512 << 10) | (512 << 20),
+        ..SceneHit::default()
+    };
+    let blocked = SceneHit {
+        t: 1.0,
+        b: 1023 | (1023 << 10) | (1023 << 20),
+        ..SceneHit::default()
+    };
+    let held: Vec<SceneHit> = (0..ground.len())
+        .map(|k| match k % 8 {
+            6 => half,
+            7 => blocked,
+            _ => SceneHit::default(),
+        })
+        .collect();
+    // The same rows with a question: a light id and an origin word, each
+    // row its own, every bit of both in use somewhere.
+    let seeded: Vec<SceneHit> = held
+        .iter()
+        .enumerate()
+        .map(|(k, row)| {
+            let k = k as u32;
+            // Another tracer's surfaces (2..16): this tracer's own would be
+            // answered past their steps (the surface rule).
+            let origin = ((k % 14 + 2) << 28) | (SceneHit::PAYLOAD - k);
+            SceneHit {
+                t: row.t,
+                b: row.b,
+                ..SceneHit::ask(0xf000_0000 | (0x0abc_def0 + k), origin)
+            }
+        })
+        .collect();
+    let finest = pages.frame.info[0];
+    assert!(
+        finest > 0.0 && finest <= 1.0,
+        "a metre-wide ray is the pages' (finest texel {finest} m)"
+    );
+    for width in [0.0f32, 1.0] {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&p| {
+                let mut r = common::scene_ray(eye, p, sun, 1e30, 0.0);
+                r.cone = SceneRay::cone(width, 0.0, MASK_ALL);
+                r
+            })
+            .collect();
+        let trace = |rows: &[SceneHit]| {
+            common::trace_stream(
+                gpu,
+                &world.chunks,
+                RayClass::Occlusion,
+                eye,
+                &rays,
+                Some(rows),
+                0,
+            )
+            .0
+        };
+        let (answer, asked) = (trace(&held), trace(&seeded));
+        let (mut stopped, mut partly) = (0, 0);
+        for (k, (row, seed)) in asked.iter().zip(&seeded).enumerate() {
+            assert_eq!(
+                (row.a, row.c),
+                (seed.a, seed.c),
+                "width {width}, ray {k}: the light and origin it asked about"
+            );
+            assert_eq!(
+                (row.t, row.b),
+                (answer[k].t, answer[k].b),
+                "width {width}, ray {k}: the answer"
+            );
+            if k % 8 < 6 {
+                stopped += usize::from(row.t > 0.0);
+                partly += usize::from(row.t == 0.0 && row.through()[0] < 1.0);
+            }
+        }
+        eprintln!(
+            "width {width} m: {stopped} rays stopped, {partly} let partly through of {}",
+            ground.len()
+        );
+        // The terrain answered: walked rays stop under the canopies, and the
+        // pages' filtered reads let some rays partly through.
+        assert!(stopped > 100, "width {width}: {stopped} stopped");
+        if width > 0.0 {
+            assert!(partly > 0, "the pages answered no ray in part");
+        }
+    }
+}
+
+// ---- r6 step 8a: the tracer answers what the pixels' walks answered ----
+
+/// Points of the terrain seen from `eye` through a `n` x `n` grid of
+/// directions about `forward` (`spread` across each way): each hit's point,
+/// face normal and origin word (`SceneHit::origin`), so the points are the surface as a camera there sees it
+/// (each facet by its area seen from the eye).
+fn seen_surface(
+    gpu: &Gpu,
+    world: &World,
+    eye: DVec3,
+    forward: DVec3,
+    across: [DVec3; 2],
+    n: i32,
+    spread: f64,
+) -> Vec<(DVec3, DVec3, u32)> {
+    let rays: Vec<SceneRay> = (0..n * n)
+        .map(|k| {
+            let (a, b) = (
+                f64::from(k % n) / f64::from(n - 1) - 0.5,
+                f64::from(k / n) / f64::from(n - 1) - 0.5,
+            );
+            let dir = (forward + across[0] * (a * spread) + across[1] * (b * spread)).normalize();
+            common::scene_ray(eye, eye, dir, 200.0, 0.0)
+        })
+        .collect();
+    let (hits, surfaces) =
+        common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &rays, None, 0);
+    hits.iter()
+        .zip(&surfaces)
+        .zip(&rays)
+        .filter_map(|((h, s), r)| {
+            let (t, inside) = terrain_hit(h)?;
+            if inside {
+                return None;
+            }
+            let dir = DVec3::from_array(r.dir.map(f64::from));
+            let face = DVec3::from_array(unpack_unit(s.face).map(f64::from));
+            Some((eye + dir * t, face, h.origin()))
+        })
+        .collect()
+}
+
+/// An occlusion ray from surface point `p` (face `n`) toward `dir`, `width`
+/// wide, off the surface by the stream contract's offset (`surface_offset`).
+fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
+    let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+        (p - eye).as_vec3().to_array(),
+        width,
+    ));
+    let mut r = common::scene_ray(eye, p + n * off, dir, 1e30, 0.0);
+    r.cone = SceneRay::cone(width, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+    r
+}
+
+/// Item 1, the rule. A ray that names the surface it leaves (a pixel's,
+/// `ORIGIN_SURFACE`, as wide as its footprint; or a hit's own origin word,
+/// zero-wide as the reference's) is found on the terrain's own face within
+/// the contract's bound and answered for everything but the steps its face's
+/// normal stands for: over the desert's stepped ground seen from 3 m under
+/// suns 15 degrees up along the cell rows, against them and across, every
+/// one of those rays is found on its face (a counting build counts them)
+/// but for one in two hundred (a corner's other face in a Solid node), and
+/// each answers, ray for ray, as a zero-width ray naming no surface started
+/// where its walk did (`TraceCounts::ray_skips`, the first 32 rays of a
+/// stream: traced 32 at a time), but for f32 ties along a cell's side, one
+/// in a thousand at most.
+#[test]
+fn surface_rays_pass_the_steps_their_normal_stands_for() {
+    let Some(gpu) = gpu() else { return };
+    let (planet, eye, row_i, row_j) = desert_steps();
+    let up = planet.grid().up(eye);
+    let forward = (row_i * 0.8 + row_j * 0.6 - up * 0.6).normalize();
+    let view = View::new(eye, forward.as_vec3(), [320, 180]);
+    let counting = Capacity {
+        counters: true,
+        ..TEST_CAPACITY
+    };
+    let mut world = ray_world_with(gpu, &planet, counting);
+    world.chunks.set_sun_angular_radius(0.0);
+    world.settle(gpu, &planet, &view);
+    let across = [
+        forward.cross(up).normalize(),
+        forward.cross(up).cross(forward).normalize(),
+    ];
+    let surface = seen_surface(gpu, &world, eye, forward, across, 64, 1.2);
+    assert!(surface.len() > 2000, "{} points", surface.len());
+    let low = 15f64.to_radians();
+    let mut failed = Vec::new();
+    for (name, toward) in [
+        ("along i", row_i),
+        ("against j", -row_j),
+        ("across", (row_i - row_j * 0.7).normalize()),
+    ] {
+        let sun = (toward * low.cos() + up * low.sin()).normalize();
+        for (asker, width) in [("pixel", 0.2f32), ("hit", 0.0)] {
+            let (mut found, mut skipped, mut differ) = (0usize, 0usize, 0usize);
+            for batch in surface.chunks(32) {
+                let rays: Vec<SceneRay> = batch
+                    .iter()
+                    .map(|&(p, n, _)| leaving(eye, p, n, sun, width))
+                    .collect();
+                let rows: Vec<SceneHit> = batch
+                    .iter()
+                    .map(|&(_, _, word)| {
+                        SceneHit::ask(
+                            0,
+                            if width > 0.0 {
+                                SceneHit::ORIGIN_SURFACE
+                            } else {
+                                word
+                            },
+                        )
+                    })
+                    .collect();
+                world.chunks.take_counts();
+                let named = common::trace_stream(
+                    gpu,
+                    &world.chunks,
+                    RayClass::Occlusion,
+                    eye,
+                    &rays,
+                    Some(&rows),
+                    0,
+                )
+                .0;
+                let counts = world.chunks.take_counts();
+                found += counts.surface_faces as usize;
+                // The same rays naming nothing, started where each walked.
+                let started: Vec<SceneRay> = rays
+                    .iter()
+                    .zip(&counts.ray_skips)
+                    .map(|(r, &skip)| {
+                        let mut s = *r;
+                        let t = skip.max(0.0);
+                        for a in 0..3 {
+                            s.origin[a] += s.dir[a] * t;
+                        }
+                        s.cone = SceneRay::cone(0.0, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                        s
+                    })
+                    .collect();
+                let exact = common::trace_stream(
+                    gpu,
+                    &world.chunks,
+                    RayClass::Occlusion,
+                    eye,
+                    &started,
+                    None,
+                    0,
+                )
+                .0;
+                for (k, (a, b)) in named.iter().zip(&exact).enumerate() {
+                    skipped += usize::from(counts.ray_skips[k] > 0.0);
+                    differ += usize::from((a.t > 0.0) != (b.t > 0.0) || a.through() != b.through());
+                }
+            }
+            eprintln!(
+                "sun {name}, {asker} rays: {found} of {} found on their face, {skipped} past their steps, {differ} differ from the walk started there",
+                surface.len()
+            );
+            if found * 200 < surface.len() * 199 || differ * 1000 > surface.len() || skipped == 0 {
+                failed.push(format!("{name} {asker}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "off: {failed:?}");
+}
+
+/// Item 1, the rule's other half: a real occluder past the skip still stops
+/// a ray that names its surface. Under a solid roof 20 m up toward the sun
+/// over a forest, from ground points whose ray to the sun passes within 4 m
+/// of the roof's centre (6 m half-wide), pixel rays as wide as 0.2 m and as
+/// none are all stopped.
+#[test]
+fn surface_rays_are_stopped_past_their_steps() {
+    let Some(gpu) = gpu() else { return };
+    let (world, planet, _view, eye, ground) = forest_ground(gpu, 0.0, true);
+    let sun = epoch_sun(&world);
+    let dir = eye.normalize();
+    let roof = planet.surface_point(dir, 20.0) + dir.any_orthonormal_vector() * 17.0;
+    let under: Vec<(DVec3, DVec3)> = ground
+        .iter()
+        .copied()
+        .filter(|&(p, _)| {
+            let along = (roof - p).dot(sun);
+            along > 0.0 && ((roof - p) - sun * along).length() < 4.0
+        })
+        .collect();
+    assert!(under.len() > 50, "{} points under the roof", under.len());
+    for width in [0.2f32, 0.0] {
+        let rays: Vec<SceneRay> = under
+            .iter()
+            .map(|&(p, n)| leaving(eye, p, n, sun, width))
+            .collect();
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        let answers = common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&rows),
+            0,
+        )
+        .0;
+        let lit = answers.iter().filter(|h| h.through()[0] > 0.0).count();
+        eprintln!(
+            "width {width}: {lit} of {} under the roof let anything through",
+            under.len()
+        );
+        assert_eq!(
+            lit, 0,
+            "width {width}: rays past their steps passed the roof"
+        );
+    }
+}
+
+/// A forest's ground seen from 1.7 m with the sun 50 degrees up (as
+/// `wide_occlusion_rays_leave_the_ground`), its sun pages settled: the world,
+/// the eye, its up, and the ground points (off their faces by the stream
+/// contract's offset for a metre-wide ray) with their faces.
+fn forest_ground(
+    gpu: &Gpu,
+    disc: f32,
+    roof: bool,
+) -> (World, Planet, View, DVec3, Vec<(DVec3, DVec3)>) {
+    let (mut planet, dir) = forest_planet();
+    let eye = planet.surface_point(dir, 1.7);
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    let fwd = up.cross(side);
+    if roof {
+        // A solid roof 20 m up toward the sun, 12 m across: its shadow's
+        // core falls on ground points about the eye, and it stands chunks
+        // above them.
+        planet
+            .apply(Brush {
+                center: (planet.surface_point(dir, 20.0) + side * 17.0).to_array(),
+                radius: 6.0,
+                shape: BrushShape::Cube,
+                op: BrushOp::Add,
+                material: material::BRICK,
+                height: 0.0,
+            })
+            .unwrap();
+    }
+    let view = View::new(eye, (fwd - up * 0.25).normalize().as_vec3(), [320, 180]);
+    let mut world = ray_world(gpu, &planet);
+    world.chunks.set_sun_angular_radius(disc);
+    world.sun_occlusion = true;
+    let elevation = 50f64.to_radians();
+    world.sun = (up * elevation.sin() + side * elevation.cos())
+        .normalize()
+        .as_vec3();
+    world.settle(gpu, &planet, &view);
+    world.settle_sun_pages(gpu, &planet, &view);
+    let starts: Vec<DVec3> = (-40..=40)
+        .flat_map(|a| (-40..=40).map(move |b| (a, b)))
+        .map(|(a, b)| eye + side * (f64::from(a) * 0.5) + fwd * (f64::from(b) * 0.5) + up)
+        .collect();
+    let down: Vec<SceneRay> = starts
+        .iter()
+        .map(|&o| common::scene_ray(eye, o, -up, 20.0, 0.0))
+        .collect();
+    let (hits, surfaces) =
+        common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &down, None, 0);
+    let ground = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &o)| {
+            let (t, inside) = terrain_hit(&hits[k])?;
+            let face = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+            (!inside && face.dot(up) > 0.5).then(|| (o - up * t, face))
+        })
+        .collect();
+    (world, planet, view, eye, ground)
+}
+
+/// The sun toward which the current epoch's pages were traced.
+fn epoch_sun(world: &World) -> DVec3 {
+    let pages = world.chunks.read_sun_occlusion().expect("drawn");
+    let f = pages.frame.epochs[0].forward;
+    -DVec3::new(f64::from(f[0]), f64::from(f[1]), f64::from(f[2]))
+}
+
+/// Items 3 and 5. The sun's pages answer rays toward any point of the sun's
+/// disc, and only the sun's: under a disc 0.02 rad across (radius), rays a
+/// quarter metre wide from a forest's ground toward a point 0.016 rad off the
+/// disc's centre (past the drift their width allows over the eight metres or
+/// more to the pages' near plane) are answered by the pages (some partly let
+/// through, which only the pages' filter gives) as the rays toward the
+/// centre are, nineteen in twenty within a tenth of them, and with no disc
+/// they are walked (none partly through); rays toward another sun 30 degrees
+/// away, which no pages hold, are walked: their answers are the zero-width
+/// walks', ray for ray, none partly through.
+#[test]
+fn pages_answer_rays_within_the_suns_disc_and_walk_another_suns() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.02, false);
+    assert!(ground.len() > 1000, "{} ground points", ground.len());
+    let sun = epoch_sun(&world);
+    let across = sun.any_orthonormal_vector();
+    // From the points a metre-wide ray leaves (the narrower from the same).
+    let trace = |world: &World, dir: DVec3, width: f32| {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| {
+                let mut r = leaving(eye, p, n, dir, 1.0);
+                r.cone = SceneRay::cone(width, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                r
+            })
+            .collect();
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, &rays, None, 0).0
+    };
+    let partly = |h: &[SceneHit]| {
+        h.iter()
+            .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+            .count()
+    };
+    let off = (sun + across * 0.016).normalize();
+    let centre = trace(&world, sun, 0.25);
+    let inside = trace(&world, off, 0.25);
+    let near = centre
+        .iter()
+        .zip(&inside)
+        .filter(|(a, b)| (a.through()[0] - b.through()[0]).abs() <= 0.1)
+        .count();
+    eprintln!(
+        "{} ground points: toward the centre {} partly through, 0.016 rad off {} partly through, {near} within a tenth of the centre's",
+        ground.len(),
+        partly(&centre),
+        partly(&inside)
+    );
+    assert!(
+        partly(&centre) > 0 && partly(&inside) > 0,
+        "the pages answered no ray in the disc"
+    );
+    assert!(
+        near * 20 >= ground.len() * 19,
+        "{near} of {} near the centre's answers",
+        ground.len()
+    );
+    // No disc: the same rays are past the drift, walked.
+    world.chunks.set_sun_angular_radius(0.0);
+    world.frame(gpu, &planet, &view, None);
+    assert_eq!(
+        partly(&trace(&world, off, 0.25)),
+        0,
+        "pages answered rays off a sun of no disc"
+    );
+    // Another sun: walked.
+    let up = eye.normalize();
+    let axis = sun.cross(up).normalize();
+    let other = glam::DQuat::from_axis_angle(axis, 30f64.to_radians()).mul_vec3(sun);
+    let (wide, exact) = (trace(&world, other, 1.0), trace(&world, other, 0.0));
+    assert_eq!(partly(&wide), 0, "pages answered another sun's rays");
+    for (k, (a, b)) in wide.iter().zip(&exact).enumerate() {
+        assert_eq!((a.t, a.b), (b.t, b.b), "ray {k} toward another sun");
+    }
+}
+
+/// Item 4. Rays of the pixels' visibility (`ORIGIN_SURFACE`) mark the pages
+/// they read, one ray in four a frame, at the level their width reads
+/// (`paged_occlusion`: texels at most half the width): metre-wide ones from
+/// a forest's ground toward the sun mark pages of that level only; the same
+/// rays saying no surface (GI's) mark none, nor do rays toward another sun.
+/// The pages marked are traced once the world has drawn: reads there at that
+/// footprint come from that level.
+#[test]
+fn surface_rays_ask_for_the_pages_they_read() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.0, false);
+    let sun = epoch_sun(&world);
+    let pages = world.chunks.read_sun_occlusion().expect("drawn");
+    let finest = f64::from(pages.frame.info[0]);
+    let width = 1.0f32;
+    let want = ((0.5 * f64::from(width)) / finest).log2().floor().max(0.0) as u32;
+    let side = helio_light_api::SUN_OCCLUSION_WINDOW;
+    let marked = |world: &World, dir: DVec3, origin: u32| {
+        // A frame first: its copy clears what the draw's pixels marked.
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| leaving(eye, p, n, dir, width))
+            .collect();
+        let rows = vec![SceneHit::ask(0, origin); rays.len()];
+        common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&rows),
+            0,
+        );
+        let (header, words) = world.chunks.read_sun_requests().expect("drawn");
+        assert!(header.is_valid(), "sun_requests header not stamped");
+        let mut levels = std::collections::BTreeMap::new();
+        for (w, &word) in words.iter().enumerate() {
+            for b in 0..32 {
+                if word & (1 << b) != 0 {
+                    let bit = w as u32 * 32 + b;
+                    *levels.entry(bit / (side * side)).or_insert(0usize) += 1;
+                }
+            }
+        }
+        levels
+    };
+    world.frame(gpu, &planet, &view, None);
+    let asked = marked(&world, sun, SceneHit::ORIGIN_SURFACE);
+    eprintln!("pages marked by level (the rays read level {want}): {asked:?}");
+    assert!(!asked.is_empty(), "no page marked");
+    assert!(
+        asked.keys().all(|&l| l == want),
+        "pages marked outside level {want}: {asked:?}"
+    );
+    world.frame(gpu, &planet, &view, None);
+    assert!(
+        marked(&world, sun, 0).is_empty(),
+        "rays leaving no surface marked pages"
+    );
+    world.frame(gpu, &planet, &view, None);
+    let up = eye.normalize();
+    let other =
+        glam::DQuat::from_axis_angle(sun.cross(up).normalize(), 30f64.to_radians()).mul_vec3(sun);
+    assert!(
+        marked(&world, other, SceneHit::ORIGIN_SURFACE).is_empty(),
+        "another sun's rays marked pages"
+    );
+    // Traced once asked: the rays' own level answers them.
+    for _ in 0..8 {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| leaving(eye, p, n, sun, width))
+            .collect();
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&rows),
+            0,
+        );
+        world.frame(gpu, &planet, &view, None);
+    }
+    world.settle_sun_pages(gpu, &planet, &view);
+    let pages = world.chunks.read_sun_occlusion().expect("drawn");
+    // Where the rays read: a texel of that level up the sun from their origin.
+    let texel = finest * f64::from(1u32 << want);
+    let at_level = ground
+        .iter()
+        .filter_map(|&(p, n)| {
+            let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+                (p - eye).as_vec3().to_array(),
+                width,
+            ));
+            let at = p + n * off + sun * texel - eye;
+            pages.read(at.as_vec3().to_array(), [0.0; 3], 0.5 * width)
+        })
+        .filter(|r| r.level == want as usize)
+        .count();
+    eprintln!(
+        "{at_level} of {} ground points read at level {want}",
+        ground.len()
+    );
+    assert!(
+        at_level * 20 >= ground.len() * 19,
+        "{at_level} of {} read at level {want}",
+        ground.len()
+    );
+}
+
+/// Crossing a sun-occlusion page boundary between marking rays and readback
+/// never aliases requested pages by one page: `sun_requests` carries the
+/// `(epoch, frame, eye_pages)` header stamped when its bitset was cleared, and
+/// `draw_sun_occlusion` decodes each readback against that header rather than
+/// the new eye's pages.
+#[test]
+fn sun_requests_header_prevents_page_boundary_aliasing() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, mut view, eye, ground) = forest_ground(gpu, 0.0, false);
+    let sun = epoch_sun(&world);
+    let pages0 = world.chunks.read_sun_occlusion().expect("drawn");
+    let finest = f64::from(pages0.frame.info[0]);
+    let width = 1.0f32;
+    let want = ((0.5 * f64::from(width)) / finest).log2().floor().max(0.0) as usize;
+    let texel = finest * f64::from(1u32 << want);
+    let page_m = f64::from(helio_light_api::SUN_OCCLUSION_PAGE) * texel;
+    let right = DVec3::from_array([
+        f64::from(pages0.frame.epochs[0].right[0]),
+        f64::from(pages0.frame.epochs[0].right[1]),
+        f64::from(pages0.frame.epochs[0].right[2]),
+    ]);
+
+    // Frame at `eye`: stamp header0, then mark level `want` via `RayClass::Occlusion`.
+    world.frame(gpu, &planet, &view, None);
+    let (header0, _) = world.chunks.read_sun_requests().expect("drawn");
+    assert!(header0.is_valid(), "header0 must be valid");
+    let rays: Vec<SceneRay> = ground
+        .iter()
+        .map(|&(p, n)| leaving(eye, p, n, sun, width))
+        .collect();
+    let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+    common::trace_stream(
+        gpu,
+        &world.chunks,
+        RayClass::Occlusion,
+        eye,
+        &rays,
+        Some(&rows),
+        0,
+    );
+    let (header_after_mark, words0) = world.chunks.read_sun_requests().expect("drawn");
+    assert_eq!(
+        header_after_mark, header0,
+        "header must stay immutable during marking"
+    );
+    let side = helio_light_api::SUN_OCCLUSION_WINDOW as i32;
+    let half = side / 2;
+    let mut marked_pages = std::collections::BTreeSet::new();
+    for (w, &word) in words0.iter().enumerate() {
+        for b in 0..32u32 {
+            if word & (1 << b) != 0 {
+                let bit = (w as u32 * 32 + b) as i32;
+                let level = (bit / (side * side)) as usize;
+                if level == want {
+                    let rem = bit % (side * side);
+                    let dx = (rem % side) - half;
+                    let dy = (rem / side) - half;
+                    marked_pages.insert([
+                        header0.eye_pages[want][0] + dx,
+                        header0.eye_pages[want][1] + dy,
+                    ]);
+                }
+            }
+        }
+    }
+    assert!(
+        !marked_pages.is_empty(),
+        "expected marked pages at level {want}"
+    );
+
+    // Immediately step the eye by 1 full page width along `right` BEFORE the
+    // next `draw_sun_occlusion` copies & reads back `o.requests`.
+    view.eye = eye + right * page_m;
+    world.frame(gpu, &planet, &view, None);
+    let (header1, words1) = world.chunks.read_sun_requests().expect("drawn");
+    assert!(header1.is_valid(), "header1 must be valid");
+    assert_eq!(
+        header1.eye_pages[want][0],
+        header0.eye_pages[want][0] + 1,
+        "eye should have crossed exactly +1 page along right"
+    );
+    assert!(
+        words1.iter().all(|&w| w == 0),
+        "new frame's request bitset should be cleared after copy"
+    );
+
+    // Let the readback complete and the planner trace the requested pages
+    // without issuing any more occlusion rays at the shifted eye.
+    world.settle_sun_pages(gpu, &planet, &view);
+    let pages1 = world.chunks.read_sun_occlusion().expect("drawn");
+    let at_level = ground
+        .iter()
+        .filter_map(|&(p, n)| {
+            let off = f64::from(helio_frame_api::rays::stream::surface_offset(
+                (p - eye).as_vec3().to_array(),
+                width,
+            ));
+            // Relative to `view.eye` (the eye `pages1` was framed for).
+            let at = p + n * off + sun * texel - view.eye;
+            pages1.read(at.as_vec3().to_array(), [0.0; 3], 0.5 * width)
+        })
+        .filter(|r| r.level == want)
+        .count();
+    eprintln!(
+        "after +1 page eye crossing: {at_level} of {} original ground points populated at level {want}",
+        ground.len()
+    );
+    assert!(
+        at_level * 20 >= ground.len() * 19,
+        "page-boundary crossing aliased requests: only {at_level} of {} ground points populated at level {want}",
+        ground.len()
+    );
+}
+
+/// Item 2. A walk that ends short of its reach without meeting anything (out
+/// of boxes, or off the cut) answers from the sun's pages past where it
+/// stopped, never "lit": from a forest's ground under a solid roof 20 m up
+/// toward the sun (chunks above it), zero-width rays walked one box at most
+/// (`StreamTracer::with_boxes`) are stopped where the roof shadows every one
+/// of nine walks about the point, as the full walk is, nineteen in twenty;
+/// under open sky they stay lit as many.
+#[test]
+fn a_walk_out_of_boxes_answers_from_the_pages_past_it() {
+    let Some(gpu) = gpu() else { return };
+    let (world, _planet, _view, eye, ground) = forest_ground(gpu, 0.0, true);
+    let sun = epoch_sun(&world);
+    let across = sun.cross(eye.normalize()).normalize();
+    let across2 = sun.cross(across).normalize();
+    let mut offsets = vec![DVec3::ZERO];
+    for k in 0..8 {
+        let a = f64::from(k) * std::f64::consts::FRAC_PI_4;
+        offsets.push((across * a.cos() + across2 * a.sin()) * 0.5);
+    }
+    let rays = |pts: &[(DVec3, DVec3)]| -> Vec<SceneRay> {
+        pts.iter()
+            .map(|&(p, n)| leaving(eye, p, n, sun, 0.0))
+            .collect()
+    };
+    let full = |rs: &[SceneRay]| {
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, rs, None, 0).0
+    };
+    let around: Vec<(DVec3, DVec3)> = ground
+        .iter()
+        .flat_map(|&(p, n)| offsets.iter().map(move |&o| (p + o, n)))
+        .collect();
+    let walks = full(&rays(&around));
+    let lit = |h: &SceneHit| h.through()[0] >= 0.5;
+    let (mut open, mut covered) = (Vec::new(), Vec::new());
+    for (k, &g) in ground.iter().enumerate() {
+        let w = &walks[k * offsets.len()..(k + 1) * offsets.len()];
+        if w.iter().all(lit) {
+            open.push(g);
+        } else if !w.iter().any(lit) {
+            covered.push(g);
+        }
+    }
+    let short = |pts: &[(DVec3, DVec3)]| {
+        common::trace_occlusion_in_boxes(gpu, &world.chunks, eye, &rays(pts), 1)
+    };
+    let stopped = short(&covered).iter().filter(|h| !lit(h)).count();
+    let passed = short(&open).iter().filter(|h| lit(h)).count();
+    eprintln!(
+        "walked one box: {stopped} of {} covered points stopped, {passed} of {} open ones lit",
+        covered.len(),
+        open.len()
+    );
+    assert!(
+        covered.len() >= 100 && open.len() >= 100,
+        "{} covered, {} open",
+        covered.len(),
+        open.len()
+    );
+    assert!(
+        stopped * 20 >= covered.len() * 19,
+        "{stopped} of {} covered stopped",
+        covered.len()
+    );
+    assert!(
+        passed * 20 >= open.len() * 19,
+        "{passed} of {} open lit",
+        open.len()
+    );
+}
+
+/// The cost fix of step 8a. A pixel of a surface the terrain does not hold
+/// (a mesh's: grass 1 m over a forest's ground), however narrow, is answered
+/// by the sun's pages at their finest texels past a walked band of two, as
+/// the terrain's own shading lights mesh pixels, once the pages it asks for
+/// are there: centimetre-wide rays saying they leave such a surface agree
+/// with exact zero-width walks from the same points nineteen in twenty, some
+/// partly through (the pages' filter); the same rays saying no surface are
+/// still walked, ray for ray the exact walks.
+#[test]
+fn pixels_off_the_terrain_read_the_finest_pages() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.0, false);
+    let sun = epoch_sun(&world);
+    let up = eye.normalize();
+    let blades: Vec<(DVec3, DVec3)> = ground.iter().map(|&(p, _)| (p + up, up)).collect();
+    let rays = |width: f32| -> Vec<SceneRay> {
+        blades
+            .iter()
+            .map(|&(p, n)| leaving(eye, p, n, sun, width))
+            .collect()
+    };
+    let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); blades.len()];
+    let trace = |world: &World, rays: &[SceneRay], rows: Option<&[SceneHit]>| {
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, rays, rows, 0).0
+    };
+    for _ in 0..8 {
+        trace(&world, &rays(0.01), Some(&asked));
+        world.frame(gpu, &planet, &view, None);
+    }
+    world.settle_sun_pages(gpu, &planet, &view);
+    let exact = trace(&world, &rays(0.0), None);
+    let plain = trace(&world, &rays(0.01), None);
+    let pixels = trace(&world, &rays(0.01), Some(&asked));
+    for (k, (a, b)) in plain.iter().zip(&exact).enumerate() {
+        assert_eq!(
+            (a.t > 0.0, a.b),
+            (b.t > 0.0, b.b),
+            "ray {k} saying no surface"
+        );
+    }
+    let lit = |h: &SceneHit| h.through()[0] >= 0.5;
+    let agree = pixels
+        .iter()
+        .zip(&exact)
+        .filter(|(a, b)| lit(a) == lit(b))
+        .count();
+    let partly = pixels
+        .iter()
+        .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+        .count();
+    eprintln!(
+        "{} points 1 m up: {agree} agree with the exact walks, {partly} partly through",
+        blades.len()
+    );
+    assert!(partly > 0, "the pages answered no pixel off the terrain");
+    assert!(
+        agree * 20 >= blades.len() * 19,
+        "{agree} of {} agree",
+        blades.len()
+    );
+}
+
 /// What a world costs from nothing to its settled view, as a host that has
 /// just opened a level pays it (Earth with its features, the engine's
 /// capacity and residency settings, 1280x720 from the ground): making the
@@ -7246,7 +7964,6 @@ fn load_in_from_a_new_world() {
         frame: 0,
         sun: Vec3::new(0.3, 0.8, 0.4).normalize(),
         scene_depth: None,
-        lights: None,
         sun_occlusion: false,
         jitter: None,
         last: None,
@@ -7463,11 +8180,8 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
     });
     for run in 0..u64::from(layout.block_texels()) {
         world.frame(gpu, &planet, &view, None);
-        let origin = helio_mats::feedback::origin(
-            helio_mats::SamplePattern::Bayer,
-            layout.divisor,
-            run,
-        );
+        let origin =
+            helio_mats::feedback::origin(helio_mats::SamplePattern::Bayer, layout.divisor, run);
         gpu.queue.write_buffer(
             &params,
             0,
@@ -7566,7 +8280,11 @@ fn scene_textures(gpu: &Gpu) -> (wgpu::Buffer, Vec<wgpu::TextureView>, wgpu::Sam
                 .create_view(&Default::default())
         })
         .collect();
-    (materials, views, gpu.device.create_sampler(&Default::default()))
+    (
+        materials,
+        views,
+        gpu.device.create_sampler(&Default::default()),
+    )
 }
 /// What the terrain's texture feedback costs a frame, by view size
 /// (`cargo test --release -p helio-pass-voxel-planet --test chunks --
@@ -7578,7 +8296,9 @@ fn scene_textures(gpu: &Gpu) -> (wgpu::Buffer, Vec<wgpu::TextureView>, wgpu::Sam
 fn scene_demand_cost() {
     use helio_pass_voxel_planet::chunks::scene::{SceneMaterialInputs, VoxelMaterialMap, SLOTS};
 
-    let Some(gpu) = common::bindless_gpu() else { return };
+    let Some(gpu) = common::bindless_gpu() else {
+        return;
+    };
     if helio_pass_voxel_planet::chunks::scene::texture_capacity(&gpu.device).is_none() {
         return;
     }
@@ -7642,9 +8362,13 @@ fn scene_demand_cost() {
         let recorded = time(&|encoder| {
             let mut recorder = helio_core::CommandRecorder::from_encoder(encoder);
             for _ in 0..64 {
-                assert!(world
-                    .chunks
-                    .record_scene_demand(&mut recorder, &demand, &params, 4, Some(inputs())));
+                assert!(world.chunks.record_scene_demand(
+                    &mut recorder,
+                    &demand,
+                    &params,
+                    4,
+                    Some(inputs())
+                ));
             }
         });
         eprintln!(

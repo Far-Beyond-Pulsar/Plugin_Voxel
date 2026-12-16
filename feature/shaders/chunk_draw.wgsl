@@ -53,9 +53,6 @@ struct DrawParams {
     // chunk walks entering it from elsewhere are placed by
     // (`enter_volume`; NONE: none).
     cut: vec4<u32>,
-    // The eye in the scene lights' coordinates (xyz); w 1 when the scene's
-    // lights are bound (`local_shadow`).
-    light_eye: vec4<f32>,
     // x: how far the sky rays reach (m): the distance at which the frame's
     // indirect diffuse resolves occlusion (helio_frame_api's
     // `lighting::indirect_occlusion`; 0, none: `lighting.y` cells); y: the sun's angular
@@ -91,12 +88,9 @@ struct DrawParams {
     // the first pass. Its kernels run over it alone (`rect_id`).
     rect: vec4<u32>,
     // The host's lighting settings (`LightingConfig`): x: sky rays a sample
-    // casts a frame; y: how far they reach (cells); z, w: the most frames
-    // the sun's and the sky's samples accumulate.
+    // casts a frame; y: how far they reach (cells); z: unused; w: the most
+    // frames sky occlusion samples accumulate.
     lighting: vec4<u32>,
-    // x: the most local lights of a screen tile walked (32 at most: a hit
-    // holds a bit a light).
-    lights: vec4<u32>,
     // This volume's slice of `drawn_slots`: start offset (x) and chunk
     // count (y).
     cull: vec4<u32>,
@@ -2107,49 +2101,10 @@ fn plain_colour() -> bool {
     return (params.debug.x & 0x100u) != 0u;
 }
 
-// Steady shadows (`ChunkWorld::set_steady_shadows`): every hit walks its own
-// sun ray and the sky rays hold still, instead of samples that move each
-// frame for the denoiser to gather (dearer; the walks' own values, a
-// reference for the denoised ones).
-fn steady_shadows() -> bool {
-    return (params.debug.x & 0x1000u) != 0u;
-}
-
-// The sun is a disk (the atmosphere's angular radius, else the host's):
-// each sun walk aims at a point of it, so a shadow's penumbra widens with
-// the occluder's distance. Sampled walks take a point a frame, a pixel's
-// own low-discrepancy sequence (R2, rotated by a hash of the pixel), and
-// the denoiser integrates them; steady shadows average SUN_DISK_RAYS
-// points (the reference).
-const SUN_DISK_RAYS: u32 = 32u;
-
+// Cosine of the sun's angular radius (the atmosphere's, else the host's):
+// sizes the disc that occlusion pages answer (`sun_disc_sine`).
 fn sun_disk_cos() -> f32 {
     return select(cos(params.sky.y), params.sky.z, params.sky.z > 0.99);
-}
-
-// The direction towards point `u` ([0, 1)^2, uniform over the disk) of the
-// sun's disk.
-fn sun_ray(u: vec2<f32>) -> vec3<f32> {
-    let s = params.sun.xyz;
-    let c = sun_disk_cos();
-    let spread = sqrt(max(1.0 - c * c, 0.0)) / c * sqrt(u.x);
-    let t1 = normalize(select(cross(s, vec3<f32>(0.0, 0.0, 1.0)), cross(s, vec3<f32>(1.0, 0.0, 0.0)), abs(s.z) > 0.9));
-    let a = 6.2831853 * u.y;
-    return normalize(s + (t1 * cos(a) + cross(s, t1) * sin(a)) * spread);
-}
-
-// Pixel `q`'s point of the disk this frame.
-fn sun_point(q: vec2<u32>) -> vec2<f32> {
-    let h = key_hash(vec4<i32>(vec2<i32>(q), 0x51ed27, 0x2c1b3c6d));
-    let n = params.table.w;
-    // R2's steps (the plastic number's), in 32-bit fixed point.
-    let x = vec2<u32>(n * 3242174889u + h, n * 2447445413u + (h * 0x9E3779B1u));
-    return vec2<f32>(x >> vec2<u32>(8u)) / 16777216.0;
-}
-
-// Point `i` of SUN_DISK_RAYS spread evenly over the disk.
-fn sun_disk_point(i: u32) -> vec2<f32> {
-    return vec2<f32>((f32(i) + 0.5) / f32(SUN_DISK_RAYS), fract(f32(i) * 0.618034));
 }
 
 fn voxel_face_uv(c: ChunkDraw, cell: vec3<i32>, axis: u32, position: vec3<f32>) -> vec2<f32> {
@@ -2466,7 +2421,7 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
 // the feedback's resolution setting only by the block's size.
 fn demand_pixel(b: vec2<u32>, block: u32, size: vec2<u32>) -> vec2<u32> {
     let cells = block * block;
-    let turn = select((params.table.w * 7u) % cells, 5u % cells, steady_shadows());
+    let turn = (params.table.w * 7u) % cells;
     return min(b * block + vec2<u32>(turn % block, turn / block), size - 1u);
 }
 
@@ -2494,64 +2449,27 @@ fn scene_demand(@builtin(global_invocation_id) gid: vec3<u32>) {
     voxel_scene_demand(material, axis, sign, level, key.yzw * 64 + cell, voxel_in_cell(chunk_frame(v.x), cell, position), pixel_width(q, size, t));
 }
 
-// ---- 4. Sun shadows ----
-// A walk towards the sun from a quarter of the hits (one a 2x2 block, the
-// pixel moving each frame: the denoiser gathers them all, 4c), a
-// hundredth of a cell off their face; every hit then takes the sample of
-// its block, or of a neighbouring one, that walked within four of its
-// cells; the others (silhouettes) are listed and walk in a pass of their
-// own, so a few of them do not hold whole warps. The samples also measure
-// the slope's normal (smooth: it serves the block).
+// ---- 4. Shading normals and sky occlusion ----
+// Direct sun and local-light visibility are owned by the frame's direct pass
+// over `RayClass::Occlusion` (section 8). The terrain computes each visible
+// hit's shading normal (`out_normal`, zero where a mesh stands in front of it
+// or on sky pixels) and near-range sky occlusion (`sky_sample` / `sky_at`,
+// denoised into `out_sky` for G-buffer `surface.ao`).
 
-// Helio's directional visibility (`filter_last`): x the sun's visibility,
-// yzw the sun it is for.
-@group(1) @binding(8) var out_sun: texture_storage_2d<rgba16float, write>;
-// Each pixel's sun as its walk (or its block's) found it, 0 or 1; 1 where
-// it is its own (its walk, or none needed), 0 where a neighbour's; 1 where
-// a terrain hit is shown (`sun_raw`, `walked_sun`); 1 where the sun's
-// occlusion pages gave it (every volume is traced into them: no other
-// volume's walk is wanted, `shadow_cross`): bytes of a word a pixel, rows
-// of the frame. (The denoiser's own data are buffers: an image load is
-// bounds-checked by two size queries.)
-@group(1) @binding(41) var<storage, read_write> out_sun_raw: array<u32>;
-
-fn store_sun(p: vec2<i32>, size: vec2<u32>, lit: f32, own: f32, terrain: f32, paged: bool) {
-    out_sun_raw[u32(p.y) * size.x + u32(p.x)] = pack4x8unorm(vec4<f32>(lit, own, terrain, select(0.0, 1.0, paged)));
-}
-
-fn store_walked(p: vec2<i32>, size: vec2<u32>, lit: f32, own: f32, terrain: f32) {
-    store_sun(p, size, lit, own, terrain, false);
-}
 // The normal each hit is lit with (`Face::shading`) and its sky sample
 // (zero where a mesh is in front of the hit, or the sky).
 @group(1) @binding(13) var out_normal: texture_storage_2d<rgba16float, write>;
-// Samples: lit (bit 0), walked (it faced the sun, bit 1), a hit (bit 2);
-// its distance's bits; its slope's normal (`pack_unit`, 0: none).
-@group(1) @binding(9) var out_sun_samples: texture_storage_2d<rgba32uint, write>;
-@group(1) @binding(10) var sun_samples: texture_2d<u32>;
-// Hits no sample serves: their count and pixels (x | y << 16), and the
-// workgroups of their indirect dispatch (x, 1, 1).
-struct Fallbacks {
-    count: atomic<u32>,
-    pixels: array<u32>,
-}
-@group(1) @binding(11) var<storage, read_write> fallbacks: Fallbacks;
-@group(1) @binding(12) var<storage, read_write> fallback_groups: array<atomic<u32>, 3>;
 
 // A hit's face: its unit normal, the length of a cell across it; the
-// normal it is lit with, and how far (cells) its sun and sky rays ignore
-// what they meet (natural steps and cells of a pixel or less: `shading`);
-// the slope's normal there (zero: none); how far a local light's ray
-// ignores (cells of a pixel or less alone: a lamp near the ground meets
-// the real steps, and a step's skip could pass what stands beside the lamp,
-// or the lamp itself).
+// normal it is lit with, how far (cells) its sky and occlusion rays ignore
+// what they meet (natural steps and cells of a pixel or less: `shading`),
+// and the slope's normal there (zero: none).
 struct Face {
     normal: vec3<f32>,
     cell: f32,
     shading: vec3<f32>,
     skip: f32,
     ground: vec3<f32>,
-    light_skip: f32,
 }
 
 // The top of the column `d` cells from `cell` (chunk `slot`'s cells) within
@@ -2687,7 +2605,7 @@ fn face_rule(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, position: vec3<f3
     let axis_world = select(select(c.m2.xyz, c.m1.xyz, axis == 1u), c.m0.xyz, axis == 0u);
     let normal = normalize(axis_world) * select(-1.0, 1.0, sign == 1u);
     let cell_m = length(axis_world);
-    var out = FaceRule(Face(normal, cell_m, normal, 0.0, vec3<f32>(0.0), 0.0), c, 0.0, 0.0, false, vec3<f32>(0.0), true);
+    var out = FaceRule(Face(normal, cell_m, normal, 0.0, vec3<f32>(0.0)), c, 0.0, 0.0, false, vec3<f32>(0.0), true);
     let small = 1.0 - smoothstep(1.0, 3.0, params.planet.y / max(pixel_m, 1e-6));
     out.coarse = max(under_refined(key, length(c.m0.xyz) / max(pixel_m, 1e-6)), small);
     // Natural steps only: the leaf stores the heightfield's slope where it
@@ -2744,7 +2662,6 @@ fn face_lit(rule: FaceRule, slot: u32, cell: vec3<i32>, ground_known: vec3<f32>)
         skip_w = max(skip_w, smoothing * clamp(2.0 * length(cross(ground, normal)), 0.0, 1.0));
     }
     f.skip = 2.0 * skip_w;
-    f.light_skip = 2.0 * rule.coarse;
     return f;
 }
 
@@ -2919,28 +2836,7 @@ fn skip_along(f: Face, dir: vec3<f32>) -> f32 {
     return f.skip * f.cell * clamp(0.75 / max(rise, 1e-3), 1.0, 12.0);
 }
 
-// Face `f` with its skip along `dir` (`skip_along`) no longer than `reach`
-// (m). A lamp's ray skips what lies within the hit's own pixel at most: a
-// step farther along casts a shadow wider than a pixel (a cell-high
-// riser's runs 1 / rise cells), which rough ground shows.
-fn skip_within(f: Face, dir: vec3<f32>, reach: f32) -> Face {
-    var g = f;
-    let along = skip_along(f, dir);
-    if along > reach { g.skip = f.skip * reach / along; }
-    return g;
-}
-
 // WALK {
-// Whether the hit at pixel `q` (distance `t`, face `f`) sees along `dir` to
-// distance `range` (the sun: as far as the world goes; a light: to it).
-// `through`: from the far side of the hit's cell (a light behind a material
-// that lets light through reaches its face through the cell).
-fn hit_walk(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face, dir: vec3<f32>, range: f32, through: bool) -> f32 {
-    let org = pixel_ray(q, size) * t + f.normal * (f.cell * select(0.01, -1.01, through));
-    let end = walk(Walk(slot, chunk_keys[slot], vec3<i32>(0), vec3<i32>(64), true), org, dir, select(skip_along(f, dir), 0.0, through), range, fade_dither(q), 96u, false, q);
-    return select(1.0, 0.0, end.hit);
-}
-
 // The share of the sky the hit at pixel `q` (distance `t`, face `f`, chunk
 // `slot`) sees: cosine-weighted rays about the planet's up, turned each
 // frame (the denoiser gathers them); an occluder near the range end shades less (no
@@ -2958,7 +2854,7 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
     // distance: these rays keep the nearer (no less than a few cells).
     if params.sky.x > 0.0 { range = clamp(params.sky.x, 4.0 * f.cell, range); }
     let org = pixel_ray(q, size) * t + f.normal * (f.cell * 0.01);
-    let turn = select(f32(params.table.w % 64u) * 0.618034, 0.0, steady_shadows());
+    let turn = f32(params.table.w % 64u) * 0.618034;
     var open = 0.0;
     var total = 0.0;
     let rays = params.lighting.x;
@@ -2984,7 +2880,7 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
 
 // The pixel 4x4 block `b` samples this frame (16 frames visit them all).
 fn sky_pixel(b: vec2<u32>, size: vec2<u32>) -> vec2<u32> {
-    let turn = select((params.table.w * 7u) & 15u, 5u, steady_shadows());
+    let turn = (params.table.w * 7u) & 15u;
     return min(b * 4u + vec2<u32>(turn & 3u, turn >> 2u), size - 1u);
 }
 
@@ -3041,65 +2937,9 @@ fn sky_at(p: vec2<i32>, at_hit: vec3<f32>, reach: f32, size: vec2<u32>) -> f32 {
     return textureLoad(sky_samples, block, 0).x;
 }
 
-// Whether hit face `f` at pixel `q` (distance `t`) is of cells under a
-// pixel and a half: the sun's occlusion maps light it (`shadow`).
-fn sub_pixel(f: Face, q: vec2<u32>, size: vec2<u32>, t: f32) -> bool {
-    return f.cell < 1.5 * pixel_width(q, size, t);
-}
-
-// The pixel block `b` samples this frame.
-fn sample_pixel(b: vec2<u32>, size: vec2<u32>) -> vec2<u32> {
-    let turn = params.table.w & 3u;
-    return min(b * 2u + vec2<u32>(turn & 1u, (turn >> 1u) ^ (turn & 1u)), size - 1u);
-}
-
-// One thread a 2x2 block: dispatch over half the size.
-@compute @workgroup_size(8, 8)
-fn shadow_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 2u);
-    let size = textureDimensions(hit_distance);
-    let half = (size + 1u) / 2u;
-    if id.x >= half.x || id.y >= half.y { return; }
-    let q = sample_pixel(id.xy, size);
-    let v = textureLoad(hit_visibility, vec2<i32>(q), 0).xy;
-    if !pass_pixel(v.x) { return; }
-    var sample = vec4<u32>(0u);
-    if v.x != NONE {
-        if exact_level(key_level(chunk_keys[v.x].x)) { return; }
-        let t = textureLoad(hit_distance, vec2<i32>(q), 0).r;
-        let f = hit_face(v, vec3<f32>(0.0), q, size, t);
-        sample = vec4<u32>(4u, bitcast<u32>(t), select(0u, pack_unit(f.ground), dot(f.ground, f.ground) > 0.0), 0u);
-        if dot(f.shading, params.sun.xyz) > 0.0 && !sub_pixel(f, q, size, t) { sample.x |= 2u | u32(hit_walk_fine(q, size, v.x, t, f, sun_ray(sun_point(q)), 1e30, false)); }
-    }
-    textureStore(out_sun_samples, vec2<i32>(id.xy), sample);
-}
-
-// `shadow_sample` for the hits of exact levels (after it).
-@compute @workgroup_size(8, 8)
-fn shadow_sample_far(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 2u);
-    let size = textureDimensions(hit_distance);
-    let half = (size + 1u) / 2u;
-    if id.x >= half.x || id.y >= half.y { return; }
-    let q = sample_pixel(id.xy, size);
-    let v = textureLoad(hit_visibility, vec2<i32>(q), 0).xy;
-    if v.x == NONE || !ours(v.x) || !exact_level(key_level(chunk_keys[v.x].x)) { return; }
-    var sample = vec4<u32>(0u);
-    {
-        let t = textureLoad(hit_distance, vec2<i32>(q), 0).r;
-        let f = hit_face(v, vec3<f32>(0.0), q, size, t);
-        sample = vec4<u32>(4u, bitcast<u32>(t), select(0u, pack_unit(f.ground), dot(f.ground, f.ground) > 0.0), 0u);
-        if dot(f.shading, params.sun.xyz) > 0.0 && !sub_pixel(f, q, size, t) { sample.x |= 2u | u32(hit_walk(q, size, v.x, t, f, sun_ray(sun_point(q)), 1e30, false)); }
-    }
-    textureStore(out_sun_samples, vec2<i32>(id.xy), sample);
-}
-
 // The scene's depth before the chunks publish theirs: the meshes'
 // (reversed, 0 where none).
 @group(1) @binding(27) var scene_depth: texture_depth_2d;
-
-// A listed pixel whose mesh walks, not its hit (`shadow_fallback`).
-const MESH_PIXEL: u32 = 0x8000u;
 
 // The mesh point at pixel `q` (eye-relative), w 1; w 0 where no mesh.
 fn mesh_point(q: vec2<u32>, size: vec2<u32>) -> vec4<f32> {
@@ -3108,12 +2948,6 @@ fn mesh_point(q: vec2<u32>, size: vec2<u32>) -> vec4<f32> {
     let ndc = vec2<f32>((f32(q.x) + 0.5) / f32(size.x) * 2.0 - 1.0, 1.0 - (f32(q.y) + 0.5) / f32(size.y) * 2.0);
     let h = params.inverse_view_proj * vec4<f32>(ndc, d, 1.0);
     return vec4<f32>(h.xyz / h.w, 1.0);
-}
-
-// Whether the mesh point `org` (eye-relative) at pixel `q` sees along `dir`
-// to distance `range` (`point_walk`).
-fn mesh_walk(q: vec2<u32>, org: vec3<f32>, v: vec2<u32>, dir: vec3<f32>, range: f32) -> f32 {
-    return select(1.0, 0.0, point_walk(q, org, v, dir, range, false).hit);
 }
 
 // The chunk pixel `v`'s points are placed by: its hit's, else the one its
@@ -3367,503 +3201,57 @@ fn enter_volume(org: vec3<f32>, dir: vec3<f32>, t_end: f32, r: i32) -> Entry {
     return out;
 }
 
-// Whether a point `org` (eye-relative) sees along `dir` past this pass's
-// volume (`enter_volume`), for a pixel `q` of dither `r`.
-fn sees_past(org: vec3<f32>, dir: vec3<f32>, r: i32, q: vec2<u32>) -> f32 {
-    let e = enter_volume(org, dir, 1e30, r);
-    if e.kind == 2u { return 1.0; }
-    if e.kind == 1u { return 0.0; }
-    return select(1.0, 0.0, walk(e.walk, org, dir, e.t, 1e30, r, 96u, false, q).hit);
-}
-
-// The share of each pixel's light its sun samples give stochastically
-// (helio-pass-tsr's STOCHASTIC_MASK: TSR integrates it rather than reject
-// history): a terrain hit facing the sun whose cells are one and a half to
-// three pixels wide, where the 2x2 blocks' rotating samples and the sun
-// disk's points cross cells the denoiser cannot tell apart. Steady
-// shadows, meshes and smaller cells (`sun_occlusion`), faces turned from
-// the sun and larger cells: none.
-@group(1) @binding(64) var out_stochastic: texture_storage_2d<rgba8unorm, write>;
-
-// The sun's occlusion pages this frame's pixels read (a bit a page of each
-// level's window: `ChunkWorld::draw_sun_occlusion` reads them back and
-// traces those missing; set by the lights' `sun_occlusion_request`).
-@group(1) @binding(66) var<storage, read_write> sun_requests: array<atomic<u32>>;
-
-// The sun at camera-relative `p` (receiver normal `n`) by its occlusion
-// pages, for pixel `q` `footprint` m wide, asked for (by one pixel of each
-// 2x2 block a frame, turning: a page spans dozens of pixels): the share
-// from the first level resident from the footprint's up to `coarser`
-// levels coarser (no further looked at), or -1 where none is (the pixel
-// walks).
-fn sun_by_pages(p: vec3<f32>, n: vec3<f32>, footprint: f32, q: vec2<u32>, coarser: u32) -> f32 {
-    let turn = params.table.w & 3u;
-    if all((q & vec2<u32>(1u)) == vec2<u32>(turn & 1u, turn >> 1u)) {
-        sun_occlusion_request(p, footprint);
-    }
-    let seen = sun_occlusion_at(p, n, footprint, coarser);
-    return select(-1.0, seen.x, seen.y > 0.0);
-}
-
-fn stochastic_share(p: vec2<i32>, size: vec2<u32>, v: vec2<u32>, mesh: vec4<f32>) -> f32 {
-    if v.x == NONE || steady_shadows() { return 0.0; }
-    let t = textureLoad(hit_distance, p, 0).r;
-    if mesh.w > 0.0 && length(mesh.xyz) < t { return 0.0; }
-    let c = chunk_frame(v.x);
-    let axis = (v.y >> 18u) & 3u;
-    let n = select(select(c.m2.xyz, c.m1.xyz, axis == 1u), c.m0.xyz, axis == 0u) * select(-1.0, 1.0, ((v.y >> 20u) & 1u) == 1u);
-    if dot(n, params.sun.xyz) <= 0.0 { return 0.0; }
-    let cells = length(c.m0.xyz) / max(pixel_width(vec2<u32>(p), size, t), 1e-6);
-    return select(1.0 - smoothstep(1.5, 3.0, cells), 0.0, cells < 1.5);
-}
-
+// Computes each visible terrain pixel's world shading normal and its sky
+// occlusion sample (`out_normal`, zero where a mesh stands in front or on sky
+// pixels: `publish` and `scene_demand` read that zero to skip occluded hits).
 @compute @workgroup_size(8, 8)
-fn shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn shade_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
     let id = rect_id(gid, 1u);
     let size = textureDimensions(hit_distance);
     if id.x >= size.x || id.y >= size.y { return; }
     let p = vec2<i32>(id.xy);
-    let sun = params.sun.xyz;
     let v = textureLoad(hit_visibility, p, 0).xy;
     if !pass_pixel(v.x) { return; }
-    textureStore(out_stochastic, p, vec4<f32>(stochastic_share(p, size, v, mesh_point(id.xy, size)), 0.0, 0.0, 0.0));
-    // A mesh in front of the hit (or the sky): the sun's occlusion pages
-    // at its pixel's footprint (a texture read where a walk cost a pixel's
-    // own, and steady from frame to frame: shared walks flicker across
-    // grass); where they are not there yet, its own walk, listed.
     let mesh = mesh_point(id.xy, size);
     if mesh.w > 0.0 && (v.x == NONE || length(mesh.xyz) < textureLoad(hit_distance, p, 0).r) {
         textureStore(out_normal, p, vec4<f32>(0.0));
-        // Meshes take a level at most one coarser (grass near the eye walks
-        // rather than read texels four times its pixels).
-        let seen = sun_by_pages(to_world(mesh.xyz), vec3<f32>(0.0), pixel_width(id.xy, size, length(mesh.xyz)), id.xy, 1u);
-        if seen >= 0.0 && !steady_shadows() {
-            store_sun(p, size, seen, 1.0, 0.0, true);
-            return;
-        }
-        let n = atomicAdd(&fallbacks.count, 1u);
-        fallbacks.pixels[n] = id.x | MESH_PIXEL | (id.y << 16u);
-        atomicMax(&fallback_groups[0], n / 64u + 1u);
         return;
     }
     if v.x == NONE {
         textureStore(out_normal, p, vec4<f32>(0.0));
-        store_walked(p, size, 1.0, 1.0, 0.0);
         return;
     }
     let t = textureLoad(hit_distance, p, 0).r;
-    // Its block's sample, then the nearer neighbours' (towards the pixel's
-    // side of its block): the first within four of its cells (or eight
-    // pixels' widths: cells under a pixel, a grazing slope) lends its
-    // slope's normal, the first of those that walked its sunlight.
     let at_hit = pixel_ray(id.xy, size) * t;
     let reach = max(4.0 * length(chunk_frame(v.x).m0.xyz), 8.0 * pixel_width(id.xy, size, t));
-    let half = vec2<i32>((size + 1u) / 2u);
-    let block = p / 2;
-    let toward = vec2<i32>(p & vec2<i32>(1)) * 2 - 1;
-    let blocks = array<vec2<i32>, 4>(block, block + vec2<i32>(toward.x, 0), block + vec2<i32>(0, toward.y), block + toward);
-    var ground = vec3<f32>(0.0);
-    var sampled = 0u;
-    var own = 0.0;
-    let steady = steady_shadows();
-    for (var b = 0u; b < 4u; b++) {
-        let at = blocks[b];
-        if steady || any(at < vec2<i32>(0)) || any(at >= half) { continue; }
-        let s = textureLoad(sun_samples, at, 0);
-        if (s.x & 4u) == 0u || distance(pixel_ray(sample_pixel(vec2<u32>(at), size), size) * bitcast<f32>(s.y), at_hit) > reach { continue; }
-        if dot(ground, ground) == 0.0 && s.z != 0u { ground = unpack_unit(s.z); }
-        if sampled == 0u && (s.x & 2u) != 0u {
-            sampled = 2u | (s.x & 1u);
-            own = select(0.0, 1.0, all(sample_pixel(vec2<u32>(at), size) == id.xy));
-        }
-    }
-    let f = hit_face(v, ground, id.xy, size, t);
-    // Lit in the world (the denoiser's and lighting's frame).
+    let f = hit_face(v, vec3<f32>(0.0), id.xy, size, t);
     textureStore(out_normal, p, vec4<f32>(to_world(f.shading), sky_at(p, at_hit, reach, size)));
-    var lit = 0.0;
-    var walks = false;
-    var paged = false;
-    let footprint = pixel_width(id.xy, size, t);
-    if dot(f.shading, sun) <= 0.0 {
-        own = 1.0;
-        // A material that lets light through, its back to the sun: the sun
-        // where it reaches its far side, by the sun's occlusion pages (a
-        // texture read, steady from frame to frame). The share it lets
-        // through is its surface's (`voxel_surface`), as every light's.
-        let through = material_transmission(slot_material((v.y >> 21u) & 31u));
-        if dot(f.normal, sun) < 0.0 && through > 0.0 {
-            let back = to_world(at_hit - f.normal * (1.5 * f.cell));
-            sun_occlusion_request(back, footprint);
-            lit = sun_occlusion(back, vec3<f32>(0.0), footprint);
-            paged = true;
-        }
-    } else if sub_pixel(f, id.xy, size, t) && !steady {
-        // Cells under a pixel and a half: their own sun is aliasing (each
-        // frame's jitter and samples land on other cells), so the sun's
-        // occlusion pages', steady from frame to frame, their texels about
-        // the pixel's footprint; against the slope's plane, so the steps
-        // across a texel do not shade it, and from as far up the sun as a
-        // walk starts (past the steps it stands among). Not there yet: its
-        // own walk.
-        let lifted = to_world(at_hit + f.normal * (0.5 * f.cell) + sun * skip_along(f, sun));
-        // Any level resident: while a page comes the pixel reads a coarser
-        // one (as virtual shadow maps fall back) rather than walk.
-        lit = sun_by_pages(lifted, to_world(f.shading), footprint, id.xy, 32u);
-        own = 1.0;
-        walks = lit < 0.0;
-        paged = !walks;
-    } else {
-        lit = f32(sampled & 1u);
-        walks = sampled == 0u;
-    }
-    if walks {
-        let n = atomicAdd(&fallbacks.count, 1u);
-        fallbacks.pixels[n] = id.x | (id.y << 16u);
-        atomicMax(&fallback_groups[0], n / 64u + 1u);
-        return;
-    }
-    store_sun(p, size, lit, own, 1.0, paged);
 }
 
-// The listed hits' and meshes' own walks: dispatched indirectly, 64 a
-// workgroup.
-@compute @workgroup_size(64)
-fn shadow_fallback(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= atomicLoad(&fallbacks.count) { return; }
-    let packed = fallbacks.pixels[id.x];
-    let q = vec2<u32>(packed & 0x7fffu, packed >> 16u);
-    let size = textureDimensions(hit_distance);
-    let v = textureLoad(hit_visibility, vec2<i32>(q), 0).xy;
-    if !pass_pixel(v.x) { return; }
-    if (packed & MESH_PIXEL) != 0u {
-        store_walked(vec2<i32>(q), size, mesh_walk(q, mesh_point(q, size).xyz, v, params.sun.xyz, 1e30), 1.0, 0.0);
-        return;
-    }
-    let t = textureLoad(hit_distance, vec2<i32>(q), 0).r;
-    let f = hit_face(v, vec3<f32>(0.0), q, size, t);
-    // Steady shadows: the disk's points averaged (the reference).
-    var lit = 0.0;
-    if steady_shadows() {
-        for (var i = 0u; i < SUN_DISK_RAYS; i++) {
-            lit += hit_walk(q, size, v.x, t, f, sun_ray(sun_disk_point(i)), 1e30, false);
-        }
-        lit /= f32(SUN_DISK_RAYS);
-    } else {
-        lit = hit_walk(q, size, v.x, t, f, sun_ray(sun_point(q)), 1e30, false);
-    }
-    store_walked(vec2<i32>(q), size, lit, 1.0, 1.0);
-}
-
-// Shadows across volumes: once every hit has its own volume's sun, each
-// volume that can shade another's (`ChunkWorld::draw`: a pass a caster,
-// over the screen rectangle its shadow can fall on) walks from every other
-// volume's lit hit, and from the meshes the first pass did not walk,
-// towards the sun (the same ray as their own walk: the disk's points with
-// steady shadows) from where the ray enters it (`enter_volume`); a hit
-// shades the pixel. Pixels the sun's occlusion pages lit are left: every
-// volume is traced into them.
-@compute @workgroup_size(8, 8)
-fn shadow_cross(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 1u);
-    let size = textureDimensions(hit_distance);
-    if id.x >= size.x || id.y >= size.y { return; }
-    let p = vec2<i32>(id.xy);
-    let at = u32(p.y) * size.x + u32(p.x);
-    let word = unpack4x8unorm(out_sun_raw[at]);
-    if word.x == 0.0 || word.w > 0.5 { return; }
-    let v = textureLoad(hit_visibility, p, 0).xy;
-    var org = vec3<f32>(0.0);
-    let mesh = mesh_point(id.xy, size);
-    if mesh.w > 0.0 && (v.x == NONE || length(mesh.xyz) < textureLoad(hit_distance, p, 0).r) {
-        if params.volume.y == 0u { return; }
-        org = mesh.xyz;
-    } else {
-        if v.x == NONE || ours(v.x) { return; }
-        org = pixel_ray(id.xy, size) * textureLoad(hit_distance, p, 0).r;
-    }
-    let r = fade_dither(id.xy);
-    // One walk in the kernel (each call site of a walk is a long compile).
-    let steady = steady_shadows();
-    let rays = select(1u, SUN_DISK_RAYS, steady);
-    var lit = 0.0;
-    for (var i = 0u; i < rays; i++) {
-        let u = select(sun_point(id.xy), sun_disk_point(i), steady);
-        lit += sees_past(org, sun_ray(u), r, id.xy);
-    }
-    lit /= f32(rays);
-    if lit >= 1.0 { return; }
-    out_sun_raw[at] = pack4x8unorm(vec4<f32>(word.x * lit, 1.0, word.z, 0.0));
-}
-
-// ---- 4b. Local lights' terrain shadows ----
-// The terrain shadows the scene's point and spot lights the way it does the
-// sun: meshes cast into the lights' shadow maps, the terrain by walks. A
-// pixel's lights are those of its tile's list (Helio's light culling: 16 px
-// tiles, 64 lights a tile) that are shadowed and reach it; bit i of its
-// first word of `local_seen` (a row of the frame after another) says whether it
-// sees the tile's light i past the terrain (the first 32; the others, and
-// pixels without terrain, are seen); the denoiser (4c) turns those into
-// what deferred lighting multiplies each light by. As the sun's: a hit of each 2x2 block (turning each
-// frame) walks to all its lights (`local_sample`), its block's hits within
-// reach take its word, the others (and meshes in front of the terrain)
-// walk their own.
+// ---- 4b. Sky occlusion denoising ----
+// `sky_sample` traces sky rays for one pixel per 4x4 block (rotating each
+// frame); these passes accumulate sky visibility along hits' motion, run two
+// variance-guided surface-preserving à-trous passes, and resolve to the
+// current frame's jittered sample position into `out_sky` for G-buffer AO.
+//
+// `history` holds four halves per pixel (`vec2<u32>`): long mean, long second
+// moment, short mean, and frames accumulated. `geometry` holds view depth
+// (f32 bits, 0 for no terrain hit) and packed normal (`pack_unit`).
+// `filter_in` / `out_filter` hold two halves per pixel (`u32`): sky mean and
+// variance.
 @group(1) @binding(29) var hit_normals: texture_2d<f32>;
-// The second: 1 where the word is the pixel's own walks', 0 where a
-// neighbour's.
-@group(1) @binding(30) var<storage, read_write> local_seen: array<vec2<u32>>;
-// The lights' light list (`GpuLight`, `//!use light_list`) and its tile
-// lists.
-@group(1) @binding(31) var<storage, read> scene_lights: array<GpuLight>;
-@group(1) @binding(32) var<storage, read> tile_light_lists: array<u32>;
-@group(1) @binding(33) var<storage, read> tile_light_counts: array<u32>;
-// A sample a 2x2 block (`local_sample`, rows of the half frame): its word,
-// its hit's distance (0: none).
-@group(1) @binding(34) var<storage, read_write> local_samples: array<vec2<u32>>;
 
-// Whether light `light` (in a tile's list) wants the terrain's shadow at
-// eye-relative point `at`: a shadowed point or spot light that reaches it,
-// toward which the surface (normal `n`, none: any) faces, or that is behind a
-// surface that lets light through (`transmits`: two-sided foliage, lit from
-// behind through its cell: `back`). Its direction and distance from the point.
-struct LightReach {
-    walk: bool,
-    dir: vec3<f32>,
-    range: f32,
-    back: bool,
-}
-
-fn light_reach(light: GpuLight, at: vec3<f32>, n: vec3<f32>, transmits: bool) -> LightReach {
-    var none: LightReach;
-    // Shadows as the lights request them (the caster kinds it skips: both,
-    // none of the terrain's).
-    if light.light_type == LIGHT_DIRECTIONAL || !light_shadow_requested(light) || (light._pad & 48u) == 48u { return none; }
-    // The light in the volume's frame (eye-relative).
-    let to = to_local(light.position_range.xyz - params.light_eye.xyz) - at;
-    let range = length(to);
-    if range > light.position_range.w || range < 1e-4 { return none; }
-    let dir = to / range;
-    let back = dot(n, n) > 0.0 && dot(n, dir) <= 0.0;
-    if back && !transmits { return none; }
-    if light.light_type == LIGHT_SPOT && dot(-dir, normalize(to_local(light.direction_outer.xyz))) < light.direction_outer.w { return none; }
-    return LightReach(true, dir, range, back);
-}
-
-// The tile list of pixel `p` (its first entry, its count up to
-// `lights.x`).
-fn light_tile(p: vec2<u32>, size: vec2<u32>) -> vec2<u32> {
-    let tiles_x = (size.x + LIGHT_TILE_SIZE - 1u) / LIGHT_TILE_SIZE;
-    let tile = (p.y / LIGHT_TILE_SIZE) * tiles_x + p.x / LIGHT_TILE_SIZE;
-    return vec2<u32>(tile * LIGHT_MAX_PER_TILE, min(tile_light_counts[tile], params.lights.x));
-}
-
-// WALK {
-// The local lights the hit at pixel `q` (chunk `slot`, distance `t`) sees.
-fn hit_lights(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32) -> u32 {
-    let list = light_tile(q, size);
-    let at = pixel_ray(q, size) * t;
-    let n = to_local(textureLoad(hit_normals, vec2<i32>(q), 0).xyz);
-    let v = textureLoad(hit_visibility, vec2<i32>(q), 0).xy;
-    let transmits = material_transmission(slot_material((v.y >> 21u) & 31u)) > 0.0;
-    var seen = 0xffffffffu;
-    var face: Face;
-    var faced = false;
-    for (var i = 0u; i < list.y; i++) {
-        let reach = light_reach(scene_lights[tile_light_lists[list.x + i]], at, n, transmits);
-        if !reach.walk { continue; }
-        if !faced {
-            face = hit_face(v, vec3<f32>(0.0), q, size, t);
-            faced = true;
-        }
-        // Short of the light: the cell a lamp stands in does not shade it.
-        var lit = face;
-        lit.skip = face.light_skip;
-        lit = skip_within(lit, reach.dir, pixel_width(q, size, t));
-        if hit_walk(q, size, slot, t, lit, reach.dir, reach.range - face.cell, reach.back) < 0.5 { seen &= ~(1u << i); }
-    }
-    return seen;
-}
-// } WALK
-
-// Whether pixel `p`'s hit is the terrain's (no mesh in front of it), and
-// of a fine level (`fine`) or an exact one.
-fn local_hit(p: vec2<u32>, size: vec2<u32>, v: vec2<u32>, t: f32, fine: bool) -> bool {
-    if v.x == NONE || !ours(v.x) || exact_level(key_level(chunk_keys[v.x].x)) == fine { return false; }
-    let mesh = mesh_point(p, size);
-    return !(mesh.w > 0.0 && length(mesh.xyz) < t);
-}
-
-// The hit of block `b` this frame (`sample_pixel`): its word and distance.
-fn store_local_sample(b: vec2<u32>, size: vec2<u32>, fine: bool) {
-    let half = (size + 1u) / 2u;
-    let q = sample_pixel(b, size);
-    let v = textureLoad(hit_visibility, vec2<i32>(q), 0).xy;
-    let t = textureLoad(hit_distance, vec2<i32>(q), 0).r;
-    if !local_hit(q, size, v, t, fine) {
-        // The other kernel's, or none (a mesh, the sky); another volume's
-        // pass writes its own.
-        if fine && pass_pixel(v.x) { local_samples[b.y * half.x + b.x] = vec2<u32>(0xffffffffu, 0u); }
-        return;
-    }
-    var seen = 0xffffffffu;
-    if fine { seen = hit_lights_fine(q, size, v.x, t); } else { seen = hit_lights(q, size, v.x, t); }
-    local_samples[b.y * half.x + b.x] = vec2<u32>(seen, bitcast<u32>(t));
-}
-
-// One thread a 2x2 block: dispatch over half the size (the fine levels'
-// hits, then the exact levels').
-@compute @workgroup_size(8, 8)
-fn local_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 2u);
-    let size = textureDimensions(hit_distance);
-    let half = (size + 1u) / 2u;
-    if id.x >= half.x || id.y >= half.y || params.light_eye.w == 0.0 { return; }
-    store_local_sample(id.xy, size, true);
-}
-
-@compute @workgroup_size(8, 8)
-fn local_sample_far(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 2u);
-    let size = textureDimensions(hit_distance);
-    let half = (size + 1u) / 2u;
-    if id.x >= half.x || id.y >= half.y || params.light_eye.w == 0.0 { return; }
-    store_local_sample(id.xy, size, false);
-}
-
-// Pixel `p`'s hit (distance `t`, chunk `slot`) from its block's sample, or
-// its nearer neighbours' (towards its side of its block): the first within
-// reach of it (a slope's cells, a pixel's width), else NONE (steady
-// shadows: none).
-fn local_reuse(p: vec2<u32>, size: vec2<u32>, slot: u32, t: f32) -> u32 {
-    if steady_shadows() { return NONE; }
-    let half = vec2<i32>((size + 1u) / 2u);
-    let at_hit = pixel_ray(p, size) * t;
-    let reach = max(4.0 * length(chunk_frame(slot).m0.xyz), 8.0 * pixel_width(p, size, t));
-    let block = vec2<i32>(p) / 2;
-    let toward = vec2<i32>(vec2<i32>(p) & vec2<i32>(1)) * 2 - 1;
-    let blocks = array<vec2<i32>, 4>(block, block + vec2<i32>(toward.x, 0), block + vec2<i32>(0, toward.y), block + toward);
-    for (var b = 0u; b < 4u; b++) {
-        let at = blocks[b];
-        // Blocks of another light tile list another tile's lights.
-        if any(at < vec2<i32>(0)) || any(at >= half) || any(at * 2 / i32(LIGHT_TILE_SIZE) != vec2<i32>(p) / i32(LIGHT_TILE_SIZE)) { continue; }
-        let s = local_samples[u32(at.y) * u32(half.x) + u32(at.x)];
-        if s.y != 0u && distance(pixel_ray(sample_pixel(vec2<u32>(at), size), size) * bitcast<f32>(s.y), at_hit) <= reach { return s.x; }
-    }
-    return NONE;
-}
-
-// `local_reuse`, and whether the word is the pixel's own (its block's
-// sample this frame, or NONE: its walks to come).
-fn local_word(p: vec2<u32>, size: vec2<u32>, slot: u32, t: f32) -> vec2<u32> {
-    let word = local_reuse(p, size, slot, t);
-    return vec2<u32>(word, u32(word == NONE || all(sample_pixel(p / 2u, size) == p)));
-}
-
-// The fine levels' hits (no mesh in front of them): a sample's word, else
-// their own walks.
-@compute @workgroup_size(8, 8)
-fn local_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 1u);
-    let size = textureDimensions(hit_distance);
-    if id.x >= size.x || id.y >= size.y { return; }
-    let v = textureLoad(hit_visibility, vec2<i32>(id.xy), 0).xy;
-    let t = textureLoad(hit_distance, vec2<i32>(id.xy), 0).r;
-    if !local_hit(id.xy, size, v, t, true) { return; }
-    var seen = vec2<u32>(0xffffffffu, 1u);
-    if params.light_eye.w > 0.0 {
-        seen = local_word(id.xy, size, v.x, t);
-        if seen.x == NONE { seen.x = hit_lights_fine(id.xy, size, v.x, t); }
-    }
-    local_seen[id.y * size.x + id.x] = seen;
-}
-
-// Every other pixel (after `local_shadow`): the exact levels' hits (as the
-// fine ones), meshes in front of the terrain (their own walks), the sky
-// (all seen).
-@compute @workgroup_size(8, 8)
-fn local_shadow_far(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 1u);
-    let size = textureDimensions(hit_distance);
-    if id.x >= size.x || id.y >= size.y { return; }
-    let p = vec2<i32>(id.xy);
-    let v = textureLoad(hit_visibility, p, 0).xy;
-    if !pass_pixel(v.x) { return; }
-    let t = textureLoad(hit_distance, p, 0).r;
-    if local_hit(id.xy, size, v, t, true) { return; }
-    var seen = vec2<u32>(0xffffffffu, 1u);
-    if params.light_eye.w > 0.0 {
-        let mesh = mesh_point(id.xy, size);
-        if mesh.w > 0.0 && (v.x == NONE || length(mesh.xyz) < t) {
-            let list = light_tile(id.xy, size);
-            for (var i = 0u; i < list.y; i++) {
-                let reach = light_reach(scene_lights[tile_light_lists[list.x + i]], mesh.xyz, vec3<f32>(0.0), false);
-                if reach.walk && mesh_walk(id.xy, mesh.xyz, v, reach.dir, reach.range) < 0.5 { seen.x &= ~(1u << i); }
-            }
-        } else if v.x != NONE {
-            seen = local_word(id.xy, size, v.x, t);
-            if seen.x == NONE { seen.x = hit_lights(id.xy, size, v.x, t); }
-        }
-    }
-    local_seen[id.y * size.x + id.x] = seen;
-}
-
-// ---- 4c. Denoising ----
-// The walks above sample: a sun ray a 2x2 block, sky rays a 4x4 block,
-// local lights a 2x2 block, the sampled pixel turning each frame, every
-// hit taking a sample near it. These passes turn that into each term's
-// visibility (cf. NVIDIA's SIGMA): a temporal accumulation of each term
-// along the hits' motion, filters guided by the terms' variance that keep
-// to a surface (its plane and normal), and a resolve to where this frame's
-// jitter put each pixel's sample.
-//
-// Each term keeps a long history (stable) and a short one (a sample
-// block's cycle). A pixel's own sample (its walk, once a cycle) weighs more
-// than one lent by a neighbour, so the history keeps to the pixel's own
-// shadow, sharp. The sun's and the lights' histories are clamped to the
-// range of what the samples around show this frame, so a moved light or
-// sun, an edit, shows at once where they all agree; where the short history
-// leaves the long one (beside a moved shadow's edge; the sky's anywhere),
-// the long one restarts from it. Steady shadows (every hit its own walk)
-// pass the walks' own.
-//
-// Kept two frames in turn, two words a pixel (rows of the frame): `history`,
-// the sun's mean, the sky's mean and second moment, the sky's frames
-// accumulated (halves); `history_short`, the short histories and the sun's
-// samples' weight accumulated (halves); `geometry`, the hits they are for:
-// view depth (f32 bits, 0: no terrain hit) and normal (`pack_unit`). The
-// filters read only `geometry` and their terms (the means and their
-// variance, halves).
-
-// A term accumulates at most `lighting.z` (sun) and `lighting.w` (sky)
-// frames: the sun's samples visit a block's pixels in 4 frames, the sky's
-// in 16 (their rays turn over 64). The short histories hold a cycle.
-// A pixel's sun sample weighs 1 where it is its own, this where a
-// neighbour's; a frame's mean weight.
-const SUN_BORROWED: f32 = 0.05;
-const SUN_FRAME_WEIGHT: f32 = 0.25 + 0.75 * SUN_BORROWED;
-const SUN_SHORT: f32 = 4.0;
 const SKY_SHORT: f32 = 8.0;
-// How far the long history may stray from the short one before it
-// restarts from it (a cycle's own swing stays inside).
-const SUN_LAG: f32 = 0.3;
 const SKY_LAG: f32 = 0.25;
-// A pixel's neighbourhood for the history's clamp: 9x9 pixels, a few of
-// each term's sample blocks. (The sky's samples, four rays a 4x4 block,
-// swing too far from frame to frame for a clamp to their neighbourhood.)
-const CLAMP_RADIUS: i32 = 4;
 
-// The walked sun (`shadow`, `shadow_fallback`): x lit, y 1 where the
-// pixel's own walk's, z 1 where a terrain hit is shown (no mesh in front
-// of it, not the sky).
-@group(1) @binding(40) var<storage, read> sun_raw: array<u32>;
 @group(1) @binding(42) var<storage, read> history_prev: array<vec2<u32>>;
 @group(1) @binding(43) var<storage, read> geometry_prev: array<vec2<u32>>;
 @group(1) @binding(44) var<storage, read_write> out_history: array<vec2<u32>>;
 @group(1) @binding(45) var<storage, read_write> out_geometry: array<vec2<u32>>;
-@group(1) @binding(54) var<storage, read> history_short_prev: array<vec2<u32>>;
-@group(1) @binding(55) var<storage, read_write> out_history_short: array<vec2<u32>>;
-@group(1) @binding(46) var<storage, read> filter_in: array<vec2<u32>>;
+@group(1) @binding(46) var<storage, read> filter_in: array<u32>;
 @group(1) @binding(47) var<storage, read> geometry: array<vec2<u32>>;
-@group(1) @binding(48) var<storage, read_write> out_filter: array<vec2<u32>>;
+@group(1) @binding(48) var<storage, read_write> out_filter: array<u32>;
+@group(1) @binding(49) var out_sky: texture_storage_2d<r32float, write>;
 
 // Pixel `q`'s word in a frame's rows.
 fn texel(q: vec2<i32>, size: vec2<u32>) -> u32 {
@@ -3877,12 +3265,6 @@ fn halves(v: vec2<u32>) -> vec4<f32> {
 fn to_halves(v: vec4<f32>) -> vec2<u32> {
     return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
 }
-
-// Pixel `q`'s walked sun: lit, own, terrain.
-fn walked_sun(q: vec2<i32>, size: vec2<u32>) -> vec3<f32> {
-    return unpack4x8unorm(sun_raw[texel(q, size)]).xyz;
-}
-@group(1) @binding(49) var out_sky: texture_storage_2d<r32float, write>;
 
 // A pixel's hit as the filters see it: eye-relative, its view depth (0:
 // none to filter), normal, width (m).
@@ -3922,7 +3304,7 @@ fn inside(q: vec2<i32>, size: vec2<u32>) -> bool {
 }
 
 // Pixel `p`'s terrain hit (none where a mesh is in front of it, or the
-// sky: `shadow` writes those a zero normal).
+// sky: `shade_normals` writes those a zero normal).
 fn surface(p: vec2<i32>, rp: RayPlane) -> Surface {
     let n = textureLoad(hit_normals, p, 0).xyz;
     if dot(n, n) == 0.0 { return Surface(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0); }
@@ -3931,28 +3313,10 @@ fn surface(p: vec2<i32>, rp: RayPlane) -> Surface {
     return Surface(d * z, rp.base + z, n, length(rp.dx) * z);
 }
 
-// Its view depth alone, from its distance and walked sun (0: none).
-fn surface_depth(q: vec2<i32>, walked: vec3<f32>, rp: RayPlane) -> f32 {
-    if walked.z < 0.5 { return 0.0; }
-    return rp.base + textureLoad(hit_distance, q, 0).r / length(plane_ray(rp, q));
-}
-
-// Pixel `q`'s hit from `geometry` (this frame's, by `temporal`): its view
-// depth past the eye's (0: none) and normal.
-fn stored_hit(q: vec2<i32>, size: vec2<u32>, rp: RayPlane) -> vec4<f32> {
-    if !inside(q, size) { return vec4<f32>(0.0); }
-    let g = geometry[texel(q, size)];
-    if g.x == 0u { return vec4<f32>(0.0); }
-    return vec4<f32>(bitcast<f32>(g.x) - rp.base, unpack_unit(g.y));
-}
-
 // Where pixel `p`'s hit `s` was last frame: its place among the history's
 // texels (`base` the texel at or before it, `f` the fraction past it) and
 // how far its view depth then (`depth`) may differ from a texel's of the
-// same surface (by its depth's slope); none (depth 0: behind the eye). A
-// texel's history is its pixel's, whatever point the projection's jitter
-// had it sample: the point is placed as this frame's jitter would have it
-// (a still camera reads its own texel).
+// same surface (by its depth's slope); none (depth 0: behind the eye).
 struct Reprojection {
     base: vec2<i32>,
     f: vec2<f32>,
@@ -3969,7 +3333,6 @@ fn reproject(s: Surface, size: vec2<u32>, previous: mat4x4<f32>) -> Reprojection
     r.base = vec2<i32>(floor(uv));
     r.f = uv - floor(uv);
     r.depth = clip.w;
-    // The depth a pixel's width moves over the surface, seen this steeply.
     let facing = abs(dot(s.normal, normalize(s.at)));
     r.tolerance = 0.01 * clip.w + 2.0 * s.pixel_m / max(facing, 0.1);
     return r;
@@ -3993,36 +3356,30 @@ fn catmull_rom(f: f32) -> vec4<f32> {
     return vec4<f32>(f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f), f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f));
 }
 
-// The sun's and the sky's history at reprojection `r` of a hit (normal
-// `n`): read sharp (Catmull-Rom over 4x4 texels less the corners, which
-// weigh little) where they all hold its surface,
-// else bilinear over those of the 2x2 that do (a camera's slow drift
-// would otherwise blur it a little more each frame); `found` false where
-// none does.
+// The sky's history at reprojection `r` of a hit (normal `n`): Catmull-Rom
+// over 4x4 less corners where all hold its surface, else bilinear over the
+// matching 2x2 texels; `found` false where none does.
 struct History {
     h: vec4<f32>,
-    short: vec4<f32>,
     found: bool,
 }
 
 fn history_at(r: Reprojection, n: vec3<f32>, size: vec2<u32>) -> History {
     var out: History;
     let packed = pack_unit(n);
-    // A still camera: the texel it lands on (its matrices' rounding moves
-    // a near point by a few hundredths of a pixel).
     let near = round(r.f);
     if params.rays[1].w > 0.5 {
         let q = r.base + vec2<i32>(near);
         if inside(q, size) && same_surface(r, geometry_prev[texel(q, size)], n, packed) {
-            return History(halves(history_prev[texel(q, size)]), halves(history_short_prev[texel(q, size)]), true);
+            return History(halves(history_prev[texel(q, size)]), true);
         }
         return out;
     }
     let wx = catmull_rom(r.f.x);
     let wy = catmull_rom(r.f.y);
     var sharp = true;
-    var c = History(vec4<f32>(0.0), vec4<f32>(0.0), true);
-    var b = History(vec4<f32>(0.0), vec4<f32>(0.0), true);
+    var c = vec4<f32>(0.0);
+    var b = vec4<f32>(0.0);
     var b_total = 0.0;
     for (var j = 0; j < 4; j++) {
         for (var i = 0; i < 4; i++) {
@@ -4039,182 +3396,86 @@ fn history_at(r: Reprojection, n: vec3<f32>, size: vec2<u32>) -> History {
                 continue;
             }
             let h = halves(history_prev[texel(q, size)]);
-            let short = halves(history_short_prev[texel(q, size)]);
-            c.h += k * h;
-            c.short += k * short;
+            c += k * h;
             if inner {
-                b.h += w * h;
-                b.short += w * short;
+                b += w * h;
                 b_total += w;
             }
         }
     }
     if sharp {
-        // The weights without the corners.
         let total = (wx[1] + wx[2]) * (wy[0] + wy[1] + wy[2] + wy[3]) + (wx[0] + wx[3]) * (wy[1] + wy[2]);
-        c.h = max(c.h / total, vec4<f32>(0.0));
-        c.short = max(c.short / total, vec4<f32>(0.0));
-        return c;
+        return History(max(c / total, vec4<f32>(0.0)), true);
     }
     if b_total <= 0.01 { return out; }
-    return History(b.h / b_total, b.short / b_total, true);
+    return History(b / b_total, true);
 }
 
 // A pass over 16x16 pixels a workgroup, with a tile of pixels around them
 // in workgroup memory.
 const GROUP: i32 = 16;
 
-// The clamp's tile: this frame's walked sun about the workgroup (-1: no
-// terrain hit), then each tile row's range, sum and count over the
-// window's width.
-const CLAMP_TILE: i32 = GROUP + 2 * CLAMP_RADIUS;
-var<workgroup> w_sun: array<f32, 576>;
-var<workgroup> w_lo: array<f32, 384>;
-var<workgroup> w_hi: array<f32, 384>;
-var<workgroup> w_sum: array<vec2<f32>, 384>;
-
-// The sun's and the sky's history (`history_prev`, `history_short_prev`
-// along the hits' motion, the sun's clamped to the range of this frame's
-// samples in the 9x9 pixels around) and this frame's samples, accumulated,
-// and the hits they are for (`out_geometry`); the filters' terms
-// (`out_filter`: the means and their variance: the binary sun's m(1 - m),
-// the sky's moments, over the frames accumulated; a fresh history's
-// widened to its samples' blocks' spread).
+// Accumulates sky occlusion history along hit motion (`history_prev`), writes
+// updated history + `out_geometry` + filter seed (`out_filter`: mean, variance).
 @compute @workgroup_size(16, 16)
-fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(hit_distance);
-    let rp = ray_plane(size);
-    let origin = vec2<i32>(group.xy) * GROUP - CLAMP_RADIUS;
-    for (var i = li; i < u32(CLAMP_TILE * CLAMP_TILE); i += 256u) {
-        let q = origin + vec2<i32>(i32(i) % CLAMP_TILE, i32(i) / CLAMP_TILE);
-        var sun = -1.0;
-        if inside(q, size) {
-            let walked = walked_sun(q, size);
-            sun = select(-1.0, walked.x, walked.z > 0.5);
-        }
-        w_sun[i] = sun;
-    }
-    workgroupBarrier();
-    // The window's range, a row's then a column's (no terrain hit: none).
-    for (var i = li; i < u32(CLAMP_TILE * GROUP); i += 256u) {
-        let row = i32(i) / GROUP;
-        let column = i32(i) % GROUP;
-        var lo = 1.0;
-        var hi = 0.0;
-        var sum = vec2<f32>(0.0);
-        for (var k = 0; k <= 2 * CLAMP_RADIUS; k++) {
-            let v = w_sun[row * CLAMP_TILE + column + k];
-            if v >= 0.0 {
-                lo = min(lo, v);
-                hi = max(hi, v);
-                sum += vec2<f32>(v, 1.0);
-            }
-        }
-        w_lo[i] = lo;
-        w_hi[i] = hi;
-        w_sum[i] = sum;
-    }
-    workgroupBarrier();
     if id.x >= size.x || id.y >= size.y { return; }
+    let rp = ray_plane(size);
     let p = vec2<i32>(id.xy);
     let pixel = texel(p, size);
-    let walked = walked_sun(p, size);
-    let sun = walked.x;
-    let weight = select(SUN_BORROWED, 1.0, walked.y > 0.5);
     let s = surface(p, rp);
     if s.depth <= 0.0 {
-        out_history[pixel] = to_halves(vec4<f32>(sun, 1.0, 1.0, 0.0));
-        out_history_short[pixel] = to_halves(vec4<f32>(sun, 1.0, 0.0, 0.0));
+        out_history[pixel] = to_halves(vec4<f32>(1.0, 1.0, 1.0, 0.0));
         out_geometry[pixel] = vec2<u32>(0u);
-        out_filter[pixel] = to_halves(vec4<f32>(sun, 1.0, 0.0, 0.0));
+        out_filter[pixel] = pack2x16float(vec2<f32>(1.0, 0.0));
         return;
     }
     let sky = textureLoad(hit_normals, p, 0).w;
-    var lo = sun;
-    var hi = sun;
-    var sum = vec2<f32>(0.0);
-    for (var k = 0; k <= 2 * CLAMP_RADIUS; k++) {
-        let i = (i32(local.y) + k) * GROUP + i32(local.x);
-        lo = min(lo, w_lo[i]);
-        hi = max(hi, w_hi[i]);
-        sum += w_sum[i];
-    }
-    // This frame's samples around, their mean (the pixel's own among them).
-    let around = sum.x / max(sum.y, 1.0);
-    // The histories along the motion (none: this frame's samples).
-    // Along the hit's volume's motion (`previous_projection`).
     let slot = textureLoad(hit_visibility, p, 0).x;
     let last = history_at(reproject(s, size, previous_projection(slot)), s.normal, size);
-    var h = vec4<f32>(sun, sky, sky * sky, 0.0);
-    var short = vec2<f32>(sun, sky);
-    var sun_weight = 0.0;
+    var mean = sky;
+    var m2 = sky * sky;
+    var short = sky;
+    var frames = 0.0;
     if last.found {
-        h = last.h;
-        short = last.short.xy;
-        sun_weight = last.short.z;
-        h.x = clamp(h.x, lo, hi);
-        short.x = clamp(short.x, lo, hi);
-    } else {
-        // A history begun this frame (a disocclusion, a view that turned)
-        // starts from what this frame's samples around say, worth a cycle
-        // of the pixel's own samples (as ReBLUR's history fix and SVGF's
-        // spatial estimate start short histories), not from its one sample:
-        // most often a neighbour's lent one, worth a twentieth of its own,
-        // which with nothing accumulated showed at full weight until its own
-        // samples came (a lit leaf's sample lent into a canopy's shade: the
-        // speckles after the camera moves).
-        h.x = around;
-        short.x = around;
-        sun_weight = SUN_SHORT * SUN_FRAME_WEIGHT;
+        mean = last.h.x;
+        m2 = last.h.y;
+        short = last.h.z;
+        frames = last.h.w;
     }
-    // The short histories: the sun's weighted as the long one (a cycle's
-    // weight), so both keep to the same mean.
-    var frames = vec2<f32>(sun_weight / SUN_FRAME_WEIGHT, h.w) + 1.0;
-    short.x = mix(short.x, sun, weight / (min(sun_weight, SUN_SHORT * SUN_FRAME_WEIGHT) + weight));
-    short.y = mix(short.y, sky, 1.0 / min(frames.y, SKY_SHORT));
-    // The long histories restart from the short ones they leave.
-    // (In a penumbra the samples themselves swing between 0 and 1: their
-    // spread, the long history's m(1 - m), widens the bound.)
-    if abs(h.x - short.x) > SUN_LAG + 0.5 * sqrt(h.x * (1.0 - h.x)) {
-        h.x = short.x;
-        sun_weight = min(sun_weight, SUN_SHORT * SUN_FRAME_WEIGHT);
+    frames += 1.0;
+    short = mix(short, sky, 1.0 / min(frames, SKY_SHORT));
+    if abs(mean - short) > SKY_LAG {
+        m2 += short * short - mean * mean;
+        mean = short;
+        frames = min(frames, SKY_SHORT);
     }
-    if abs(h.y - short.y) > SKY_LAG {
-        h.z += short.y * short.y - h.y * h.y;
-        h.y = short.y;
-        frames.y = min(frames.y, SKY_SHORT);
-    }
-    sun_weight = min(sun_weight + weight, f32(params.lighting.z) * SUN_FRAME_WEIGHT);
-    let sky_frames = min(frames.y, f32(params.lighting.w));
-    let a = vec2<f32>(weight / sun_weight, 1.0 / sky_frames);
-    let out = vec4<f32>(mix(h.x, sun, a.x), mix(h.y, sky, a.y), mix(h.z, sky * sky, a.y), sky_frames);
-    out_history[pixel] = to_halves(out);
-    out_history_short[pixel] = to_halves(vec4<f32>(short, sun_weight, 0.0));
+    frames = min(frames, f32(params.lighting.w));
+    let a = 1.0 / frames;
+    mean = mix(mean, sky, a);
+    m2 = mix(m2, sky * sky, a);
+    out_history[pixel] = to_halves(vec4<f32>(mean, m2, short, frames));
     out_geometry[pixel] = vec2<u32>(bitcast<u32>(s.depth), pack_unit(s.normal));
-    // The sun's samples counted as own samples (a lent one is worth 0.05 of
-    // one), the sky's as frames.
-    let accumulated = vec2<f32>(sun_weight, out.w);
-    let variance = vec2<f32>(out.x * (1.0 - out.x), max(out.z - out.y * out.y, 0.0)) / max(accumulated, vec2<f32>(1.0));
-    // Few frames: the samples' blocks' own spread, whatever they showed.
-    let fresh = max(4.0 - accumulated, vec2<f32>(0.0)) * 0.0625;
-    out_filter[pixel] = to_halves(vec4<f32>(out.xy, variance + fresh));
+    let variance = max(m2 - mean * mean, 0.0) / max(frames, 1.0);
+    let fresh = max(4.0 - frames, 0.0) * 0.0625;
+    out_filter[pixel] = pack2x16float(vec2<f32>(mean, variance + fresh));
 }
 
 // The filters' tile: the workgroup's pixels and FILTER_APRON around, each
 // pixel's hit as its view depth past the eye's (0: no terrain hit) and
-// normal, and its terms and their variance (two halves each), decoded once
-// for the workgroup's taps.
+// normal, and its sky mean + variance (two halves).
 const FILTER_APRON: i32 = 2;
 const FILTER_SIDE: i32 = GROUP + 2 * FILTER_APRON;
 var<workgroup> t_hit: array<vec4<f32>, 400>;
-var<workgroup> t_terms: array<vec2<u32>, 400>;
+var<workgroup> t_terms: array<u32, 400>;
 
 fn load_filter_tile(group: vec2<u32>, li: u32, size: vec2<u32>, rp: RayPlane) {
     let origin = vec2<i32>(group) * GROUP - FILTER_APRON;
     for (var i = li; i < u32(FILTER_SIDE * FILTER_SIDE); i += 256u) {
         let q = origin + vec2<i32>(i32(i) % FILTER_SIDE, i32(i) / FILTER_SIDE);
         var hit = vec4<f32>(0.0);
-        var terms = vec2<u32>(0u);
+        var terms = 0u;
         if inside(q, size) {
             let g = geometry[texel(q, size)];
             if g.x != 0u { hit = vec4<f32>(bitcast<f32>(g.x) - rp.base, unpack_unit(g.y)); }
@@ -4272,45 +3533,40 @@ fn spline(i: i32) -> f32 {
 const FILTER_SIGMAS: f32 = 1.5;
 
 // One à-trous pass (3x3 taps `step` pixels apart) for pixel `p`, at
-// `local` in the tile: the sun's and the sky's mean and their means'
-// variance. Each term's neighbours weigh by how far their value lies from
-// the pixel's, in its standard deviations: a settled history barely
-// blurs, a fresh one blurs over its samples' blocks.
+// `local` in the tile: the sky's mean and variance.
 struct Filtered {
-    value: vec2<f32>,
-    variance: vec2<f32>,
+    value: f32,
+    variance: f32,
 }
 
 fn atrous(p: vec2<i32>, local: vec2<i32>, step: i32, rp: RayPlane) -> Filtered {
     let c = local.y * FILTER_SIDE + local.x;
-    let centre = Filtered(unpack2x16float(t_terms[c].x), unpack2x16float(t_terms[c].y));
+    let raw = unpack2x16float(t_terms[c]);
+    let centre = Filtered(raw.x, raw.y);
     if t_hit[c].x <= 0.0 { return centre; }
     let pl = hit_plane(p, t_hit[c], rp, f32(step));
     let sigma = FILTER_SIGMAS * sqrt(centre.variance) + 1e-3;
     var sum = centre.value * 0.25;
-    var weights = vec2<f32>(0.25);
+    var weights = 0.25;
     var variance = centre.variance * 0.0625;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             if dx == 0 && dy == 0 { continue; }
             let d = vec2<i32>(dx, dy) * step;
             let i = (local.y + d.y) * FILTER_SIDE + local.x + d.x;
-            // Past the frame: no terrain hit there (depth 0).
             let g = same_plane(pl, p + d, t_hit[i]);
             if g <= 1e-4 { continue; }
-            let v = unpack2x16float(t_terms[i].x);
-            let w = spline(dx) * spline(dy) * g * exp2(-1.442695 * abs(v - centre.value) / sigma);
-            sum += w * v;
+            let tv = unpack2x16float(t_terms[i]);
+            let w = spline(dx) * spline(dy) * g * exp2(-1.442695 * abs(tv.x - centre.value) / sigma);
+            sum += w * tv.x;
             weights += w;
-            variance += w * w * unpack2x16float(t_terms[i].y);
+            variance += w * w * tv.y;
         }
     }
     return Filtered(sum / weights, variance / (weights * weights));
 }
 
-// A pixel's terms settled enough to pass the filters as they are: both
-// variances under this (a settled history's binary sun at an edge, 0.25
-// over its 32 frames, is under it; a fresh one's, widened, far over).
+// A pixel's sky variance settled enough to pass the filters as it is.
 const SETTLED: f32 = 0.01;
 var<workgroup> w_unsettled: u32;
 
@@ -4322,12 +3578,11 @@ fn filter_pass(id: vec2<u32>, group: vec2<u32>, local: vec2<u32>, li: u32, step:
     let shown = all(id < size);
     if li == 0u { w_unsettled = 0u; }
     workgroupBarrier();
-    var own = vec2<u32>(0u);
+    var own = 0u;
     var settled = true;
     if shown {
         own = filter_in[texel(p, size)];
-        settled = all(halves(own).zw <= vec2<f32>(SETTLED)) || geometry[texel(p, size)].x == 0u;
-        // (Every unsettled pixel writes the same word.)
+        settled = unpack2x16float(own).y <= SETTLED || geometry[texel(p, size)].x == 0u;
         if !settled { w_unsettled = 1u; }
     }
     if workgroupUniformLoad(&w_unsettled) == 0u {
@@ -4342,7 +3597,7 @@ fn filter_pass(id: vec2<u32>, group: vec2<u32>, local: vec2<u32>, li: u32, step:
         return;
     }
     let f = atrous(p, vec2<i32>(local) + FILTER_APRON, step, rp);
-    out_filter[texel(p, size)] = to_halves(vec4<f32>(f.value, f.variance));
+    out_filter[texel(p, size)] = pack2x16float(vec2<f32>(f.value, f.variance));
 }
 
 @compute @workgroup_size(16, 16)
@@ -4355,14 +3610,8 @@ fn filter_second(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgrou
     filter_pass(id.xy, group.xy, local.xy, li, 2);
 }
 
-// The terms as lighting takes them (Helio's directional visibility, the
-// sky's for the gbuffer): the filtered terms, which are of pixels (their
-// whole area), read where this frame's jitter put the pixel's sample, as
-// a host's TSR takes it (read at the pixel's centre, TSR would blur them
-// by the jitter's spread); sharp (Catmull-Rom less its corners) over the
-// neighbours of the same surface, else bilinear over those, else the
-// pixel's own. A mesh's
-// or the sky's own walk as it was; steady shadows: the walks' own.
+// Resolves filtered sky occlusion at this frame's jittered sample position
+// into `out_sky` (and plain-colour preview when enabled).
 @compute @workgroup_size(16, 16)
 fn resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let size = textureDimensions(hit_distance);
@@ -4372,21 +3621,20 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
     let p = vec2<i32>(id.xy);
     let local = vec2<i32>(local_id.xy) + FILTER_APRON;
     let c = local.y * FILTER_SIDE + local.x;
-    var value: vec2<f32>;
-    if t_hit[c].x <= 0.0 || steady_shadows() {
-        value = vec2<f32>(walked_sun(p, size).x, textureLoad(hit_normals, p, 0).w);
+    var value: f32;
+    if t_hit[c].x <= 0.0 {
+        value = textureLoad(hit_normals, p, 0).w;
     } else {
         let pl = hit_plane(p, t_hit[c], rp, 1.0);
-        value = unpack2x16float(t_terms[c].x);
-        // The sample's place among the pixels: within half a pixel.
+        value = unpack2x16float(t_terms[c]).x;
         let offset = vec2<f32>(-params.history.z, params.history.w) * vec2<f32>(size) * 0.5;
         let base = vec2<i32>(floor(offset));
         let f = offset - floor(offset);
         let wx = catmull_rom(f.x);
         let wy = catmull_rom(f.y);
-        var sharp = vec2<f32>(0.0);
+        var sharp = 0.0;
         var all_same = true;
-        var bilinear = vec2<f32>(0.0);
+        var bilinear = 0.0;
         var total = 0.0;
         for (var j = 0; j < 4; j++) {
             for (var i = 0; i < 4; i++) {
@@ -4397,7 +3645,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
                     all_same = false;
                     continue;
                 }
-                let v = unpack2x16float(t_terms[t].x);
+                let v = unpack2x16float(t_terms[t]).x;
                 sharp += wx[i] * wy[j] * v;
                 if i >= 1 && i <= 2 && j >= 1 && j <= 2 {
                     let w = bilinear_weight(f, u32(i - 1) | (u32(j - 1) << 1u));
@@ -4407,281 +3655,21 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
             }
         }
         if all_same {
-            // The weights without the corners.
             let weights = (wx[1] + wx[2]) * (wy[0] + wy[1] + wy[2] + wy[3]) + (wx[0] + wx[3]) * (wy[1] + wy[2]);
-            value = clamp(sharp / weights, vec2<f32>(0.0), vec2<f32>(1.0));
+            value = clamp(sharp / weights, 0.0, 1.0);
         } else if total > 0.01 {
             value = bilinear / total;
         }
     }
-    textureStore(out_sun, p, vec4<f32>(value.x, params.sun.xyz));
-    textureStore(out_sky, p, vec4<f32>(value.y));
+    textureStore(out_sky, p, vec4<f32>(value));
     if plain_colour() && debug_mode() == 0u {
         let v = textureLoad(hit_visibility, p, 0).xy;
         if v.x != NONE {
             let n = textureLoad(hit_normals, p, 0).xyz;
             let material = (v.y >> 21u) & 31u;
-            textureStore(out_colour, p, vec4<f32>(slot_material(material).base_color.rgb * (0.25 + 0.75 * max(dot(n, params.sun.xyz), 0.0) * value.x), 1.0));
+            textureStore(out_colour, p, vec4<f32>(slot_material(material).base_color.rgb * (0.25 * value + 0.75 * max(dot(n, params.sun.xyz), 0.0)), 1.0));
         }
     }
-}
-
-// Local lights: as the sun, by light (its index in the scene's lights,
-// which its tile slots name). A pixel tracks the four lights reaching it
-// with the least indices (`LOCAL_TRACKED`): its history (`local_history`)
-// an entry each, (index + 1) << 16 | long visibility << 8 (8 bits) |
-// short visibility << 3 (5 bits) | samples' weight (3 bits, of
-// `LOCAL_WEIGHT`); lights
-// past those, or of larger indices (`LOCAL_IDS`), keep their walks' bits.
-// Lighting's words a pixel (`out_local`, Helio's `local_visibility`): the
-// tracked lights' tile slots (a byte each, 0xff: none), their visibility
-// (a byte each), the other slots' bits (1: seen).
-const LOCAL_TRACKED: u32 = 4u;
-// The long history's frames once settled, and its samples' weight then.
-const LOCAL_FRAMES: f32 = 16.0;
-const LOCAL_WEIGHT: f32 = LOCAL_FRAMES * SUN_FRAME_WEIGHT;
-// Light indices an entry holds (16 bits, less the empty one).
-const LOCAL_IDS: u32 = 0xfffeu;
-
-@group(1) @binding(51) var<storage, read> local_history_prev: array<vec4<u32>>;
-@group(1) @binding(52) var<storage, read_write> local_history: array<vec4<u32>>;
-@group(1) @binding(53) var<storage, read_write> out_local: array<u32>;
-// The local lights' passes' indirect dispatch (x, y, z: none without a
-// point or spot light in the scene) and whether the scene had one this
-// frame and the last (`local_gate`; `local_present` as `local_temporal`
-// reads it).
-@group(1) @binding(56) var<storage, read_write> local_dispatch: array<u32, 5>;
-@group(1) @binding(57) var<storage, read> local_present: array<u32, 5>;
-
-var<workgroup> w_present: atomic<u32>;
-
-// Whether the scene has a point or spot light, and the local lights'
-// passes' workgroups (8x8 pixels each) if so.
-@compute @workgroup_size(64)
-fn local_gate(@builtin(local_invocation_index) li: u32) {
-    if li == 0u { atomicStore(&w_present, 0u); }
-    workgroupBarrier();
-    for (var i = li; i < arrayLength(&scene_lights); i += 64u) {
-        let light = scene_lights[i];
-        if light.light_type != LIGHT_DIRECTIONAL && light.color_intensity.w > 0.0 { atomicOr(&w_present, 1u); }
-    }
-    workgroupBarrier();
-    if li != 0u { return; }
-    let present = atomicLoad(&w_present);
-    let groups = (textureDimensions(hit_distance) + 7u) / 8u;
-    local_dispatch[0] = select(0u, groups.x, present != 0u);
-    local_dispatch[1] = groups.y;
-    local_dispatch[2] = 1u;
-    local_dispatch[4] = local_dispatch[3];
-    local_dispatch[3] = present;
-}
-
-// The clamp's tile (8x8 pixels a workgroup, in one light tile).
-const LOCAL_TILE: i32 = 8 + 2 * CLAMP_RADIUS;
-var<workgroup> w_seen: array<u32, 256>;
-var<workgroup> l_depth: array<f32, 256>;
-
-fn entry_light(e: u32) -> u32 {
-    return e >> 16u;
-}
-
-fn entry_visibility(e: u32) -> f32 {
-    return f32((e >> 8u) & 255u) / 255.0;
-}
-
-fn entry_short(e: u32) -> f32 {
-    return f32((e >> 3u) & 31u) / 31.0;
-}
-
-// The samples' weight accumulated.
-fn entry_weight(e: u32) -> f32 {
-    return f32(e & 7u) / 7.0 * LOCAL_WEIGHT;
-}
-
-// A visibility to `steps` (255: 8 bits), rounded by a dither that changes
-// each frame (a history taking small steps keeps moving).
-fn visibility_steps(v: f32, steps: f32, p: vec2<u32>, k: u32) -> u32 {
-    let q = vec2<f32>(p) + 5.588238 * f32((params.table.w + 7u * k) % 64u);
-    let r = fract(52.9829189 * fract(0.06711056 * q.x + 0.00583715 * q.y));
-    return u32(clamp(v * steps + r, 0.0, steps));
-}
-
-// The tracked lights' history and this frame's walks (`local_seen`),
-// accumulated as the sun's (`temporal`), the clamp's neighbourhood within
-// the pixel's light tile (whose slots name the same lights); lighting's
-// words.
-@compute @workgroup_size(8, 8)
-fn local_temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let size = textureDimensions(hit_distance);
-    let rp = ray_plane(size);
-    let origin = vec2<i32>(group.xy) * 8 - CLAMP_RADIUS;
-    // A workgroup lies in one light tile (8 divides LIGHT_TILE_SIZE). Without a
-    // point or spot light in it, nothing tracked (lighting reads none of
-    // its words: they are only for those lights).
-    let tile_lo = (vec2<i32>(group.xy) * 8 / i32(LIGHT_TILE_SIZE)) * i32(LIGHT_TILE_SIZE);
-    let tile_list = light_tile(vec2<u32>(tile_lo), size);
-    var local_lights = false;
-    for (var i = 0u; i < tile_list.y; i++) {
-        local_lights = local_lights || scene_lights[tile_light_lists[tile_list.x + i]].light_type != LIGHT_DIRECTIONAL;
-    }
-    if !local_lights {
-        if id.x < size.x && id.y < size.y { local_history[id.y * size.x + id.x] = vec4<u32>(0u); }
-        return;
-    }
-    for (var i = li; i < u32(LOCAL_TILE * LOCAL_TILE); i += 64u) {
-        let q = origin + vec2<i32>(i32(i) % LOCAL_TILE, i32(i) / LOCAL_TILE);
-        var depth = 0.0;
-        var seen = 0u;
-        if all(q >= tile_lo) && all(q < min(tile_lo + i32(LIGHT_TILE_SIZE), vec2<i32>(size))) {
-            depth = surface_depth(q, walked_sun(q, size), rp);
-            seen = local_seen[u32(q.y) * size.x + u32(q.x)].x;
-        }
-        l_depth[i] = depth;
-        w_seen[i] = seen;
-    }
-    workgroupBarrier();
-    if id.x >= size.x || id.y >= size.y { return; }
-    let pixel = id.y * size.x + id.x;
-    let walked = local_seen[pixel];
-    let seen = walked.x;
-    let weight = select(SUN_BORROWED, 1.0, walked.y != 0u);
-    var tracked_slots = 0xffffffffu;
-    var tracked = 0u;
-    var entries = vec4<u32>(0u);
-    let s = surface(vec2<i32>(id.xy), rp);
-    if s.depth > 0.0 && !steady_shadows() && params.light_eye.w > 0.0 {
-        // The shadowed lights reaching the hit, those of least index first.
-        let list = light_tile(id.xy, size);
-        // Lights behind foliage reach it through its cells (`light_reach`).
-        let hit = textureLoad(hit_visibility, vec2<i32>(id.xy), 0).xy;
-        let transmits = hit.x != NONE && material_transmission(slot_material((hit.y >> 21u) & 31u)) > 0.0;
-        var lights = array<u32, 4>(NONE, NONE, NONE, NONE);
-        var slots = array<u32, 4>(0u, 0u, 0u, 0u);
-        for (var i = 0u; i < list.y; i++) {
-            var light = tile_light_lists[list.x + i];
-            if light > LOCAL_IDS || !light_reach(scene_lights[light], s.at, s.normal, transmits).walk { continue; }
-            var slot = i;
-            for (var k = 0u; k < LOCAL_TRACKED; k++) {
-                if light < lights[k] {
-                    let l = lights[k];
-                    let o = slots[k];
-                    lights[k] = light;
-                    slots[k] = slot;
-                    light = l;
-                    slot = o;
-                }
-            }
-        }
-        // The 2x2 texels about the hit last frame that hold its surface.
-        // No history after a frame without local lights (none was kept).
-        var r = reproject(s, size, previous_projection(hit.x));
-        if local_present[4] == 0u { r.depth = 0.0; }
-        let packed = pack_unit(s.normal);
-        var texels: array<u32, 4>;
-        var weights = vec4<f32>(0.0);
-        for (var i = 0u; i < 4u; i++) {
-            let q = r.base + vec2<i32>(i32(i & 1u), i32(i >> 1u));
-            if inside(q, size) && same_surface(r, geometry_prev[texel(q, size)], s.normal, packed) {
-                texels[i] = u32(q.y) * size.x + u32(q.x);
-                weights[i] = bilinear_weight(r.f, i);
-            }
-        }
-        let centre = vec2<i32>(id.xy) - origin;
-        for (var k = 0u; k < LOCAL_TRACKED; k++) {
-            if lights[k] == NONE { break; }
-            let slot = slots[k];
-            let now = f32((seen >> slot) & 1u);
-            // The long and the short history, their frames.
-            var h = vec3<f32>(0.0);
-            var total = 0.0;
-            for (var i = 0u; i < 4u; i++) {
-                if weights[i] == 0.0 { continue; }
-                let e = local_history_prev[texels[i]];
-                for (var j = 0u; j < LOCAL_TRACKED; j++) {
-                    if entry_light(e[j]) == lights[k] + 1u {
-                        h += weights[i] * vec3<f32>(entry_visibility(e[j]), entry_short(e[j]), entry_weight(e[j]));
-                        total += weights[i];
-                    }
-                }
-            }
-            var v = vec2<f32>(now);
-            var accumulated = weight;
-            if total > 0.01 {
-                var lo = now;
-                var hi = now;
-                for (var dy = -CLAMP_RADIUS; dy <= CLAMP_RADIUS; dy++) {
-                    for (var dx = -CLAMP_RADIUS; dx <= CLAMP_RADIUS; dx++) {
-                        let i = (centre.y + dy) * LOCAL_TILE + centre.x + dx;
-                        if abs(l_depth[i] - s.depth) > 0.1 * s.depth { continue; }
-                        let b = f32((w_seen[i] >> slot) & 1u);
-                        lo = min(lo, b);
-                        hi = max(hi, b);
-                    }
-                }
-                h /= total;
-                // Weighted as the sun's: the pixel's own walks count most.
-                let short = mix(clamp(h.y, lo, hi), now, weight / (min(h.z, SUN_SHORT * SUN_FRAME_WEIGHT) + weight));
-                var long = clamp(h.x, lo, hi);
-                // Restarts from the short history it leaves.
-                if abs(long - short) > SUN_LAG + 0.5 * sqrt(long * (1.0 - long)) {
-                    long = short;
-                    h.z = min(h.z, SUN_SHORT * SUN_FRAME_WEIGHT);
-                }
-                accumulated = min(h.z + weight, LOCAL_WEIGHT);
-                v = vec2<f32>(mix(long, now, weight / accumulated), short);
-            }
-            let byte = visibility_steps(v.x, 255.0, id.xy, k);
-            entries[k] = ((lights[k] + 1u) << 16u) | (byte << 8u) | (visibility_steps(v.y, 31.0, id.xy, k + 4u) << 3u) | visibility_steps(accumulated / LOCAL_WEIGHT, 7.0, id.xy, k + 8u);
-            tracked_slots = (tracked_slots & ~(0xffu << (8u * k))) | (slot << (8u * k));
-            tracked |= byte << (8u * k);
-        }
-    }
-    local_history[pixel] = entries;
-    out_local[pixel * 3u] = tracked_slots;
-    out_local[pixel * 3u + 1u] = tracked;
-    out_local[pixel * 3u + 2u] = seen;
-}
-
-// The tracked lights' visibility filtered as the sun's (one 3x3 pass, the
-// neighbours' entries for the same light).
-@compute @workgroup_size(8, 8)
-fn local_filter(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(hit_distance);
-    if id.x >= size.x || id.y >= size.y || steady_shadows() { return; }
-    let p = vec2<i32>(id.xy);
-    let pixel = id.y * size.x + id.x;
-    let entries = local_history[pixel];
-    if entries.x == 0u { return; }
-    let rp = ray_plane(size);
-    let pl = hit_plane(p, stored_hit(p, size, rp), rp, 1.0);
-    var tracked = 0u;
-    for (var k = 0u; k < LOCAL_TRACKED; k++) {
-        let light = entry_light(entries[k]);
-        if light == 0u { break; }
-        let v = entry_visibility(entries[k]);
-        let frames = entry_weight(entries[k]) / SUN_FRAME_WEIGHT;
-        let sigma = FILTER_SIGMAS * sqrt(v * (1.0 - v) / max(frames, 1.0) + max(4.0 - frames, 0.0) * 0.0625) + 1e-3;
-        var sum = v * 0.25;
-        var weights = 0.25;
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
-                if dx == 0 && dy == 0 { continue; }
-                let q = p + vec2<i32>(dx, dy);
-                let g = same_plane(pl, q, stored_hit(q, size, rp));
-                if g <= 1e-4 { continue; }
-                let e = local_history[u32(q.y) * size.x + u32(q.x)];
-                for (var j = 0u; j < LOCAL_TRACKED; j++) {
-                    if entry_light(e[j]) != light { continue; }
-                    let vq = entry_visibility(e[j]);
-                    let w = spline(dx) * spline(dy) * g * exp2(-1.442695 * abs(vq - v) / sigma);
-                    sum += w * vq;
-                    weights += w;
-                }
-            }
-        }
-        tracked |= u32(clamp(sum / weights, 0.0, 1.0) * 255.0 + 0.5) << (8u * k);
-    }
-    out_local[pixel * 3u + 1u] = tracked;
 }
 
 // ---- 5. Ray reports ----
@@ -5041,10 +4029,13 @@ fn stream_hit(t: f32, inside: bool, slot: u32, cell: vec3<i32>, axis: u32, sign:
     return scene_nearest(ray_frame.tracer.x, max(t, 1e-6), inside, payload, slot, c.x | (c.y << 6u) | (c.z << 12u) | (params.volume.x << 18u));
 }
 
-// How close to a solid cell's face (in cells) an origin counts as in it:
-// far past the frames' rounding (a millionth of a cell), so a ray from a
-// face (a consumer that started it on the surface, not off it) is a hit
-// from inside at once whichever way it goes, never what rounding picks.
+// How close to a solid cell's face (in cells) an origin that names no
+// surface counts as in it, at most: far past the frames' rounding (a
+// millionth of a cell), so a ray from a face (a consumer that started it on
+// the surface, not off it) is a hit from inside at once whichever way it
+// goes, never what rounding picks. Never more than half the contract's
+// offset of a ray of no width there (`on_solid_face`'s `bare`): a ray
+// started that offset off the face (as the contract asks) walks.
 const ON_FACE: f32 = 1.0 / 1024.0;
 
 // The walk's hit pair (`Hit::material`) of solid cell `c` of chunk `slot`
@@ -5067,54 +4058,391 @@ fn cell_pair(slot: u32, c: vec3<i32>) -> u32 {
 // placed (`point_start`: the walk places itself), and the chunk is the
 // drawn one at the point (`place_at`, as the walk finds it), its cells the
 // grid's own (`cell_point`).
+// `within` (m, at least ON_FACE cells): how far off a face the origin may
+// lie, for a ray that says it leaves a surface the contract's bound (twice
+// `scene_surface_offset`: the offset along the surface's normal plus the
+// point's own error, which the offset bounds). For one that names none
+// (`within` 0): ON_FACE cells, but at most `bare` (m: half the contract's
+// offset of a ray of no width at the origin), where the cell's placement
+// rounds finer than that (below the exact levels it does by 8 times or
+// more: the eye-relative origin's few ulps, 2.4e-7 |p| against `bare`'s
+// 2e-6 |p|; at them `exact_cell` is off by up to a face's cells / 2^24,
+// which a planet of Earth's or the Moon's size makes 0.6 m or 0.16 m, so
+// there the bound stays ON_FACE until that placement is exact: step 7).
+// `axis` and `sign`: the side of `cell` the origin lies off (`sign` 1 its
+// positive side); axis 3 where it lies in the cell.
 struct SolidFace {
     slot: u32,
     key: vec4<i32>,
     cell: vec3<i32>,
     pair: u32,
     found: bool,
+    axis: u32,
+    sign: u32,
 }
 
-fn on_solid_face(start: Walk, org: vec3<f32>, r: i32) -> SolidFace {
-    var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false);
+// Check whether `org` lies on a solid face of the neighbour node `nb` found
+// across a chunk or air-box boundary (along `fallback_axis`, `org` on side
+// `fallback_sign` of the neighbour; `dist_m` the boundary distance in metres
+// for uniform ROCK/BURIED nodes).
+fn probe_solid_face(
+    nb: Place,
+    org: vec3<f32>,
+    within: f32,
+    bare: f32,
+    fallback_axis: u32,
+    fallback_sign: u32,
+    dist_m: f32,
+) -> SolidFace {
+    var out = SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
+    if nb.slot != NONE {
+        let nb_key = chunk_keys[nb.slot];
+        let nb_o = cell_point(nb.slot, nb_key, org);
+        let nb_cell = length(chunk_frame(nb.slot).m0.xyz);
+        var nb_near = ON_FACE;
+        if within > 0.0 {
+            nb_near = clamp(within / nb_cell, ON_FACE, 0.5);
+        } else {
+            nb_near = min(ON_FACE, bare / nb_cell);
+        }
+        let c_nb = clamp(vec3<i32>(floor(nb_o)), vec3<i32>(0), vec3<i32>(63));
+        let d_box = max(vec3<f32>(c_nb) - nb_o, max(nb_o - vec3<f32>(c_nb + 1), vec3<f32>(0.0)));
+        let max_d = max(d_box.x, max(d_box.y, d_box.z));
+        if max_d < nb_near && solid_at(nb.slot, c_nb) {
+            out.slot = nb.slot;
+            out.key = nb_key;
+            out.cell = c_nb;
+            out.pair = cell_pair(nb.slot, c_nb);
+            out.found = true;
+            if max_d > 0.0 {
+                var ax = fallback_axis;
+                if d_box.x >= d_box.y && d_box.x >= d_box.z {
+                    ax = 0u;
+                } else if d_box.y >= d_box.z {
+                    ax = 1u;
+                } else {
+                    ax = 2u;
+                }
+                out.axis = ax;
+                out.sign = select(0u, 1u, nb_o[ax] >= f32(c_nb[ax] + 1));
+            } else if within > 0.0 {
+                out.axis = fallback_axis;
+                out.sign = fallback_sign;
+            }
+            return out;
+        }
+        // When an air-slab wall (`clo`/`chi`) coincides with an interior cell
+        // face of `nb.slot`, `nb_o` lands in the adjacent air cell inside
+        // `[0, 63]` of `nb.slot` (e.g., `z == z.y` right above occupied layer
+        // `z.y - 1`); check its face neighbours within `nb_near`.
+        let c = vec3<i32>(floor(nb_o));
+        let into = nb_o - vec3<f32>(c);
+        for (var axis = 0u; axis < 3u; axis++) {
+            var step = vec3<i32>(0);
+            if into[axis] < nb_near {
+                step[axis] = -1;
+            } else if into[axis] > 1.0 - nb_near {
+                step[axis] = 1;
+            } else {
+                continue;
+            }
+            let n = c + step;
+            if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) && solid_at(nb.slot, n) {
+                out.slot = nb.slot;
+                out.key = nb_key;
+                out.cell = n;
+                out.pair = cell_pair(nb.slot, n);
+                out.found = true;
+                out.axis = axis;
+                out.sign = select(0u, 1u, step[axis] < 0);
+                return out;
+            }
+        }
+        return out;
+    }
+    if nb.level == ROCK || nb.level == BURIED {
+        let limit_m = select(bare, within, within > 0.0);
+        if dist_m < limit_m {
+            out.pair = rock_pair(nb);
+            out.found = true;
+            out.axis = fallback_axis;
+            out.sign = fallback_sign;
+        }
+    }
+    return out;
+}
+
+// Look up the neighbour across a face at `face`, `level`, global cell `p_cell`
+// and fraction `p_frac` (handling cube-face edge crossings on spheres), and
+// test whether `org` lies on a solid face of that neighbour.
+fn probe_boundary_at(
+    face: i32,
+    level: i32,
+    p_cell: vec3<i32>,
+    p_frac: vec3<f32>,
+    r: i32,
+    org: vec3<f32>,
+    within: f32,
+    bare: f32,
+    axis: u32,
+    sign: u32,
+    dist_m: f32,
+) -> SolidFace {
+    var pf = face;
+    var pc = p_cell;
+    var pfr = p_frac;
+    let n_edge = i32(params.table.y >> u32(level));
+    let crossed = any(pc.xy < vec2<i32>(0)) || any(pc.xy >= vec2<i32>(n_edge));
+    if crossed {
+        if PLANE_WORLD {
+            return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
+        }
+        let across = across_edge(pf, pc, pfr, n_edge);
+        if !across.ok {
+            return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
+        }
+        pf = across.face;
+        pc = across.cell;
+        pfr = across.frac;
+    }
+    let nb = place_at(pf, level, pc, pfr, r, crossed);
+    return probe_solid_face(nb, org, within, bare, axis, sign, dist_m);
+}
+
+fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
+    var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false, 3u, 0u);
     if !start.real {
         let level = key_level(start.key.x);
-        if !exact_level(level) { return out; }
         let face = start.key.x & 7;
-        let q = exact_cell(exact_ray(org, vec3<f32>(0.0, 0.0, 1.0)), face, level, 0.0);
-        let at = place_at(face, level, vec3<i32>(floor(q)), clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999)), r, false);
-        if at.slot == NONE { return out; }
-        out.slot = at.slot;
-        out.key = chunk_keys[at.slot];
+        if exact_level(level) {
+            let est = exact_cell(exact_ray(org, vec3<f32>(0.0, 0.0, 1.0)), face, level, 0.0);
+            let base = vec3<i32>(round(est));
+            let local = exact_cell_df(org, face, level, base);
+            let cell_idx = base + vec3<i32>(floor(local));
+            let cell_frac = clamp(local - floor(local), vec3<f32>(0.0), vec3<f32>(0.999));
+            let at = place_at(face, level, cell_idx, cell_frac, r, false);
+            if at.slot != NONE {
+                out.slot = at.slot;
+                out.key = chunk_keys[at.slot];
+            } else if at.level == ROCK || at.level == BURIED {
+                return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), rock_pair(at), true, 3u, 0u);
+            } else if at.level != LOST {
+                let o_rel = exact_cell_df(org, face, at.level, at.lo);
+                let at_cell = params.planet.y * f32(1u << u32(at.level));
+                let box_near = max(ON_FACE, select(bare, within, within > 0.0) / at_cell);
+                let size_box = at.hi - at.lo;
+                let base_cell = at.lo + vec3<i32>(floor(o_rel));
+                let base_frac = clamp(fract(o_rel), vec3<f32>(0.0), vec3<f32>(0.999));
+                for (var axis = 0u; axis < 3u; axis++) {
+                    let lo_d = abs(o_rel[axis]);
+                    if lo_d <= box_near {
+                        var pc = base_cell;
+                        var pfr = base_frac;
+                        pc[axis] = at.lo[axis] - 1;
+                        pfr[axis] = 0.999;
+                        let hit = probe_boundary_at(face, at.level, pc, pfr, r, org, within, bare, axis, 1u, lo_d * at_cell);
+                        if hit.found { return hit; }
+                    }
+                    let hi_d = abs(o_rel[axis] - f32(size_box[axis]));
+                    if hi_d <= box_near {
+                        var pc = base_cell;
+                        var pfr = base_frac;
+                        pc[axis] = at.hi[axis];
+                        pfr[axis] = 0.001;
+                        let hit = probe_boundary_at(face, at.level, pc, pfr, r, org, within, bare, axis, 0u, hi_d * at_cell);
+                        if hit.found { return hit; }
+                    }
+                }
+                return out;
+            } else {
+                return out;
+            }
+        } else {
+            // Air box `[start.lo, start.hi]` in `start.slot`'s cells: probe
+            // across any wall `org` lies near into the neighbour chunk or rock.
+            let o_air = cell_point(start.slot, start.key, org);
+            let f_cell = length(chunk_frame(start.slot).m0.xyz);
+            let limit_m = select(bare, within, within > 0.0);
+            let box_near = max(ON_FACE, limit_m / f_cell);
+            let key_base = start.key.yzw * 64;
+            let base_cell = key_base + vec3<i32>(floor(o_air));
+            let base_frac = clamp(fract(o_air), vec3<f32>(0.0), vec3<f32>(0.999));
+            for (var axis = 0u; axis < 3u; axis++) {
+                let lo_d = abs(o_air[axis] - f32(start.lo[axis]));
+                if lo_d <= box_near {
+                    var pc = base_cell;
+                    var pfr = base_frac;
+                    pc[axis] = key_base[axis] + start.lo[axis] - 1;
+                    pfr[axis] = 0.999;
+                    let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 1u, lo_d * f_cell);
+                    if hit.found { return hit; }
+                }
+                let hi_d = abs(o_air[axis] - f32(start.hi[axis]));
+                if hi_d <= box_near {
+                    var pc = base_cell;
+                    var pfr = base_frac;
+                    pc[axis] = key_base[axis] + start.hi[axis];
+                    pfr[axis] = 0.001;
+                    let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 0u, hi_d * f_cell);
+                    if hit.found { return hit; }
+                }
+                // Shrunk slab (`to_frame` rounded an inner slab bound when finer
+                // than `start.slot`): step across the local cell edge itself.
+                if o_air[axis] < f32(start.lo[axis]) || o_air[axis] > f32(start.hi[axis]) {
+                    let step_c = max(1e-3, limit_m / f_cell);
+                    for (var dir = 0u; dir < 2u; dir++) {
+                        let sgn = select(1.0, -1.0, dir == 0u);
+                        var po = o_air;
+                        po[axis] = o_air[axis] + sgn * step_c;
+                        let pc = key_base + vec3<i32>(floor(po));
+                        let pfr = clamp(fract(po), vec3<f32>(0.0), vec3<f32>(0.999));
+                        let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, select(0u, 1u, dir == 0u), 0.0);
+                        if hit.found { return hit; }
+                    }
+                }
+            }
+            return out;
+        }
     }
     let o = cell_point(out.slot, out.key, org);
     let c = vec3<i32>(floor(o));
-    if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) && solid_at(out.slot, c) {
+    let cell = length(chunk_frame(out.slot).m0.xyz);
+    var near = ON_FACE;
+    if within > 0.0 {
+        near = clamp(within / cell, ON_FACE, 0.5);
+    } else {
+        // Exact-level placement uses 48-bit df32 chunk-relative math (`exact_cell_df`),
+        // so its rounding error is far below `bare / cell`.
+        near = min(ON_FACE, bare / cell);
+    }
+    let inside_c = all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63));
+    let into = o - vec3<f32>(c);
+    if !inside_c {
+        // One-ULP frame rounding between adjacent chunks (after `enter_volume`'s
+        // single re-placement) can land `o` just outside `[0, 64)` of `out.slot`,
+        // putting `c` inside the neighbouring chunk across the boundary. Probe
+        // `c` itself before checking `c`'s face neighbours.
+        let over_lo = max(-o, vec3<f32>(0.0));
+        let over_hi = max(o - vec3<f32>(64.0), vec3<f32>(0.0));
+        let over = max(over_lo, over_hi);
+        var c_axis = 2u;
+        if over.x >= over.y && over.x >= over.z {
+            c_axis = 0u;
+        } else if over.y >= over.z {
+            c_axis = 1u;
+        }
+        let c_sign = select(0u, 1u, over_lo[c_axis] >= over_hi[c_axis]);
+        let hit = probe_boundary_at(
+            out.key.x & 7,
+            key_level(out.key.x),
+            out.key.yzw * 64 + c,
+            clamp(into, vec3<f32>(0.0), vec3<f32>(0.999)),
+            r,
+            org,
+            within,
+            bare,
+            c_axis,
+            c_sign,
+            over[c_axis] * cell,
+        );
+        if hit.found { return hit; }
+    }
+    let solid_c = inside_c && solid_at(out.slot, c);
+    if solid_c && within <= 0.0 {
         out.cell = c;
         out.pair = cell_pair(out.slot, c);
         out.found = true;
         return out;
     }
-    let into = o - vec3<f32>(c);
+    if solid_c {
+        // Recognised origin slightly inside a solid cell: resolve an exposed face
+        // within `near` (whose neighbour across is air) so the walk leaves it
+        // cleanly (`STEPS`) instead of marking it inside rock.
+        for (var axis = 0u; axis < 3u; axis++) {
+            var step = vec3<i32>(0);
+            if into[axis] < near {
+                step[axis] = -1;
+            } else if into[axis] > 1.0 - near {
+                step[axis] = 1;
+            } else {
+                continue;
+            }
+            let n = c + step;
+            if !solid_near(out.slot, out.key, n) {
+                out.cell = c;
+                out.pair = cell_pair(out.slot, c);
+                out.found = true;
+                out.axis = axis;
+                out.sign = select(0u, 1u, step[axis] > 0);
+                return out;
+            }
+        }
+        out.cell = c;
+        out.pair = cell_pair(out.slot, c);
+        out.found = true;
+        return out;
+    }
     for (var axis = 0u; axis < 3u; axis++) {
         var step = vec3<i32>(0);
-        if into[axis] < ON_FACE {
+        var dist_c = 0.0;
+        if into[axis] < near {
             step[axis] = -1;
-        } else if into[axis] > 1.0 - ON_FACE {
+            dist_c = into[axis];
+        } else if into[axis] > 1.0 - near {
             step[axis] = 1;
+            dist_c = 1.0 - into[axis];
         } else {
             continue;
         }
         let n = c + step;
-        if solid_near(out.slot, out.key, n) {
-            let inside = all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63));
-            out.cell = n;
-            out.pair = select(0u, cell_pair(out.slot, n), inside);
-            out.found = true;
-            return out;
+        let inside = all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63));
+        if inside {
+            if solid_at(out.slot, n) {
+                out.cell = n;
+                out.pair = cell_pair(out.slot, n);
+                out.found = true;
+                // The origin is off the side of `n` facing back across.
+                out.axis = axis;
+                out.sign = select(0u, 1u, step[axis] < 0);
+                return out;
+            }
+        } else {
+            // Across a chunk side: resolve any level's neighbour (finer, same,
+            // coarser, or uniform rock) via `place_at`.
+            let p_cell = out.key.yzw * 64 + n;
+            var p_frac = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
+            p_frac[axis] = select(0.001, 0.999, step[axis] < 0);
+            let hit = probe_boundary_at(
+                out.key.x & 7,
+                key_level(out.key.x),
+                p_cell,
+                p_frac,
+                r,
+                org,
+                within,
+                bare,
+                axis,
+                select(0u, 1u, step[axis] < 0),
+                dist_c * cell,
+            );
+            if hit.found { return hit; }
         }
     }
     return out;
+}
+
+// Cell `c` of chunk `slot` (key `key`; past its sides, the drawn chunk's
+// beside it at its level) in the chunk holding it: x that chunk's slot (-1:
+// none drawn there, a Solid or Buried node), yzw the cell in it.
+fn cell_owner(slot: u32, key: vec4<i32>, c: vec3<i32>) -> vec4<i32> {
+    if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) { return vec4<i32>(i32(slot), c); }
+    let world = key.yzw * 64 + c;
+    let e = find_entry(vec4<i32>(key.x, world >> vec3<u32>(6u)));
+    if e == NONE { return vec4<i32>(-1, c); }
+    let v = chunk_table[e * 2u + 1u];
+    let kind = entry_kind(v);
+    if kind == KIND_SOLID || kind == KIND_BURIED || v.x < 0 { return vec4<i32>(-1, c); }
+    return vec4<i32>(v.x, world & vec3<i32>(63));
 }
 
 // Whether cell `c` of chunk `slot` (key `key`; past its sides, the drawn
@@ -5123,30 +4451,169 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32) -> SolidFace {
 // far side, as the pixels' sun (`shadow`) and local lights' walks
 // (`hit_walk`'s `through`) take it.
 fn lets_light_through(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
-    var s = slot;
-    var at = c;
-    if any(c < vec3<i32>(0)) || any(c > vec3<i32>(63)) {
-        let world = key.yzw * 64 + c;
-        let e = find_entry(vec4<i32>(key.x, world >> vec3<u32>(6u)));
-        if e == NONE { return false; }
-        let v = chunk_table[e * 2u + 1u];
-        let kind = entry_kind(v);
-        if kind == KIND_SOLID || kind == KIND_BURIED || v.x < 0 { return false; }
-        s = bitcast<u32>(v.x);
-        at = world & vec3<i32>(63);
+    let o = cell_owner(slot, key, c);
+    if o.x < 0 { return false; }
+    let s = u32(o.x);
+    return material_transmission(slot_material(shown_material(cell_pair(s, o.yzw), s, o.yzw, false))) > 0.0;
+}
+
+// 48-bit float (hi, lo) arithmetic for Earth-scale exact-cell placement (`exact_cell_df`).
+const DF_HALF_PI: vec2<f32> = vec2<f32>(1.5707963705062866, -4.371138828673793e-08);
+const DF_QUARTER_PI: vec2<f32> = vec2<f32>(0.7853981852531433, -2.1855694143368964e-08);
+
+fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let v = s - a;
+    return vec2<f32>(s, (a - (s - v)) + (b - v));
+}
+
+fn df_quick_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    return vec2<f32>(s, b - (s - a));
+}
+
+fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = df_two_sum(a.x, b.x);
+    let t = df_two_sum(a.y, b.y);
+    let c = s.y + t.x;
+    let v = df_quick_sum(s.x, c);
+    return df_quick_sum(v.x, t.y + v.y);
+}
+
+fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return df_add(a, -b);
+}
+
+fn df_split(a: f32) -> vec2<f32> {
+    let c = 4097.0 * a;
+    let big = c - a;
+    let hi = c - big;
+    return vec2<f32>(hi, a - hi);
+}
+
+fn df_two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = a * b;
+    let sa = df_split(a);
+    let sb = df_split(b);
+    let err = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
+    return vec2<f32>(p, err);
+}
+
+fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = df_two_prod(a.x, b.x);
+    return df_quick_sum(p.x, p.y + a.x * b.y + a.y * b.x);
+}
+
+fn df_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let q1 = a.x / b.x;
+    let r = df_sub(a, df_mul(b, vec2<f32>(q1, 0.0)));
+    let q2 = r.x / b.x;
+    let r2 = df_sub(r, df_mul(b, vec2<f32>(q2, 0.0)));
+    let q3 = r2.x / b.x;
+    return df_add(df_quick_sum(q1, q2), vec2<f32>(q3, 0.0));
+}
+
+fn df_from_u32(n: u32) -> vec2<f32> {
+    return df_quick_sum(f32(n & 0xffff0000u), f32(n & 0x0000ffffu));
+}
+
+fn df_from_i32(n: i32) -> vec2<f32> {
+    let s = select(1.0, -1.0, n < 0);
+    let u = u32(abs(n));
+    return df_from_u32(u) * s;
+}
+
+// 48-bit (sin(theta), cos(theta)) for |theta| <= pi/4: quarters angle so Taylor
+// series reaches < 1e-16 before two double-angle steps.
+fn df_sincos_quarter(theta: vec2<f32>) -> array<vec2<f32>, 2> {
+    let u = theta * 0.25;
+    let u2 = df_mul(u, u);
+    // sin(u) = u * (1 - u2/6 + u2^2/120 - u2^3/5040 + u2^4/362880 - u2^5/39916800)
+    var sp = vec2<f32>(-1.0 / 39916800.0, 0.0);
+    sp = df_add(vec2<f32>(1.0 / 362880.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(-1.0 / 5040.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(1.0 / 120.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(-1.0 / 6.0, 0.0), df_mul(u2, sp));
+    sp = df_add(vec2<f32>(1.0, 0.0), df_mul(u2, sp));
+    var s = df_mul(u, sp);
+    // cos(u) = 1 - u2/2 + u2^2/24 - u2^3/720 + u2^4/40320 - u2^5/3628800 + u2^6/479001600
+    var cp = vec2<f32>(1.0 / 479001600.0, 0.0);
+    cp = df_add(vec2<f32>(-1.0 / 3628800.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(1.0 / 40320.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(-1.0 / 720.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(1.0 / 24.0, 0.0), df_mul(u2, cp));
+    cp = df_add(vec2<f32>(-0.5, 0.0), df_mul(u2, cp));
+    var c = df_add(vec2<f32>(1.0, 0.0), df_mul(u2, cp));
+    // Double twice: u -> 2u -> 4u = theta.
+    for (var k = 0; k < 2; k++) {
+        let ns = df_mul(df_mul(vec2<f32>(2.0, 0.0), s), c);
+        let nc = df_sub(df_mul(c, c), df_mul(s, s));
+        s = ns;
+        c = nc;
     }
-    return material_transmission(slot_material(shown_material(cell_pair(s, at), s, at, false))) > 0.0;
+    return array<vec2<f32>, 2>(s, c);
+}
+
+fn df_axis_dot(qx: vec2<f32>, qy: vec2<f32>, qz: vec2<f32>, axis: vec3<i32>) -> vec2<f32> {
+    if axis.x != 0 { return qx * f32(axis.x); }
+    if axis.y != 0 { return qy * f32(axis.y); }
+    return qz * f32(axis.z);
+}
+
+fn df_atan_small(num: vec2<f32>, den: vec2<f32>) -> vec2<f32> {
+    if abs(num.x) <= 0.1 * abs(den.x) && den.x > 0.0 {
+        let t = df_div(num, den);
+        let t2 = df_mul(t, t);
+        var p = vec2<f32>(1.0 / 9.0, 0.0);
+        p = df_add(vec2<f32>(-1.0 / 7.0, 0.0), df_mul(t2, p));
+        p = df_add(vec2<f32>(0.2, 0.0), df_mul(t2, p));
+        p = df_add(vec2<f32>(-1.0 / 3.0, 0.0), df_mul(t2, p));
+        p = df_add(vec2<f32>(1.0, 0.0), df_mul(t2, p));
+        return df_mul(t, p);
+    }
+    return vec2<f32>(atan2(num.x, den.x), 0.0);
+}
+
+// Eye-relative `p` in exact-level grid cells relative to `base`, using 48-bit
+// `df32` chunk-relative math (`params.eye_hi/lo + p`, `tan0` / `(sin0, cos0)`
+// from `theta_0`, and exact layer offset).
+fn exact_cell_df(p: vec3<f32>, face: i32, level: i32, base: vec3<i32>) -> vec3<f32> {
+    let qx = df_add(vec2<f32>(params.eye_hi.x, params.eye_lo.x), vec2<f32>(p.x, 0.0));
+    let qy = df_add(vec2<f32>(params.eye_hi.y, params.eye_lo.y), vec2<f32>(p.y, 0.0));
+    let qz = df_add(vec2<f32>(params.eye_hi.z, params.eye_lo.z), vec2<f32>(p.z, 0.0));
+    let qn = df_axis_dot(qx, qy, qz, face_n(face));
+    let qa = df_axis_dot(qx, qy, qz, face_a(face));
+    let qb = df_axis_dot(qx, qy, qz, face_b(face));
+    let delta = df_div(df_mul(DF_HALF_PI, df_from_u32(1u << u32(level))), df_from_u32(params.table.y));
+    let ta = df_sub(df_mul(df_from_i32(base.x), delta), DF_QUARTER_PI);
+    let tb = df_sub(df_mul(df_from_i32(base.y), delta), DF_QUARTER_PI);
+    let sca = df_sincos_quarter(ta);
+    let scb = df_sincos_quarter(tb);
+    let ia = df_div(df_atan_small(df_sub(df_mul(sca[1], qa), df_mul(sca[0], qn)), df_add(df_mul(sca[1], qn), df_mul(sca[0], qa))), delta).x;
+    let jb = df_div(df_atan_small(df_sub(df_mul(scb[1], qb), df_mul(scb[0], qn)), df_add(df_mul(scb[1], qn), df_mul(scb[0], qb))), delta).x;
+    let ex = vec2<f32>(params.eye_hi.x, params.eye_lo.x);
+    let ey = vec2<f32>(params.eye_hi.y, params.eye_lo.y);
+    let ez = vec2<f32>(params.eye_hi.z, params.eye_lo.z);
+    let e_dot_p = df_add(df_add(df_mul(ex, vec2<f32>(p.x, 0.0)), df_mul(ey, vec2<f32>(p.y, 0.0))), df_mul(ez, vec2<f32>(p.z, 0.0)));
+    let p_dot_p = df_add(df_add(df_two_prod(p.x, p.x), df_two_prod(p.y, p.y)), df_two_prod(p.z, p.z));
+    let q2_r2 = df_add(vec2<f32>(params.planet.w, 0.0), df_add(df_mul(vec2<f32>(2.0, 0.0), e_dot_p), p_dot_p));
+    let layer_size = df_mul(vec2<f32>(params.planet.y, 0.0), df_from_u32(1u << u32(level)));
+    let h0 = df_mul(df_from_i32(base.z), layer_size);
+    let r_df = vec2<f32>(params.planet.x, 0.0);
+    let r0 = df_add(r_df, h0);
+    let diff = df_sub(q2_r2, df_mul(h0, df_add(df_mul(vec2<f32>(2.0, 0.0), r_df), h0)));
+    let rq = sqrt(max(r0.x * r0.x + diff.x, 0.0));
+    let k = df_div(diff, df_mul(vec2<f32>(rq + r0.x, 0.0), layer_size)).x;
+    return vec3<f32>(ia, jb, k);
 }
 
 // Eye-relative point `p` in the cells of chunk `slot` (key `key`),
 // continuous: in its frame below the exact levels, in the grid's own cells
-// at them (`exact_cell`: the frame there only approximates the sphere's
-// cells, as `walk` crosses them).
+// at them (`exact_cell_df`: 48-bit chunk-relative math).
 fn cell_point(slot: u32, key: vec4<i32>, p: vec3<f32>) -> vec3<f32> {
     let level = key_level(key.x);
     if exact_level(level) {
-        // At its own point a ray's direction does not matter.
-        return exact_cell(exact_ray(p, vec3<f32>(0.0, 0.0, 1.0)), key.x & 7, level, 0.0) - vec3<f32>(key.yzw * 64);
+        return exact_cell_df(p, key.x & 7, level, key.yzw * 64);
     }
     let f = chunk_frame(slot);
     return vec3<f32>(f.i0.w, f.i1.w, f.i2.w) + vec3<f32>(dot(f.i0.xyz, p), dot(f.i1.xyz, p), dot(f.i2.xyz, p));
@@ -5192,6 +4659,10 @@ struct RayStart {
 // `ray_frame.tracer.y`; 1: none): each run's start, its first ray's
 // (`ray_enter_runs`), or START_RAYS where its rays start apart.
 @group(1) @binding(74) var<storage, read_write> run_starts: array<RayStart>;
+// Optional per-ray surface origins (`Stream::with_origins`; 0 where none):
+// recognised by `ray_enter_nearest`/`ray_enter_runs` as `SCENE_ORIGIN_SURFACE`
+// or this tracer's own hits.
+@group(1) @binding(75) var<storage, read> stream_origins: array<u32>;
 
 // A walk from `at.x`; rock where it enters it (from inside where it starts
 // there); no ray, or one that misses the volume; on a solid cell's face
@@ -5206,13 +4677,23 @@ const START_RAYS: i32 = 4;
 // `RayStart::at.w`'s bit for a walk that starts past a cell that lets light
 // through (`stream_enter`).
 const THROUGH: u32 = 2u;
+// `RayStart::at.w`'s bit for a walk of a ray leaving the terrain's own face
+// (`stream_enter` with `within`): `at.y` the face (its solid cell, 6 bits an
+// axis, its axis at 18, its side at 20), `at.z` that cell's chunk; the walk
+// passes the steps it stands among (`steps_start`).
+const STEPS: u32 = 4u;
 
 fn start_missed() -> RayStart {
     return RayStart(vec4<i32>(0), vec4<i32>(0), vec4<i32>(0, 0, 0, START_MISS), vec4<u32>(0u));
 }
 
-// Ray `index`'s start in this volume, within `reach`.
-fn stream_enter(index: u32, ray: SceneRay, reach: f32) -> RayStart {
+// Ray `index`'s start in this volume, within `reach`. `within` (m; 0: a
+// thousandth of a cell, ON_FACE, at most half the contract's offset of a
+// ray of no width there): how far off a solid face an origin is on
+// it, for a ray that says it leaves a surface (`ray_occlusion`): such a ray
+// from the terrain's own face is walked from its origin and keeps the face
+// (STEPS), not taken as starting inside it.
+fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart {
     var out = start_missed();
     let org = stream_origin(ray);
     let e = enter_volume(org, to_local(ray.dir), reach, fade_dither(vec2<u32>(index & 63u, index >> 6u)));
@@ -5230,9 +4711,9 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32) -> RayStart {
     var start = e.t;
     var through = 0u;
     if e.t <= 0.0 {
-        let face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)));
+        let face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within, 0.5 * scene_surface_offset(ray.origin, 0.0));
         if face.found {
-            if lets_light_through(face.slot, face.key, face.cell) {
+            if face.slot != NONE && lets_light_through(face.slot, face.key, face.cell) {
                 // Placed again where the ray leaves the cell (in the chunk
                 // beside, for a cell past the start chunk's side).
                 let dir = to_local(ray.dir);
@@ -5249,6 +4730,37 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32) -> RayStart {
                 w = p.walk;
                 start = past + p.t;
                 through = THROUGH;
+            } else if within > 0.0 && face.axis < 3u {
+                // Off the terrain's own face: walked from the origin, the
+                // face kept for the steps it stands among (`steps_start`;
+                // none known in a Solid or Buried node beside). If rounding or
+                // a tilted shading normal landed `org` slightly inside a solid
+                // cell on its exposed face and the ray leaves that face, nudge
+                // `start` past the face plane into the adjacent air cell.
+                if face.slot != NONE {
+                    let o = cell_owner(face.slot, face.key, face.cell);
+                    if o.x >= 0 {
+                        COUNT(252)
+                        let c = vec3<u32>(o.yzw);
+                        out.at.y = c.x | (c.y << 6u) | (c.z << 12u) | (face.axis << 18u) | (face.sign << 20u);
+                        out.at.z = u32(o.x);
+                        through = STEPS;
+                        let pt = cell_point(face.slot, face.key, org);
+                        if all(face.cell >= vec3<i32>(0)) && all(face.cell <= vec3<i32>(63)) && all(vec3<i32>(floor(pt)) == face.cell) && solid_at(face.slot, face.cell) {
+                            let cf = cell_frame(face.slot, face.cell);
+                            let dir_l = to_local(ray.dir);
+                            let d_cell = dot(select(select(cf.i2.xyz, cf.i1.xyz, face.axis == 1u), cf.i0.xyz, face.axis == 0u), dir_l);
+                            let plane = f32(face.cell[face.axis]) + f32(face.sign);
+                            if (face.sign == 1u && d_cell > 1e-6) || (face.sign == 0u && d_cell < -1e-6) {
+                                start = max(start, (plane - pt[face.axis]) / d_cell + 1e-4 * length(cf.m0.xyz));
+                            }
+                        }
+                    }
+                }
+            } else if face.slot == NONE {
+                out.hi.w = START_ROCK;
+                out.at = vec4<u32>(0u, face.pair, 0u, 0u);
+                return out;
             } else {
                 let c = vec3<u32>(clamp(face.cell, vec3<i32>(0), vec3<i32>(63)));
                 out.hi.w = START_FACE;
@@ -5283,15 +4795,28 @@ fn stream_walk(index: u32, ray: SceneRay, s: RayStart, reach: f32) -> StreamEnd 
     }
     let q = vec2<u32>(index & 63u, index >> 6u);
     let start = Walk(u32(s.lo.w), s.key, s.lo.xyz, s.hi.xyz, (s.at.w & 1u) != 0u);
-    let end = walk(start, stream_origin(ray), to_local(ray.dir), t, reach, fade_dither(q), 96u, false, q);
+    let end = walk(start, stream_origin(ray), to_local(ray.dir), t, reach, fade_dither(q), stream_boxes(), false, q);
     // Its first cell solid where it starts: from inside.
     return StreamEnd(end.hit && end.t < reach, end, end.t <= 0.0);
+}
+
+// The boxes a stream's walk crosses at most (`ray_frame.tracer.z`,
+// `StreamTracer::with_boxes`; 0: 96, the walks' own). A walk that ends
+// short of its reach meets nothing more there: an occlusion ray takes the
+// sun's pages past it (`far_occlusion`).
+fn stream_boxes() -> u32 {
+    return select(96u, ray_frame.tracer.z, ray_frame.tracer.z > 0u);
 }
 
 // The rays of a stream in runs from one origin (`ray_frame.tracer.y`
 // rays a run; 1: none).
 fn stream_run() -> u32 {
     return max(ray_frame.tracer.y, 1u);
+}
+
+fn stream_within(ray: SceneRay, origin: u32) -> f32 {
+    let surface = origin == SCENE_ORIGIN_SURFACE || (origin >> 28u) == ray_frame.tracer.x;
+    return select(0.0, 2.0 * scene_surface_offset(ray.origin, scene_ray_width(ray)), surface);
 }
 
 // The start of each run of a stream whose rays come in runs from one
@@ -5301,20 +4826,22 @@ fn stream_run() -> u32 {
 // (its first ray's dither places it during a level's fade; the walks then
 // take their own); outside, each ray enters where it reaches the volume
 // (START_RAYS: `ray_enter_nearest` places them).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
-    let first = id.x * stream_run();
-    if first >= ray_header.count || id.x >= arrayLength(&run_starts) { return; }
+    let row = ray_stream_row(id);
+    let first = row * stream_run();
+    if first >= ray_header.count || row >= arrayLength(&run_starts) { return; }
     let ray = stream_rays[first];
+    let origin = select(0u, stream_origins[first], first < arrayLength(&stream_origins));
     var s = start_missed();
     if ray.t_max <= 0.0 {
         // No first ray: the others place themselves.
         s.hi.w = START_RAYS;
     } else if stream_sees(ray) {
-        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]));
-        if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 { s.hi.w = START_RAYS; }
+        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), stream_within(ray, origin));
+        if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 && (s.at.w & STEPS) == 0u { s.hi.w = START_RAYS; }
     }
-    run_starts[id.x] = s;
+    run_starts[row] = s;
 }
 
 // Whether ray `index` starts from its run's row (`ray_enter_runs`).
@@ -5324,43 +4851,61 @@ fn run_start(index: u32) -> bool {
 
 // The starts of a nearest-hit stream's rays, within what each row leaves
 // (`scene_hit_reach`): those not in a run that starts as one.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_enter_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count || run_start(id.x) { return; }
-    let ray = stream_rays[id.x];
+    let row = ray_stream_row(id);
+    if row >= ray_header.count || run_start(row) { return; }
+    let ray = stream_rays[row];
+    let origin = select(0u, stream_origins[row], row < arrayLength(&stream_origins));
     var s = start_missed();
-    if stream_sees(ray) { s = stream_enter(id.x, ray, scene_hit_reach(ray, stream_hits[id.x])); }
-    ray_starts[id.x] = s;
+    if stream_sees(ray) { s = stream_enter(row, ray, scene_hit_reach(ray, stream_hits[row]), stream_within(ray, origin)); }
+    ray_starts[row] = s;
 }
 
 // A nearest-hit stream: each ray's nearest terrain within what its row
 // leaves, written where nearer.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
+    let row = ray_stream_row(id);
+    if row >= ray_header.count { return; }
     var start: RayStart;
-    if run_start(id.x) { start = run_starts[id.x / stream_run()]; } else { start = ray_starts[id.x]; }
+    if run_start(row) { start = run_starts[row / stream_run()]; } else { start = ray_starts[row]; }
     if start.hi.w == START_MISS { return; }
-    let ray = stream_rays[id.x];
-    let s = stream_walk(id.x, ray, start, scene_hit_reach(ray, stream_hits[id.x]));
+    let ray = stream_rays[row];
+    if start.hi.w == START_WALK && (start.at.w & STEPS) != 0u {
+        start.at.x = bitcast<u32>(max(bitcast<f32>(start.at.x), steps_start(start, ray)));
+    }
+    let s = stream_walk(row, ray, start, scene_hit_reach(ray, stream_hits[row]));
     if !s.hit { return; }
-    stream_hits[id.x] = stream_hit(s.end.t, s.inside, s.end.slot, s.end.cell, s.end.axis, s.end.sign, s.end.material);
+    stream_hits[row] = stream_hit(s.end.t, s.inside, s.end.slot, s.end.cell, s.end.axis, s.end.sign, s.end.material);
 }
 
-// `params.volume.w` of the cut's first volume: the sun's occlusion pages
-// answer the far part of rays for every volume (`paged_occlusion`); and in
-// bits 16..25 (`RAY_VOLUME_PAGES_SHIFT`) the coordinate space every volume
-// the pages hold is in, as a ray encodes it (`scene_space_of_slot`;
-// RAY_PAGES_MIXED: volumes of several spaces, the pages answer only rays
-// of every space).
+// `params.volume.w` of the cut's first volume (its dispatch asks for the
+// pages the pixels' rays read, once a ray: `ask_ray_pages`); and in every
+// volume's, bits 16..25 (`RAY_VOLUME_PAGES_SHIFT`): the coordinate space
+// every volume the sun's occlusion pages hold is in, as a ray encodes it
+// (`scene_space_of_slot`; RAY_PAGES_MIXED: volumes of several spaces, the
+// pages answer only rays of every space), so every volume decides alike
+// whether the pages answer a ray (`pages_hold`).
 const RAY_VOLUME_FIRST: u32 = 32u;
 const RAY_VOLUME_PAGES_SHIFT: u32 = 16u;
 const RAY_PAGES_MIXED: u32 = 0x1ffu;
 
 // How far an epoch's sun may be from a ray's direction: the part of the
 // ray's width the two drift apart by over the ray's length to the pages'
-// near plane, half the width.
+// near plane, half the width; and the sun's disc (`sun_disc_sine`): a ray
+// toward a point of the disc is the sun's, and the pages, traced along its
+// centre, answer it (as a virtual shadow map answers its light's samples:
+// the penumbra of what lies past the walked band is the centre's).
 const PAGE_DRIFT: f32 = 0.5;
+
+// The sine of the sun's disc's angular radius (`sun_disk_cos`: the
+// atmosphere's, else the host's): how far from the centre the pages were
+// traced along a ray toward the sun may point.
+fn sun_disc_sine() -> f32 {
+    let c = sun_disk_cos();
+    return sqrt(max(1.0 - c * c, 0.0));
+}
 
 // How far (in texels of the level read) an occlusion ray answered by the
 // pages walks first: its own surface, and every occluder nearer than this
@@ -5377,28 +4922,55 @@ const PAGE_DRIFT: f32 = 0.5;
 // and the surface's own slope up to 1.3 across the filter stays its own.
 const PAGE_WALK_TEXELS: f32 = 2.0;
 
+// The sun's turn (rad) past which the pages start a new epoch
+// (`sun_pages::TURN`, put in from Rust): how far a ray toward the turning
+// sun may be from the current epoch's, which then asks for its pages.
+const PAGE_TURN: f32 = PAGE_TURN_VALUE;
+
+// Whether the sun's pages can answer `ray` at all: it sees every caster, and
+// every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`), and pages exist.
+fn pages_hold(ray: SceneRay) -> bool {
+    let every = RAY_MASK_STATIC | RAY_MASK_MOVABLE;
+    let held = (params.volume.w >> RAY_VOLUME_PAGES_SHIFT) & 0x1ffu;
+    let space = scene_ray_space(ray);
+    return (scene_ray_mask(ray) & every) == every && sun_occlusion_frame.info.x > 0.0
+        && (space == SCENE_SPACE_ANY || space == held);
+}
+
+// Whether epoch `e`'s pages answer `ray` read at camera-relative `p` in
+// level `level`: the page there resident, its epoch's sun the ray's within
+// the sun's disc and `drift` (m) over the ray's length to the page's near
+// plane, for a ray that reaches that plane.
+fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32) -> bool {
+    if sun_occlusion_frame.epochs[e].right.w == 0.0 { return false; }
+    let forward = sun_occlusion_frame.epochs[e].forward.xyz;
+    if dot(ray.dir, -forward) <= 0.0 { return false; }
+    let at = sun_occlusion_texel(p, e, level);
+    let eye = sun_occlusion_frame.epochs[e].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
+    let slot = u32(sun_occlusion_frame.epochs[e].right.w) - 1u;
+    let physical = sun_occlusion_physical(slot, level, at.texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT), eye);
+    if physical == SUN_OCCLUSION_NONE { return false; }
+    let near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
+    let length_to_near = max(dot(p, forward) - near, 0.0);
+    let sine = length(cross(ray.dir, -forward));
+    return length_to_near <= ray.t_max && sine * length_to_near <= drift + sun_disc_sine() * length_to_near;
+}
+
 // What the sun's pages let through of an occlusion ray past its first
 // PAGE_WALK_TEXELS texels, if they answer it: the finest level resident
 // under the read's taps up to the one whose texel is the largest no wider
-// than half the ray's width (at least the finest), of an epoch whose sun is the ray's
-// direction within PAGE_DRIFT of its width over its length to the pages'
-// near plane, for a ray that sees every caster and every volume the pages
-// hold (`RAY_VOLUME_PAGES_SHIFT`); read at camera-relative `p`, the origin,
-// lifted a texel short of the walked band. x: the share, y: the level's
-// texel (0: no answer, the ray walks all of it). Decided by the ray's
-// footprint and the pages' residency, never by who sent it. Rays ask for
-// no pages: the pixels' and the always-resident ones about the eye answer
-// them (asked for at GI's footprints, the page tracer took 0.19 ms a frame
-// on voxel_craft where it took 0.01).
-fn paged_occlusion(ray: SceneRay, p: vec3<f32>) -> vec2<f32> {
+// than half the ray's width (at least the finest), of an epoch whose sun is
+// the ray's (`pages_answer`: within the disc and PAGE_DRIFT of its width),
+// for a ray the pages hold (`pages_hold`); read at camera-relative `p`, the
+// origin, lifted a texel short of the walked band. x: the share, y: the
+// level's texel (0: no answer, the ray walks all of it). Decided by the
+// footprint `width` (the ray's, or `ray_occlusion`'s for a pixel of a
+// surface the terrain does not hold) and the pages' residency; the rays of
+// the pixels' visibility ask for the pages they read (`ask_ray_pages`).
+fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32) -> vec2<f32> {
     let none = vec2<f32>(1.0, 0.0);
-    let every = RAY_MASK_STATIC | RAY_MASK_MOVABLE;
     let finest = sun_occlusion_frame.info.x;
-    let width = scene_ray_width(ray);
-    let held = (params.volume.w >> RAY_VOLUME_PAGES_SHIFT) & 0x1ffu;
-    let space = scene_ray_space(ray);
-    if (scene_ray_mask(ray) & every) != every || finest <= 0.0 || width < finest { return none; }
-    if space != SCENE_SPACE_ANY && space != held { return none; }
+    if !pages_hold(ray) || width < finest { return none; }
     // A level whose texels are half the ray's width at most: the read's 2x2
     // filter then spans the ray's width rather than twice it, so its taps
     // stay on the ray (wide_occlusion_rays_leave_the_ground in
@@ -5410,18 +4982,7 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>) -> vec2<f32> {
         let texel = finest * exp2(f32(level));
         let lifted = p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel);
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
-            if sun_occlusion_frame.epochs[e].right.w == 0.0 { continue; }
-            let forward = sun_occlusion_frame.epochs[e].forward.xyz;
-            if dot(ray.dir, -forward) <= 0.0 { continue; }
-            let at = sun_occlusion_texel(p, e, level);
-            let eye = sun_occlusion_frame.epochs[e].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
-            let slot = u32(sun_occlusion_frame.epochs[e].right.w) - 1u;
-            let physical = sun_occlusion_physical(slot, level, at.texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT), eye);
-            if physical == SUN_OCCLUSION_NONE { continue; }
-            let near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
-            let length_to_near = max(dot(p, forward) - near, 0.0);
-            let sine = length(cross(ray.dir, -forward));
-            if length_to_near > ray.t_max || sine * length_to_near > PAGE_DRIFT * width { continue; }
+            if !pages_answer(ray, e, level, p, PAGE_DRIFT * width) { continue; }
             let r = sun_occlusion_read_level(lifted, vec3<f32>(0.0), e, level);
             if r.y > 0.0 { return vec2<f32>(r.x, texel); }
         }
@@ -5429,35 +4990,159 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>) -> vec2<f32> {
     return none;
 }
 
+// What the sun's pages let through of an occlusion ray past camera-relative
+// `p`, where its walk ended short of its reach without meeting anything (it
+// ran out of boxes, `stream_boxes`, or off the cut), `along` its length from
+// its start: the finest level resident there (any: what lies past a walk's
+// boxes is far), read a texel short of `p` (the walk saw that far), of an
+// epoch whose sun is the ray's within the disc and half a texel or the ray's
+// width (the read resolves no finer). x: the share, y: 1 when answered (else
+// 0: nothing answers past the walk, a sun the pages do not hold).
+fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32) -> vec2<f32> {
+    let none = vec2<f32>(1.0, 0.0);
+    if !pages_hold(ray) { return none; }
+    let finest = sun_occlusion_frame.info.x;
+    let levels = min(u32(sun_occlusion_frame.info.y), SUN_OCCLUSION_LEVEL_COUNT);
+    let width = scene_ray_width(ray);
+    for (var level = 0u; level < levels; level++) {
+        let texel = finest * exp2(f32(level));
+        let at = p - ray.dir * min(texel, along);
+        for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
+            if !pages_answer(ray, e, level, at, PAGE_DRIFT * max(width, texel)) { continue; }
+            let r = sun_occlusion_read_level(at, vec3<f32>(0.0), e, level);
+            if r.y > 0.0 { return vec2<f32>(r.x, 1.0); }
+        }
+    }
+    return none;
+}
+
+// Self-describing sun occlusion page requests (`SunOcclusionRequests` from
+// `sun_occlusion_requests.wgsl`): stamped with the frame's `(epoch, frame,
+// eye_pages)` header by `ChunkWorld::draw_sun_occlusion`, marked by
+// `ask_ray_pages` via `sun_occlusion_request`.
+@group(1) @binding(66) var<storage, read_write> sun_requests: SunOcclusionRequests;
+
+// The pixels' rays (`SCENE_ORIGIN_SURFACE`) ask for the current epoch's
+// pages they read (`paged_occlusion`, at camera-relative `p` read `lifted`
+// up the ray, `width` the footprint `paged_occlusion` reads at), as the
+// pixels' shading does (`sun_occlusion_request`): rays as wide as a texel at least, toward the epoch's sun within its disc and its turn
+// (PAGE_TURN), one in four a frame (a page spans many rays; the planner's
+// budget is the pages' own, 48 a frame). Rays from other surfaces (GI's
+// hits, the reference's) ask none: their footprints would churn pages for
+// what no pixel shows (0.19 ms a frame of page traces on voxel_craft).
+fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
+    let finest = sun_occlusion_frame.info.x;
+    if !pages_hold(ray) || width < finest || ((index ^ params.table.w) & 3u) != 0u { return; }
+    if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
+    let toward = -sun_occlusion_frame.epochs[0].forward.xyz;
+    if dot(ray.dir, toward) <= 0.0 || length(cross(ray.dir, toward)) > sun_disc_sine() + PAGE_TURN { return; }
+    let texel = finest * exp2(f32(sun_occlusion_level(0.5 * width)));
+    sun_occlusion_request(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), 0.5 * width);
+}
+
+// Where the walk of a ray leaving the terrain's own face starts (STEPS:
+// `stream_enter` found it on face `s.at.y` of cell chunk `s.at.z`): past the
+// steps its surface's normal already stands for. A face lit by a normal
+// other than its own (natural steps by their slope, smoothed surfaces,
+// cells of a few pixels or less by the slope around them: `face_rule`,
+// `face_lit`, at the footprint the ray carries, the one its surface was
+// shaded at) has those steps' shadowing of each other in its normal: the
+// slope's light per unit of the plane is n . l whatever the facets shade of
+// each other, so a ray that walked them would take that share away a second
+// time. The ray passes them (`skip_along`, as the pixels' walks) and is
+// answered for everything else. A face lit by its own normal walks from its
+// origin.
+fn steps_start(s: RayStart, ray: SceneRay) -> f32 {
+    let slot = s.at.z;
+    let cell = vec3<i32>(vec3<u32>(s.at.y, s.at.y >> 6u, s.at.y >> 12u) & vec3<u32>(63u));
+    let rule = face_rule(slot, cell, (s.at.y >> 18u) & 3u, (s.at.y >> 20u) & 1u, stream_origin(ray), scene_ray_width(ray), vec3<f32>(0.0));
+    if rule.done { return bitcast<f32>(s.at.x); }
+    let f = face_lit(rule, slot, cell, rule.ground);
+    if f.skip <= 0.0 { return bitcast<f32>(s.at.x); }
+    return skip_along(f, to_local(ray.dir));
+}
+
 // An occlusion stream: a ray the terrain meets before its end lets nothing
 // through (voxels are opaque, foliage cells too, as the sun's walks see
 // them); rows already blocked are left. A ray the sun's pages answer
 // (`paged_occlusion`) walks only its first PAGE_WALK_TEXELS texels in each
-// volume, and the cut's first volume multiplies in what the pages let
-// through past that, for every volume they hold. Its entry stays in its
-// kernel: its rays (toward the sun, to nearby points) walk little, and a
-// start row's write and read cost them more than the entry's registers do.
-@compute @workgroup_size(64)
+// volume, and what the pages let through past that is multiplied in once a
+// ray for every volume they hold (`scene_occlusion_far`); one whose walk ends
+// short of its reach without a hit takes the pages past where it stopped
+// (`far_occlusion`), never "lit", once a ray too. A ray that names the
+// surface it leaves (`SCENE_ORIGIN_SURFACE`: a pixel's; or a hit of this
+// tracer's, GI's and the reference's) and is found on the terrain's own face
+// within the contract's bound (twice `scene_surface_offset`) passes the
+// steps its face's normal stands for (`steps_start`) and is walked past
+// them; a pixel's ray with a width off the terrain (a mesh's) is answered by
+// the pages at their finest texels however narrow it is, and pixels' rays
+// ask for the pages they read (`ask_ray_pages`). Its entry stays in its
+// kernel: its rays (toward the
+// sun, to nearby points) walk little, and a start row's write and read cost
+// them more than the entry's registers do.
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
-    let ray = stream_rays[id.x];
-    let row = stream_hits[id.x];
+    let i = ray_stream_row(id);
+    if i >= ray_header.count { return; }
+    let ray = stream_rays[i];
+    let row = stream_hits[i];
     if !stream_sees(ray) || row.t > 0.0 { return; }
     // The origin camera-relative in the world's axes (the pages').
     let p = ray.origin + (ray_frame.origin_hi.xyz - ray_eye.hi.xyz) + (ray_frame.origin_lo.xyz - ray_eye.lo.xyz);
-    // A ray from a cell that lets light through starts past it: the pages
-    // answer from there too.
-    let start = stream_enter(id.x, ray, ray.t_max);
-    let past = select(0.0, bitcast<f32>(start.at.x), start.hi.w == START_WALK && (start.at.w & THROUGH) != 0u);
-    let paged = paged_occlusion(ray, p + ray.dir * past);
+    let width = scene_ray_width(ray);
+    // A ray that names the surface it leaves: a pixel's (a surface its
+    // consumer cannot name), or a hit of this tracer's. Found on the
+    // terrain's own face within the contract's bound, it is answered for
+    // everything but the steps that face's normal stands for (`steps_start`).
+    let pixel = scene_hit_origin(row) == SCENE_ORIGIN_SURFACE;
+    let surface = pixel || scene_hit_tracer(row) == ray_frame.tracer.x;
+    var start = stream_enter(i, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface));
+    // A ray from a cell that lets light through starts past it, one from
+    // its own steps past them: the pages answer from there too.
+    let walks = start.hi.w == START_WALK;
+    var past = select(0.0, bitcast<f32>(start.at.x), walks && (start.at.w & THROUGH) != 0u);
+    var skip = -1.0;
+    if walks && (start.at.w & STEPS) != 0u {
+        skip = steps_start(start, ray);
+        past = max(skip, 0.0);
+        start.at.x = bitcast<u32>(skip);
+    }
+    SKIP_PROBE
+    // A pixel of a surface the terrain does not hold (a mesh's: grass, a
+    // building), not on its own face: the terrain lies past the offset the
+    // ray left it by, and the pages answer it at their finest texels past a
+    // band of two walked, as the terrain's own shading lights such pixels
+    // (`shadow`: meshes by the pages at their footprint, the finest level
+    // at least), however narrow the pixel.
+    let foreign = pixel && width > 0.0 && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
+    let footprint = select(width, max(width, 2.0 * sun_occlusion_frame.info.x), foreign);
+    let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
+    if pixel && first { ask_ray_pages(i, ray, p + ray.dir * past, footprint); }
+    let paged = paged_occlusion(ray, p + ray.dir * past, footprint);
     var reach = ray.t_max;
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
-    if stream_walk(id.x, ray, start, reach).hit {
-        stream_hits[id.x] = scene_occlusion(vec3<f32>(0.0));
+    let end = stream_walk(i, ray, start, reach);
+    if end.hit {
+        stream_hits[i] = scene_occlusion_at(row, vec3<f32>(0.0), end.end.t);
         return;
     }
-    if paged.y > 0.0 && paged.x < 1.0 && (params.volume.w & RAY_VOLUME_FIRST) != 0u {
-        stream_hits[id.x] = scene_occlusion(scene_occlusion_through(row) * paged.x);
+    // The pages are one answer for every volume they hold: taken once a ray
+    // (`scene_occlusion_far`), by the first volume that has it, the paged
+    // read past the band or the far read past a walk that ended short.
+    var far = 1.0;
+    var answered = false;
+    if !scene_occlusion_far_answered(row) {
+        if paged.y > 0.0 {
+            far = paged.x;
+            answered = true;
+        } else if walks && end.end.t >= 0.0 && end.end.t < reach {
+            let f = far_occlusion(ray, p + ray.dir * end.end.t, end.end.t);
+            far = f.x;
+            answered = f.y > 0.0;
+        }
+    }
+    if answered {
+        stream_hits[i] = scene_occlusion_far(row, vec3<f32>(far));
     }
 }
 
@@ -5535,28 +5220,30 @@ fn stream_ours(hit: SceneHit) -> bool {
 
 // The surfaces of a `Diffuse` stream's hits this volume found
 // (`diffuse_surface`).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_surface(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
-    let hit = stream_hits[id.x];
+    let row = ray_stream_row(id);
+    if row >= ray_header.count { return; }
+    let hit = stream_hits[row];
     if !stream_ours(hit) { return; }
-    let f = stream_face(stream_rays[id.x], hit);
-    stream_surfaces[id.x] = scene_surface_pack(diffuse_surface(f), to_world(f.normal));
+    let f = stream_face(stream_rays[row], hit);
+    stream_surfaces[row] = scene_surface_pack(diffuse_surface(f), to_world(f.normal));
 }
 
 // The surfaces of a `Full` stream's hits this volume found: each shaded as
 // the G-buffer's publish shades the face (`voxel_surface`), at the ray's
 // footprint; a hit in rock, or from inside, the diffuse surface (no face
 // to shade).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn ray_surface_full(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= ray_header.count { return; }
-    let hit = stream_hits[id.x];
+    let row = ray_stream_row(id);
+    if row >= ray_header.count { return; }
+    let hit = stream_hits[row];
     if !stream_ours(hit) { return; }
-    let f = stream_face(stream_rays[id.x], hit);
+    let f = stream_face(stream_rays[row], hit);
     var surface = diffuse_surface(f);
     if f.slot != NONE && !scene_hit_inside(hit) {
         surface = voxel_surface(f.slot, f.cell, f.axis, f.sign, f.material, f.position, f.dir, f.shading, f.footprint);
     }
-    stream_surfaces[id.x] = scene_surface_pack(surface, to_world(f.normal));
+    stream_surfaces[row] = scene_surface_pack(surface, to_world(f.normal));
 }

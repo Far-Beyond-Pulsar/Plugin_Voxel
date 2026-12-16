@@ -1,0 +1,186 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_craft_pose0_direct"
+build = "Build: src-r4 d9251e49c +changes; plugins/vendor/meshes d4c1856; plugins/vendor/gi 861ac2b; plugins/vendor/lights ab845be; plugins/vendor/fog 5dc36b6 +changes; plugins/vendor/lights ab845be; plugins/vendor/voxel 3326027"
+runs = 3
+
+[[value]]
+name = "direct_pt.ratio"
+check = "near"
+reference = 1.005011310820403
+noise = 0.00010822223938800057
+tolerance = 0.002
+runs = [
+    1.0050486502576086,
+    1.004939162660811,
+    1.0050461195427896,
+]
+
+[[value]]
+name = "direct_pt.mre"
+check = "near"
+reference = 0.2011723485566872
+noise = 0.00004025134868332336
+tolerance = 0.002
+runs = [
+    0.20118831141096638,
+    0.20114551432423164,
+    0.20118321993486354,
+]
+
+[[value]]
+name = "direct_pt.canopy.ratio"
+check = "near"
+reference = 0.8960068805130751
+noise = 0.00006160381384556768
+tolerance = 0.002
+runs = [
+    0.8960315069412991,
+    0.8959658113038447,
+    0.8960233232940812,
+]
+
+[[value]]
+name = "direct_pt.canopy.mre"
+check = "near"
+reference = 0.17296505041869634
+noise = 0.000031760891402082825
+tolerance = 0.002
+runs = [
+    0.17297576775116003,
+    0.17294387649109494,
+    0.17297550701383402,
+]
+
+[[value]]
+name = "direct_pt.ground.ratio"
+check = "near"
+reference = 1.0352986630447996
+noise = 0.00020238692957419424
+tolerance = 0.002
+runs = [
+    1.035366086483107,
+    1.0351637384250834,
+    1.0353661642262086,
+]
+
+[[value]]
+name = "direct_pt.ground.mre"
+check = "near"
+reference = 0.3283783361734694
+noise = 0.0001471056136897464
+tolerance = 0.002
+runs = [
+    0.3284270799705664,
+    0.32828026576434294,
+    0.328427662785499,
+]
+
+[[value]]
+name = "temporal.speckle_px"
+check = "near"
+reference = 3.5714285714285716
+noise = 0.8571428571428572
+tolerance = 2.5714285714285716
+runs = [
+    3.142857142857143,
+    4.142857142857143,
+    3.4285714285714284,
+]
+
+[[value]]
+name = "temporal.temporal_sd"
+check = "report"
+reference = 0.0001687114207973732
+noise = 0.000000843863041262796
+tolerance = 0.0000421778551993433
+runs = [
+    0.00016905173564748426,
+    0.00016814884543653135,
+    0.00016893368130810397,
+]
+
+[[value]]
+name = "temporal.temporal_sd_p99"
+check = "report"
+reference = 0.0018049484739700954
+noise = 0.0000000036088749766349792
+tolerance = 0.00045123711849252385
+runs = [
+    0.0018049472710117698,
+    0.0018049508798867464,
+    0.0018049472710117698,
+]
+
+[[value]]
+name = "temporal.mean_dl"
+check = "report"
+reference = 0.00007466346393448413
+noise = 0.000002184404603607757
+tolerance = 0.000018665865983621033
+runs = [
+    0.00007543029681139549,
+    0.00007320719419874563,
+    0.00007535290079331129,
+]
+
+[[value]]
+name = "temporal.changing_share"
+check = "report"
+reference = 0.00010817472565157751
+noise = 0.000007989326131687229
+tolerance = 0.000027043681412894377
+runs = [
+    0.00011104681069958847,
+    0.00010284850823045269,
+    0.00011062885802469138,
+]
+
+[[value]]
+name = "temporal.events"
+check = "near"
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "direct.mad"
+check = "below"
+reference = 0.00007234039830269088
+noise = 0.00010817115365989006
+tolerance = 0.000980392156862745
+runs = [
+    0.00005437061736132545,
+    0.00010817115365989006,
+    0.00005447942388685714,
+]
+
+[[value]]
+name = "direct.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.0001169257673678814
+tolerance = 0.002
+runs = [
+    1.0000602501188438,
+    0.9998830742326321,
+    1.0000566826764425,
+]
+
+[[value]]
+name = "direct.tile_max"
+check = "below"
+reference = 0.00027016384734047786
+noise = 0.0004054404174288113
+tolerance = 0.00392156862745098
+runs = [
+    0.0002025255622963111,
+    0.0004054404174288113,
+    0.0002025255622963111,
+]

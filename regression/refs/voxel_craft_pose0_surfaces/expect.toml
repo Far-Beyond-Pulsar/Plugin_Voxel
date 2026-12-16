@@ -1,0 +1,7 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "voxel_craft_pose0_surfaces"
+build = "Build: src-r4 21d467edb +changes; plugins/vendor/voxel e412872 +changes. Submodules off their pins: plugins/vendor/voxel"
+runs = 1
+value = []
