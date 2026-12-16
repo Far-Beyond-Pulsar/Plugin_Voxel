@@ -907,6 +907,14 @@ impl Gfx {
         }
         if let (Some(path), Some(output)) = (view.screenshot, output.as_ref()) {
             self.save_screenshot(&output.texture, path);
+            if self.timings.is_some() {
+                // Log the frame's statistics at each captured shot so regression
+                // cases read the burst's own frame rather than a modulo-window
+                // sample that can fall before or after a pre-burst camera swing.
+                for (name, value) in self.renderer.frame_stats().latest().iter() {
+                    log::info!("[stats] {name} {value}");
+                }
+            }
             let image = self
                 .renderer
                 .find_pass::<helio_pass_reference::ReferenceDisplay>()
