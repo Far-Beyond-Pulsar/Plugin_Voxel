@@ -2014,7 +2014,24 @@ fn leaf_neighbor_mat(
     var nb = cell;
     nb[across_u] = leaf_u * 4 + 2;
     nb[across_v] = leaf_v * 4 + 2;
-    let idx = stored_leaf(slot, nb);
+    // The surface is not level: on a slope the neighbouring leaf at this
+    // cell's height is air (above the ground) or buried (below it), and the
+    // leaf that shows the ground there is one leaf along the face's axis
+    // (the axis that is neither across_u nor across_v), above it or below.
+    var idx = stored_leaf(slot, nb);
+    if idx == NONE {
+        let axis_of_face = 3u - across_u - across_v;
+        var probe = nb;
+        probe[axis_of_face] = nb[axis_of_face] + 4;
+        idx = stored_leaf(slot, probe);
+        if idx != NONE {
+            nb = probe;
+        } else {
+            probe[axis_of_face] = nb[axis_of_face] - 4;
+            idx = stored_leaf(slot, probe);
+            if idx != NONE { nb = probe; }
+        }
+    }
     if idx == NONE { return 0u; }
     if slot_details[slot] != 0u {
         let own = leaf_detail(idx, nb);
