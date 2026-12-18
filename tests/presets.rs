@@ -13,7 +13,7 @@ use lights_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
 
-use engine_backend::scene::{Name, SceneWorldExt, SpawnObject, Transform};
+use engine_backend::scene::{Name, SceneWorldExt, SpawnObject, TransformValue};
 use foliage_component::FoliageComponent;
 use lights_component::LightComponent;
 use pulsar_scene_model::attachments;
@@ -122,9 +122,9 @@ fn a_second_world_takes_over_the_first() {
 fn a_reused_terrain_object_keeps_its_place() {
     let mut world = World::new();
     let owner = world
-        .spawn_object(SpawnObject::new("Ground").with_transform(Transform {
+        .spawn_object(SpawnObject::new("Ground").with_transform(TransformValue {
             position: [100.0, 0.0, 0.0],
-            ..Transform::default()
+            ..TransformValue::default()
         }))
         .unwrap();
     pulsar_world_registry::attach_value(&mut world, owner, VoxelTerrainComponent::plane(512.0))

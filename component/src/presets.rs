@@ -236,11 +236,11 @@ pub fn add_voxel_world(
             (Some(light), Some(sun), _, _) => {
                 set_value(source, *light, world, sun)?;
                 // The sun shines along its object's rotation.
-                let rotation = source.get::<Transform>(object).map(|t| t.rotation);
+                let rotation = source.get::<Transform>(object).map(|t| t.load().rotation);
                 if let (Some(owner), Some(rotation)) = (attachments::owner_of(world, sun), rotation)
                 {
                     if let Some(mut transform) = world.get_mut::<Transform>(owner) {
-                        transform.rotation = rotation;
+                        transform.get_mut().rotation = rotation;
                     }
                 }
                 continue;
@@ -285,7 +285,7 @@ pub fn add_voxel_world(
     // The world sits on its terrain's object: so does its camera.
     let origin = world
         .get::<Transform>(terrain)
-        .map_or([0.0; 3], |t| t.position);
+        .map_or([0.0; 3], |t| t.load().position);
     let camera = template.editor_camera().map(|camera| EditorCamera {
         position: [0, 1, 2].map(|axis| camera.position[axis] + origin[axis]),
         ..camera
@@ -311,7 +311,7 @@ fn copy_object(source: &World, object: Entity, world: &mut World) -> Result<Enti
             .map(|name| name.0.clone())
             .unwrap_or_default(),
         parent: None,
-        transform: source.get::<Transform>(object).copied().unwrap_or_default(),
+        transform: source.get::<Transform>(object).map(|t| t.load()).unwrap_or_default(),
         visibility: source
             .get::<Visibility>(object)
             .cloned()
