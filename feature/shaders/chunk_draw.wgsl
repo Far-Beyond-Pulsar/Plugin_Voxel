@@ -5212,7 +5212,8 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
 // no voxel pigment, corner occlusion or textures (cells under the
 // footprint: GI's rays are a probe ray's square wide, decimetres to metres,
 // where the publish fades those out too); the row's roughness and metallic;
-// its emission and the share it lets through, as `voxel_surface`.
+// its emission (none where it lights nothing, `material_emission_lights`)
+// and the share it lets through, as `voxel_surface`.
 fn diffuse_surface(f: StreamFace) -> SurfaceData {
     var at = f.position;
     if f.slot != NONE {
@@ -5223,7 +5224,8 @@ fn diffuse_surface(f: StreamFace) -> SurfaceData {
     let albedo = clamp(material_albedo(f.material, p, 0.0, f.footprint, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let row = slot_material(f.material);
     let base = row.base_color.rgb;
-    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
+    let strength = select(0.0, row.emissive.w, material_emission_lights(row.flags));
+    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * strength;
     let metallic = clamp(row.roughness_metallic.y, 0.0, 1.0);
     var surface = surface_data(albedo, to_world(f.shading), clamp(row.roughness_metallic.x, 0.04, 1.0), metallic, emissive);
     surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, metallic), vec3<f32>(0.0), vec3<f32>(0.999));
