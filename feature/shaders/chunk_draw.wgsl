@@ -2853,7 +2853,7 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
     // The frame's indirect diffuse holds the sky's occlusion past its
     // distance: these rays keep the nearer (no less than a few cells).
     if params.sky.x > 0.0 { range = clamp(params.sky.x, 4.0 * f.cell, range); }
-    let org = pixel_ray(q, size) * t + f.normal * (f.cell * 0.01);
+    let org = at + f.normal * max(f.cell * 0.05, scene_surface_offset(at, pixel_width(q, size, t)));
     let turn = f32(params.table.w % 64u) * 0.618034;
     var open = 0.0;
     var total = 0.0;
@@ -4355,33 +4355,43 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
         return out;
     }
     if solid_c {
-        // Recognised origin slightly inside a solid cell: resolve an exposed face
-        // within `near` (whose neighbour across is air) so the walk leaves it
-        // cleanly (`STEPS`) instead of marking it inside rock.
+        // Recognised origin slightly inside a solid cell: resolve the closest
+        // exposed face within `near` (whose neighbour across is air) so the
+        // walk leaves it cleanly (`STEPS`) instead of binding to the wrong
+        // perpendicular axis at a tread/riser or branch-step crease.
+        var best_dist = near + 1.0;
+        var best_axis = 3u;
+        var best_sign = 0u;
         for (var axis = 0u; axis < 3u; axis++) {
             var step = vec3<i32>(0);
+            var dist_c = 0.0;
             if into[axis] < near {
                 step[axis] = -1;
+                dist_c = into[axis];
             } else if into[axis] > 1.0 - near {
                 step[axis] = 1;
+                dist_c = 1.0 - into[axis];
             } else {
                 continue;
             }
+            if dist_c >= best_dist { continue; }
             let n = c + step;
             if !solid_near(out.slot, out.key, n) {
-                out.cell = c;
-                out.pair = cell_pair(out.slot, c);
-                out.found = true;
-                out.axis = axis;
-                out.sign = select(0u, 1u, step[axis] > 0);
-                return out;
+                best_dist = dist_c;
+                best_axis = axis;
+                best_sign = select(0u, 1u, step[axis] > 0);
             }
         }
         out.cell = c;
         out.pair = cell_pair(out.slot, c);
         out.found = true;
+        if best_axis < 3u {
+            out.axis = best_axis;
+            out.sign = best_sign;
+        }
         return out;
     }
+    var best_air_dist = near + 1.0;
     for (var axis = 0u; axis < 3u; axis++) {
         var step = vec3<i32>(0);
         var dist_c = 0.0;
@@ -4394,17 +4404,18 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
         } else {
             continue;
         }
+        if dist_c >= best_air_dist { continue; }
         let n = c + step;
         let inside = all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63));
         if inside {
             if solid_at(out.slot, n) {
+                best_air_dist = dist_c;
                 out.cell = n;
                 out.pair = cell_pair(out.slot, n);
                 out.found = true;
                 // The origin is off the side of `n` facing back across.
                 out.axis = axis;
                 out.sign = select(0u, 1u, step[axis] < 0);
-                return out;
             }
         } else {
             // Across a chunk side: resolve any level's neighbour (finer, same,
@@ -4425,7 +4436,10 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
                 select(0u, 1u, step[axis] < 0),
                 dist_c * cell,
             );
-            if hit.found { return hit; }
+            if hit.found {
+                best_air_dist = dist_c;
+                out = hit;
+            }
         }
     }
     return out;
@@ -4745,14 +4759,17 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
                         out.at.y = c.x | (c.y << 6u) | (c.z << 12u) | (face.axis << 18u) | (face.sign << 20u);
                         out.at.z = u32(o.x);
                         through = STEPS;
-                        let pt = cell_point(face.slot, face.key, org);
-                        if all(face.cell >= vec3<i32>(0)) && all(face.cell <= vec3<i32>(63)) && all(vec3<i32>(floor(pt)) == face.cell) && solid_at(face.slot, face.cell) {
-                            let cf = cell_frame(face.slot, face.cell);
+                        let fslot = u32(o.x);
+                        let fcell = o.yzw;
+                        let pt = cell_point(fslot, chunk_keys[fslot], org);
+                        if all(fcell >= vec3<i32>(0)) && all(fcell <= vec3<i32>(63)) && all(vec3<i32>(floor(pt)) == fcell) && solid_at(fslot, fcell) {
+                            let cf = cell_frame(fslot, fcell);
                             let dir_l = to_local(ray.dir);
                             let d_cell = dot(select(select(cf.i2.xyz, cf.i1.xyz, face.axis == 1u), cf.i0.xyz, face.axis == 0u), dir_l);
-                            let plane = f32(face.cell[face.axis]) + f32(face.sign);
+                            let axis_m = length(select(select(cf.m2.xyz, cf.m1.xyz, face.axis == 1u), cf.m0.xyz, face.axis == 0u));
+                            let plane = f32(fcell[face.axis]) + f32(face.sign);
                             if (face.sign == 1u && d_cell > 1e-6) || (face.sign == 0u && d_cell < -1e-6) {
-                                start = max(start, (plane - pt[face.axis]) / d_cell + 1e-4 * length(cf.m0.xyz));
+                                start = max(start, (plane - pt[face.axis]) / d_cell + 2e-3 * axis_m);
                             }
                         }
                     }
@@ -4967,7 +4984,7 @@ fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32) -> 
 // footprint `width` (the ray's, or `ray_occlusion`'s for a pixel of a
 // surface the terrain does not hold) and the pages' residency; the rays of
 // the pixels' visibility ask for the pages they read (`ask_ray_pages`).
-fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32) -> vec2<f32> {
+fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32>) -> vec2<f32> {
     let none = vec2<f32>(1.0, 0.0);
     let finest = sun_occlusion_frame.info.x;
     if !pages_hold(ray) || width < finest { return none; }
@@ -4983,7 +5000,7 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32) -> vec2<f32> {
         let lifted = p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel);
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
             if !pages_answer(ray, e, level, p, PAGE_DRIFT * width) { continue; }
-            let r = sun_occlusion_read_level(lifted, vec3<f32>(0.0), e, level);
+            let r = sun_occlusion_read_level(lifted, receiver_n, e, level);
             if r.y > 0.0 { return vec2<f32>(r.x, texel); }
         }
     }
@@ -5052,14 +5069,28 @@ fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
 // time. The ray passes them (`skip_along`, as the pixels' walks) and is
 // answered for everything else. A face lit by its own normal walks from its
 // origin.
-fn steps_start(s: RayStart, ray: SceneRay) -> f32 {
+struct StepsFace {
+    skip: f32,
+    normal: vec3<f32>,
+    shading: vec3<f32>,
+    cell: f32,
+}
+
+fn steps_face(s: RayStart, ray: SceneRay) -> StepsFace {
+    let base_start = bitcast<f32>(s.at.x);
     let slot = s.at.z;
     let cell = vec3<i32>(vec3<u32>(s.at.y, s.at.y >> 6u, s.at.y >> 12u) & vec3<u32>(63u));
     let rule = face_rule(slot, cell, (s.at.y >> 18u) & 3u, (s.at.y >> 20u) & 1u, stream_origin(ray), scene_ray_width(ray), vec3<f32>(0.0));
-    if rule.done { return bitcast<f32>(s.at.x); }
-    let f = face_lit(rule, slot, cell, rule.ground);
-    if f.skip <= 0.0 { return bitcast<f32>(s.at.x); }
-    return skip_along(f, to_local(ray.dir));
+    var f = rule.f;
+    if !rule.done {
+        f = face_lit(rule, slot, cell, rule.ground);
+    }
+    let skip = select(base_start, max(base_start, skip_along(f, to_local(ray.dir))), f.skip > 0.0);
+    return StepsFace(skip, to_world(f.normal), to_world(f.shading), f.cell);
+}
+
+fn steps_start(s: RayStart, ray: SceneRay) -> f32 {
+    return steps_face(s, ray).skip;
 }
 
 // An occlusion stream: a ray the terrain meets before its end lets nothing
@@ -5102,10 +5133,15 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let walks = start.hi.w == START_WALK;
     var past = select(0.0, bitcast<f32>(start.at.x), walks && (start.at.w & THROUGH) != 0u);
     var skip = -1.0;
+    var receiver_n = vec3<f32>(0.0);
+    var page_lift = vec3<f32>(0.0);
     if walks && (start.at.w & STEPS) != 0u {
-        skip = steps_start(start, ray);
+        let sf = steps_face(start, ray);
+        skip = sf.skip;
         past = max(skip, 0.0);
         start.at.x = bitcast<u32>(skip);
+        receiver_n = sf.shading;
+        page_lift = sf.normal * (0.5 * sf.cell);
     }
     SKIP_PROBE
     // A pixel of a surface the terrain does not hold (a mesh's: grass, a
@@ -5117,8 +5153,9 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let foreign = pixel && width > 0.0 && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
     let footprint = select(width, max(width, 2.0 * sun_occlusion_frame.info.x), foreign);
     let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
-    if pixel && first { ask_ray_pages(i, ray, p + ray.dir * past, footprint); }
-    let paged = paged_occlusion(ray, p + ray.dir * past, footprint);
+    let paged_origin = p + page_lift + ray.dir * past;
+    if pixel && first { ask_ray_pages(i, ray, paged_origin, footprint); }
+    let paged = paged_occlusion(ray, paged_origin, footprint, receiver_n);
     var reach = ray.t_max;
     if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
     let end = stream_walk(i, ray, start, reach);
@@ -5127,7 +5164,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     // The pages are one answer for every volume they hold: taken once a ray
-    // (`scene_occlusion_far`), by the first volume that has it, the paged
+    // (`scene_occlusion_far_at`), by the first volume that has it, the paged
     // read past the band or the far read past a walk that ended short.
     var far = 1.0;
     var answered = false;
@@ -5142,7 +5179,11 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if answered {
-        stream_hits[i] = scene_occlusion_far(row, vec3<f32>(far));
+        var blocker_dist = 0.0;
+        if far < 1.0 {
+            blocker_dist = select(max(end.end.t, 1.0), max(past + PAGE_WALK_TEXELS * paged.y, 1.0), paged.y > 0.0);
+        }
+        stream_hits[i] = scene_occlusion_far_at(row, vec3<f32>(far), blocker_dist);
     }
 }
 
