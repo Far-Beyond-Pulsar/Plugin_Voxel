@@ -1948,6 +1948,9 @@ pub struct ChunkWorld {
     /// ground changes where one near the eye moves).
     ground_placed: FxHashMap<u16, crate::volume::VolumeTransform>,
     unplanned: Vec<u16>,
+    /// The planning settings the planners last got (the pixel angle follows
+    /// the viewport, and the settings change at any frame).
+    plan_sent: Option<residency::PlanConfig>,
     removed_drawn: Vec<NodeKey>,
     /// Every volume's planner, on its thread.
     worker: residency::Worker,
@@ -2995,6 +2998,7 @@ impl ChunkWorld {
             anchors_for: None,
             ground_placed: FxHashMap::default(),
             unplanned: Vec::new(),
+            plan_sent: None,
             removed_drawn: Vec::new(),
             worker: residency::Worker::spawn(),
             planner_restarts: 0,
@@ -4188,6 +4192,16 @@ impl ChunkWorld {
                 }
             }
         }
+        // Volumes the planner knows get changed settings and pixel angle.
+        if self.plan_sent.is_some_and(|sent| sent != config.plan) {
+            for (index, vol) in self.volumes.iter().enumerate() {
+                let index = index as u16;
+                if vol.is_some() && !self.unplanned.contains(&index) {
+                    self.worker.set_config(index, config.plan);
+                }
+            }
+        }
+        self.plan_sent = Some(config.plan);
         // Volumes the planner does not know yet, with this update's settings.
         for index in std::mem::take(&mut self.unplanned) {
             if let Some(vol) = self.volumes[usize::from(index)].as_mut() {

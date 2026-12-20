@@ -2014,7 +2014,24 @@ fn leaf_neighbor_mat(
     var nb = cell;
     nb[across_u] = leaf_u * 4 + 2;
     nb[across_v] = leaf_v * 4 + 2;
-    let idx = stored_leaf(slot, nb);
+    // The surface is not level: on a slope the neighbouring leaf at this
+    // cell's height is air (above the ground) or buried (below it), and the
+    // leaf that shows the ground there is one leaf along the face's axis
+    // (the axis that is neither across_u nor across_v), above it or below.
+    var idx = stored_leaf(slot, nb);
+    if idx == NONE {
+        let axis_of_face = 3u - across_u - across_v;
+        var probe = nb;
+        probe[axis_of_face] = nb[axis_of_face] + 4;
+        idx = stored_leaf(slot, probe);
+        if idx != NONE {
+            nb = probe;
+        } else {
+            probe[axis_of_face] = nb[axis_of_face] - 4;
+            idx = stored_leaf(slot, probe);
+            if idx != NONE { nb = probe; }
+        }
+    }
     if idx == NONE { return 0u; }
     if slot_details[slot] != 0u {
         let own = leaf_detail(idx, nb);
@@ -5236,7 +5253,8 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
 // no voxel pigment, corner occlusion or textures (cells under the
 // footprint: GI's rays are a probe ray's square wide, decimetres to metres,
 // where the publish fades those out too); the row's roughness and metallic;
-// its emission and the share it lets through, as `voxel_surface`.
+// its emission (none where it lights nothing, `material_emission_lights`)
+// and the share it lets through, as `voxel_surface`.
 fn diffuse_surface(f: StreamFace) -> SurfaceData {
     var at = f.position;
     if f.slot != NONE {
@@ -5247,7 +5265,8 @@ fn diffuse_surface(f: StreamFace) -> SurfaceData {
     let albedo = clamp(material_albedo(f.material, p, 0.0, f.footprint, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let row = slot_material(f.material);
     let base = row.base_color.rgb;
-    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
+    let strength = select(0.0, row.emissive.w, material_emission_lights(row.flags));
+    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * strength;
     let metallic = clamp(row.roughness_metallic.y, 0.0, 1.0);
     var surface = surface_data(albedo, to_world(f.shading), clamp(row.roughness_metallic.x, 0.04, 1.0), metallic, emissive);
     surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, metallic), vec3<f32>(0.0), vec3<f32>(0.999));

@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlanConfig {
     /// Radians a pixel spans.
     pub pixel_angle: f64,
@@ -1885,6 +1885,15 @@ impl Planner {
         }
     }
 
+    /// The settings or the pixel angle changed: later plans use them, roots
+    /// follow (`max_distance` places them).
+    pub fn set_config(&mut self, grid: &Grid, config: PlanConfig) {
+        if self.config != config {
+            self.config = config;
+            self.place_roots(grid);
+        }
+    }
+
     /// The edits changed: classifications follow, roots cover them.
     pub fn set_edits(&mut self, grid: &Grid, edits: Arc<EditView>) {
         self.edits = edits;
@@ -2211,6 +2220,8 @@ enum Change {
         edits: Arc<EditView>,
     },
     Remove(u16),
+    /// The settings or the view's pixel angle changed.
+    Config { volume: u16, config: PlanConfig },
 }
 
 struct Job {
@@ -2272,6 +2283,11 @@ impl Worker {
                             }
                             Change::Remove(volume) => {
                                 planning.remove(&volume);
+                            }
+                            Change::Config { volume, config } => {
+                                if let Some(p) = planning.get_mut(&volume) {
+                                    p.planner.set_config(&p.grid, config);
+                                }
                             }
                         }
                     }
@@ -2376,6 +2392,11 @@ impl Worker {
             config,
             edits,
         });
+    }
+
+    /// Volume `volume` plans with `config` from the next job on.
+    pub fn set_config(&mut self, volume: u16, config: PlanConfig) {
+        self.changes.push(Change::Config { volume, config });
     }
 
     /// Stop planning volume `volume` (its nodes' bookkeeping dropped).

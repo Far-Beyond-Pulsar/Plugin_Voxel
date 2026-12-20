@@ -9,7 +9,7 @@ use std::any::Any;
 use glam::DVec3;
 use helio_pass_voxel_planet::terrain::material;
 use pulsar_scene_model::attachments;
-use pulsar_scene_model::components::Transform;
+use pulsar_scene_model::components::{Transform, TransformValue};
 use pulsar_scenedb::{Entity, World, component_id};
 use voxel_component::world::terrain_world;
 use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
@@ -264,11 +264,11 @@ fn moved_and_rotated_terrains_answer_blocks_rays_and_ground_in_world_space() {
     let owner = attachments::owner_of(&world, entity).unwrap();
     world.insert(
         owner,
-        Transform {
+        Transform::new(TransformValue {
             position: [100.0, 25.0, -40.0],
             rotation: [0.0, 0.0, 90.0],
             scale: [1.0, 1.0, 1.0],
-        },
+        }),
     );
     // Rotating local +Y by +90 deg around Z places local (x, y, z) at (100 - y, 25 + x, -40 + z).
     // Local cell (3.05, 1.95, 4.05) is GRASS at world (98.05, 28.05, -35.95).
@@ -359,11 +359,11 @@ fn moved_and_rotated_terrains_answer_blocks_rays_and_ground_in_world_space() {
     // Non-uniform scales are still rejected.
     world.insert(
         owner,
-        Transform {
+        Transform::new(TransformValue {
             position: [100.0, 25.0, -40.0],
             rotation: [0.0, 0.0, 90.0],
             scale: [1.0, 2.0, 1.0],
-        },
+        }),
     );
     assert!(
         call(
