@@ -31,17 +31,19 @@ pub(super) const LEVELS: usize = SUN_OCCLUSION_LEVELS;
 const PAGE: i32 = SUN_OCCLUSION_PAGE as i32;
 const PAGE_SHIFT: u32 = SUN_OCCLUSION_PAGE.trailing_zeros();
 const WINDOW: i32 = SUN_OCCLUSION_WINDOW as i32;
-/// Pages traced a frame at most: 48 of 64^2 texels in one view, fewer rays
-/// than the one 512^2 level a frame the clipmap cost before it was paged
-/// (pixels whose pages are not there yet read a coarser level meanwhile).
-pub(super) const TRACE_PAGES: usize = 48;
+/// Pages traced a frame at most: 192 of 64^2 texels in up to [`MAX_VIEWS`]
+/// views (pixels whose pages are not there yet read a coarser level
+/// meanwhile). A camera 1.7 km over 1 m voxels at 280 m/s asks for pages
+/// faster than 48 a frame in one view, and the coarser level read meanwhile
+/// shades strips of ground dark for single frames.
+pub(super) const TRACE_PAGES: usize = 192;
 /// A trace view's side in pages (views are aligned to these blocks).
 pub(super) const VIEW_PAGES: i32 = 8;
 const VIEW_SHIFT: u32 = VIEW_PAGES.trailing_zeros();
 /// Trace views a frame at most (each culls the drawn chunks and seeds its
 /// rays: the per-view cost), and of those, views of background work (pages
 /// next to fresh requests, pages of a coarser cut).
-pub(super) const MAX_VIEWS: usize = 1;
+pub(super) const MAX_VIEWS: usize = 4;
 const BACKGROUND_VIEWS: usize = 1;
 /// Frames a page stays asked for after the last request naming it.
 const ASKED_FRAMES: u64 = 30;
