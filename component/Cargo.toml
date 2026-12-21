@@ -3,6 +3,7 @@ name = "voxel_component"
 version = "0.1.0"
 edition = "2024"
 description = "Voxel worlds (pulsar.voxel): the voxel terrain components, their methods and runtime, the voxel file formats, ready-made worlds, and the plugin's Helio feature set; the plugin's root crate registers them"
+license = "MPL-2.0"
 
 [lib]
 name = "voxel_component"

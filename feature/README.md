@@ -59,7 +59,7 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/stamp.rs` | Stamps: small voxel models of material cells around an anchor, placed by features or as edits (`Stamp::brushes`). |
 | `../world/src/edits.rs` | Brushes (sphere/cube, remove/add/paint), per-face integer resolution (`FaceBrush`), the ordered `EditLog` and its spatial index. |
 | `../world/src/edit_store.rs` | Baked edits: what sealed brushes did to each cell, in sparse 8³ bricks with majority-built coarser levels. |
-| `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `air_clearance`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
+| `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `smooth_normal`, `air_clearance`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
 | `../world/src/record.rs`, `../world/src/snapshot.rs` | Saving edits: snapshots of what the edits left (large and recent brushes as records, baked bricks), and recipe fingerprints. Hosts keep the brush journal itself (`helio_voxel_data::VoxelEditJournal`). |
 | `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, kept chunks, the draw (seed raster, trace, sun and sky light, gbuffer publish), picks, timings. |
 | `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Buried, Empty, Solid) from its footprint's ranges and the edits over it. |
@@ -199,10 +199,12 @@ Edits apply over them. See [`helio-voxel-world/docs/features.md`](../world/docs/
 `Planet` = recipe + field + edits. It answers the canonical questions:
 `kind(cell)`, `material(cell)`, `solid(cell)`, exact `raycast` (a cell walk
 clipped to the world shell or plane), `surface_point(p, clearance)`,
+`smooth_normal(p)` (the smooth surface's normal at a point, from the
+edit-aware cells around it, as the renderer's `smooth_normal` does),
 `air_clearance(eye)` (conservative distance to any possible solid cell, used
 for near planes) and `ground_height(eye)` (height above the ground below,
-used for camera speed). Gameplay, physics and the editor use these; they
-never touch the GPU.
+edits and features included, used for camera speed). Gameplay, physics and
+the editor use these; they never touch the GPU.
 
 ## Chunk octree
 
@@ -450,8 +452,11 @@ pigment mosaic and edge darkening fade with it, and a sun ray's skip over the
 steps scales with how far the smooth normal leans from the face. It is
 shading only: cells, hits, collision, ray casts and edits are unchanged
 (`smooth_surfaces_are_lit_not_moved`), so silhouettes stay voxel-stepped at
-voxel scale. `TerrainAppearance::smoothing` carries it (not part of an
-appearance file).
+voxel scale. On the CPU, `Planet::smooth_normal` (and `smooth_normal_of` over
+one `Matter`) computes the same B-spline normal from the canonical cells, so
+a dug pit, a built wall, a cave and a feature's leaves shape it;
+`material_slope` remains the generated heightfield's slope without edits.
+`TerrainAppearance::smoothing` carries it (not part of an appearance file).
 
 **Appearance.** `ChunkPass::set_appearance` updates the material table and
 detail weights without regenerating terrain. RGB is sRGB; roughness is
