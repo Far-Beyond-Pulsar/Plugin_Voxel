@@ -5215,7 +5215,7 @@ fn surface_errors(
     }
     // The share let through from behind, tinted by its colour (the frame's
     // two-sided surface: `SURFACE_FLAG_TWO_SIDED`).
-    let share = m.transmission.clamp(0.0, 1.0);
+    let share = m.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX);
     let through = s.transmission();
     if (0..3).any(|c| (through[c] - base[c] * share).abs() > 1.0 / 255.0 + base[c] * share / 256.0)
     {
@@ -6419,7 +6419,7 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
         // texel's as the hit's (not its whole colour).
         let share = appearance.materials[m as usize]
             .transmission
-            .clamp(0.0, 1.0);
+            .clamp(0.0, helio_mats::TRANSMISSION_MAX);
         if share > 0.0
             && (s.flags() == 0
                 || (0..3).any(|c| !near(sss[c][at], share * unorm(albedo[at][c]), 2.0 / 255.0)))

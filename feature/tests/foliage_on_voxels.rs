@@ -241,7 +241,7 @@ impl Harness {
         let frames: Vec<GpuTileFrame> =
             bytemuck::cast_slice(&self.read(&place.tile_frames)).to_vec();
         let arena: Vec<GpuBladeInstance> =
-            bytemuck::cast_slice(&self.read(&place.blade_arena)).to_vec();
+            bytemuck::cast_slice(&self.read(place.blade_arena.get())).to_vec();
         let mut out = Vec::new();
         let mut resident = 0;
         for (slot, (tile, frame)) in tiles.iter().zip(&frames).enumerate() {

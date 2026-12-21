@@ -365,11 +365,15 @@ pub struct MaterialAppearance {
     pub fleck: Option<(u8, f32)>,
     /// Material a filtered single-voxel speck of this one blends into.
     pub speck_host: Option<u8>,
-    /// The share of light on one side of a cell of this material that
-    /// leaves the other, tinted by its colour (foliage lets some through;
-    /// 0: opaque). Such a material is two-sided foliage: the sun from
-    /// behind lights it through itself and the cells past it, and global
-    /// illumination lights the shade under canopies with it.
+    /// The light on one side of a cell of this material that leaves the
+    /// other, a multiple of its colour tinted (foliage lets some through;
+    /// 0: opaque). A dark leaf passes several times its colour (the
+    /// reference foliage's 1.1 to 2.8); the material row's bound
+    /// (`helio_mats::TRANSMISSION_MAX`) is the cap, and the frame's surface
+    /// bounds the light through by energy. Such a material is two-sided
+    /// foliage: the sun from behind lights it through itself and the cells
+    /// past it, and global illumination lights the shade under canopies
+    /// with it.
     pub transmission: f32,
     /// Light the material gives off: its colour times this (scene-linear;
     /// 0: none). It glows, and global illumination lights its
