@@ -1050,6 +1050,9 @@ fn ray_distance(world: vec3<f32>) -> f32 {
 fn choice(state: i32, r: i32) -> i32 {
     if state < 2 { return state; }
     let f = state - 2;
+    // `r < 0`: deterministic cut for orthographic sun-occlusion pages (never
+    // bake a cross-fade dither into the R32Float depth atlas).
+    if r < 0 { return select(select(2, 0, (f & 2) != 0), 1, (f & 1) != 0); }
     let elapsed = (params.table.w - u32(f >> 2u)) & 0xfffffu;
     let q = i32(min(elapsed * 1024u / FADE_FRAMESu, 1024u));
     if (r < q) == ((f & 1) != 0) { return 1; }
@@ -1798,7 +1801,7 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
     var cube_lo = vec3<i32>(0);
     var cube_hi = vec3<i32>(64);
     var real = true;
-    let r = fade_dither(id.xy);
+    let r = select(fade_dither(id.xy), -1, ortho);
     // Both levels of a switch are drawn: a box of the one this pixel does
     // not show starts the walk where the ray enters it.
     let own = find_entry(key);
@@ -2382,8 +2385,10 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
     // ray's `Full` surface takes it at the ray's footprint), lit with the
     // shading pass's normal (in the volume's frame: the cell's axes).
     var surface = voxel_surface(v.x, cell, axis, sign, material, position, normalize(position), to_local(shading.xyz), pixel_width(vec2<u32>(pixel.xy), size, t));
-    // And the sky's share (the screen's samples, denoised).
-    surface.ao *= textureLoad(hit_sky, p, 0).r;
+    // And the sky's share (the screen's samples, denoised): union of local
+    // voxel/material AO and sky visibility so concave 1-voxel terrace risers
+    // are not double-darkened by overlapping occluders at the same scale.
+    surface.ao = min(surface.ao, textureLoad(hit_sky, p, 0).r);
     // Diagnostics: the colour, and what the face lets through with it.
     var debug_albedo = vec3<f32>(-1.0);
     if debug_mode() == 32u {
@@ -4226,6 +4231,86 @@ fn probe_boundary_at(
     return probe_solid_face(nb, org, within, bare, axis, sign, dist_m);
 }
 
+// Whether neighbour cell `n` of chunk `slot` (key `key`) is solid in the
+// drawn cut, resolving cross-level chunk boundaries and uniform ROCK/BURIED
+// nodes via `place_at` at the caller's sub-cell fraction `frac`.
+fn solid_across(slot: u32, key: vec4<i32>, n: vec3<i32>, frac: vec3<f32>, r: i32) -> bool {
+    if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) {
+        return solid_at(slot, n);
+    }
+    let level = key_level(key.x);
+    var pf = key.x & 7;
+    var pc = key.yzw * 64 + n;
+    var pfr = clamp(frac, vec3<f32>(0.0), vec3<f32>(0.999));
+    let n_edge = i32(params.table.y >> u32(level));
+    let crossed = any(pc.xy < vec2<i32>(0)) || any(pc.xy >= vec2<i32>(n_edge));
+    if crossed {
+        if PLANE_WORLD { return false; }
+        let across = across_edge(pf, pc, pfr, n_edge);
+        if !across.ok { return false; }
+        pf = across.face;
+        pc = across.cell;
+        pfr = across.frac;
+    }
+    let nb = place_at(pf, level, pc, pfr, r, crossed);
+    if nb.slot != NONE {
+        let nb_key = chunk_keys[nb.slot];
+        let shift = level - key_level(nb_key.x);
+        let nb_c = cell_at(pc, pfr, shift) - nb_key.yzw * 64;
+        return all(nb_c >= vec3<i32>(0)) && all(nb_c <= vec3<i32>(63)) && solid_at(nb.slot, nb_c);
+    }
+    return nb.level == ROCK || nb.level == BURIED;
+}
+
+// Closest exposed wall of air box `[box_lo, box_hi)` (in level `level` cells
+// on `face`) within `box_near` cells of `o_rel` (relative to `box_lo`).
+fn probe_box_walls(
+    face: i32,
+    level: i32,
+    box_lo: vec3<i32>,
+    box_hi: vec3<i32>,
+    o_rel: vec3<f32>,
+    base_cell: vec3<i32>,
+    base_frac: vec3<f32>,
+    cell_m: f32,
+    box_near: f32,
+    r: i32,
+    org: vec3<f32>,
+    within: f32,
+    bare: f32,
+) -> SolidFace {
+    var best = SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
+    var best_dist = box_near + 1.0;
+    let size_box = box_hi - box_lo;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let lo_d = abs(o_rel[axis]);
+        if lo_d <= box_near && lo_d < best_dist {
+            var pc = base_cell;
+            var pfr = base_frac;
+            pc[axis] = box_lo[axis] - 1;
+            pfr[axis] = 0.999;
+            let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 1u, lo_d * cell_m);
+            if hit.found {
+                best_dist = lo_d;
+                best = hit;
+            }
+        }
+        let hi_d = abs(o_rel[axis] - f32(size_box[axis]));
+        if hi_d <= box_near && hi_d < best_dist {
+            var pc = base_cell;
+            var pfr = base_frac;
+            pc[axis] = box_hi[axis];
+            pfr[axis] = 0.001;
+            let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 0u, hi_d * cell_m);
+            if hit.found {
+                best_dist = hi_d;
+                best = hit;
+            }
+        }
+    }
+    return best;
+}
+
 fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
     var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false, 3u, 0u);
     if !start.real {
@@ -4247,29 +4332,10 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
                 let o_rel = exact_cell_df(org, face, at.level, at.lo);
                 let at_cell = params.planet.y * f32(1u << u32(at.level));
                 let box_near = max(ON_FACE, select(bare, within, within > 0.0) / at_cell);
-                let size_box = at.hi - at.lo;
                 let base_cell = at.lo + vec3<i32>(floor(o_rel));
                 let base_frac = clamp(fract(o_rel), vec3<f32>(0.0), vec3<f32>(0.999));
-                for (var axis = 0u; axis < 3u; axis++) {
-                    let lo_d = abs(o_rel[axis]);
-                    if lo_d <= box_near {
-                        var pc = base_cell;
-                        var pfr = base_frac;
-                        pc[axis] = at.lo[axis] - 1;
-                        pfr[axis] = 0.999;
-                        let hit = probe_boundary_at(face, at.level, pc, pfr, r, org, within, bare, axis, 1u, lo_d * at_cell);
-                        if hit.found { return hit; }
-                    }
-                    let hi_d = abs(o_rel[axis] - f32(size_box[axis]));
-                    if hi_d <= box_near {
-                        var pc = base_cell;
-                        var pfr = base_frac;
-                        pc[axis] = at.hi[axis];
-                        pfr[axis] = 0.001;
-                        let hit = probe_boundary_at(face, at.level, pc, pfr, r, org, within, bare, axis, 0u, hi_d * at_cell);
-                        if hit.found { return hit; }
-                    }
-                }
+                let hit = probe_box_walls(face, at.level, at.lo, at.hi, o_rel, base_cell, base_frac, at_cell, box_near, r, org, within, bare);
+                if hit.found { return hit; }
                 return out;
             } else {
                 return out;
@@ -4284,37 +4350,36 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
             let key_base = start.key.yzw * 64;
             let base_cell = key_base + vec3<i32>(floor(o_air));
             let base_frac = clamp(fract(o_air), vec3<f32>(0.0), vec3<f32>(0.999));
-            for (var axis = 0u; axis < 3u; axis++) {
-                let lo_d = abs(o_air[axis] - f32(start.lo[axis]));
-                if lo_d <= box_near {
-                    var pc = base_cell;
-                    var pfr = base_frac;
-                    pc[axis] = key_base[axis] + start.lo[axis] - 1;
-                    pfr[axis] = 0.999;
-                    let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 1u, lo_d * f_cell);
-                    if hit.found { return hit; }
-                }
-                let hi_d = abs(o_air[axis] - f32(start.hi[axis]));
-                if hi_d <= box_near {
-                    var pc = base_cell;
-                    var pfr = base_frac;
-                    pc[axis] = key_base[axis] + start.hi[axis];
-                    pfr[axis] = 0.001;
-                    let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 0u, hi_d * f_cell);
-                    if hit.found { return hit; }
-                }
-                // Shrunk slab (`to_frame` rounded an inner slab bound when finer
-                // than `start.slot`): step across the local cell edge itself.
-                if o_air[axis] < f32(start.lo[axis]) || o_air[axis] > f32(start.hi[axis]) {
-                    let step_c = max(1e-3, limit_m / f_cell);
-                    for (var dir = 0u; dir < 2u; dir++) {
-                        let sgn = select(1.0, -1.0, dir == 0u);
-                        var po = o_air;
-                        po[axis] = o_air[axis] + sgn * step_c;
-                        let pc = key_base + vec3<i32>(floor(po));
-                        let pfr = clamp(fract(po), vec3<f32>(0.0), vec3<f32>(0.999));
-                        let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, select(0u, 1u, dir == 0u), 0.0);
-                        if hit.found { return hit; }
+            out = probe_box_walls(
+                face,
+                level,
+                key_base + start.lo,
+                key_base + start.hi,
+                o_air - vec3<f32>(start.lo),
+                base_cell,
+                base_frac,
+                f_cell,
+                box_near,
+                r,
+                org,
+                within,
+                bare,
+            );
+            // Shrunk slab (`to_frame` rounded an inner slab bound when finer
+            // than `start.slot`): step across the local cell edge itself.
+            if !out.found {
+                for (var axis = 0u; axis < 3u; axis++) {
+                    if o_air[axis] < f32(start.lo[axis]) || o_air[axis] > f32(start.hi[axis]) {
+                        let step_c = max(1e-3, limit_m / f_cell);
+                        for (var dir = 0u; dir < 2u; dir++) {
+                            let sgn = select(1.0, -1.0, dir == 0u);
+                            var po = o_air;
+                            po[axis] = o_air[axis] + sgn * step_c;
+                            let pc = key_base + vec3<i32>(floor(po));
+                            let pfr = clamp(fract(po), vec3<f32>(0.0), vec3<f32>(0.999));
+                            let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, select(0u, 1u, dir == 0u), 0.0);
+                            if hit.found { return hit; }
+                        }
                     }
                 }
             }
@@ -4393,10 +4458,46 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
             }
             if dist_c >= best_dist { continue; }
             let n = c + step;
-            if !solid_near(out.slot, out.key, n) {
+            var pfr = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
+            pfr[axis] = select(0.001, 0.999, step[axis] < 0);
+            if !solid_across(out.slot, out.key, n, pfr, r) {
                 best_dist = dist_c;
                 best_axis = axis;
                 best_sign = select(0u, 1u, step[axis] > 0);
+            }
+        }
+        // Surface ray offset along a tilted depth normal can land deeper than
+        // `near` inside a solid voxel on thin trunks, branches or step creases:
+        // leave its closest exposed face (up to half a cell) instead of
+        // falling through to `START_FACE` (black). Interior rock cells have
+        // no exposed face and remain blocked.
+        if best_axis >= 3u && near < 0.5 {
+            var best_fb = 0.51;
+            for (var axis = 0u; axis < 3u; axis++) {
+                let lo_d = into[axis];
+                if lo_d < best_fb {
+                    var n = c;
+                    n[axis] -= 1;
+                    var pfr = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
+                    pfr[axis] = 0.999;
+                    if !solid_across(out.slot, out.key, n, pfr, r) {
+                        best_fb = lo_d;
+                        best_axis = axis;
+                        best_sign = 0u;
+                    }
+                }
+                let hi_d = 1.0 - into[axis];
+                if hi_d < best_fb {
+                    var n = c;
+                    n[axis] += 1;
+                    var pfr = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
+                    pfr[axis] = 0.001;
+                    if !solid_across(out.slot, out.key, n, pfr, r) {
+                        best_fb = hi_d;
+                        best_axis = axis;
+                        best_sign = 1u;
+                    }
+                }
             }
         }
         out.cell = c;
@@ -4457,6 +4558,32 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
                 best_air_dist = dist_c;
                 out = hit;
             }
+        }
+    }
+    // A surface ray from a natural terrain slope riser can land farther than
+    // `near` inside the adjacent air cell (up to half a cell, symmetric with
+    // the solid-cell fallback above). Guard on a nonzero stored heightfield
+    // slope normal (`leaf_normals`) so edits, walls, overhangs and feature
+    // stamps keep crisp contact shadows without light leaks.
+    if within > 0.0 && !out.found && near < 0.5 {
+        var best_air_fb = 0.5;
+        for (var axis = 0u; axis < 3u; axis++) {
+            let step_sign = select(-1, 1, into[axis] > 0.5);
+            let dist_c = min(into[axis], 1.0 - into[axis]);
+            if dist_c >= best_air_fb { continue; }
+            var n = c;
+            n[axis] += step_sign;
+            if any(n < vec3<i32>(0)) || any(n > vec3<i32>(63)) { continue; }
+            if !solid_at(out.slot, n) { continue; }
+            let leaf = stored_leaf(out.slot, n);
+            if leaf == NONE { continue; }
+            if ((leaf_normals[leaf >> 1u] >> ((leaf & 1u) * 16u)) & 0xffffu) == 0u { continue; }
+            best_air_fb = dist_c;
+            out.cell = n;
+            out.pair = cell_pair(out.slot, n);
+            out.found = true;
+            out.axis = axis;
+            out.sign = select(0u, 1u, step_sign < 0);
         }
     }
     return out;
@@ -4713,6 +4840,10 @@ const THROUGH: u32 = 2u;
 // axis, its axis at 18, its side at 20), `at.z` that cell's chunk; the walk
 // passes the steps it stands among (`steps_start`).
 const STEPS: u32 = 4u;
+// Set on `RayStart::at.w` when a surface ray sits on a terrain face whose cell
+// has no owning chunk slot (uniform ROCK/BURIED or unowned boundary), so
+// `ray_occlusion` does not misclassify it as a foreign mesh pixel.
+const ON_TERRAIN: u32 = 8u;
 
 fn start_missed() -> RayStart {
     return RayStart(vec4<i32>(0), vec4<i32>(0), vec4<i32>(0, 0, 0, START_MISS), vec4<u32>(0u));
@@ -4786,10 +4917,15 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
                             let axis_m = length(select(select(cf.m2.xyz, cf.m1.xyz, face.axis == 1u), cf.m0.xyz, face.axis == 0u));
                             let plane = f32(fcell[face.axis]) + f32(face.sign);
                             if (face.sign == 1u && d_cell > 1e-6) || (face.sign == 0u && d_cell < -1e-6) {
-                                start = max(start, (plane - pt[face.axis]) / d_cell + 2e-3 * axis_m);
+                                let nudge = (plane - pt[face.axis]) / d_cell + 2e-3 * axis_m;
+                                start = max(start, min(nudge, 0.5 * axis_m));
                             }
                         }
+                    } else {
+                        through = ON_TERRAIN;
                     }
+                } else {
+                    through = ON_TERRAIN;
                 }
             } else if face.slot == NONE {
                 out.hi.w = START_ROCK;
@@ -4992,33 +5128,36 @@ fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32) -> 
 
 // What the sun's pages let through of an occlusion ray past its first
 // PAGE_WALK_TEXELS texels, if they answer it: the finest level resident
-// under the read's taps up to the one whose texel is the largest no wider
-// than half the ray's width (at least the finest), of an epoch whose sun is
-// the ray's (`pages_answer`: within the disc and PAGE_DRIFT of its width),
-// for a ray the pages hold (`pages_hold`); read at camera-relative `p`, the
-// origin, lifted a texel short of the walked band. x: the share, y: the
-// level's texel (0: no answer, the ray walks all of it). Decided by the
-// footprint `width` (the ray's, or `ray_occlusion`'s for a pixel of a
-// surface the terrain does not hold) and the pages' residency; the rays of
-// the pixels' visibility ask for the pages they read (`ask_ray_pages`).
-fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32>) -> vec2<f32> {
-    let none = vec2<f32>(1.0, 0.0);
+// under the read's taps (at or above `sun_occlusion_min_level()`) up to the
+// one whose texel is the largest no wider than half the ray's width, of an
+// epoch whose sun is the ray's (`pages_answer`: checked at the exact read
+// point `lifted` so availability matches the taps). Returns
+// (share, texel, blocker_dist_m); texel == 0 on miss.
+fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32>) -> vec3<f32> {
+    let none = vec3<f32>(1.0, 0.0, 0.0);
     let finest = sun_occlusion_frame.info.x;
     if !pages_hold(ray) || width < finest { return none; }
     // A level whose texels are half the ray's width at most: the read's 2x2
     // filter then spans the ray's width rather than twice it, so its taps
     // stay on the ray (wide_occlusion_rays_leave_the_ground in
-    // tests/chunks.rs).
-    let want = sun_occlusion_level(0.5 * width);
-    // The finest level resident at the origin up to the footprint's: its
+    // tests/chunks.rs). Level selection depends strictly on screen-space
+    // footprint `width` (and atlas-pressure `sun_occlusion_min_level()`),
+    // never chunk `cell_m`, so LOD boundaries never jump.
+    let min_level = sun_occlusion_min_level();
+    let want = max(sun_occlusion_level(0.5 * width), min_level);
+    // The finest level resident at the read point up to the footprint's: its
     // walked band is the shortest, and its texels resolve the most.
-    for (var level = 0u; level <= want; level++) {
+    for (var level = min_level; level <= want; level++) {
         let texel = finest * exp2(f32(level));
-        let lifted = p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel);
+        let lift_d = (PAGE_WALK_TEXELS - 1.0) * texel;
+        let lifted = p + ray.dir * lift_d;
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
-            if !pages_answer(ray, e, level, p, PAGE_DRIFT * width) { continue; }
-            let r = sun_occlusion_read_level(lifted, receiver_n, e, level);
-            if r.y > 0.0 { return vec2<f32>(r.x, texel); }
+            if !pages_answer(ray, e, level, lifted, PAGE_DRIFT * width) { continue; }
+            let r = sun_occlusion_read_level_with_distance(lifted, receiver_n, e, level);
+            if r.y > 0.0 {
+                let dist = select(0.0, lift_d + r.z, r.z > 0.0);
+                return vec3<f32>(r.x, texel, dist);
+            }
         }
     }
     return none;
@@ -5026,25 +5165,40 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32
 
 // What the sun's pages let through of an occlusion ray past camera-relative
 // `p`, where its walk ended short of its reach without meeting anything (it
-// ran out of boxes, `stream_boxes`, or off the cut), `along` its length from
-// its start: the finest level resident there (any: what lies past a walk's
-// boxes is far), read a texel short of `p` (the walk saw that far), of an
-// epoch whose sun is the ray's within the disc and half a texel or the ray's
-// width (the read resolves no finer). x: the share, y: 1 when answered (else
-// 0: nothing answers past the walk, a sun the pages do not hold).
-fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32) -> vec2<f32> {
-    let none = vec2<f32>(1.0, 0.0);
+// ran out of boxes, `stream_boxes`, or off the cut), `along` its walked
+// length from the lifted start origin (never stepping back behind it, and
+// skipping coarse levels whose texel exceeds both `width` and `along` so a
+// coarse page never self-shadows the starting ground; under `lod_bias > 0`,
+// still allows the previous epoch's finer pages or non-self-shadowing
+// `min_level` hits). Returns (share, answered, blocker_dist_m).
+fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32, receiver_n: vec3<f32>) -> vec3<f32> {
+    let none = vec3<f32>(1.0, 0.0, 0.0);
     if !pages_hold(ray) { return none; }
     let finest = sun_occlusion_frame.info.x;
     let levels = min(u32(sun_occlusion_frame.info.y), SUN_OCCLUSION_LEVEL_COUNT);
+    let min_level = sun_occlusion_min_level();
     let width = scene_ray_width(ray);
+    let safe_along = max(along, 0.0);
     for (var level = 0u; level < levels; level++) {
         let texel = finest * exp2(f32(level));
-        let at = p - ray.dir * min(texel, along);
+        let coarse_beyond_walk = texel > max(width, safe_along);
+        if coarse_beyond_walk && (min_level == 0u || level > min_level) { break; }
+        let back = min(texel, safe_along);
+        let at = p - ray.dir * back;
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
+            if e == 0u && level < min_level { continue; }
             if !pages_answer(ray, e, level, at, PAGE_DRIFT * max(width, texel)) { continue; }
-            let r = sun_occlusion_read_level(at, vec3<f32>(0.0), e, level);
-            if r.y > 0.0 { return vec2<f32>(r.x, 1.0); }
+            let r = sun_occlusion_read_level_with_distance(at, receiver_n, e, level);
+            if r.y > 0.0 {
+                let occ_dist = max(safe_along - back, 0.0) + r.z;
+                // Under lod_bias > 0, never let a coarse min_level page
+                // self-shadow the starting ground (accept only genuine far blockers).
+                if coarse_beyond_walk && level == min_level && r.x < 1.0 && occ_dist <= texel {
+                    continue;
+                }
+                let dist = select(0.0, occ_dist, r.z > 0.0);
+                return vec3<f32>(r.x, 1.0, dist);
+            }
         }
     }
     return none;
@@ -5070,8 +5224,9 @@ fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
     if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
     let toward = -sun_occlusion_frame.epochs[0].forward.xyz;
     if dot(ray.dir, toward) <= 0.0 || length(cross(ray.dir, toward)) > sun_disc_sine() + PAGE_TURN { return; }
-    let texel = finest * exp2(f32(sun_occlusion_level(0.5 * width)));
-    sun_occlusion_request(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), 0.5 * width);
+    let level = max(sun_occlusion_level(0.5 * width), sun_occlusion_min_level());
+    let texel = finest * exp2(f32(level));
+    sun_occlusion_request(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), texel);
 }
 
 // Where the walk of a ray leaving the terrain's own face starts (STEPS:
@@ -5167,7 +5322,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     // band of two walked, as the terrain's own shading lights such pixels
     // (`shadow`: meshes by the pages at their footprint, the finest level
     // at least), however narrow the pixel.
-    let foreign = pixel && width > 0.0 && walks && (start.at.w & (STEPS | THROUGH)) == 0u;
+    let foreign = pixel && width > 0.0 && walks && (start.at.w & (STEPS | THROUGH | ON_TERRAIN)) == 0u;
     let footprint = select(width, max(width, 2.0 * sun_occlusion_frame.info.x), foreign);
     let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
     let paged_origin = p + page_lift + ray.dir * past;
@@ -5185,21 +5340,27 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     // read past the band or the far read past a walk that ended short.
     var far = 1.0;
     var answered = false;
+    var blocker_dist = 0.0;
     if !scene_occlusion_far_answered(row) {
         if paged.y > 0.0 {
             far = paged.x;
             answered = true;
+            if far < 1.0 {
+                // True occluder distance from `sun_occlusion_read_level_with_distance`,
+                // falling back to the walked-band distance only if unavailable.
+                blocker_dist = select(max(past + PAGE_WALK_TEXELS * paged.y, 1.0), max(past + paged.z, 1.0), paged.z > 0.0);
+            }
         } else if walks && end.end.t >= 0.0 && end.end.t < reach {
-            let f = far_occlusion(ray, p + ray.dir * end.end.t, end.end.t);
+            let walked = max(end.end.t - past, 0.0);
+            let f = far_occlusion(ray, paged_origin + ray.dir * walked, walked, receiver_n);
             far = f.x;
             answered = f.y > 0.0;
+            if answered && far < 1.0 {
+                blocker_dist = select(max(end.end.t, 1.0), max(past + f.z, 1.0), f.z > 0.0);
+            }
         }
     }
     if answered {
-        var blocker_dist = 0.0;
-        if far < 1.0 {
-            blocker_dist = select(max(end.end.t, 1.0), max(past + PAGE_WALK_TEXELS * paged.y, 1.0), paged.y > 0.0);
-        }
         stream_hits[i] = scene_occlusion_far_at(row, vec3<f32>(far), blocker_dist);
     }
 }

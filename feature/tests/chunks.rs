@@ -7193,7 +7193,7 @@ fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
             );
             if k % 8 < 6 {
                 stopped += usize::from(row.t > 0.0);
-                partly += usize::from(row.t == 0.0 && row.through()[0] < 1.0);
+                partly += usize::from(row.t < 0.0 && row.through()[0] < 1.0);
             }
         }
         eprintln!(
@@ -7525,7 +7525,7 @@ fn pages_answer_rays_within_the_suns_disc_and_walk_another_suns() {
     };
     let partly = |h: &[SceneHit]| {
         h.iter()
-            .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+            .filter(|h| h.t < 0.0 && h.through()[0] < 1.0)
             .count()
     };
     let off = (sun + across * 0.016).normalize();
@@ -7914,7 +7914,7 @@ fn pixels_off_the_terrain_read_the_finest_pages() {
         .count();
     let partly = pixels
         .iter()
-        .filter(|h| h.t == 0.0 && h.through()[0] < 1.0)
+        .filter(|h| h.t < 0.0 && h.through()[0] < 1.0)
         .count();
     eprintln!(
         "{} points 1 m up: {agree} agree with the exact walks, {partly} partly through",

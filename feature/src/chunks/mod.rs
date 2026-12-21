@@ -990,6 +990,10 @@ const PROBE_MARGIN_M: f64 = 4.0;
 
 /// Ground changes kept for foliage between takes (`ChunkWorld::take_ground_changes`).
 const GROUND_CHANGES: usize = 16_384;
+/// Bound on queued sun-occlusion invalidation boxes per update (separate from
+/// foliage's [`GROUND_CHANGES`] so steep descents do not silently drop coarse
+/// page invalidations).
+const OCCLUDER_CHANGES: usize = 65_536;
 
 /// Node `key`'s box in world (planet) coordinates: its eight corners' bounds.
 fn node_box(grid: &Grid, key: NodeKey) -> [DVec3; 2] {
@@ -5342,8 +5346,8 @@ impl ChunkWorld {
                 }
             }
             for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
-                if list.len() > GROUND_CHANGES {
-                    list.drain(..list.len() - GROUND_CHANGES);
+                if list.len() > OCCLUDER_CHANGES {
+                    list.drain(..list.len() - OCCLUDER_CHANGES);
                 }
             }
         }
@@ -7026,7 +7030,10 @@ impl ChunkWorld {
         }
         if std::env::var_os("HELIO_SUN_PAGES_LOG").is_some() && parts.is_some() && stats.traced > 0
         {
-            eprintln!("SUNPAGES frame {frame}: {stats:?}, planner parts {parts:?}");
+            eprintln!(
+                "SUNPAGES frame {frame}: {stats:?}, lod_bias {}, planner parts {parts:?}",
+                o.pages.lod_bias
+            );
         }
         stamp(self, encoder, 13);
     }
