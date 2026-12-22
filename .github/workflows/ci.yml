@@ -80,6 +80,9 @@ jobs:
         with:
           components: rustfmt, clippy
           cache-workspaces: pulsar
+          # As in Pulsar's ci.yml: unset, the action exports `-D warnings`, which fails on any
+          # crate of the workspace and replaces the flags of `.cargo/config.toml`.
+          rustflags: ""
 
       - name: Free disk space
         run: |
