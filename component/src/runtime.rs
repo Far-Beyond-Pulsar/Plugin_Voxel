@@ -169,6 +169,8 @@ pub struct TerrainWorld {
     strokes: Mutex<crate::sculpt::Strokes>,
     /// Cached parse of `VoxelTerrainComponent::appearance_parameters`.
     appearance: Mutex<Option<(String, Result<Option<TerrainAppearance>, String>)>>,
+    /// The world shown as solid ground for other plugins.
+    solids: Arc<crate::solids::TerrainSolids>,
     /// Brick walks wait for their bricks instead of answering later (tests).
     wait_for_bricks: std::sync::atomic::AtomicBool,
 }
@@ -246,6 +248,7 @@ impl TerrainWorld {
             answers: Arc::default(),
             strokes: Mutex::default(),
             appearance: Mutex::default(),
+            solids: Arc::default(),
             wait_for_bricks: Default::default(),
         }
     }
@@ -445,6 +448,11 @@ impl TerrainWorld {
     /// a focus, answered by worker threads); `None` before the first world.
     pub fn queries(&self) -> Option<&WorldQueries> {
         self.queries.get()
+    }
+
+    /// The world shown as solid ground ([`crate::solids`]).
+    pub(crate) fn solids(&self) -> &Arc<crate::solids::TerrainSolids> {
+        &self.solids
     }
 
     /// Ask for the world `target` describes, unless it is shown, being built

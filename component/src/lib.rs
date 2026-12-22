@@ -8,6 +8,7 @@
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
+//! - Where a terrain is solid, for other plugins ([`solids`]).
 //! - File formats: the edit journal and kept chunks (in the component),
 //!   ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
@@ -18,7 +19,7 @@
 //!
 //! This crate registers nothing itself: the plugin's root crate
 //! (`voxel_plugin`) submits the component classes, the feature, its
-//! settings, the material names, the scene subsystem and the frame payload,
+//! settings, the material names, the scene subsystem, the solids and the frame payload,
 //! in one place.
 
 pub mod component;
@@ -28,6 +29,7 @@ pub mod others;
 pub mod presets;
 pub mod runtime;
 pub mod sculpt;
+pub mod solids;
 pub mod sync;
 pub mod world;
 
