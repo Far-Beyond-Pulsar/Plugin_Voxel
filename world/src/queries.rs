@@ -1440,7 +1440,7 @@ fn region(planet: &Planet, center: DVec3, radius: f64) -> FxHashSet<BrickKey> {
 /// The edit histories' difference between `old` and `new`, as brushes:
 /// those appended or undone. `None` when it is not that (another world, a
 /// history rebuilt, brushes since sealed).
-fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
+pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
     if old.recipe_fingerprint() != new.recipe_fingerprint() {
         return None;
     }

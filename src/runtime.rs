@@ -58,6 +58,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         install: |scene| scene.register_subsystem(VoxelWorlds::default()),
     });
 
+    // Where the terrains are solid, for what runs on them (fluids).
+    p.add(pulsar_solids::SolidsRegistration {
+        origin: p.origin(),
+        name: "voxel.terrain",
+        sources: voxel_component::solids::sources,
+    });
+
     // The scene's voxel worlds, handed to the voxel pass every frame.
     p.add(ScenePayloadRegistration {
         origin: p.origin(),

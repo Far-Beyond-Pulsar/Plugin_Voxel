@@ -31,6 +31,7 @@ helio-pass-voxel-planet = { workspace = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 helio_component = { workspace = true }
 pulsar_world_registry = { workspace = true }
+pulsar_solids = { workspace = true }
 pulsar_settings = { workspace = true }
 # The editor's extension points.
 ui_level_editor = { workspace = true, optional = true }
