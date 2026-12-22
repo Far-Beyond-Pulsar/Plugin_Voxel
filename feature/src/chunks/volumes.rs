@@ -1313,7 +1313,14 @@ impl ChunkWorld {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
             terrain_tables,
-            regions: crate::engine::RegionPool::new(&device, &program, REGION_CAPACITY),
+            regions: crate::engine::RegionPool::new(
+                &device,
+                &program,
+                program
+                    .regions
+                    .as_ref()
+                    .map_or(0, |r| REGION_BYTES / (4 * r.0.words().max(1))),
+            ),
             region_key_cache: Default::default(),
             volume_layer: planet.volumes().cloned(),
             volumes: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

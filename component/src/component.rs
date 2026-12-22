@@ -530,14 +530,11 @@ pub enum VoxelLayerKind {
     /// before it step into terraces Height tall, joined by cliffs over the
     /// last Ratio of each step.
     Cliffs,
-    /// Rivers and lakes from the planet's drainage: valleys cut into the
-    /// layers before it, from sources draining Region size squared of wet
-    /// land to the sea. At a source the valley sinks Height, its
-    /// floodplain is Scale wide with a channel Ratio 2 of it, Base deep;
-    /// walls slope Ratio, shoulders rounded over Ratio 3 metres. Coverage
-    /// is how much the drainage has worn the planet (ranges lowered,
-    /// basins filled with sediment); Octaves refines it into streams that
-    /// many levels (at most three: creeks).
+    /// Rain wears the layers before it: they rise as rock, and streams cut
+    /// them into ranges, valleys and plains whose rivers reach the sea.
+    /// Coverage is how hard the water cuts (1: Earth's). A stream's channel
+    /// shows from Region size squared of wet land drained; channels are
+    /// Ratio times as wide as Earth's and at most Base deep.
     Rivers,
 }
 
@@ -1068,8 +1065,7 @@ impl VoxelCaves {
 #[derive(pulsar_reflection::Reflectable)]
 #[serde(default)]
 pub struct VoxelClimate {
-    /// Bake planet maps: climate over the whole planet, and the drainage a
-    /// Rivers layer carves.
+    /// Bake planet maps: climate over the whole planet.
     #[property(category = "Climate", label = "Maps")]
     pub maps: bool,
     /// The planet's axis (world direction): latitudes run around it.
@@ -1420,9 +1416,9 @@ impl VoxelTerrainStack {
         }
     }
 
-    /// Continents and oceans, ridged mountains with branching erosion,
-    /// hills, river valleys and lakes, and roughness; karst caves, ledged
-    /// cliffs; Earth's climate over meadows, dry lands, rock and snow.
+    /// Continents and oceans, mountains and hills worn into valleys by their
+    /// rivers, gullies and roughness; karst caves, ledged cliffs; Earth's
+    /// climate over meadows, dry grassland, deserts, rock and snow.
     pub fn earth() -> Self {
         use VoxelLayerKind::*;
         Self {
@@ -1433,9 +1429,18 @@ impl VoxelTerrainStack {
                     mask: VoxelLayerMask::Land,
                     ..VoxelTerrainLayer::new(Mountains)
                 },
-                VoxelTerrainLayer::new(Erosion),
                 Self::earth_hills(),
+                // Everything the water does not show finer than fifty metres
+                // comes after it.
                 VoxelTerrainLayer::new(Rivers),
+                VoxelTerrainLayer {
+                    mask: VoxelLayerMask::AboveDeepSea,
+                    height_m: 9.0,
+                    scale_km: 0.2,
+                    octaves: 4,
+                    ratio: 0.6,
+                    ..VoxelTerrainLayer::new(Erosion)
+                },
                 VoxelTerrainLayer {
                     mask: VoxelLayerMask::AboveDeepSea,
                     ..VoxelTerrainLayer::new(Roughness)
@@ -1471,16 +1476,12 @@ impl VoxelTerrainStack {
         earth
             .layers
             .retain(|l| l.kind != VoxelLayerKind::Continents && l.kind != VoxelLayerKind::Rivers);
-        // The desert's hills stay gentle under its dunes.
-        for l in earth
-            .layers
-            .iter_mut()
-            .filter(|l| l.kind == VoxelLayerKind::Hills)
-        {
-            *l = VoxelTerrainLayer {
-                mask: l.mask,
-                ..VoxelTerrainLayer::new(VoxelLayerKind::Hills)
-            };
+        // The desert's hills stay gentle under its dunes, and no rivers have
+        // cut its larger gullies.
+        for l in &mut earth.layers {
+            if matches!(l.kind, VoxelLayerKind::Hills | VoxelLayerKind::Erosion) {
+                *l = VoxelTerrainLayer::new(l.kind);
+            }
         }
         for l in &mut earth.layers {
             l.mask = VoxelLayerMask::Everywhere;

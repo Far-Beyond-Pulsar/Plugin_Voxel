@@ -650,7 +650,6 @@ pub(crate) fn terrain_source(
         String::from(noise)
     };
     s.push_str(helio_voxel_world::wgsl::WORLD);
-    s.push_str(include_str!("../shaders/material_state.wgsl"));
     s.push_str(&program.wgsl);
     if !program.wgsl.contains("fn terrain_climate") {
         // No climate (`TerrainField::climate`).
@@ -661,14 +660,9 @@ pub(crate) fn terrain_source(
             crate::terrain::DEFAULT_CLIMATE[1]
         ));
     }
-    if !program.wgsl.contains("fn terrain_erosion") {
-        // No erosion (`TerrainField::erosion`).
-        s.push_str("fn terrain_erosion(p: vec3<i32>) -> vec2<i32> { return vec2<i32>(0, i32(0x80000000u)); }
-");
-    }
     if !program.wgsl.contains("fn terrain_drainage") {
         // No drainage (`TerrainField::drainage`).
-        s.push_str("fn terrain_drainage(p: vec3<i32>) -> vec4<i32> { return vec4<i32>(0, 0, 0x7fffffff, 0); }
+        s.push_str("fn terrain_drainage(p: vec3<i32>, level: u32) -> vec4<i32> { return vec4<i32>(0, 0, 0x7fffffff, 0); }
 ");
     }
     if !program.wgsl.contains("fn terrain_cave_gate") {
@@ -1237,8 +1231,7 @@ fn verify_cells(
         let surface = field.surface(column, height) & 0xff;
         let cell = verify_cell(planet, face, a.y, a.z, level, v.x, v.y, height);
         let climate = field.climate(q, e.x);
-        let worn = field.erosion(q);
-        let drains = field.drainage(q);
+        let drains = field.drainage(q, level + grid.level_offset());
         let cpu = [
             height,
             field.ground_material(p, surface, e.x, e.y, e.z, e.w) as i32,
@@ -1247,8 +1240,6 @@ fn verify_cells(
                 .wrapping_add(surface as i32 * 7919)
                 .wrapping_add(climate.0.wrapping_mul(524_287))
                 .wrapping_add(climate.1.wrapping_mul(8_191))
-                .wrapping_add(worn.0.wrapping_mul(3))
-                .wrapping_add(worn.1.wrapping_mul(5))
                 .wrapping_add(drains[0].wrapping_mul(17))
                 .wrapping_add(drains[1].wrapping_mul(19))
                 .wrapping_add(drains[2].wrapping_mul(23))
@@ -1264,8 +1255,8 @@ fn verify_cells(
 }
 
 /// The terrain verification shader of [`verify_field`]: the terrain half
-/// and a kernel comparing columns, volume cells and the climate, erosion
-/// and drainage at them.
+/// and a kernel comparing columns, volume cells and the climate and
+/// drainage at them.
 pub(crate) fn verify_source(plane: bool, program: &TerrainProgram, wide64: bool) -> String {
     let kernel = "
 @group(0) @binding(20) var<storage, read> verify_in: array<vec4<i32>>;
@@ -1327,12 +1318,11 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
     let cell = verify_cell(u32(a.x), a.y, a.z, level, v.x, v.y, height, p);
     let surface = u32(column.y) & 0xffu;
     let climate = terrain_climate(q, e.x);
-    let worn = terrain_erosion(q);
-    let drains = terrain_drainage(q);
+    let drains = terrain_drainage(q, level + u32(world.grid.w));
     verify_out[id.x] = vec4<i32>(height, i32(ground_material(p, surface, e.x, e.y, e.z, e.w)),
         cell.x + cell.y * 2 + cell.z * 64, (q.x ^ q.y ^ q.z) + i32(surface) * 7919
             + climate.x * 524287 + climate.y * 8191
-            + worn.x * 3 + worn.y * 5 + drains.x * 17 + drains.y * 19 + drains.z * 23 + drains.w * 29);
+            + drains.x * 17 + drains.y * 19 + drains.z * 23 + drains.w * 29);
 }
 ";
     terrain_source(plane, program, wide64, false) + kernel

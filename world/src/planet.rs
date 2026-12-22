@@ -1903,8 +1903,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let (g, face) = (planet.grid(), 2u8);
-        let c0 = g.cells() / 2;
+        let g = planet.grid();
         let top = |f: u8, i: i32, j: i32| {
             features::ground(
                 g,
@@ -1918,15 +1917,23 @@ mod tests {
         };
         let mut cache = crate::features::PlacementCache::default();
         let mut eval = FeatureEval::new(&*planet.features, g, planet.field(), &top, &mut cache);
-        // A feature's solid cell over the terrain, in the column of its anchor.
-        let (cell, ground) = (0..planet.features.spawns.len())
-            .flat_map(|s| eval.placements_near(s, face, [c0, c0 + 4000], [c0, c0 + 4000]))
-            .find_map(|p| {
+        // A feature's solid cell over the terrain, in the column of its
+        // anchor, wherever on the planet one grows.
+        let mut spots = terrain::Spots::new(g, 40, 40, 3);
+        let kinds = planet.features.spawns.len();
+        let (face, cell, ground) = (0..40)
+            .map(|_| spots.column())
+            .flat_map(|(f, i, j)| (0..kinds).map(move |s| (s, f, i, j)))
+            .flat_map(|(s, f, i, j)| {
+                let near = eval.placements_near(s, f, [i, i + 1000], [j, j + 1000]);
+                near.into_iter().map(move |p| (f, p))
+            })
+            .find_map(|(face, p)| {
                 let ground = planet.terrain_top(face, p.i, p.j);
                 (ground..ground + 400)
                     .map(|k| Cell::new(face, p.i, p.j, k))
                     .find(|c| matches!(planet.features_at(0, face, c.i, c.j, c.k), Some(Some(_))))
-                    .map(|c| (c, ground))
+                    .map(|c| (face, c, ground))
             })
             .expect("a feature over the terrain");
         assert!(

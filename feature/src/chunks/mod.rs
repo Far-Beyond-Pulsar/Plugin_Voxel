@@ -64,9 +64,10 @@ const RANGE_WORDS: usize = 16;
 type Quarters = [Option<Ranges>; 4];
 /// Chunks generated per dispatch (column masks are scratch).
 const CHUNK_BATCH: usize = 2048;
-/// Terrain regions a volume keeps on the GPU at most (`engine::RegionPool`;
-/// streams: 896 bytes each, 29 MB; none for a program without regions).
-const REGION_CAPACITY: usize = 32768;
+/// Bytes of terrain regions a volume keeps on the GPU at most
+/// (`engine::RegionPool`; none for a program without regions): the relief's
+/// tiles (70 KB each) a view reads, a few dozen a level, twice over.
+const REGION_BYTES: usize = 64 << 20;
 /// Chunk slots at most by default (`Capacity::chunks`), within what the
 /// device can bind.
 pub const DEFAULT_CHUNKS: usize = 131072;
