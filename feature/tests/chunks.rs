@@ -17,6 +17,7 @@ use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, TerrainSource,
 };
+use rayon::prelude::*;
 
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
 
@@ -1268,15 +1269,18 @@ fn varied_spots(
 ) -> Vec<(String, u8, i32, i32)> {
     let n = planet.grid().cells() as u64;
     let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
-    let (mut by_relief, mut by_kinds) = (Vec::new(), Vec::new());
-    for _ in 0..candidates {
-        let face = (next() % 6) as u8;
-        let (i, j) = (
-            (next() % (n - 64)) as i32 + 32,
-            (next() % (n - 64)) as i32 + 32,
-        );
+    let places: Vec<(u8, i32, i32)> = (0..candidates)
+        .map(|_| {
+            let face = (next() % 6) as u8;
+            let i = (next() % (n - 64)) as i32 + 32;
+            (face, i, (next() % (n - 64)) as i32 + 32)
+        })
+        // Seas by a coarse level: a place's own needs the worn ground there.
+        .filter(|&(face, i, j)| planet.column_top(face, i >> 10, j >> 10, 10) > 0)
+        .collect();
+    let look = |&(face, i, j): &(u8, i32, i32)| {
         if planet.column_top(face, i, j, 0) <= 40 {
-            continue;
+            return None;
         }
         let (mut lo, mut hi) = (i32::MAX, i32::MIN);
         let mut kinds = std::collections::HashSet::new();
@@ -1288,9 +1292,11 @@ fn varied_spots(
                 kinds.insert(planet.material(Cell::new(face, i + a, j + b, top - 1)));
             }
         }
-        by_relief.push((hi - lo, face, i, j));
-        by_kinds.push((kinds.len() as i32 * 1000 + hi - lo, face, i, j));
-    }
+        Some((hi - lo, kinds.len() as i32 * 1000 + hi - lo, face, i, j))
+    };
+    let found: Vec<_> = places.par_iter().filter_map(look).collect();
+    let mut by_relief: Vec<_> = found.iter().map(|s| (s.0, s.2, s.3, s.4)).collect();
+    let mut by_kinds: Vec<_> = found.iter().map(|s| (s.1, s.2, s.3, s.4)).collect();
     by_relief.sort_by(|a, b| b.0.cmp(&a.0));
     by_kinds.sort_by(|a, b| b.0.cmp(&a.0));
     let mut spots: Vec<(String, u8, i32, i32)> = by_relief
@@ -8315,5 +8321,63 @@ fn scene_demand_cost() {
             size[1],
             (recorded - empty) / 64.0
         );
+    }
+}
+
+/// What level changes do to a moving picture: at every step of a flight the
+/// same view is drawn twice, so what differs is only the levels'. Prints
+/// the mean and worst share of the light that jumps in a frame, and the
+/// share of the pixels that jump visibly.
+#[test]
+#[ignore]
+fn level_changes_seen_in_flight() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let ground = ground_view(&planet, land(&planet, 1, 0.53, 0.47), [480, 270]);
+    let up = planet.grid().up(ground.eye);
+    let ahead = (ground.forward.as_dvec3() - up * ground.forward.as_dvec3().dot(up)).normalize();
+    for (name, step) in [("flight", 0), ("descent", 1)] {
+        let mut world = World::new(gpu, &planet);
+        let at = |t: f64| {
+            let (over, along) = if step == 0 {
+                (60.0, 400.0 * t)
+            } else {
+                (60.0 * 40f64.powf(1.0 - t), 0.0)
+            };
+            let p = ground.eye + ahead * along;
+            let height = planet.surface_point(p, 0.0).length() + over;
+            let eye = p.normalize() * height;
+            View::new(eye, (ahead - up * 0.35).as_vec3(), ground.size)
+        };
+        let config = |v: &View| ResidencyConfig {
+            footprints_per_frame: 48,
+            ..v.config()
+        };
+        world.settle(gpu, &planet, &at(0.0));
+        let light = |p: &[u8; 4]| {
+            (0.3 * f32::from(p[0]) + 0.6 * f32::from(p[1]) + 0.1 * f32::from(p[2])) / 255.0
+        };
+        let (mut mean, mut worst, mut jumps, mut most) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let steps = 60;
+        for n in 1..=steps {
+            let view = at(f64::from(n) / f64::from(steps));
+            let mut shot = || {
+                world.chunks.set_frame_seconds(1.0 / 60.0);
+                world.frame_with(gpu, &planet, &view, &config(&view));
+                read_rgba8(gpu, &world.chunks.targets().unwrap().colour)
+            };
+            let (a, b) = (shot(), shot());
+            let d: Vec<f32> = a
+                .iter()
+                .zip(&b)
+                .map(|(a, b)| (light(a) - light(b)).abs())
+                .collect();
+            let m = d.iter().map(|v| f64::from(*v)).sum::<f64>() / d.len() as f64;
+            let j = d.iter().filter(|v| **v > 0.05).count() as f64 / d.len() as f64;
+            mean += m / f64::from(steps);
+            jumps += j / f64::from(steps);
+            (worst, most) = (worst.max(m), most.max(j));
+        }
+        println!("LEVEL CHANGES {name}: light mean {:.3}% worst {:.3}%, pixels jumping mean {:.2}% worst {:.2}%", 100.0 * mean, 100.0 * worst, 100.0 * jumps, 100.0 * most);
     }
 }

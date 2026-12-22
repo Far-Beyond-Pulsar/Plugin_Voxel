@@ -2092,6 +2092,35 @@ mod tests {
             / 1e6
     }
 
+    /// A flight needs few new tiles, so they are made long before it reaches
+    /// them: those within ninety texels' reach of each level's, over 200 km.
+    /// At 300 m/s this is under a tile a second, of some 20 ms each.
+    #[test]
+    fn a_flight_needs_few_tiles() {
+        let r = earth();
+        let (from, way) = (direction(-10.0, 65.0), DVec3::new(0.3, 0.9, 0.1));
+        let way = (way - from * way.dot(from)).normalize();
+        let (mut seen, mut first) = (std::collections::HashSet::new(), 0);
+        for km in 0..=200 {
+            let eye = from + way * (f64::from(km) * 1000.0 / r.lattice.radius);
+            for level in r.levels() {
+                let reach = 90.0 * r.texel_m(level) / r.lattice.radius;
+                for (x, y) in [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let aside = way.cross(from);
+                    let d = (eye + (way * x + aside * y) * reach).normalize();
+                    let key = r.over(d, level);
+                    seen.insert((key.level, key.face, key.x, key.y));
+                }
+            }
+            if km == 0 {
+                first = seen.len();
+            }
+        }
+        let new = (seen.len() - first) as f64 / 200.0;
+        println!("{first} tiles at once, {new:.2} new a kilometre");
+        assert!(first < 60 && new < 2.0, "{first}, {new}");
+    }
+
     /// What a tile costs to make.
     #[test]
     #[ignore]

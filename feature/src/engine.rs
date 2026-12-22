@@ -941,24 +941,39 @@ pub fn verify_field(
         vrng ^= vrng << 17;
         vrng
     };
+    // Samples share places, a few hundred each: worn ground comes in tiles,
+    // which a place of its own for each sample would all make. A quarter of
+    // the places lie on a face's edge.
+    let whole = grid.cells().max(1) as u64;
+    let places: Vec<(i32, [i32; 2])> = (0..samples.div_ceil(256))
+        .map(|n| {
+            let face = if grid.is_plane() {
+                i32::from(crate::grid::PLANE_FACE)
+            } else {
+                (next() % 6) as i32
+            };
+            let along = (next() % whole) as i32;
+            let across = if n % 4 == 0 {
+                (next() % 2) as i32 * (whole as i32 - 1)
+            } else {
+                (next() % whole) as i32
+            };
+            (face, [across, along])
+        })
+        .collect();
     let mut columns = Vec::new();
     let mut volume = Vec::new();
     for s in 0..samples {
         let level = (next() % u64::from(grid.levels())) as u32;
-        let cells = (grid.cells() >> level).max(1) as u64;
-        let face = if grid.is_plane() {
-            i32::from(crate::grid::PLANE_FACE)
-        } else {
-            (next() % 6) as i32
+        let last = (grid.cells() >> level).max(1) as i32 - 1;
+        let (face, at) = places[(next() % places.len() as u64) as usize];
+        // As far as a level's chunks go around an eye.
+        let reach = (64 << level).min((1_500.0 / grid.voxel_size()) as i64) >> level;
+        let mut near = |at: i32| {
+            let off = (next() % (2 * reach as u64 + 1)) as i32 - reach as i32;
+            ((at >> level) + off).clamp(0, last)
         };
-        let (i, j) = if s % 4 == 0 {
-            (
-                (next() % 2) as i32 * (cells as i32 - 1),
-                (next() % cells) as i32,
-            )
-        } else {
-            ((next() % cells) as i32, (next() % cells) as i32)
-        };
+        let (i, j) = (near(at[0]), near(at[1]));
         // A layer near the top, and a slope for the cliff shapes (eighths).
         let column = crate::terrain::Column {
             face: face as u8,
