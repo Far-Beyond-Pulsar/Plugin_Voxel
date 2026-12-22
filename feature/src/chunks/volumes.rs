@@ -141,9 +141,8 @@ pub(super) struct Volume {
     pub grid: Grid,
     /// Its solid cells' bounding radius about its origin (none: unbounded).
     pub bounds: Option<f64>,
-    /// Base cells per face edge, the first exact level ([`exact_level`]).
+    /// Base cells per face edge.
     pub face_cells: u32,
-    pub exact_level: u32,
     /// Height over the datum above which nothing is solid (terrain,
     /// overhangs, edits), with a margin: rays rising past it end.
     pub ceiling: f64,
@@ -657,7 +656,6 @@ pub(super) struct DrawPipelines {
     pub trace_ortho: wgpu::ComputePipeline,
     pub trace_heat: wgpu::ComputePipeline,
     pub sky_sample: wgpu::ComputePipeline,
-    pub sky_sample_far: wgpu::ComputePipeline,
     pub shade_normals: wgpu::ComputePipeline,
     /// The sky occlusion denoiser (`chunk_draw.wgsl` 4b): history, two
     /// filter passes, and jitter-aware resolve into `out_sky`.
@@ -942,14 +940,6 @@ impl DrawPipelines {
         let trace_heat = kernels.add(|| compute("chunk heat trace", &trace_layout, "trace", true));
         let sky_sample =
             kernels.add(|| compute("chunk sky samples", &sky_layout, "sky_sample", false));
-        let sky_sample_far = kernels.add(|| {
-            compute(
-                "chunk far sky samples",
-                &sky_layout,
-                "sky_sample_far",
-                false,
-            )
-        });
         let shade_normals = kernels.add(|| {
             compute(
                 "chunk shade normals",
@@ -1002,7 +992,6 @@ impl DrawPipelines {
             trace_ortho: trace_ortho.take(),
             trace_heat: trace_heat.take(),
             sky_sample: sky_sample.take(),
-            sky_sample_far: sky_sample_far.take(),
             shade_normals: shade_normals.take(),
             temporal: temporal.take(),
             filter: filter.take(),
@@ -1236,7 +1225,6 @@ impl ChunkWorld {
             grid,
             bounds: crate::volume::bounding_radius(planet),
             face_cells: grid.cells() as u32,
-            exact_level: exact_level(&grid),
             ceiling: planet.outer_radius() - grid.radius() + CEILING_MARGIN,
             floor: planet.inner_radius() - grid.radius() - CEILING_MARGIN,
             rock: planet.rock_material() as u8,

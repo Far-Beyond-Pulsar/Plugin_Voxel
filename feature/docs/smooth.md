@@ -47,8 +47,8 @@ no face edges to show.
 
 ## Drawing
 
-`trace_chunk` and `trace_exact` walk the tree as ever and, in an occupied
-cell, solve for where the ray meets the blend (`smooth_enter`): along the ray
+`trace_chunk` walks the tree as ever and, in an occupied cell,
+solves for where the ray meets the blend (`smooth_enter`): along the ray
 it is a cubic, split where it turns and closed in on in the first piece that
 crosses. A miss walks on.
 

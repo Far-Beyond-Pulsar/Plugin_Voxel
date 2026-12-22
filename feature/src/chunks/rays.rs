@@ -16,13 +16,11 @@
 //! - **Where a ray starts.** A ray carries a frame-space origin only. On the
 //!   GPU it comes into each volume's frame by the frame's origin less the
 //!   draw's eye (f64 parts), enters the volume where it starts or reaches it
-//!   and is placed in the frame of a drawn chunk near its origin
-//!   (`enter_volume`, `placing_chunk` in chunk_draw.wgsl: the anchor near the
-//!   eye, else the drawn node a sphere's exact levels find, then the chunk it
-//!   starts in), so it walks from its exact cell.
+//!   (`enter_volume`) and walks the drawn cut from its exact cell there
+//!   (`walk` in chunk_draw.wgsl).
 //! - **Entry apart from the walk.** The trace keeps the walk's kernel
 //!   small: for a nearest-hit stream a volume's entry writes each ray's
-//!   start (`RayStart`, a 64-byte row in the tracer's own buffer), then the
+//!   start (`RayStart`, a 32-byte row in the tracer's own buffer), then the
 //!   walk (`ray_nearest`) reads it. A stream whose rays come in runs from
 //!   one origin (`Stream::run`: GI's probes, 64 rays each) places each run's
 //!   origin once (`ray_enter_runs`, a thread a run) and its rays read that
@@ -510,7 +508,7 @@ pub struct StreamTracer {
 }
 
 /// `RayStart`'s size (chunk_draw.wgsl 8).
-const START_BYTES: u64 = 64;
+const START_BYTES: u64 = 32;
 
 impl StreamTracer {
     pub fn new(device: &wgpu::Device, class: RayClass, tracer: TracerId) -> Self {

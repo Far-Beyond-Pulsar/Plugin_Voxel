@@ -4087,7 +4087,7 @@ fn sun_pages_under_a_canopy() {
                 if planet.solid(planet.grid().locate(o).0) {
                     continue;
                 }
-                for _ in 0..32 {
+                for _ in 0..128 {
                     rays.push((o, unit()));
                 }
             }
@@ -4344,7 +4344,6 @@ fn probe(
     world: &mut World,
     planet: &Planet,
     probes: &Probes,
-    eye: DVec3,
 ) -> Vec<helio_foliage_api::GpuGroundHit> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
@@ -4354,7 +4353,6 @@ fn probe(
         &probes.hits,
         &probes.tiles,
         planet,
-        eye,
         Vec3::ZERO,
     );
     assert!(answered, "a drawn world answers ground queries");
@@ -4425,7 +4423,7 @@ fn ground_probes_meet_the_drawn_surface() {
     let mut world = World::new(&gpu, &planet);
     world.settle(&gpu, &planet, &view);
     let probes = ground_probes(&gpu, &planet, view.eye);
-    let hits = probe(&gpu, &mut world, &planet, &probes, view.eye);
+    let hits = probe(&gpu, &mut world, &planet, &probes);
     let (compared, wrong) = probes_match(&planet, &probes, &hits, view.eye, near);
     let grounded = hits
         .iter()
@@ -4451,7 +4449,7 @@ fn ground_probes_meet_the_drawn_surface() {
         "{} ground changes under a still eye",
         quiet.len()
     );
-    assert_eq!(probe(&gpu, &mut world, &planet, &probes, view.eye), hits);
+    assert_eq!(probe(&gpu, &mut world, &planet, &probes), hits);
     // A dig 3 m from the eye's column: its box changes, and the probes see the pit.
     let up = view.eye.normalize();
     let ground = planet.surface_point(dir, 0.0) + up.any_orthonormal_vector() * 3.0;
@@ -4476,7 +4474,7 @@ fn ground_probes_meet_the_drawn_surface() {
         "no change over the dig in {}",
         changes.len()
     );
-    let dug = probe(&gpu, &mut world, &planet, &probes, view.eye);
+    let dug = probe(&gpu, &mut world, &planet, &probes);
     let (compared, wrong) = probes_match(&planet, &probes, &dug, view.eye, near);
     let moved = dug.iter().zip(&hits).filter(|(a, b)| a != b).count();
     eprintln!("after the dig: compared {compared}, wrong {wrong}, {moved} answers changed");
@@ -5372,7 +5370,6 @@ fn terrain_traces_stream_rays() {
     // with a footprint (the lit normal at it).
     let surface_rays: Vec<(DVec3, DVec3)> = near_hits
         .iter()
-        .step_by(2)
         .map(|&(o, d, cpu)| {
             let from = o + d * cpu.distance + cpu.normal * (0.05 * voxel);
             let out = unit();
@@ -5707,8 +5704,8 @@ fn terrain_traces_stream_rays() {
 }
 
 /// A cell that lets light through is passed by a ray that starts in it at
-/// the exact levels too, where the tracer walks the grid's own cells (a
-/// smooth 3 km world: exact from level 2, 0.4 m cells, about the eye). From just
+/// coarse levels too, whose cells bend visibly within a chunk (a smooth
+/// 3 km world, from 0.4 m cells on). From just
 /// inside the top cells the tracer drew there, rays go up and down: on
 /// opaque ground they are in their cell at once; when every material lets
 /// light through, up they leave the cell for the sky (as the CPU finds it
@@ -5723,7 +5720,8 @@ fn rays_pass_coarse_cells_that_let_light_through() {
         ..Default::default()
     };
     let planet = Planet::new(recipe).unwrap();
-    let exact = helio_pass_voxel_planet::chunks::exact_level(planet.grid());
+    // 0.4 m cells: a chunk of them bends by a twentieth of one.
+    let coarse = 2;
     let ground = planet.surface_point(DVec3::new(0.3, 0.9, 0.2).normalize(), 0.0);
     let up = planet.grid().up(ground);
     let side = up.any_orthonormal_vector();
@@ -5772,7 +5770,7 @@ fn rays_pass_coarse_cells_that_let_light_through() {
             .chunk_at(hits[k].b)
             .map_or(0, |(key, _)| key.level);
         levels[(level as usize).min(15)] += 1;
-        if inside || level < exact {
+        if inside || level < coarse {
             continue;
         }
         let cell = voxel * f64::from(1u32 << level);
@@ -5780,12 +5778,12 @@ fn rays_pass_coarse_cells_that_let_light_through() {
         starts.push((o + down * (t + 0.01 * cell), -down, cell));
     }
     eprintln!(
-        "{} starts at the exact levels (from level {exact}); spots by drawn level {levels:?}",
+        "{} starts at coarse levels (from {coarse}); spots by drawn level {levels:?}",
         starts.len()
     );
     assert!(
         starts.len() > 50,
-        "{} starts at the exact levels",
+        "{} starts at coarse levels",
         starts.len()
     );
     let rays: Vec<SceneRay> = starts
@@ -6754,11 +6752,12 @@ fn wide_occlusion_rays_leave_the_ground() {
         f64::from(ep.forward[1]),
         f64::from(ep.forward[2]),
     );
-    // The ground under a half-metre grid 20 m about the eye: rays down.
+    // The ground under a quarter-metre grid 20 m about the eye: rays down.
     let mut starts = Vec::new();
-    for a in -40..=40 {
-        for b in -40..=40 {
-            starts.push(eye + side * (f64::from(a) * 0.5) + fwd * (f64::from(b) * 0.5) + up * 1.0);
+    for a in -80..=80 {
+        for b in -80..=80 {
+            starts
+                .push(eye + side * (f64::from(a) * 0.25) + fwd * (f64::from(b) * 0.25) + up * 1.0);
         }
     }
     let down: Vec<SceneRay> = starts

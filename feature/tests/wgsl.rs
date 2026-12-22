@@ -42,6 +42,7 @@ const COMPOSED: &[&str] = &[
     "chunk_generate.wgsl",
     "chunk_smooth.wgsl",
     "chunk_draw.wgsl",
+    "chunk_grid.wgsl",
 ];
 
 #[test]

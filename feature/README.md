@@ -262,13 +262,11 @@ frame of `ChunkPass`:
 - **CPU/GPU bit identity.** Terrain programs, noise, the volume layer and
   edit containment are integer and mirrored; `engine::verify_field` and
   `tests/chunks.rs` enforce it. Never introduce floats into a field.
-- **Camera-relative frames, exact coarse cells.** The host's world origin
-  is the eye; chunk frames are affine maps rebased on the GPU from f64
-  origins, so every GPU position is small at any planet size. From the
-  level where a frame would stray a twentieth of a cell from the sphere
-  (`chunks::exact_level`, 13 on Earth) rays walk the grid's own cells
-  (planes through the centre, spheres about it): no facets or cracks from
-  orbit.
+- **One grid, measured from the eye.** The host's world origin is the eye;
+  the CPU gives its cell on each cube face from f64, and rays meet the
+  grid's own sides (planes through the centre, spheres about it) from there
+  at every level. Chunks sharing a side compute one number for it: no
+  facets, cracks or patches, from a cave to orbit, at any planet size.
 - **Every coarsest node is a root.** Residency does not depend on where
   the eye started. A sphere's nodes below the eye's horizon over its
   lowest ground are drawn as they are (from orbit the whole visible disc

@@ -52,7 +52,7 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   wins per pixel, hidden volumes cost little, and volumes may overlap (a
   ship landed in the ground). Every pass reads the meshes' depth the same
   way (Drawing 1, 2): meshes hide every volume; only the first pass keeps a
-  hidden pixel's frame chunk (its pass walks the meshes' points). A chunk's frame stays in its volume's
+  hidden pixel's chunk (its pass walks the meshes' points). A chunk's box stays in its volume's
   coordinates: a moving or spinning volume rewrites none. A later pass's
   kernels run only over its volume's rectangle on the screen
   (`DrawParams::rect`: the projected box of its bounding ball, origin on
@@ -66,9 +66,8 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   reprojecting each hit by its volume's motion (`motions`).
 - **Lighting across volumes.** Any ray can walk any volume from where it
   enters it (`enter_volume`: a sphere's ceiling ball, a plane's band
-  between its edges; placed by the volume's anchor chunk, else by the
-  drawn chunk a sphere's exact levels find there, then again in the frame
-  of the chunk it starts in: see [Ray streams](#ray-streams)). Each volume that can matter adds a pass in its own
+  between its edges; the walk finds its cell there: see
+  [Ray streams](#ray-streams)). Each volume that can matter adds a pass in its own
   pipelines (`ChunkWorld::cross_volumes`): its sun shadow on the others'
   hits and the meshes, ANDed in, over the rectangle the shadow can fall in
   (`shadow_cross`; pixels the sun's occlusion pages lit are left: every
@@ -114,34 +113,53 @@ implicit (drawn with its mid's material) unless a column tops in it or its
 pair would draw cells wrong. Per-voxel materials are under
 [Materials](#materials).
 
-Each chunk has an **affine frame**: world = origin + M cell, the grid
-mapping's central differences across the chunk about its columns' mean
-top. Origins are f64 on the CPU, uploaded as a high and a low f32 and
-rebased to the eye on the GPU, so every position is small at any planet
-size. Generation also fits a plane to the chunk's column tops (least
-squares, lifted over every top, plus a sixty-fourth of a cell;
-`ChunkMeta::top`): its raster box is tilted to that plane, so a ray over a
+### One coordinate frame
+
+Every place in a volume is a base cell (level 0) of its grid and where in
+it, measured from the eye (`chunk_grid.wgsl`). The CPU gives the eye's own
+place on each cube face from f64 (`FaceEye`: its cell, a whole number, and
+where in it, with the angle it stands at); the GPU never places anything by
+a chunk. On a face, cells of constant `i` or `j` lie between planes through
+the planet's centre and layers between spheres about it, so a ray meets
+their sides exactly: the root of a linear function (`grid_exit`, the plane at
+`n - frac` cells from the eye's angle) or of a quadratic (a sphere). Three
+things follow:
+
+- **Two boxes that share a side compute one number for it**, bit for bit,
+  whatever their levels, so nothing lies between them and nothing needs to
+  be patched: no neighbour's transform to agree with, no crack, no margin.
+- **A side's error is a part of its distance** (a few in 10^7), on a planet
+  of any size: near the eye the grid is exact to micrometres, and far cells
+  are out by far less than a pixel.
+- **One walk** serves every level, from a hand's breadth to orbit, planes
+  and spheres, pixels, shadows and ray streams.
+
+Leaving a box names the side crossed, and the next cell is the one across it
+whatever `t` rounds to; past a face's edge it is the cell across the edge
+(`across_edge`: equal-angle faces meet cell for cell). Inside a chunk a ray
+is a line in the chunk's cells between where it enters and leaves. On a
+sphere the way really bends by `64^2 x cell / (8 radius)` of a cell
+(`chunks::bend`): a fiftieth at level 12 on an Earth at 0.1 m voxels, half
+a cell at the coarsest level, whose chunks span hundreds of kilometres. Such
+chunks are walked in a few straight pieces (`walk_pieces`), each placed on
+the grid, so the error stays under a fiftieth of a cell.
+
+Shading reads the cell's own axes at the hit (`cell_axes`, `cell_point`,
+`cell_centre`), from the same grid.
+
+### Raster boxes
+
+What the rasteriser needs is a box that covers the chunk, not one that
+agrees with its neighbours: the grid mapping's central differences across
+the chunk about its columns' mean top (`chunk_static`), an f64 origin
+uploaded as a high and a low f32 and rebased to the eye on the GPU. It
+reaches a sixteenth of a cell past its cells (`SEED_REACH`), and as far more
+as they bend out of it (`m0.w`). Generation also fits a plane to the chunk's
+column tops (least squares, lifted over every top, plus a sixty-fourth of a
+cell; `ChunkMeta::top`): the box is tilted to that plane, so a ray over a
 slope is seeded at the chunk it hits. A plane rising past the chunk's cube
 would reach into the chunk above; such a chunk keeps the flat top of its
-occupied layers, so boxes never overlap.
-
-### Exact cells
-
-Across a chunk the sphere curves `512 x cell / radius` of a cell from the
-frame. From the level where that passes a twentieth of a cell
-(`chunks::exact_level`: 13 on an Earth at 0.1 m voxels, 820 m cells; none
-on planes) chunks and air are walked in the grid's own cells: on a face a
-cell's sides are planes through the planet's centre and spheres about it,
-so a ray's stretch in a box of cells is four half-lines and two quadratics
-(`box_span`; leaving one, only the sides ahead: `box_exit`). Rays are
-watertight across chunks and faces from orbit, shading reads the grid's
-axes at the hit (`cell_frame`), and an exact chunk's raster box grows by
-how far its cells reach past its frame's (`reach_past`).
-
-The exact code costs registers in every walk compiled with it. Kernels for
-hits finer than the exact levels (sun and sky samples) use `walk_fine`,
-generated from the same source without it (`walk_templates`); their `_far`
-variants take the exact hits; primary rays walk both.
+occupied layers. A box only says where a pixel's walk starts.
 
 ## Classification
 
@@ -280,13 +298,13 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
    a square or part, so each column tests only those that can meet it.
 7. `chunk_cells_main` (chunks with per-voxel materials, below): a lane a
    column, its exposed cells' materials; `chunk_build_main`: the chunk's
-   64-tree, leaf pairs and slopes, detail pages, top plane and frame
+   64-tree, leaf pairs and slopes, detail pages, top plane and box
    height, into leaf pages off the free stack.
 8. `restore_main`: kept chunks copied back in.
 
 Results come back a frame later without waiting (a readback ring):
 measured footprint ranges reclassify their nodes, empty chunks free their
-slot, and each chunk's occupied layers and mean top give its frame.
+slot, and each chunk's occupied layers and mean top give its raster box.
 
 ## Edits
 
@@ -425,25 +443,25 @@ not evicted before it is gone.
    in view, against the frustum by their bounding spheres, binned by
    distance with those holding the eye first, into two indirect draws.
 1. **Seed** (raster): every visible chunk draws its box (under its tilted
-   top); a fragment writes only the box's index. Boxes do not overlap, so
-   with the depth test on box faces each pixel keeps the nearest box its
+   top); a fragment writes only the box's index. Boxes overlap by their
+   margins only, so with the depth test on box faces each pixel keeps the nearest box its
    ray enters and hidden boxes never run. Boxes holding the eye draw their
    back faces, at the nearest depth. The cull takes every box within twice
    the near plane's distance of the eye (the near plane may cut its front
    faces): with the near plane a quarter of the height over the ground,
    many boxes beside the eye, all tied at that depth, any of them winning a
    pixel over the boxes in front of it. A pixel such a box seeds
-   (`INSIDE_SEED`) starts its walk in the node of the cut where its ray
-   starts (`point_start`, as a mesh point's walk), never at the seed: from
-   the seed the ray went on from the box behind the ground in front, whose
-   cells drew as chunk-sized walls and slabs (the Moon pole's box faces).
+   (`INSIDE_SEED`) starts its walk where its ray starts, never at the seed.
    A box past the pixel's mesh (the scene's depth before the chunks
    publish, read by the fragment, not depth-tested: see Publish) is marked
    hidden rather than discarded: the pixel traces nothing, and keeps the
-   box as its frame chunk for the mesh point's walks (3, 4).
-2. **Trace** (compute): each pixel's ray walks the cut from its seed box
-   (`walk`). Inside a chunk, an integer DDA through the 64-tree: an empty
-   child crossed in one step, a full one a hit where the ray enters. Past a
+   box as its chunk for the mesh point's walks (3, 4).
+2. **Trace** (compute): each pixel's ray walks the drawn cut from where it
+   enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
+   finds the drawn node there: the seed's own chunk, or a neighbour's or
+   another level's where margins overlap. Inside a chunk, an integer DDA
+   through the 64-tree: an empty child crossed in one step, a full one a hit
+   where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
    show): a shown chunk; Solid, a hit where the ray enters; Empty, or outside an ancestor's content box,
@@ -451,33 +469,12 @@ not evicted before it is gone.
    point is outside of, so open air and dug halls cross in a few steps.
    Under the ground (a drawn chunk over the eye's column reaches above
    it: a cave, a dig, an overhang) the first round walks from the eye
-   itself (`DrawParams::cut.z`, `point_walk`): in a large chamber the
-   chunks around the eye are air (freed) or hold it under their occupied
-   layers, and the rock beside them (Solid nodes) has no box, so a ray
-   seeded by the boxes started past them.
+   itself (`DrawParams::cut.z`): in a large chamber the chunks around the
+   eye are air (freed) or hold it under their occupied layers, and the rock
+   beside them (Solid nodes) has no box, so a ray seeded by the boxes
+   started past them.
    Across a cube face's edge the walk continues on the face beyond
-   (`across_edge`: equal-angle faces meet cell for cell on the edge). Each
-   chunk's frame is its own f32 transform, so two chunks place their shared
-   side apart by rounding, and the raster's sub-pixel snapping seeds a ray
-   within about 1/256 of a pixel of a shared edge in either box: a ray
-   nearly parallel to the side can be seeded or stepped into a box it never
-   enters in that box's frame. A box the ray does not cross (it enters no
-   slab before it leaves another) passes it on to the box beside, at the
-   cell it runs past in once it has entered every slab it crosses, where
-   the box's frame is exact (`passes_beside`); it was walked as crossing it
-   to its far sides, past the ground in the box beside (rays along the
-   plane through the Moon pole's eye ended on the Solid node under it). A
-   box a step crosses into takes the ray from where the box before let it
-   go (`from_side`): its near side on that axis gives way to the step's
-   time, and its trace starts in the border cells. Without it a ray nearly
-   parallel to the side was in neither box between the two frames' sides,
-   and went on under the ground to the next cell's side. Raster boxes reach
-   a 64th of a cell past their cells (`SEED_REACH`; the walk is not
-   widened): boxes share no vertices and a side between two tops of
-   different heights is edge-on to an eye in its plane, so a ray along it
-   fell between them, seeded by a box behind (the Moon's far side). The
-   walk looks the next box up where the ray is, never back along it. A ray
-   along an edge between frames meets either cell, to about that 64th. Over
+   (`across_edge`). Over
    the ceiling (`Planet::outer_radius` and 16 m) and rising, a ray meets
    nothing more and ends: the sky. A ray ends a thousandth past its
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit
@@ -629,17 +626,9 @@ offers that to its graph (`stream::offer`).
 - **Where a ray starts.** A ray carries its frame-space origin only. It
   comes into each volume's frame by the frame's origin less the draw's eye
   (f64 high and low parts, `ray_frame`, `ray_eye`), then `enter_volume`:
-  its start, or where it reaches the ceiling ball (a plane's band). The
-  start is placed by the anchor within `ANCHOR_REACH` of its cells, else
-  (spheres) by `placing_chunk`: the point's cell at the first exact level
-  (planet-centred f32, off by up to |p| / 2^24: 0.4 m on an Earth, 0.1 m
-  on the Moon), the drawn node there (`place_at`), its chunk, its air's
-  frame, or a drawn chunk beside it in its column (`frame_near`, up to six
-  levels finer). Placed by one chunk and starting in another, the point is
-  placed again in that one's frame. A chunk's frame is exact to a
-  hundredth of a cell over its box and its neighbours', so the start is
-  the exact cell wherever the estimate lands within a chunk of it (it
-  always does: 0.4 m against chunks of 6.4 m and up). The origin itself is
+  its start, or where it reaches the ceiling ball (a plane's band), and the
+  walk finds the cell and the drawn chunk there (`grid_spot`, `place_at`),
+  measured from the eye like every place. The origin itself is
   f32 frame space: its rounding is |origin| / 2^24, 24 um at GI's coarsest
   probes (400 m), 0.4 m at 6000 km, where the cut draws cells of kilometres.
   A tracer traces from the origin itself, with no offset of its own (the
@@ -648,24 +637,18 @@ offers that to its graph (`stream::offer`).
   face back along the ray: no walk), and so is one that starts on a solid
   cell's face, within `ON_FACE` (1/1024) of a cell of it but never more
   than half the contract's offset of a ray of no width there, whichever way
-  it goes (`on_solid_face`: far past the frames' rounding, so the answer
+  it goes (`on_solid_face`: far past the grid's rounding, so the answer
   never depends on it; as GI's probes on a mesh's surface count as inside),
-  while a ray started the contract's offset off the face walks. At the
-  exact levels the bound stays `ON_FACE` where `exact_cell`'s placement
-  (off by up to a face's cells / 2^24) is coarser than that half offset. At
-  every level: below the exact levels in the start chunk's frame; at them,
-  where a start is not placed in a chunk (`point_start`: the walk places
-  itself), in the drawn chunk at the point (`place_at`, as the walk finds
-  it) and the grid's own cells (`cell_point`, `exact_cell`), where the
-  frames only approximate the sphere.
+  while a ray started the contract's offset off the face walks. The chunk and
+  the cell are the drawn cut's at the point, as the walk finds them, at
+  every level.
   Consumers start rays off the surfaces they leave. A cell that lets light
   through (`lets_light_through`: its material's transmission, as
   `voxel_surface` shades it, a thin two-sided surface) is the exception: a
   ray from its face (the consumer lighting its back through it, a bounce
   through it) starts where it leaves the cell (`cell_exit`, a hundredth of
-  a cell past its far face: by the frame below the exact levels, by the
-  grid's cell sides at them, `box_exit`; `THROUGH` in the start's row,
-  placed again there with `enter_volume`), and an occlusion
+  a cell past its far face, by the grid's cell sides; `THROUGH` in the start's row,
+  placed again there), and an occlusion
   ray's pages answer from there too. A leaf's back thus takes what reaches
   its far side, for rays as for the pixels' sun (`shadow`) and the local
   lights' walks (`hit_walk`'s `through`); cells past it block as any.
@@ -673,8 +656,7 @@ offers that to its graph (`stream::offer`).
   origin, r2's camera rays first; GI's probe rays are not runs, each starts
   behind its probe along its own direction). Where a ray starts depends on its direction only when its origin
   is outside the volume; inside, placing the origin (`enter_volume`,
-  `placing_chunk`, `point_start`, the in-solid and on-face checks) is the
-  run's, so `ray_enter_runs` does it once a run, a thread a run (its first
+  the in-solid and on-face checks) is the run's, so `ray_enter_runs` does it once a run, a thread a run (its first
   ray's dither picks a fading level's side; the walks keep their own), and
   the walk's kernel reads the run's row. A run whose origin is outside the
   volume is marked `START_RAYS` and its rays enter one by one

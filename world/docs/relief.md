@@ -50,6 +50,12 @@ texel's eight ways are weighed unevenly (`UNEVEN`), the slope the rock holds
 varies from texel to texel, and below `LIVELY_M` = 600 m rock rises less, so
 faces are cut by gullies and do not all stand at the steepest slope.
 
+**How high ranges end up.** Rock rises by the height its layers give it, up
+to a rate set by the world's size (`most_uplift`): every halving of the
+texels down to `LIVELY_M` adds about as much relief as the last, so a small
+world, of fewer halvings, rises faster and its ranges end up as high as its
+layers ask.
+
 ## Faces
 
 Each face's tiles go on past its edges. Within `BLEND` = 8 texels of an edge

@@ -766,15 +766,7 @@ impl ChunkPass {
             if let (Some(queries), Some(hits), Some(planet)) = exchange {
                 // An unanswered batch is asked again: the hits of a world
                 // that cannot draw yet are no ground's.
-                if world.probe_ground(
-                    encoder,
-                    &queries,
-                    &hits,
-                    &question.tiles,
-                    planet,
-                    trace_eye,
-                    at,
-                ) {
+                if world.probe_ground(encoder, &queries, &hits, &question.tiles, planet, at) {
                     self.foliage_ground.answer(question.batch);
                 }
             }

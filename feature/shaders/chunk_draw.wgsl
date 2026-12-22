@@ -1,21 +1,22 @@
 // Chunk octree (docs/chunk-octree.md): primary visibility.
 //
 // 1. Seed (raster): every visible chunk draws its box; a fragment writes
-//    only the box's index. Boxes do not overlap, so along a ray their
-//    entries are in the order of their hits: with the depth test on box
-//    front faces, each pixel keeps the nearest box its ray enters, and
-//    boxes behind it never run (the fragment shader writes no depth).
-//    A ray that leaves its box without a hit is seeded again, from where
-//    it left (`exits`), by the next round of seed and trace.
-// 2. Trace (compute): each pixel's ray, in its seed box's affine frame
-//    (cells of its level), walks the chunk's 64-tree: the root's 4^3 mid
-//    nodes of 16^3 cells, their 4^3 leaves of 4^3 cells, a leaf's cells.
-//    An empty child is crossed in one step to its exit; a full child is a
-//    hit where the ray enters it. A ray leaving its chunk without a hit
-//    continues by the drawn cut (`chunk_table`, `place_at`): the drawn node
-//    over the point it enters, its chunk there, rock, or air (the largest
-//    slab of its ancestors' boxes their content boxes leave empty); past a
-//    cube face's edge, on the face across it.
+//    only the box's index. With the depth test on box front faces, each
+//    pixel keeps the nearest box its ray enters, and boxes behind it never
+//    run (the fragment shader writes no depth). Boxes cover their chunks'
+//    cells and a little more: they only say where a walk starts. A ray that
+//    runs out of boxes without a hit is seeded again, from where it left
+//    (`exits`), by the next round of seed and trace.
+// 2. Trace (compute): each pixel's ray walks the drawn cut from its seed
+//    box on (`walk`), on the grid measured from the eye (chunk_grid.wgsl):
+//    the drawn node over the cell it is in (`chunk_table`, `place_at`): its
+//    chunk, rock, or air (the largest slab of its ancestors' boxes their
+//    content boxes leave empty). In a chunk, its 64-tree: the root's 4^3
+//    mid nodes of 16^3 cells, their 4^3 leaves of 4^3 cells, a leaf's
+//    cells. An empty child is crossed in one step to its exit; a full child
+//    is a hit where the ray enters it. A box is left into the cell across
+//    the side the ray leaves by; past a cube face's edge, on the face
+//    across it.
 //    Output: visibility (chunk slot; cell, face), the hit's distance and a
 //    plain colour.
 // 3. Resolve (raster): the hits' exact depth, for meshes and later passes;
@@ -43,15 +44,13 @@ struct DrawParams {
     // is solid (a plane: the eye's height over it); z: a plane's eye height
     // over its band's bottom, under which nothing is its world's.
     ceiling: vec4<f32>,
-    // The planet's radius and voxel (m), the first level walked in the
-    // grid's own cells (`exact_level`), the eye's squared radius less the
-    // planet's (from f64).
+    // The planet's radius and voxel (m); by how many of its cells a ray's way
+    // across a base chunk bends from a line in them (`walk_pieces`); the
+    // angle of a base cell.
     planet: vec4<f32>,
     // x: the octree's coarsest level; y: nodes fading (none: no switch to
-    // look past); z: the chunk an eye under the ground walks from (NONE:
-    // rays start at their seed boxes); w: the volume's anchor, the drawn
-    // chunk walks entering it from elsewhere are placed by
-    // (`enter_volume`; NONE: none).
+    // look past); z: the chunk over an eye under the ground (NONE: rays
+    // start at their seed boxes).
     cut: vec4<u32>,
     // x: how far the sky rays reach (m): the distance at which the frame's
     // indirect diffuse resolves occlusion (helio_frame_api's
@@ -97,33 +96,30 @@ struct DrawParams {
     // Optional camera clip plane in this volume's eye-relative frame
     // (`xyz` unit normal, `w` signed offset; zero `xyz` disables clipping).
     clip_plane: vec4<f32>,
+    // The eye on each face's grid (`chunk_grid.wgsl`).
+    faces: array<FaceEye, 6>,
 }
 
-// A chunk's frame, written when it is generated: M's columns and M^-1's
-// rows (xyz), its origin planet-centred as a high and a low f32 part, and
-// its occupied layers [lo, hi), slot and flags (bit 0: the frame mirrors
-// x; bits 8..16: level).
+// A chunk's raster box (`seed_box`), written when it is generated: the
+// grid's mapping about its ground as one affine map, M's columns (xyz) and
+// its origin planet-centred as a high and a low f32 part; m0.w: how far its
+// cells reach past it (cells; over 0 where a chunk's cells bend that far
+// from any box), and its occupied layers [lo, hi), slot and flags (bit 0:
+// the box mirrors x; bits 8..16: level). Only boxes are drawn by it: where
+// cells are is the grid's (`chunk_grid.wgsl`).
 struct ChunkStatic {
     m0: vec4<f32>,
     m1: vec4<f32>,
     m2: vec4<f32>,
-    i0: vec4<f32>,
-    i1: vec4<f32>,
-    i2: vec4<f32>,
     origin_hi: vec4<f32>,
     origin_lo: vec4<f32>,
     box: vec4<f32>,
 }
 
-// A chunk as drawn: its frame relative to the eye (`chunk_frame`). Local
-// cell coordinates c map to the world as O + M c; the eye is at local `o`.
-struct ChunkDraw {
-    m0: vec4<f32>, // M's columns (xyz) and O (w)
-    m1: vec4<f32>,
-    m2: vec4<f32>,
-    i0: vec4<f32>, // M^-1's rows (xyz) and o (w)
-    i1: vec4<f32>,
-    i2: vec4<f32>,
+// A chunk's raster box from the eye: chunk cells c at origin + M c.
+struct ChunkBox {
+    m: mat3x3<f32>,
+    origin: vec3<f32>,
     // As in `ChunkStatic`.
     box: vec4<f32>,
 }
@@ -196,13 +192,11 @@ fn slot_material(m: u32) -> GpuMaterial {
 // This frame's boxes: chunk slots, those holding the eye first.
 @group(0) @binding(12) var<storage, read> draw_list: array<u32>;
 
-// Chunk `slot`'s frame relative to the eye.
-fn chunk_frame(slot: u32) -> ChunkDraw {
+// Chunk `slot`'s raster box from the eye.
+fn chunk_box(slot: u32) -> ChunkBox {
     let s = statics[slot];
     let origin = (s.origin_hi.xyz - params.eye_hi.xyz) + (s.origin_lo.xyz - params.eye_lo.xyz);
-    let o = -vec3<f32>(dot(s.i0.xyz, origin), dot(s.i1.xyz, origin), dot(s.i2.xyz, origin));
-    return ChunkDraw(vec4<f32>(s.m0.xyz, origin.x), vec4<f32>(s.m1.xyz, origin.y), vec4<f32>(s.m2.xyz, origin.z),
-        vec4<f32>(s.i0.xyz, o.x), vec4<f32>(s.i1.xyz, o.y), vec4<f32>(s.i2.xyz, o.z), s.box);
+    return ChunkBox(mat3x3<f32>(s.m0.xyz, s.m1.xyz, s.m2.xyz), origin, s.box);
 }
 COUNTERS
 // Steps this invocation's primary walk took (the step heatmap, debug mode
@@ -323,17 +317,16 @@ struct Cull {
 fn cull_bin(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.cull.y { return; }
     let slot = drawn_slots[params.cull.x + id.x];
-    let c = chunk_frame(slot);
+    let c = chunk_box(slot);
     let top = chunk_meta[slot].top;
     let reach = statics[slot].m0.w;
     let grow = reach + SEED_REACH;
     let z0 = c.box.x - grow;
     let z1 = select(clamp(top.z + max(top.x, 0.0) * 64.0 + max(top.y, 0.0) * 64.0, c.box.y, 64.0) + SEED_REACH, c.box.y + grow, reach > 0.0);
-    let m = mat3x3<f32>(c.m0.xyz, c.m1.xyz, c.m2.xyz);
-    let centre = vec3<f32>(c.m0.w, c.m1.w, c.m2.w) + m * vec3<f32>(32.0, 32.0, (z0 + z1) * 0.5);
+    let centre = c.origin + c.m * vec3<f32>(32.0, 32.0, (z0 + z1) * 0.5);
     let half_z = (z1 - z0) * 0.5;
     let half = 32.0 + grow;
-    let radius = max(length(m * vec3<f32>(half, half, half_z)), length(m * vec3<f32>(half, -half, half_z)));
+    let radius = max(length(c.m * vec3<f32>(half, half, half_z)), length(c.m * vec3<f32>(half, -half, half_z)));
     let vp = params.view_proj;
     let r0 = vec4<f32>(vp[0].x, vp[1].x, vp[2].x, vp[3].x);
     let r1 = vec4<f32>(vp[0].y, vp[1].y, vp[2].y, vp[3].y);
@@ -353,9 +346,11 @@ fn cull_bin(@builtin(global_invocation_id) id: vec3<u32>) {
         bin = 1u + min(63u, u32(log2(max(distance, 1.0)) * 2.0));
         let near = params.sun.w;
         if !ortho_view() && distance < radius * 1.01 + near * 4.0 {
-            let o = vec3<f32>(c.i0.w, c.i1.w, c.i2.w);
-            let margin = vec3<f32>(length(c.i0.xyz), length(c.i1.xyz), length(c.i2.xyz)) * near * 2.0;
-            if all(o > vec3<f32>(-grow - margin.x, -grow - margin.y, z0 - margin.z)) && all(o < vec3<f32>(64.0 + grow + margin.x, 64.0 + grow + margin.y, z1 + margin.z)) { bin = 0u; }
+            // Cells are at least half as wide as their level's.
+            let key = chunk_keys[slot];
+            let o = cell_point(key, vec3<f32>(0.0));
+            let margin = grow + 4.0 * near / cell_size(key_level(key.x));
+            if all(o > vec3<f32>(-margin, -margin, z0 - margin)) && all(o < vec3<f32>(64.0 + margin, 64.0 + margin, z1 + margin)) { bin = 0u; }
         }
         atomicAdd(&cull.bins[bin], 1u);
     }
@@ -425,11 +420,10 @@ fn seed_vertex_inside(@builtin(vertex_index) v: u32, @builtin(instance_index) n:
 
 // Corner `v` of chunk `slot`'s box (its back faces when `inside`).
 fn seed_box(slot: u32, v: u32, inside: bool) -> VOut {
-    let c = chunk_frame(slot);
+    let c = chunk_box(slot);
     let corner = CORNERS[v];
-    // An exact chunk's cells reach past its frame's box by `reach` cells:
-    // its box holds them, flat over them. Every box reaches `SEED_REACH`
-    // further.
+    // Where a chunk's cells reach past its box (by `reach` cells) the box
+    // holds them, flat over them. Every box reaches `SEED_REACH` further.
     let reach = statics[slot].m0.w;
     let grow = reach + SEED_REACH;
     var x = f32(corner & 1u) * (64.0 + 2.0 * grow) - grow;
@@ -445,7 +439,7 @@ fn seed_box(slot: u32, v: u32, inside: bool) -> VOut {
     let top = chunk_meta[slot].top;
     let plane = select(max(c.box.x, top.z + top.x * x + top.y * y) + SEED_REACH, c.box.y + grow, reach > 0.0);
     let local = vec3<f32>(x, y, select(c.box.x - grow, plane, (corner & 4u) != 0u));
-    let world = vec3<f32>(c.m0.w, c.m1.w, c.m2.w) + c.m0.xyz * local.x + c.m1.xyz * local.y + c.m2.xyz * local.z;
+    let world = c.origin + c.m * local;
     var out: VOut;
     // The camera's reversed depth, near / w (w: the view depth): precise to
     // a few parts in 10^8 of the distance anywhere, so boxes 100 m apart do
@@ -466,9 +460,9 @@ const MESH_MARGIN: f32 = 1.001;
 // rounds keep only the boxes beyond where the pixel's ray left the last;
 // a later volume's pass only those nearer than an earlier volume's hit.
 // A box past the mesh there is marked (`BEHIND_MESH`), not discarded: the
-// nearest still wins, so a hidden pixel's box is the chunk nearest past
-// its mesh (`frame_chunk`). The marking reads the depth: the raster does
-// not test it (the publish's NVIDIA issue, docs/chunk-octree.md).
+// nearest still wins, and a pixel whose nearest is hidden is resolved. The
+// marking reads the depth: the raster does not test it (the publish's NVIDIA
+// issue, docs/chunk-octree.md).
 @fragment
 fn seed_fragment(in: VOut) -> @location(0) u32 {
     let p = vec2<i32>(in.position.xy);
@@ -502,26 +496,21 @@ fn seed_fragment_inside(in: VOut) -> SeedInside {
 // near plane is far (a quarter of the height over the ground: 74 m 300 m
 // over the Moon's pole); their back faces all win at the nearest depth,
 // over every box in front of them, and the one that won a pixel is any
-// of them. Its ray starts in the node of the cut where it starts
-// (`point_start`), not in the seed's: from the seed it went on from the
-// box behind the ground in front, whose cells drew as chunk-sized walls
-// and slabs.
+// of them. Its ray is walked from where it starts, not from the box.
 const INSIDE_SEED: u32 = 0x40000000u;
 
 // How far past its cells a chunk's raster box reaches (cells), on every
-// side. The raster's seed is the nearest box face a pixel's centre falls
-// on, and boxes share no vertices (each in its own frame, its top on its
-// own plane): a pixel whose ray runs along a side between two tops of
-// different heights, edge-on to an eye in its plane, fell between them
-// and was seeded by a box behind (the Moon's far side, under its pole:
-// the ray went through the ground). Overlapping boxes leave no such gap;
-// the walk is not widened (its hits stay exact), and a box seeding a ray
-// it does not cross passes it on (`passes_beside`). A 64th of a cell is
-// past the raster's sub-pixel snapping wherever cells are a pixel or more.
-const SEED_REACH: f32 = 1.0 / 64.0;
+// side: past what an affine box strays from the cells it stands for (a
+// twentieth of a cell: `reach_past` past that), and past the raster's
+// sub-pixel snapping wherever cells are a pixel or more. The raster's seed is
+// the nearest box face a pixel's centre falls on, and boxes share no
+// vertices (their tops on their own planes): overlapping boxes leave no gap
+// a ray along a side between two tops would fall through, to be seeded by a
+// box behind (the Moon's far side, under its pole). A box only says where a
+// ray's walk may start; what it meets is the grid's.
+const SEED_REACH: f32 = 1.0 / 16.0;
 
 // ---- 2. Trace ----
-
 
 @group(1) @binding(0) var seed: texture_2d<u32>;
 @group(1) @binding(1) var out_visibility: texture_storage_2d<rg32uint, write>;
@@ -567,11 +556,11 @@ fn solid_at(slot: u32, c: vec3<i32>) -> bool {
 }
 
 // The heightfield's normal stored with cell `c`'s leaf (chunk `slot`,
-// frame `f`), in the world: the exact slope where the leaf holds natural
+// axes `f`), in the world: the exact slope where the leaf holds natural
 // tops; zero where none (an edit, an overhang, a cell under the surface).
 // Lit by it, cells of a pixel or less read as the ground they sample, not
 // as the terraces their whole-cell tops make on a gentle slope.
-fn leaf_ground(slot: u32, c: vec3<i32>, f: ChunkDraw) -> vec3<f32> {
+fn leaf_ground(slot: u32, c: vec3<i32>, f: CellAxes) -> vec3<f32> {
     if any(c < vec3<i32>(0)) || any(c > vec3<i32>(63)) { return vec3<f32>(0.0); }
     let root = chunk_meta[slot];
     let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
@@ -583,7 +572,7 @@ fn leaf_ground(slot: u32, c: vec3<i32>, f: ChunkDraw) -> vec3<f32> {
     let e = (leaf_normals[index >> 1u] >> ((index & 1u) * 16u)) & 0xffffu;
     if e == 0u { return vec3<f32>(0.0); }
     let g = tan((vec2<f32>(f32(e & 0xffu), f32(e >> 8u)) - 128.0) * (3.14159265 / 252.0));
-    let n = -g.x * f.i0.xyz - g.y * f.i1.xyz + f.i2.xyz;
+    let n = -g.x * f.i0 - g.y * f.i1 + f.i2;
     let length2 = dot(n, n);
     if !(length2 > 1e-12) { return vec3<f32>(0.0); }
     return n * inverseSqrt(length2);
@@ -704,23 +693,23 @@ fn in_ground(slot: u32, o: vec3<f32>) -> bool {
 }
 
 // The outward normal (unnormalised, the volume's frame) for ground whose
-// distance grows by `g` along each cell axis of frame `f`: a covector, by
-// the frame's inverse transposed. Zero where there is none.
-fn smooth_outward(g: vec3<f32>, f: ChunkDraw) -> vec3<f32> {
-    let n = -(g.x * f.i0.xyz + g.y * f.i1.xyz + g.z * f.i2.xyz);
+// distance grows by `g` along each cell axis (axes `f`): a covector, by
+// their inverse transposed. Zero where there is none.
+fn smooth_outward(g: vec3<f32>, f: CellAxes) -> vec3<f32> {
+    let n = -(g.x * f.i0 + g.y * f.i1 + g.z * f.i2);
     let l = dot(n, n);
     if !(l > 1e-12) { return vec3<f32>(0.0); }
     return n * inverseSqrt(l);
 }
 
-// The ground's normal at point `o` in cell `c` of chunk `slot` (frame `f`):
+// The ground's normal at point `o` in cell `c` of chunk `slot` (axes `f`):
 // of the surface itself (the blend's gradient, which turns at the cells'
 // sides), or `wide` as the difference of its distances half a cell to each
 // side, which does not. Of each axis' two points one is in the cell, the
 // other in the one beside it, else (no stored leaf there: the surface does
 // not reach it) read off the cell's own blend carried on. Zero where the
 // cell stores no surface.
-fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: ChunkDraw, wide: bool) -> vec3<f32> {
+fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellAxes, wide: bool) -> vec3<f32> {
     let index = stored_leaf(slot, c);
     if index == NONE { return vec3<f32>(0.0); }
     let own = smooth_cell(index, c);
@@ -822,9 +811,11 @@ fn smooth_enter(index: u32, c: vec3<i32>, a: vec3<f32>, b: vec3<f32>, axis: u32,
 // through face `axis`; cells [0, 64) across, layers z.
 fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u32, z: vec2<i32>, counted: bool) -> Hit {
     let root = chunk_meta[slot];
-    let inv = 1.0 / select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
+    // Along an axis it does not move on, a ray never reaches a side.
+    let way = select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
+    let inv = 1.0 / way;
     let o_inv = o * inv;
-    let positive = d > vec3<f32>(0.0);
+    let positive = way > vec3<f32>(0.0);
     var t = t0;
     var axis = axis0;
     var c = clamp(vec3<i32>(floor(o + d * t)), vec3<i32>(0, 0, z.x), vec3<i32>(63, 63, z.y - 1));
@@ -888,310 +879,16 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
     return Hit(t1, c, axis, false, 0u, false);
 }
 
-// ---- Exact cells ----
-// Chunks and air of level `params.planet.z` and coarser are walked in the
-// grid's own cells, not in an affine frame: on a face, cells of constant i
-// or j lie between planes through the planet's centre (equal angles), and
-// layers between spheres about it, so a ray meets their sides exactly, at
-// the root of a linear function of t (a plane) or a quadratic (a sphere).
-// Across a chunk an affine frame strays from the sphere by 512 x cell /
-// radius of a cell: half a cell at an Earth's coarsest level, whose tiles
-// span 600 km (facets, cracks between tiles, haze by the facets' heights).
-// Finer levels keep their frames: exact there to under a hundredth of a
-// cell, and precise where planet-centred f32 positions are not.
-
-const QUARTER_PI: f32 = 0.78539816;
-
-// A ray planet-centred: origin p, unit direction d, dot(p, d) and
-// |p|^2 - R^2 (the eye's from f64, moved to the origin).
-struct ExactRay {
-    p: vec3<f32>,
-    d: vec3<f32>,
-    b: f32,
-    c: f32,
-}
-
-// The ray org + t dir (eye-relative).
-fn exact_ray(org: vec3<f32>, dir: vec3<f32>) -> ExactRay {
-    let e = params.up.xyz * params.up.w;
-    return ExactRay(e + org, dir, dot(e, dir) + dot(org, dir), params.planet.w + 2.0 * dot(e, org) + dot(org, org));
-}
-
-// Whether boxes of `level` are walked in the grid's own cells.
-fn exact_level(level: i32) -> bool {
-    return !PLANE_WORLD && level >= i32(params.planet.z);
-}
-
-// The angle a cell of `level` spans across a face.
-fn cell_angle(level: i32) -> f32 {
-    return 1.5707964 / f32(params.table.y) * f32(1u << u32(level));
-}
-
-// A ray's first stretch in a box of cells from a time on: [t0, t1], and
-// the sides it enters and leaves by (2 x axis, + 1 on the high side; 6:
-// none, or out of the face's side of the centre).
-struct Span {
-    t0: f32,
-    t1: f32,
-    enter: u32,
-    leave: u32,
-}
-
-// `s` where g0 + t g1 >= 0 (side `code`).
-fn half_line(s: Span, g0: f32, g1: f32, code: u32) -> Span {
-    var o = s;
-    if g1 > 0.0 {
-        let t = -g0 / g1;
-        if t > o.t0 {
-            o.t0 = t;
-            o.enter = code;
-        }
-    } else if g1 < 0.0 {
-        let t = -g0 / g1;
-        if t < o.t1 {
-            o.t1 = t;
-            o.leave = code;
-        }
-    } else if g0 < 0.0 {
-        o.t1 = o.t0 - 1.0;
-    }
-    return o;
-}
-
-// Where the ray meets the sphere of layer bound `k` of `level` (radius R
-// + k cells): the roots of t^2 + 2 b t + c, (smaller, larger), or none
-// (x > y: missed, or no sphere).
-fn shell_roots(ray: ExactRay, level: i32, k: i32) -> vec2<f32> {
-    let h = f32(k) * params.planet.y * f32(1u << u32(level));
-    if params.planet.x + h <= 0.0 { return vec2<f32>(1.0, -1.0); }
-    let c = ray.c - h * (2.0 * params.planet.x + h);
-    let disc = ray.b * ray.b - c;
-    if disc < 0.0 { return vec2<f32>(1.0, -1.0); }
-    // Stable: q and c / q.
-    let q = -ray.b - select(-1.0, 1.0, ray.b >= 0.0) * sqrt(disc);
-    if q == 0.0 { return vec2<f32>(0.0); }
-    return vec2<f32>(min(q, c / q), max(q, c / q));
-}
-
-// The ray's first stretch from `after` in columns [lo, hi) of `level` on
-// `face` (the face's indices), at any height (`box_shells` bounds it in
-// layers): a chunk's occupied layers and its whole box share their sides.
-fn box_sides(ray: ExactRay, face: i32, level: i32, lo: vec2<i32>, hi: vec2<i32>, after: f32) -> Span {
-    var s = Span(after, 3.0e38, 6u, 6u);
-    let n = vec3<f32>(face_n(face));
-    let np = dot(n, ray.p);
-    let nd = dot(n, ray.d);
-    // On the face's side of the centre (its cells' angles hold there).
-    s = half_line(s, np, nd, 6u);
-    let delta = cell_angle(level);
-    for (var axis = 0; axis < 2; axis++) {
-        let a = vec3<f32>(select(face_b(face), face_a(face), axis == 0));
-        let ap = dot(a, ray.p);
-        let ad = dot(a, ray.d);
-        let tl = tan(f32(lo[axis]) * delta - QUARTER_PI);
-        let th = tan(f32(hi[axis]) * delta - QUARTER_PI);
-        // Index >= lo: ap - tl np >= 0; < hi: th np - ap > 0.
-        s = half_line(s, ap - tl * np, ad - tl * nd, u32(2 * axis));
-        s = half_line(s, th * np - ap, th * nd - ad, u32(2 * axis + 1));
-    }
-    return s;
-}
-
-// The ray's first stretch in cells [lo, hi) of `level` on `face`: `sides`
-// (`box_sides` of their columns) between layers lo_z and hi_z.
-fn box_shells(sides: Span, ray: ExactRay, level: i32, lo_z: i32, hi_z: i32) -> Span {
-    var s = sides;
-    // Under the high sphere.
-    let outer = shell_roots(ray, level, hi_z);
-    if outer.x > outer.y {
-        s.t1 = s.t0 - 1.0;
-        return s;
-    }
-    if outer.x > s.t0 {
-        s.t0 = outer.x;
-        s.enter = 5u;
-    }
-    if outer.y < s.t1 {
-        s.t1 = outer.y;
-        s.leave = 5u;
-    }
-    // Over the low one: the first stretch out of it.
-    let inner = shell_roots(ray, level, lo_z);
-    if inner.x <= inner.y && inner.y > s.t0 && inner.x < s.t1 {
-        if inner.x > s.t0 {
-            s.t1 = inner.x;
-            s.leave = 4u;
-        } else {
-            s.t0 = inner.y;
-            s.enter = 4u;
-        }
-    }
-    return s;
-}
-
-// When and by which side a ray inside cells [lo, hi) of `level` on `face`
-// at time `t` leaves them (`box_shells`' t1 and leave): only the sides
-// ahead of it. Along a ray a face's index moves one way (u = a.p / n.p has
-// a derivative of constant sign); its height falls until the ray's
-// closest approach, then rises.
-fn box_exit(ray: ExactRay, face: i32, level: i32, lo: vec3<i32>, hi: vec3<i32>, t: f32) -> Span {
-    var s = Span(t, 3.0e38, 6u, 6u);
-    let n = vec3<f32>(face_n(face));
-    let np = dot(n, ray.p);
-    let nd = dot(n, ray.d);
-    s = half_line(s, np, nd, 6u);
-    let delta = cell_angle(level);
-    for (var axis = 0; axis < 2; axis++) {
-        let a = vec3<f32>(select(face_b(face), face_a(face), axis == 0));
-        let ap = dot(a, ray.p);
-        let ad = dot(a, ray.d);
-        if ad * np - ap * nd > 0.0 {
-            let th = tan(f32(hi[axis]) * delta - QUARTER_PI);
-            s = half_line(s, th * np - ap, th * nd - ad, u32(2 * axis + 1));
-        } else {
-            let tl = tan(f32(lo[axis]) * delta - QUARTER_PI);
-            s = half_line(s, ap - tl * np, ad - tl * nd, u32(2 * axis));
-        }
-    }
-    if ray.b + t < 0.0 {
-        let inner = shell_roots(ray, level, lo.z);
-        if inner.x <= inner.y && inner.x > t && inner.x < s.t1 {
-            s.t1 = inner.x;
-            s.leave = 4u;
-        }
-    }
-    let outer = shell_roots(ray, level, hi.z);
-    if outer.x <= outer.y && outer.y < s.t1 {
-        s.t1 = outer.y;
-        s.leave = 5u;
-    }
-    return s;
-}
-
-// The ray's cell coordinates of `level` on `face` (continuous) at time t.
-fn exact_cell(ray: ExactRay, face: i32, level: i32, t: f32) -> vec3<f32> {
-    let q = ray.p + ray.d * t;
-    let n = dot(vec3<f32>(face_n(face)), q);
-    let delta = cell_angle(level);
-    let i = (atan2(dot(vec3<f32>(face_a(face)), q), n) + QUARTER_PI) / delta;
-    let j = (atan2(dot(vec3<f32>(face_b(face)), q), n) + QUARTER_PI) / delta;
-    // Height over the datum from |q|^2 - R^2 (precise near it).
-    let e = ray.c + t * (2.0 * ray.b + t);
-    let k = e / (length(q) + params.planet.x) / (params.planet.y * f32(1u << u32(level)));
-    return vec3<f32>(i, j, k);
-}
-
-// `trace_chunk` in the grid's own cells: chunk `slot`, cells `origin` +
-// [0, 64) of `level` on `face`, from t0 to t1, entering through face
-// `axis0` (up it: `positive0`).
-fn trace_exact(slot: u32, ray: ExactRay, face: i32, level: i32, origin: vec3<i32>, t0: f32, t1: f32, axis0: u32, positive0: bool, z: vec2<i32>, counted: bool) -> Hit {
-    let root = chunk_meta[slot];
-    var t = t0;
-    var axis = axis0;
-    var positive = positive0;
-    var c = clamp(vec3<i32>(floor(exact_cell(ray, face, level, t))) - origin, vec3<i32>(0, 0, z.x), vec3<i32>(63, 63, z.y - 1));
-    var node_at = NONE;
-    var node = vec4<u32>(0u);
-    var first_leaf = 0u;
-    var leaf_at = NONE;
-    var stored = 0u;
-    var leaf = vec2<u32>(0u);
-    for (var n = 0u; n < 512u; n++) {
-        WCOUNT(1)
-        let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
-        var size = 16;
-        if bit64(root.root_occ, m) {
-            if bit64(root.root_full, m) { return Hit(t, c, axis, true, mid_materials[slot * 64u + m] & 0xffffu, positive); }
-            if m != node_at {
-                node = mids[slot * 64u + m];
-                first_leaf = mid_leaves[slot * 64u + m];
-                node_at = m;
-            }
-            let l = u32(((c.x >> 2u) & 3) + (((c.y >> 2u) & 3) << 2u) + (((c.z >> 2u) & 3) << 4u));
-            size = 4;
-            if bit64(node.xy, l) {
-                if bit64(node.zw, l) { return Hit(t, c, axis, true, mid_materials[slot * 64u + m] & 0xffffu, positive); }
-                let index = first_leaf + rank64(node.xy & ~node.zw, l);
-                if index != leaf_at {
-                    stored = leaf_at_page(slot, index);
-                    leaf = leaves[stored];
-                    leaf_at = index;
-                }
-                size = 1;
-                if bit64(leaf, u32((c.x & 3) + ((c.y & 3) << 2u) + ((c.z & 3) << 4u))) {
-                    if !SMOOTH {
-                        return Hit(t, c, axis, true, (leaf_materials[stored >> 1u] >> ((stored & 1u) * 16u)) & 0xffffu, positive);
-                    }
-                    let leave = max(min(box_exit(ray, face, level, origin + c, origin + c + vec3<i32>(1), t).t1, t1), t);
-                    let corner = vec3<f32>(origin + c);
-                    let h = smooth_enter(stored, c, exact_cell(ray, face, level, t) - corner, exact_cell(ray, face, level, leave) - corner, axis, positive);
-                    if h.share <= 1.0 { return Hit(mix(t, leave, h.share), c, h.axis, true, 0u, h.positive); }
-                }
-            }
-        }
-        // Leave the empty cube of `size` cells holding c.
-        let b = c & vec3<i32>(~(size - 1));
-        let s = box_exit(ray, face, level, origin + b, origin + b + vec3<i32>(size), t);
-        if s.t1 >= t1 || s.leave >= 6u { break; }
-        axis = s.leave >> 1u;
-        positive = (s.leave & 1u) == 1u;
-        t = max(s.t1, t);
-        if size != 1 {
-            c = clamp(vec3<i32>(floor(exact_cell(ray, face, level, t))) - origin, b, b + vec3<i32>(size - 1));
-        }
-        let step = select(b - vec3<i32>(1), b + vec3<i32>(size), vec3<bool>(positive));
-        if axis == 0u { c.x = step.x; } else if axis == 1u { c.y = step.y; } else { c.z = step.z; }
-        if any(c < vec3<i32>(0, 0, z.x)) || any(c > vec3<i32>(63, 63, z.y - 1)) { break; }
-    }
-    return Hit(t1, c, axis, false, 0u, false);
-}
-
-// The frame shading reads at cell `cell` of chunk `slot`: the chunk's, or
-// at an exact level the grid's own axes at the cell's centre (its
-// mapping's derivatives there), eye-relative.
-fn cell_frame(slot: u32, cell: vec3<i32>) -> ChunkDraw {
-    let c = chunk_frame(slot);
-    let key = chunk_keys[slot];
-    let level = key_level(key.x);
-    if !exact_level(level) { return c; }
-    let face = key.x & 7;
-    let g = vec3<f32>(key.yzw * 64 + cell) + 0.5;
-    let delta = cell_angle(level);
-    let u = tan(g.x * delta - QUARTER_PI);
-    let v = tan(g.y * delta - QUARTER_PI);
-    let a = vec3<f32>(face_a(face));
-    let b = vec3<f32>(face_b(face));
-    let w = vec3<f32>(face_n(face)) + a * u + b * v;
-    let len = length(w);
-    let dir = w / len;
-    let size = params.planet.y * f32(1u << u32(level));
-    let radius = params.planet.x + g.z * size;
-    let mx = (a - dir * dot(dir, a)) * (radius * (1.0 + u * u) * delta / len);
-    let my = (b - dir * dot(dir, b)) * (radius * (1.0 + v * v) * delta / len);
-    let mz = dir * size;
-    let origin = dir * radius - params.up.xyz * params.up.w - (mx * (f32(cell.x) + 0.5) + my * (f32(cell.y) + 0.5) + mz * (f32(cell.z) + 0.5));
-    // M^-1's rows: cross products over the determinant.
-    let det = dot(mx, cross(my, mz));
-    let i0 = cross(my, mz) / det;
-    let i1 = cross(mz, mx) / det;
-    let i2 = cross(mx, my) / det;
-    return ChunkDraw(vec4<f32>(mx, origin.x), vec4<f32>(my, origin.y), vec4<f32>(mz, origin.z), vec4<f32>(i0, -dot(i0, origin)), vec4<f32>(i1, -dot(i1, origin)), vec4<f32>(i2, -dot(i2, origin)), c.box);
-}
-
-// Eye-relative `position` in the cells of frame `c`.
-fn frame_point(c: ChunkDraw, position: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(c.i0.w, c.i1.w, c.i2.w) + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
-}
-
 // The normal of the ground hit at eye-relative `position` on face `axis`
-// (`sign` 1 its positive side) of cell `cell` of chunk `slot` (frame `c`):
+// (`sign` 1 its positive side) of cell `cell` of chunk `slot` (axes `c`):
 // the face's, or in a smooth world the surface's.
-fn face_normal(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, c: ChunkDraw, position: vec3<f32>) -> vec3<f32> {
+fn face_normal(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, c: CellAxes, position: vec3<f32>) -> vec3<f32> {
     if SMOOTH {
-        let n = smooth_normal(slot, vec4<i32>(0), cell, frame_point(c, position), c, false);
+        let key = chunk_keys[slot];
+        let n = smooth_normal(slot, key, cell, cell_point(key, position), c, false);
         if dot(n, n) > 0.0 { return n; }
     }
-    let axis_world = select(select(c.m2.xyz, c.m1.xyz, axis == 1u), c.m0.xyz, axis == 0u);
+    let axis_world = select(select(c.m2, c.m1, axis == 1u), c.m0, axis == 0u);
     return normalize(axis_world) * select(-1.0, 1.0, sign == 1u);
 }
 
@@ -1250,25 +947,15 @@ fn fade_dither(p: vec2<u32>) -> i32 {
     return i32(fract(52.9829189 * fract(0.06711056 * q.x + 0.00583715 * q.y)) * 1024.0);
 }
 
-// Cell `cell` of `level` (at `frac` within it) as a cell of `level + diff`:
-// coarser for diff > 0, finer for diff < 0.
-fn cell_at(cell: vec3<i32>, frac: vec3<f32>, diff: i32) -> vec3<i32> {
-    if diff >= 0 { return cell >> vec3<u32>(u32(diff)); }
-    let n = u32(-diff);
-    return (cell << vec3<u32>(n)) + vec3<i32>(floor(frac * f32(1u << n)));
-}
-
-// What a ray meets at a cell: a drawn chunk (`slot`), or air to cross,
-// cells [lo, hi) of `level` (LOST: off the drawn cut; ROCK: a Solid node,
-// a hit where the ray enters, its key in lo and hi.x, its material in
-// hi.y), in the frame of chunk
-// `frame` when it is finer than the ray's (else NONE).
+// What a ray meets at a cell: a drawn chunk (`slot`), or air to cross
+// (LOST: off the drawn cut; ROCK: a Solid node of material `rock`, a hit
+// where the ray enters), base cells [lo, hi) of its face, found at `level`.
 struct Place {
     slot: u32,
     level: i32,
     lo: vec3<i32>,
     hi: vec3<i32>,
-    frame: u32,
+    rock: u32,
 }
 
 const LOST: i32 = 99;
@@ -1277,11 +964,6 @@ const ROCK: i32 = 97;
 // material in the low byte, no cell of a chunk to look up. (Chunk hits'
 // pairs are masked to 16 bits: a leaf's word holds its neighbour's too.)
 const ROCK_PAIR: u32 = 0x10000u;
-
-// The hit pair of uniform node `place` (ROCK).
-fn rock_pair(place: Place) -> u32 {
-    return ROCK_PAIR | (u32(place.hi.y) & 0xffu);
-}
 
 // A table entry's kind (`drawn::KIND_*`) and content box ([lo, hi) in its
 // node's cells; nothing when lo > hi).
@@ -1299,130 +981,48 @@ fn unpack_corner(p: i32) -> vec3<i32> {
     return vec3<i32>(p & 127, (p >> 7u) & 127, (p >> 14u) & 127);
 }
 
-// Cube faces' bases: normal, a, b (`grid::FACE_BASIS`). Computed, not
-// looked up: naga copies a constant array indexed by a variable into a
-// local one at every lookup (the trace's 576 bytes of local memory and a
-// tenth of its instructions).
-fn face_n(face: i32) -> vec3<i32> {
-    let s = 1 - 2 * (face & 1);
-    return vec3<i32>(select(0, s, face < 2), select(0, s, (face >> 1u) == 1), select(0, s, face >= 4));
-}
-fn face_a(face: i32) -> vec3<i32> {
-    return vec3<i32>(select(select(1, -1, face == 5), 0, face < 2), 0, select(0, 2 * face - 1, face < 2));
-}
-fn face_b(face: i32) -> vec3<i32> {
-    let side = (face >> 1u) == 1;
-    return vec3<i32>(0, select(1, 0, side), select(0, 2 * face - 5, side));
-}
-
-fn face_with_normal(n: vec3<i32>) -> i32 {
-    if n.x != 0 { return select(1, 0, n.x > 0); }
-    if n.y != 0 { return select(3, 2, n.y > 0); }
-    return select(5, 4, n.z > 0);
-}
-
-// A cell past an edge of `face` (one tangential index outside [0, n), n
-// cells to an edge at its level) as a cell of the face across it, and
-// where in it. The faces are equal-angle: across the edge an index runs on
-// mirrored, and along it cells meet exactly on the edge.
-struct Across {
-    face: i32,
-    cell: vec3<i32>,
-    frac: vec3<f32>,
-    ok: bool,
-}
-
-fn across_edge(face: i32, cell: vec3<i32>, frac: vec3<f32>, n: i32) -> Across {
-    let out_a = cell.x < 0 || cell.x >= n;
-    let out_b = cell.y < 0 || cell.y >= n;
-    // Inside, or past a corner.
-    if out_a == out_b { return Across(face, cell, frac, false); }
-    // The index across the edge and the one along it.
-    let x = select(cell.y, cell.x, out_a);
-    let fx = select(frac.y, frac.x, out_a);
-    let y = select(cell.x, cell.y, out_a);
-    let fy = select(frac.x, frac.y, out_a);
-    let past = x >= n;
-    let normal = face_n(face);
-    let along = select(face_a(face), face_b(face), out_a);
-    let next = face_with_normal(select(select(face_b(face), face_a(face), out_a) * -1, select(face_b(face), face_a(face), out_a), past));
-    var out = Across(next, vec3<i32>(0, 0, cell.z), vec3<f32>(0.0, 0.0, frac.z), true);
-    for (var t = 0; t < 2; t++) {
-        let axis = select(face_b(next), face_a(next), t == 0);
-        var c = 0;
-        var f = 0.0;
-        if all(axis == along) {
-            c = y;
-            f = fy;
-        } else if all(axis == -along) {
-            c = n - 1 - y;
-            f = 1.0 - fy;
-        } else if all(axis == normal) {
-            c = select(n + x, 2 * n - 1 - x, past);
-            f = select(fx, 1.0 - fx, past);
-        } else {
-            c = select(-1 - x, x - n, past);
-            f = select(1.0 - fx, fx, past);
-        }
-        if t == 0 {
-            out.cell.x = c;
-            out.frac.x = f;
-        } else {
-            out.cell.y = c;
-            out.frac.y = f;
-        }
-    }
-    out.frac = clamp(out.frac, vec3<f32>(0.0), vec3<f32>(0.999));
-    return out;
-}
-
 // No place for a ray at a cell: off the drawn cut, for reason `site` (counted
 // by reason in counting builds, `TraceCounts::lost_sites`).
 fn lost_at(site: u32) -> Place {
     LOST_SITE
-    return Place(NONE, LOST, vec3<i32>(0), vec3<i32>(0), NONE);
+    return Place(NONE, LOST, vec3<i32>(0), vec3<i32>(0), 0u);
 }
 
-// The drawn chunk next to node `k` of a level along its layers (the
-// frame air in it is crossed in), else NONE.
-fn frame_near(k: vec4<i32>) -> u32 {
-    for (var n = 0; n < 4; n++) {
-        // -1, 1, -2, 2 (computed: see `face_n`).
-        let dz = select(1, -1, (n & 1) == 0) * (1 + (n >> 1u));
-        let e = find_entry(vec4<i32>(k.xyz, k.w + dz));
-        if e != NONE && chunk_table[e * 2u + 1u].x >= 0 { return bitcast<u32>(chunk_table[e * 2u + 1u].x); }
-    }
-    return NONE;
+// The key of the node of `level` over base cell `cell` of `face`.
+fn node_over(face: i32, level: i32, cell: vec3<i32>) -> vec4<i32> {
+    return vec4<i32>(key_x(face, level), cell >> vec3<u32>(u32(level) + 6u));
 }
 
-// The place at cell `cell` of `level` (at `frac` within it) on `face`, for
-// a pixel of dither `r` (`docs/chunk-octree.md`): the drawn node over the
-// point (up to the first entry of the cut, then finer through ancestors
-// and the coarse side of switches this pixel does not show, coarser over
-// their fine side), then its chunk, rock, or air. A refined node without
-// an entry for the child there is air (an Empty node). Air grows to the
-// largest slab of each ancestor's box its content box leaves empty, up to
-// the coarsest ancestor whose content the point is outside of, and comes
-// with a frame (`Place::frame`) when it is finer than the ray's, or on
-// another face (`crossed`).
-fn place_at(face: i32, level: i32, cell: vec3<i32>, frac: vec3<f32>, r: i32, crossed: bool) -> Place {
+// Chunk `slot`, the node of `level` over `cell`.
+fn chunk_place(slot: i32, level: i32, cell: vec3<i32>) -> Place {
+    let span = vec3<u32>(u32(level) + 6u);
+    let lo = (cell >> span) << span;
+    return Place(bitcast<u32>(slot), level, lo, lo + vec3<i32>(1 << span.x), 0u);
+}
+
+// The place at base cell `cell` of `face`, for a pixel of dither `r`,
+// looked for from `start` (the level it is likely at: any finds it;
+// `docs/chunk-octree.md`): the drawn node over the cell (up to the first
+// entry of the cut, then finer through ancestors and the coarse side of
+// switches this pixel does not show, coarser over their fine side), then
+// its chunk, rock, or air. A refined node without an entry for the child
+// there is air (an Empty node). Air grows to the largest slab of each
+// ancestor's box its content box leaves empty, up to the coarsest ancestor
+// whose content the cell is outside of.
+fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
     let top = i32(params.cut.x);
-    var diff = 0;
-    var e = find_entry(vec4<i32>(key_x(face, level), cell >> vec3<u32>(6u)));
+    var level = start;
+    var e = find_entry(node_over(face, level, cell));
     // Mostly the next chunk of the same level.
     if e != NONE {
         let v = chunk_table[e * 2u + 1u];
-        if v.x >= 0 && choice(v.y, r) == 1 { return Place(bitcast<u32>(v.x), level, vec3<i32>(0), vec3<i32>(0), NONE); }
+        if v.x >= 0 && choice(v.y, r) == 1 { return chunk_place(v.x, level, cell); }
     }
-    // Up to the cut: a node drawn, or an ancestor of drawn nodes.
-    for (var n = 0u; n < 32u && e == NONE; n++) {
-        if level + diff >= top {
-            // Over the roots' drawn nodes: air (an Empty root).
-            break;
-        }
-        diff += 1;
-        let c = cell_at(cell, frac, diff);
-        e = find_entry(vec4<i32>(key_x(face, level + diff), c >> vec3<u32>(6u)));
+    // Up to the cut: a node drawn, or an ancestor of drawn nodes (over the
+    // roots' drawn nodes: air, an Empty root).
+    while e == NONE && level < top {
+        level += 1;
+        e = find_entry(node_over(face, level, cell));
     }
     var empty = e == NONE;
     // An ancestor found climbing: a coarser node fading in over it may show
@@ -1430,15 +1030,13 @@ fn place_at(face: i32, level: i32, cell: vec3<i32>, frac: vec3<f32>, r: i32, cro
     // is drawn (else the search would climb every ancestor to the top for
     // nothing, whenever anything fades anywhere).
     if !empty && params.cut.y > 0u && chunk_table[e * 2u + 1u].y == 0 && (chunk_table[e * 2u + 1u].z & UNDER_DRAWN) != 0 {
-        var u = diff;
-        for (var n = 0u; n < 32u && level + u < top; n++) {
-            u += 1;
-            let pe = find_entry(vec4<i32>(key_x(face, level + u), cell_at(cell, frac, u) >> vec3<u32>(6u)));
+        for (var over = level + 1; over <= top; over++) {
+            let pe = find_entry(node_over(face, over, cell));
             if pe == NONE { break; }
             let state = chunk_table[pe * 2u + 1u].y;
             if state == 0 { continue; }
             if choice(state, r) == 1 {
-                diff = u;
+                level = over;
                 e = pe;
             }
             break;
@@ -1454,45 +1052,35 @@ fn place_at(face: i32, level: i32, cell: vec3<i32>, frac: vec3<f32>, r: i32, cro
         if go == 1 { break; }
         if go == 0 {
             // Finer: a missing child is air.
-            if level + diff <= 0 || way > 0 { return lost_at(0u); }
+            if level <= 0 || way > 0 { return lost_at(0u); }
             way = -1;
-            diff -= 1;
         } else {
-            if level + diff >= top || way < 0 { return lost_at(1u); }
+            if level >= top || way < 0 { return lost_at(1u); }
             way = 1;
-            diff += 1;
         }
-        let c = cell_at(cell, frac, diff);
-        e = find_entry(vec4<i32>(key_x(face, level + diff), c >> vec3<u32>(6u)));
+        level += way;
+        e = find_entry(node_over(face, level, cell));
         if e == NONE {
             if way > 0 { return lost_at(2u); }
             empty = true;
         }
     }
-    let at = level + diff;
-    let c = cell_at(cell, frac, diff);
-    let node = c >> vec3<u32>(6u);
-    let key = vec4<i32>(key_x(face, at), node);
     if !empty {
         let v = chunk_table[e * 2u + 1u];
-        let kind = entry_kind(v);
-        let rock = (v.w >> 24u) & 0xff;
-        if kind == KIND_SOLID { return Place(NONE, ROCK, key.yzw, vec3<i32>(key.x, rock, 0), NONE); }
-        if v.x >= 0 { return Place(bitcast<u32>(v.x), at, vec3<i32>(0), vec3<i32>(0), NONE); }
+        if entry_kind(v) == KIND_SOLID { return Place(NONE, ROCK, vec3<i32>(0), vec3<i32>(0), u32(v.w >> 24u) & 0xffu); }
+        if v.x >= 0 { return chunk_place(v.x, level, cell); }
     }
     // Air: the node's box, grown through its ancestors' empty slabs.
-    var lo = node * 64;
-    var hi = lo + 64;
-    var up = diff;
-    for (var n = 0u; n < 32u && level + up < top; n++) {
-        let pc = cell_at(cell, frac, up + 1);
-        let pnode = pc >> vec3<u32>(6u);
-        let pe = find_entry(vec4<i32>(key_x(face, level + up + 1), pnode));
+    var air = chunk_place(-1, level, cell);
+    while air.level < top {
+        let over = air.level + 1;
+        let node = node_over(face, over, cell);
+        let pe = find_entry(node);
         if pe == NONE { break; }
         let pv = chunk_table[pe * 2u + 1u];
         let clo = unpack_corner(pv.z >> 8u);
         let chi = unpack_corner(pv.w);
-        let p = pc - pnode * 64;
+        let p = (cell >> vec3<u32>(u32(over))) & vec3<i32>(63);
         var slab_lo = vec3<i32>(0);
         var slab_hi = vec3<i32>(64);
         if any(clo >= chi) {
@@ -1512,59 +1100,17 @@ fn place_at(face: i32, level: i32, cell: vec3<i32>, frac: vec3<f32>, r: i32, cro
             // Inside its content: this level's box is the air.
             break;
         }
-        up += 1;
-        lo = pnode * 64 + slab_lo;
-        hi = pnode * 64 + slab_hi;
+        air.level = over;
+        air.lo = (node.yzw * 64 + slab_lo) << vec3<u32>(u32(over));
+        air.hi = (node.yzw * 64 + slab_hi) << vec3<u32>(u32(over));
     }
-    // Finer than the ray's frame, or across a face: crossed in the frame of
-    // a chunk beside the air's node (more than six levels finer, without
-    // one, lost).
-    var f = NONE;
-    if up < 0 || crossed { f = frame_near(key); }
-    if (crossed || up < -6) && f == NONE && !exact_level(level + up) { return lost_at(4u); }
-    return Place(NONE, level + up, lo, hi, f);
-}
-
-// Box corner `hi` in the cells of chunk `key`, kept on its face: a coarse
-// tile can reach past the face's edge (its columns there are empty), and a
-// ray crossing them would skip what lies across the edge.
-fn clip_to_face(hi: vec3<i32>, key: vec4<i32>) -> vec3<i32> {
-    let edge = vec2<i32>(i32(params.table.y >> u32(key_level(key.x)))) - key.yz * 64;
-    return vec3<i32>(min(hi.xy, edge), hi.z);
-}
-
-// Cell corner `a` of level `level + diff` in the cells of chunk `key` (of
-// `level`): exact on tile and layer bounds for diff >= -6, else rounded up
-// (`up`) or down; far coarse corners are clamped.
-fn to_frame(a: vec3<i32>, diff: i32, key: vec4<i32>, up: bool) -> vec3<i32> {
-    let origin = key.yzw * 64;
-    if diff < 0 {
-        let n = u32(-diff);
-        return ((a + select(0, (1 << n) - 1, up)) >> vec3<u32>(n)) - origin;
-    }
-    let n = vec3<u32>(u32(diff));
-    let base = origin >> n;
-    let limit = 1 << u32(max(28 - diff, 0));
-    return (clamp(a - base, vec3<i32>(-limit), vec3<i32>(limit)) << n) - (origin - (base << n));
-}
-
-// A walk through the drawn cut: the chunk whose frame it is in (its last)
-// and its key, and the box it crosses in that frame's cells, the chunk
-// itself (`real`) or air. With the key of an exact level and not `real`,
-// it starts at the node of the cut where the ray starts, on that key's face
-// (the slot's frame unused).
-struct Walk {
-    slot: u32,
-    key: vec4<i32>,
-    lo: vec3<i32>,
-    hi: vec3<i32>,
-    real: bool,
+    return air;
 }
 
 // Where a walk ended: a hit (chunk, cell, the face it entered by and its
 // side, material), or how far it went when it left the cut, ran out of
 // boxes or reached its end (and the chunk it was in last; NONE past the
-// ceiling).
+// ceiling, or where it met no chunk).
 struct WalkEnd {
     hit: bool,
     t: f32,
@@ -1576,48 +1122,32 @@ struct WalkEnd {
     material: u32,
 }
 
-// A box's slab entry times `near` with the one on `axis` (a side the ray
-// stepped into it by; 3: none) no later than `t`, where the box before
-// let the ray go: the two frames place their shared side apart by rounding,
-// and a ray nearly parallel to it was in neither box between the two
-// (it went on under the ground, a hit on the next cell's side). The box
-// takes it at once, in the border cells it is beside.
-fn from_side(near: vec3<f32>, axis: u32, t: f32) -> vec3<f32> {
-    return select(near, min(near, vec3<f32>(t)), vec3<u32>(axis) == vec3<u32>(0u, 1u, 2u));
+// A place in a chunk as the visibility buffer packs it: a cell, and the
+// side of it a ray crossed.
+fn pack_place(cell: vec3<i32>, axis: u32, up: bool) -> u32 {
+    let c = vec3<u32>(clamp(cell, vec3<i32>(0), vec3<i32>(63)));
+    return c.x | (c.y << 6u) | (c.z << 12u) | (axis << 18u) | (select(1u, 0u, up) << 20u);
 }
 
-// Where a ray goes on from a box of an affine frame it does not cross in
-// that frame (o, d: the ray in its cells; `near`: the times it enters the
-// box's slabs, the latest past `leave`, the earliest it leaves one): the
-// cell of the box beside it that it passes in, where it has entered every
-// slab it does cross (none: where it is, `t`). Each chunk's frame is its
-// own f32 transform, so two chunks place their shared side apart by
-// rounding (the raster's sub-pixel snapping seeds a ray within about 1/256
-// of a pixel of a shared edge in either box; a step's cell can round over
-// the side): a ray nearly parallel to the side is then in a box it never
-// enters, for its whole length. It was walked as crossing it, to where its
-// far sides end, past the ground in the box beside (rays along the plane
-// through the Moon pole's eye ended on the Solid node under it). Beside a
-// box, the ray is close to it, where its frame is exact.
-struct Beside {
-    t: f32,
-    cell: vec3<i32>,
-    frac: vec3<f32>,
-}
-
-fn passes_beside(o: vec3<f32>, d: vec3<f32>, near: vec3<f32>, leave: f32, t: f32) -> Beside {
-    let entered = select(near, vec3<f32>(t), near >= vec3<f32>(leave));
-    let at = max(t, max(entered.x, max(entered.y, entered.z)));
-    let q = o + d * at;
-    return Beside(at, vec3<i32>(floor(q)), clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999)));
+// The straight pieces a ray's way through a chunk of `level` is walked in:
+// from side to side of a chunk it bends from a line in the grid's cells by
+// `params.planet.z` base cells' worth, a piece by its square root less
+// (under a fiftieth of a cell: one piece but on the coarsest levels).
+fn walk_pieces(level: i32) -> u32 {
+    if PLANE_WORLD { return 1u; }
+    return u32(clamp(ceil(sqrt(50.0 * params.planet.z * f32(1u << u32(level)))), 1.0, 32.0));
 }
 
 // The walk of ray org + t dir (org eye-relative, dir unit) from t_start to
-// t_end, for
-// a pixel of dither `r`, over at most `boxes` boxes (`counted`: in the
-// counting build's counters, as `pixel`). A box of an exact level (a chunk
-// or air) is crossed in the grid's own cells, a finer one in its frame.
-fn walk(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes: u32, counted: bool, pixel: vec2<u32>) -> WalkEnd {
+// t_end through the drawn cut, for a pixel of dither `r`, over at most
+// `boxes` boxes (`counted`: in the counting build's counters, as `pixel`):
+// from the box of the cut the ray starts in, chunk or air, into the one
+// across the side it leaves by, and so on. It starts looking for its first
+// box at `level`; `from_slot` is the chunk it comes from (NONE: none
+// known), which a hit on rock met before any chunk shows in. A box is
+// left when `grid_exit` says, into the cell across that side, whatever
+// `t` rounds to: the walk needs no box to agree with the next.
+fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes: u32, from_level: i32, from_slot: u32, counted: bool, pixel: vec2<u32>) -> WalkEnd {
     // Over the ceiling and rising, a ray meets nothing more (the squared
     // radius q0 + 2 b t + t^2 only grows once b + t > 0; a plane's height
     // q0 + b t once b > 0): it ends there, t -1.
@@ -1627,247 +1157,137 @@ fn walk(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r
         q0 = params.ceiling.x + org.y;
         b = dir.y;
     }
-    // The frame's chunk, its frame read where it is used: kept through the
-    // loop, its 28 floats cost the walk registers (spilled).
-    var frame_slot = start.slot;
-    var key = start.key;
-    var cube_lo = start.lo;
-    var cube_hi = start.hi;
-    var real = start.real;
-    var t_prev = t_start;
-    // The box's chunk (in air, the last), and packed as in the visibility
-    // buffer the cell of it the ray last left and the side it crossed into
-    // the box by: what it meets under a tile's chunks or in rock is shown
-    // there.
-    var slot = start.slot;
-    var last = (2u << 18u) | (1u << 20u);
-    // The axis of the side a frame step crossed into this box by (3:
-    // none). Two chunks' frames place their shared side apart by rounding:
-    // the box takes the ray from where the one before left it.
-    var stepped = 3u;
-    // A box of an exact level: its face and level in key.x, its cells (the
-    // face's) in cube_lo and cube_hi. Such a walk starts where the ray
-    // enters its seed box (an exact chunk's raster box reaches past its
-    // cells, over its neighbours'): the drawn cut there.
-    var exact = exact_level(key_level(key.x));
-    var place = exact;
-    if exact && real {
-        let frame = chunk_frame(start.slot);
-        let o = vec3<f32>(frame.i0.w, frame.i1.w, frame.i2.w) + vec3<f32>(dot(frame.i0.xyz, org), dot(frame.i1.xyz, org), dot(frame.i2.xyz, org));
-        let d = vec3<f32>(dot(frame.i0.xyz, dir), dot(frame.i1.xyz, dir), dot(frame.i2.xyz, dir));
-        let inv = 1.0 / select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
-        let grow = statics[start.slot].m0.w;
-        let ta = (vec3<f32>(-grow, -grow, frame.box.x - grow) - o) * inv;
-        let tb = (vec3<f32>(64.0 + grow, 64.0 + grow, frame.box.y + grow) - o) * inv;
-        let near = min(ta, tb);
-        t_prev = max(max(near.x, max(near.y, near.z)), t_prev);
-        cube_lo += key.yzw * 64;
-        cube_hi += key.yzw * 64;
-    }
+    var spot = grid_spot(org, dir, t_start);
+    var t = t_start;
+    var level = from_level;
+    // The chunk the ray was in last, the cell of it it left and the side it
+    // crossed: what it meets under a tile's chunks or in rock is shown there.
+    var slot = from_slot;
+    var last = pack_place(vec3<i32>(0), 2u, false);
     var chunk = 0u;
     for (; chunk < boxes; chunk++) {
-        let over = select(b + t_prev > 0.0 && q0 + t_prev * (2.0 * b + t_prev) > 0.0, b > 0.0 && q0 + b * t_prev > 0.0, PLANE_WORLD);
+        let over = select(b + t > 0.0 && q0 + t * (2.0 * b + t) > 0.0, b > 0.0 && q0 + b * t > 0.0, PLANE_WORLD);
         if over { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
+        // Off a plane's edge.
+        if !spot.ok { break; }
         WCOUNT(3)
-        // Where the ray goes next: the face, level, cell and where in it.
-        var face = key.x & 7;
-        let level = key_level(key.x);
-        var cell = vec3<i32>(0);
-        var frac = vec3<f32>(0.0);
-        if exact {
-            let ray = exact_ray(org, dir);
-            // A coarse tile can reach past its face's edge: its columns
-            // there are empty.
-            let hi = vec3<i32>(min(cube_hi.xy, vec2<i32>(i32(params.table.y >> u32(level)))), cube_hi.z);
-            if place {
-                place = false;
-                stepped = 3u;
-                let q = exact_cell(ray, face, level, t_prev);
-                cell = vec3<i32>(floor(q));
-                frac = clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999));
-                let c = clamp(cell - cube_lo, vec3<i32>(0), vec3<i32>(63));
-                last = u32(c.x) | (u32(c.y) << 6u) | (u32(c.z) << 12u) | (2u << 18u) | (1u << 20u);
-            } else {
-                // The box's exit, before the chunk's walk: only it is kept
-                // through the walk.
-                let sides = box_sides(ray, face, level, cube_lo.xy, hi.xy, t_prev);
-                let span = box_shells(sides, ray, level, cube_lo.z, hi.z);
-                if real {
-                    // The walk over the chunk's occupied layers, entering
-                    // by their side, else by the one it crossed into the
-                    // chunk by.
-                    let z = vec2<i32>(statics[slot].box.xy);
-                    let occupied = box_shells(sides, ray, level, cube_lo.z + z.x, cube_lo.z + z.y);
-                    let t1 = min(occupied.t1, t_end);
-                    if t1 > occupied.t0 {
-                        let entered = occupied.enter < 6u;
-                        let axis0 = select((last >> 18u) & 3u, occupied.enter >> 1u, entered);
-                        let positive0 = select(((last >> 20u) & 1u) == 0u, (occupied.enter & 1u) == 0u, entered);
-                        let h = trace_exact(slot, ray, face, level, cube_lo, occupied.t0, t1, axis0, positive0, z, counted);
-                        if h.hit {
-                            return WalkEnd(true, h.t, slot, h.cell, h.axis, select(1u, 0u, h.positive), h.material);
-                        }
+        let box = place_at(spot.face, level, spot.cell, r);
+        if box.level == LOST {
+            WCOUNT(10)
+            LOST_PIXEL
+            break;
+        }
+        if box.level == ROCK {
+            // Rock: a hit where the ray enters.
+            ROCK_END
+            return WalkEnd(true, t, slot, vec3<i32>(vec3<u32>(last, last >> 6u, last >> 12u) & vec3<u32>(63u)), (last >> 18u) & 3u, (last >> 20u) & 1u, ROCK_PAIR | box.rock);
+        }
+        TRACE_PIXEL
+        let ray = grid_ray(spot.face, org, dir);
+        // A coarse tile can reach past its face's edge: its columns there
+        // are empty, and what lies across the edge is the next face's.
+        let hi = vec3<i32>(min(box.hi.xy, vec2<i32>(i32(params.table.y))), box.hi.z);
+        let out = grid_exit(ray, box.lo, hi, t);
+        var at = spot.at;
+        if box.slot != NONE {
+            slot = box.slot;
+            level = box.level;
+            let base = vec3<f32>(ray.cell - box.lo);
+            let scale = 1.0 / f32(1u << u32(level));
+            let z = statics[slot].box.xy;
+            let top = chunk_meta[slot].top;
+            let pieces = walk_pieces(level);
+            var axis = (last >> 18u) & 3u;
+            var ta = t;
+            var a = clamp((base + at) * scale, vec3<f32>(0.0), vec3<f32>(64.0));
+            for (var piece = 1u; piece <= pieces; piece++) {
+                let tb = select(mix(t, out.t, f32(piece) / f32(pieces)), out.t, piece == pieces);
+                at = grid_at(ray, tb);
+                let to = clamp((base + at) * scale, vec3<f32>(0.0), vec3<f32>(64.0));
+                if ta < tb && ta < t_end {
+                    // Over the chunk's occupied layers, and only under its
+                    // plane over its solid cells.
+                    let d = (to - a) / (tb - ta);
+                    let layers = (z - a.z) / select(d.z, 1e-30, d.z == 0.0);
+                    var t0 = min(layers.x, layers.y);
+                    if t0 > 0.0 { axis = 2u; }
+                    t0 = max(t0, 0.0);
+                    var t1 = min(max(layers.x, layers.y), min(tb, t_end) - ta);
+                    let s0 = a.z - top.x * a.x - top.y * a.y - top.z;
+                    let ds = d.z - top.x * d.x - top.y * d.y;
+                    if ds > 0.0 { t1 = min(t1, -s0 / ds); } else if ds < 0.0 { t0 = max(t0, -s0 / ds); } else if s0 > 0.0 { t1 = t0; }
+                    if t1 > t0 {
+                        let h = trace_chunk(slot, a, d, t0, t1, axis, vec2<i32>(z), counted);
+                        if h.hit { return WalkEnd(true, ta + h.t, slot, h.cell, h.axis, select(1u, 0u, h.positive), h.material); }
+                        axis = h.axis;
                     }
                 }
-                if span.leave >= 6u { break; }
-                let t_leave = max(span.t1, t_prev);
-                t_prev = t_leave;
-                if t_prev >= t_end { break; }
-                // The cell just past the side it leaves by.
-                stepped = 3u;
-                let axis = span.leave >> 1u;
-                let positive = (span.leave & 1u) == 1u;
-                let q = exact_cell(ray, face, level, t_leave);
-                cell = clamp(vec3<i32>(floor(q)), cube_lo, hi - 1);
-                var c = vec3<i32>(vec3<u32>(last, last >> 6u, last >> 12u) & vec3<u32>(63u));
-                if real { c = clamp(cell - cube_lo, vec3<i32>(0), vec3<i32>(63)); }
-                last = u32(c.x) | (u32(c.y) << 6u) | (u32(c.z) << 12u) | (axis << 18u) | (select(1u, 0u, positive) << 20u);
-                frac = clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999));
-                let side = select(cube_lo - 1, hi, vec3<bool>(positive));
-                let entry = select(0.999, 0.0, positive);
-                if axis == 0u {
-                    cell.x = side.x;
-                    frac.x = entry;
-                } else if axis == 1u {
-                    cell.y = side.y;
-                    frac.y = entry;
-                } else {
-                    cell.z = side.z;
-                    frac.z = entry;
-                }
+                ta = tb;
+                a = to;
             }
+            last = pack_place(vec3<i32>(floor(a)), out.axis, out.up);
         } else {
-            slot = frame_slot;
-            let frame = chunk_frame(frame_slot);
-            TRACE_PIXEL(chunk, slot, cube_lo, real)
-            // The ray in the frame chunk's cells.
-            let o = vec3<f32>(frame.i0.w, frame.i1.w, frame.i2.w) + vec3<f32>(dot(frame.i0.xyz, org), dot(frame.i1.xyz, org), dot(frame.i2.xyz, org));
-            let d = vec3<f32>(dot(frame.i0.xyz, dir), dot(frame.i1.xyz, dir), dot(frame.i2.xyz, dir));
-            let inv = 1.0 / select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
-            if real { cube_hi = clip_to_face(vec3<i32>(64), key); }
-            let ca = (vec3<f32>(cube_lo) - o) * inv;
-            let cb = (vec3<f32>(cube_hi) - o) * inv;
-            let cube_near = from_side(min(ca, cb), stepped, t_prev);
-            let cube_far = max(ca, cb);
-            let t_leave = min(cube_far.x, min(cube_far.y, cube_far.z));
-            // Whether the ray crosses the box in its frame (else it was put
-            // in it from beside it: `passes_beside`).
-            let crosses = max(cube_near.x, max(cube_near.y, cube_near.z)) < t_leave;
-            if real && crosses {
-                // The walk over the chunk's occupied layers.
-                let ta = (vec3<f32>(0.0, 0.0, frame.box.x) - o) * inv;
-                let tb = (vec3<f32>(f32(cube_hi.x), f32(cube_hi.y), frame.box.y) - o) * inv;
-                // Its occupied layers reach the side crossed into it by only
-                // where they reach the chunk's top or bottom.
-                let layers = stepped < 2u || (stepped == 2u && select(frame.box.x <= 0.0, frame.box.y >= 64.0, d.z < 0.0));
-                let lo = from_side(min(ta, tb), select(3u, stepped, layers), t_prev);
-                let hi = max(ta, tb);
-                var t0 = max(max(lo.x, max(lo.y, lo.z)), t_prev);
-                var t1 = min(min(hi.x, min(hi.y, hi.z)), t_end);
-                // Only under the chunk's plane over its solid cells.
-                let top = chunk_meta[slot].top;
-                let s0 = o.z - top.x * o.x - top.y * o.y - top.z;
-                let ds = d.z - top.x * d.x - top.y * d.y;
-                if ds > 0.0 { t1 = min(t1, -s0 / ds); } else if ds < 0.0 { t0 = max(t0, -s0 / ds); } else if s0 > 0.0 { t1 = t0; }
-                if t1 > t0 {
-                    let axis0 = select(select(2u, 1u, lo.y >= lo.z), 0u, lo.x >= lo.y && lo.x >= lo.z);
-                    let h = trace_chunk(slot, o, d, t0, t1, axis0, vec2<i32>(i32(frame.box.x), i32(frame.box.y)), counted);
-                    if h.hit {
-                        return WalkEnd(true, h.t, slot, h.cell, h.axis, select(1u, 0u, h.positive), h.material);
-                    }
-                }
-            }
-            if crosses {
-                // The cell just past the face the ray leaves the box by, in
-                // the frame chunk's cells (exact integers far from the
-                // origin), where the ray is (as an exact box's): never back
-                // along it.
-                t_prev = max(t_leave, t_prev);
-                if t_prev >= t_end { break; }
-                let q = o + d * t_prev;
-                let axis = select(select(2u, 1u, cube_far.y <= cube_far.z), 0u, cube_far.x <= cube_far.y && cube_far.x <= cube_far.z);
-                var local = clamp(vec3<i32>(floor(q)), cube_lo, cube_hi - 1);
-                let c = clamp(local, vec3<i32>(0), vec3<i32>(63));
-                last = u32(c.x) | (u32(c.y) << 6u) | (u32(c.z) << 12u) | (axis << 18u) | (select(1u, 0u, d[axis] > 0.0) << 20u);
-                let step = select(cube_lo - 1, cube_hi, d > vec3<f32>(0.0));
-                if axis == 0u { local.x = step.x; } else if axis == 1u { local.y = step.y; } else { local.z = step.z; }
-                cell = key.yzw * 64 + local;
-                stepped = axis;
-                // Where in the next cell the ray enters: the side it
-                // crossed on the exit axis.
-                frac = clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999));
-                let entry = select(0.999, 0.0, d[axis] > 0.0);
-                if axis == 0u { frac.x = entry; } else if axis == 1u { frac.y = entry; } else { frac.z = entry; }
-            } else {
-                let beside = passes_beside(o, d, cube_near, t_leave, t_prev);
-                stepped = 3u;
-                t_prev = beside.t;
-                if t_prev >= t_end { break; }
-                cell = key.yzw * 64 + beside.cell;
-                frac = beside.frac;
-            }
+            at = grid_at(ray, out.t);
+            last = (last & 0x3ffffu) | (pack_place(vec3<i32>(0), out.axis, out.up));
         }
-        // Past a face's edge: the face across it (a plane's edge ends it).
-        let n = i32(params.table.y >> u32(level));
-        let crossed = any(cell.xy < vec2<i32>(0)) || any(cell.xy >= vec2<i32>(n));
-        if crossed {
-            stepped = 3u;
-            if PLANE_WORLD { break; }
-            let across = across_edge(face, cell, frac, n);
-            if !across.ok { break; }
-            face = across.face;
-            cell = across.cell;
-            frac = across.frac;
-        }
-        // Air crossed in a frame needs one on the face it crossed to.
-        let next = place_at(face, level, cell, frac, r, crossed && !exact);
-        if next.slot != NONE {
-            slot = next.slot;
-            key = chunk_keys[next.slot];
-            real = true;
-            exact = exact_level(key_level(key.x));
-            if exact {
-                cube_lo = key.yzw * 64;
-                cube_hi = cube_lo + vec3<i32>(64);
-            } else {
-                frame_slot = next.slot;
-                cube_lo = vec3<i32>(0);
-                cube_hi = vec3<i32>(64);
-            }
-        } else {
-            if next.level == LOST {
-                WCOUNT(10)
-                LOST_PIXEL
-                break;
-            }
-            if next.level == ROCK {
-                // Rock: a hit where the ray enters.
-                ROCK_END
-                return WalkEnd(true, t_prev, slot, vec3<i32>(vec3<u32>(last, last >> 6u, last >> 12u) & vec3<u32>(63u)), (last >> 18u) & 3u, (last >> 20u) & 1u, rock_pair(next));
-            }
-            real = false;
-            // Air of an exact level, or without a frame where the ray's is
-            // not one (exact, or on another face): in the grid's own cells.
-            if (exact_level(next.level) || (next.frame == NONE && (exact || crossed))) {
-                exact = true;
-                key = vec4<i32>(key_x(face, next.level), 0, 0, 0);
-                cube_lo = next.lo;
-                cube_hi = next.hi;
-            } else {
-                // Crossed in this frame or the finer one given.
-                exact = false;
-                if next.frame != NONE {
-                    frame_slot = next.frame;
-                    key = chunk_keys[next.frame];
-                }
-                cube_lo = to_frame(next.lo, next.level - (key_level(key.x)), key, true);
-                cube_hi = clip_to_face(to_frame(next.hi, next.level - (key_level(key.x)), key, false), key);
-            }
-        }
+        t = out.t;
+        if t >= t_end { break; }
+        // The cell across the side it leaves by.
+        var cell = clamp(ray.cell + vec3<i32>(floor(at)), box.lo, hi - 1);
+        cell[out.axis] = select(box.lo[out.axis] - 1, hi[out.axis], out.up);
+        spot = on_face(Spot(spot.face, cell, at, true), org, dir, t);
     }
     WCOUNT(8)
     WCOUNT_BOXES
-    return WalkEnd(false, t_prev, slot, vec3<i32>(0), 0u, 0u, 0u);
+    return WalkEnd(false, t, slot, vec3<i32>(0), 0u, 0u, 0u);
+}
+
+// The level nodes near eye-relative point `p` are likely drawn at: where a
+// search for its place starts (`place_at`: any level finds it).
+fn level_near(p: vec3<f32>) -> i32 {
+    return i32(clamp(log2(max(length(p) / (1000.0 * params.planet.y), 1.0)), 0.0, f32(params.cut.x)));
+}
+
+// Where a ray enters this volume within `t_end` (the start where it starts
+// in it), or -1: a sphere's ceiling ball, a plane's band between its bottom
+// and its ceiling within its edges (`params.ceiling`). Any ray sees the
+// volume by the walk from there: points of other volumes, the ray streams'
+// rays (8), from anywhere.
+fn enter_volume(org: vec3<f32>, dir: vec3<f32>, t_end: f32) -> f32 {
+    var t0 = 0.0;
+    var t1 = t_end;
+    if PLANE_WORLD {
+        let ray = grid_ray(PLANE_FACE, org, dir);
+        let voxel = params.planet.y;
+        let first = (vec2<f32>(-ray.cell.xy) - ray.frac.xy) * voxel;
+        let lo = vec3<f32>(first, -params.ceiling.z);
+        let hi = vec3<f32>(first + f32(params.table.y) * voxel, -params.ceiling.x);
+        let o = vec3<f32>(ray.px, ray.c);
+        let d = vec3<f32>(ray.dx, ray.b);
+        for (var a = 0u; a < 3u; a++) {
+            if d[a] == 0.0 {
+                if o[a] < lo[a] || o[a] > hi[a] { return -1.0; }
+                continue;
+            }
+            let ta = (lo[a] - o[a]) / d[a];
+            let tb = (hi[a] - o[a]) / d[a];
+            // Into the cells it enters (rounding would place it beside).
+            t0 = max(t0, min(ta, tb) + select(0.0, 1e-3 * voxel / abs(d[a]), min(ta, tb) > 0.0));
+            t1 = min(t1, max(ta, tb));
+        }
+    } else {
+        // |c|^2 less the ball's squared radius from the eye's
+        // (`params.ceiling.x`, from f64).
+        let e = params.up.xyz * params.up.w;
+        let b = dot(e, dir) + dot(org, dir);
+        let c = params.ceiling.x + 2.0 * dot(e, org) + dot(org, org);
+        let disc = b * b - c;
+        if disc < 0.0 { return -1.0; }
+        let s = sqrt(disc);
+        t0 = max(t0, -b - s);
+        t1 = min(t1, -b + s);
+    }
+    return select(-1.0, t0, t1 > t0);
 }
 
 // The camera's rays all start at the eye: their origin is a constant zero
@@ -1928,9 +1348,10 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
     // itself: the chunks around it may be air or hold it under their
     // occupied layers, and the rock beside them has no box, so a ray seeded
     // by the boxes would start past them. Rock at the eye: the boxes.
+    let r = select(fade_dither(id.xy), -1, ortho);
     if exit == 0.0 && params.cut.z != NONE && !ortho && clip.x <= 0.0 {
-        let from_eye = point_walk(id.xy, vec3<f32>(0.0), vec2<u32>(params.cut.z, 0u), dir, min(limit, clip.y), true);
-        if from_eye.hit && from_eye.slot != NONE {
+        let from_eye = walk(vec3<f32>(0.0), dir, 0.0, min(limit, clip.y), r, 96u, 0, params.cut.z, true, id.xy);
+        if from_eye.hit && from_eye.t > 0.0 {
             store_hit(p, from_eye, dir, dir * from_eye.t);
             return;
         }
@@ -1945,12 +1366,8 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
         textureStore(out_exits, p, vec4<f32>(-1.0));
         return;
     }
-    // Its nearest box past its mesh: hidden, the box the chunk its mesh
-    // point is placed by (the first volume's: its pass walks the meshes).
+    // Its nearest box past its mesh: hidden.
     if (box & BEHIND_MESH) != 0u {
-        if params.volume.y == 0u {
-            textureStore(out_visibility, p, vec4<u32>(NONE, (box & ~BEHIND_MESH) + 1u, 0u, 0u));
-        }
         textureStore(out_exits, p, vec4<f32>(-1.0));
         return;
     }
@@ -1969,58 +1386,22 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
         textureStore(out_exits, p, vec4<f32>(-1.0));
         return;
     }
-    // The chunk whose frame the ray is in (its last), and the box it is
-    // crossing in that frame's cells: the chunk itself, or air.
-    var frame = chunk_frame(box);
-    var key = chunk_keys[bitcast<u32>(frame.box.z)];
-    var cube_lo = vec3<i32>(0);
-    var cube_hi = vec3<i32>(64);
-    var real = true;
-    let r = select(fade_dither(id.xy), -1, ortho);
-    // Both levels of a switch are drawn: a box of the one this pixel does
-    // not show starts the walk where the ray enters it.
-    let own = find_entry(key);
-    if !inside && own != NONE && choice(chunk_table[own * 2u + 1u].y, r) != 1 && !exact_level(key_level(key.x)) {
-        let o = vec3<f32>(frame.i0.w, frame.i1.w, frame.i2.w) + vec3<f32>(dot(frame.i0.xyz, org), dot(frame.i1.xyz, org), dot(frame.i2.xyz, org));
-        let d = vec3<f32>(dot(frame.i0.xyz, dir), dot(frame.i1.xyz, dir), dot(frame.i2.xyz, dir));
-        let inv = 1.0 / select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
-        let ta = (vec3<f32>(0.0, 0.0, frame.box.x) - o) * inv;
-        let tb = (vec3<f32>(64.0, 64.0, frame.box.y) - o) * inv;
-        let lo = min(ta, tb);
-        t_prev = max(max(lo.x, max(lo.y, lo.z)), t_prev);
-        let q = o + d * t_prev;
-        let local = clamp(vec3<i32>(floor(q)), vec3<i32>(0, 0, i32(frame.box.x)), vec3<i32>(63, 63, i32(frame.box.y) - 1));
-        let next = place_at(key.x & 7, key_level(key.x), key.yzw * 64 + local, clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999)), r, false);
-        if next.slot != NONE {
-            frame = chunk_frame(next.slot);
-            key = chunk_keys[next.slot];
-        } else if next.level == LOST || next.level == ROCK {
-            textureStore(out_exits, p, vec4<f32>(t_prev + 1e-4));
-            return;
-        } else {
-            if next.frame != NONE {
-                frame = chunk_frame(next.frame);
-                key = chunk_keys[next.frame];
-            }
-            cube_lo = to_frame(next.lo, next.level - (key_level(key.x)), key, true);
-            cube_hi = clip_to_face(to_frame(next.hi, next.level - (key_level(key.x)), key, false), key);
-            real = false;
-        }
+    // From where the ray enters the seed's box (or where it starts, seeded
+    // from inside one): the drawn cut there. A box reaches past its cells,
+    // over its neighbours', and both levels of a switch are drawn: what the
+    // ray meets first there is the cut's to say.
+    let key = chunk_keys[box];
+    let level = key_level(key.x);
+    if !inside {
+        // Its whole cube: a tilted top reaches over the occupied layers.
+        let lo = key.yzw * 64;
+        let grow = (statics[box].m0.w + 2.0 * SEED_REACH) * f32(1u << u32(level));
+        t_prev = max(t_prev, grid_enter(grid_ray(key.x & 7, org, dir), lo << vec3<u32>(u32(level)), (lo + 64) << vec3<u32>(u32(level)), grow));
     }
-    var start = Walk(bitcast<u32>(frame.box.z), key, cube_lo, cube_hi, real);
-    // Seeded from inside: where the ray starts (`INSIDE_SEED`; in rock or
-    // off the cut there, the seed's box as before).
-    if inside {
-        let at = point_start(org + dir * t_prev, box, r);
-        if at.kind == 0u { start = at.walk; }
-    }
-    let end = walk(start, org, dir, t_prev, min(limit, t_end), r, 128u, true, id.xy);
+    let end = walk(org, dir, t_prev, min(limit, t_end), r, 128u, level, box, true, id.xy);
     if !end.hit {
-        // At its mesh: resolved, the chunk it ended in kept (`frame_chunk`).
+        // At its mesh: resolved.
         if end.t >= t_end {
-            if params.volume.y == 0u {
-                textureStore(out_visibility, p, vec4<u32>(NONE, end.slot + 1u, 0u, 0u));
-            }
             textureStore(out_exits, p, vec4<f32>(-1.0));
             return;
         }
@@ -2037,8 +1418,9 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
 // visibility, distance and the plain colour.
 fn store_hit(p: vec2<i32>, end: WalkEnd, dir: vec3<f32>, at: vec3<f32>) {
     textureStore(out_exits, p, vec4<f32>(-1.0));
-    let c = cell_frame(end.slot, end.cell);
-    let material = shown_material(end.material, end.slot, end.cell, end.axis == 2u && end.sign == 1u, frame_point(c, at));
+    let c = cell_axes(end.slot, end.cell);
+    let o = cell_point(chunk_keys[end.slot], at);
+    let material = shown_material(end.material, end.slot, end.cell, end.axis == 2u && end.sign == 1u, o);
     // The material uses five bits (the voxel palette has 32 entries); six
     // spare high bits retain a quantized primary-walk cost for publish().
     let packed_cost = min(heat / 3u, 63u);
@@ -2052,14 +1434,14 @@ fn store_hit(p: vec2<i32>, end: WalkEnd, dir: vec3<f32>, at: vec3<f32>) {
     let light = 0.25 + 0.75 * max(dot(normal, params.sun.xyz), 0.0);
     var colour = slot_material(material).base_color.rgb;
     if debug_mode() == 1u {
-        let uv = voxel_face_uv(c, end.cell, end.axis, dir * end.t);
+        let uv = voxel_face_uv(end.cell, end.axis, o);
         colour = textureSampleLevel(uv_reference_texture, uv_reference_sampler, uv, 0.0).rgb / light;
     } else if debug_mode() == 32u {
         // Steps: red to 64, yellow to 128, white to 192.
         let h = f32(heat) / 64.0;
         colour = clamp(vec3<f32>(h, h - 1.0, h - 2.0), vec3<f32>(0.0), vec3<f32>(1.0)) / light;
     } else if voxel_levels_debug() {
-        colour = level_colour((bitcast<u32>(c.box.w) >> 8u) & 31u);
+        colour = level_colour(u32(key_level(chunk_keys[end.slot].x)) & 31u);
     }
     textureStore(out_colour, p, vec4<f32>(colour * light, 1.0));
 }
@@ -2162,19 +1544,21 @@ struct NoiseParams {
     hue: f32,
 }
 
-fn voxel_noise_params(cell: vec3<i32>, c: ChunkDraw, projected: f32, smooth_ground: f32, position: vec3<f32>) -> NoiseParams {
-    // The cell centre's noise-domain point: the same pigment from every face of it.
-    // Smooth ground has no voxels to tell apart: its own point's.
-    var at = position;
-    if !SMOOTH { at = vec3<f32>(c.m0.w, c.m1.w, c.m2.w) + mat3x3<f32>(c.m0.xyz, c.m1.xyz, c.m2.xyz) * (vec3<f32>(cell) + 0.5); }
-    let p = params.eye_domain.xyz + vec3<i32>(floor(params.eye_domain_frac.xyz + at / DOMAIN_UNIT));
+fn voxel_noise_params(at: LookPoint, c: CellAxes) -> NoiseParams {
+    // The cell centre's noise-domain point: the same patches on every face
+    // of it. Smooth ground has no voxels to tell apart: its own point's.
+    var centre = at.position;
+    if !SMOOTH { centre = cell_centre(c, at.cell, at.local, at.position); }
+    let p = params.eye_domain.xyz + vec3<i32>(floor(params.eye_domain_frac.xyz + centre / DOMAIN_UNIT));
     if SMOOTH { return NoiseParams(p, 0.0, 1.0, 0.0); }
-    // Each voxel's own brightness and hue, shared with 0.4 m clumps around it.
+    // Each voxel's own brightness and hue (by its place in the grid: the
+    // same from everywhere), shared with 0.4 m clumps around it.
+    let v = at.base_cell;
     let clump = f32(noise(p, 5u, 0x3a1f9e27u)) / f32(NOISE_ONE);
-    let mosaic = mosaic_weight(projected) * smooth_ground;
-    let shade = 0.6 * (f32(hash3(p.x, p.y, p.z, 0x68bc21ebu) & 255u) / 255.0 - 0.5) + 0.4 * clump;
+    let mosaic = mosaic_weight(at.projected) * at.smooth_ground;
+    let shade = 0.6 * (f32(hash3(v.x, v.y, v.z, 0x68bc21ebu) & 255u) / 255.0 - 0.5) + 0.4 * clump;
     let pigment = 1.0 + voxel_materials.detail.y * shade * mosaic;
-    let hue = 0.6 * (f32(hash3(p.x, p.y, p.z, 0x1b873593u) & 255u) / 255.0 - 0.5) + 0.4 * clump;
+    let hue = 0.6 * (f32(hash3(v.x, v.y, v.z, 0x1b873593u) & 255u) / 255.0 - 0.5) + 0.4 * clump;
     return NoiseParams(p, mosaic, pigment, hue);
 }
 
@@ -2303,10 +1687,8 @@ fn sun_disk_cos() -> f32 {
     return select(cos(params.sky.y), params.sky.z, params.sky.z > 0.99);
 }
 
-fn voxel_face_uv(c: ChunkDraw, cell: vec3<i32>, axis: u32, position: vec3<f32>) -> vec2<f32> {
-    let frame_position = vec3<f32>(c.i0.w, c.i1.w, c.i2.w)
-        + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
-    let in_cell = clamp(frame_position - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
+fn voxel_face_uv(cell: vec3<i32>, axis: u32, o: vec3<f32>) -> vec2<f32> {
+    let in_cell = voxel_in_cell(cell, o);
     if axis == 0u {
         return in_cell.yz;
     }
@@ -2331,12 +1713,10 @@ fn level_colour(level: u32) -> vec3<f32> {
     }
 }
 
-// The hit `position`'s place in cell `cell` of chunk frame `c`, in the
-// cell's own coordinates ([0, 1]^3).
-fn voxel_in_cell(c: ChunkDraw, cell: vec3<i32>, position: vec3<f32>) -> vec3<f32> {
-    let frame_position = vec3<f32>(c.i0.w, c.i1.w, c.i2.w)
-        + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
-    return clamp(frame_position - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
+// Point `o` (a chunk's cells) in cell `cell`, in the cell's own coordinates
+// ([0, 1]^3).
+fn voxel_in_cell(cell: vec3<i32>, o: vec3<f32>) -> vec3<f32> {
+    return clamp(o - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // A voxel material's surface from the host's scene materials (`chunks::scene`:
@@ -2357,20 +1737,20 @@ struct VoxelSceneSurface {
 SCENE_MATERIALS
 
 // Shading normal `n` bent by texture normal `t` (in the face's texture
-// frame: `voxel_scene_surface`) on a face along `axis` of a cell of frame `c`:
+// frame: `voxel_scene_surface`) on a face along `axis` of a cell of axes `c`:
 // the texture's u and up directions there (cell axes, as `voxel_scene_surface`
 // lays textures on faces), made perpendicular to `n`.
-fn textured_normal(n: vec3<f32>, t: vec3<f32>, c: ChunkDraw, axis: u32) -> vec3<f32> {
+fn textured_normal(n: vec3<f32>, t: vec3<f32>, c: CellAxes, axis: u32) -> vec3<f32> {
     if t.z >= 0.9999 { return n; }
     // u, and up the texture (against v): x and -y on a top or bottom; y or
     // x and up (z) on the sides.
-    var u = c.m0.xyz;
-    var up = -c.m1.xyz;
+    var u = c.m0;
+    var up = -c.m1;
     if axis == 0u {
-        u = c.m1.xyz;
-        up = c.m2.xyz;
+        u = c.m1;
+        up = c.m2;
     } else if axis == 1u {
-        up = c.m2.xyz;
+        up = c.m2;
     }
     let tu = normalize(u - n * dot(n, u));
     var tv = cross(n, tu);
@@ -2393,14 +1773,15 @@ struct Look {
     textured: bool,
 }
 
-// Where a look is taken: cell `cell` of chunk `slot`, its frame `cf` and
-// the cell's own `c`, eye-relative `position`, seen along `view` with
-// normal `shading`, by a footprint `pixel_m` wide.
+// Where a look is taken: cell `cell` of its chunk, the point in the chunk's
+// cells (`local`) and in the cell, eye-relative `position`, seen by a
+// footprint `pixel_m` wide.
 struct LookPoint {
     cell: vec3<i32>,
     level: u32,
     base_cell: vec3<i32>,
     in_cell: vec3<f32>,
+    local: vec3<f32>,
     position: vec3<f32>,
     world_xz: vec2<f32>,
     pixel_m: f32,
@@ -2409,14 +1790,14 @@ struct LookPoint {
     smooth_ground: f32,
 }
 
-fn material_look(m: u32, axis: u32, sign: u32, at: LookPoint, shading: vec3<f32>, cf: ChunkDraw, c: ChunkDraw) -> Look {
+fn material_look(m: u32, axis: u32, sign: u32, at: LookPoint, shading: vec3<f32>, c: CellAxes) -> Look {
     let scene = voxel_scene_surface(m, axis, sign, at.level, at.base_cell, at.in_cell, at.pixel_m, at.slant, at.world_xz);
     let row = slot_material(m);
     if scene.valid {
         return Look(scene.albedo, scene.roughness, scene.metallic, scene.occlusion, scene.emissive,
-            material_transmitted(row, scene.albedo), textured_normal(shading, scene.normal, cf, axis), scene.swash, true);
+            material_transmitted(row, scene.albedo), textured_normal(shading, scene.normal, c, axis), scene.swash, true);
     }
-    let np = voxel_noise_params(at.cell, c, at.projected, at.smooth_ground, at.position);
+    let np = voxel_noise_params(at, c);
     let albedo = material_albedo(m, np.p, np.hue, at.pixel_m, np.mosaic) * np.pigment;
     let base = row.base_color.rgb;
     let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
@@ -2433,20 +1814,20 @@ fn look_mix(a: Look, b: Look, w: f32) -> Look {
 
 // Material `m` on smooth ground of normal `shading`: its textures laid
 // along each cell axis the ground faces, blended by how much it does.
-fn draped_look(m: u32, at: LookPoint, shading: vec3<f32>, cf: ChunkDraw, c: ChunkDraw) -> Look {
-    let along = vec3<f32>(dot(normalize(c.m0.xyz), shading), dot(normalize(c.m1.xyz), shading), dot(normalize(c.m2.xyz), shading));
+fn draped_look(m: u32, at: LookPoint, shading: vec3<f32>, c: CellAxes) -> Look {
+    let along = vec3<f32>(dot(normalize(c.m0), shading), dot(normalize(c.m1), shading), dot(normalize(c.m2), shading));
     // Nothing of an axis past 60 degrees from it, where its textures stretch
     // to twice their length.
     var share = max(abs(along) - 0.5, vec3<f32>(0.0));
     share *= share;
     let first = smooth_axis(along).x;
-    var look = material_look(m, first, u32(along[first] > 0.0), at, shading, cf, c);
+    var look = material_look(m, first, u32(along[first] > 0.0), at, shading, c);
     if !look.textured { return look; }
     var sum = share[first];
     for (var axis = 0u; axis < 3u; axis++) {
         if axis == first || share[axis] <= 0.02 * share[first] { continue; }
         sum += share[axis];
-        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, shading, cf, c), share[axis] / sum);
+        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, shading, c), share[axis] / sum);
     }
     return look;
 }
@@ -2465,18 +1846,17 @@ fn draped_look(m: u32, at: LookPoint, shading: vec3<f32>, cf: ChunkDraw, c: Chun
 // transmission. The occlusion of the sky (the publish's screen samples) is
 // the caller's.
 fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32, position: vec3<f32>, view: vec3<f32>, shading: vec3<f32>, pixel_m: f32) -> SurfaceData {
-    let cf = chunk_frame(slot);
-    let c = cell_frame(slot, cell);
+    let c = cell_axes(slot, cell);
     let key = chunk_keys[slot];
-    let projected = length(c.m0.xyz) / max(pixel_m, 1e-6);
-    let local = frame_point(c, position);
+    let projected = length(c.m0) / max(pixel_m, 1e-6);
+    let local = cell_point(key, position);
     let smooth_ground = 1.0 - under_refined(key, projected);
     let voxel_px = params.planet.y / max(pixel_m, 1e-6);
     let detail = surface_detail(slot, key, cell, axis, sign, local, pixel_m, projected, smooth_ground);
     var base_mat = min(material, 31u);
     // A footprint along the face over its width (the view's slant).
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
-    let at = LookPoint(cell, u32(key_level(key.x)) & 31u, key.yzw * 64 + cell, voxel_in_cell(cf, cell, position), position,
+    let at = LookPoint(cell, u32(key_level(key.x)) & 31u, key.yzw * 64 + cell, voxel_in_cell(cell, local), local, position,
         to_world(position).xz, pixel_m, slant, projected, smooth_ground);
     var look: Look;
     if SMOOTH {
@@ -2489,10 +1869,10 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
             other = min(mixed.other, 31u);
             share = mixed.share;
         }
-        look = draped_look(base_mat, at, shading, cf, c);
-        if share > 0.01 && other != base_mat { look = look_mix(look, draped_look(other, at, shading, cf, c), share); }
+        look = draped_look(base_mat, at, shading, c);
+        if share > 0.01 && other != base_mat { look = look_mix(look, draped_look(other, at, shading, c), share); }
     } else {
-        look = material_look(base_mat, axis, sign, at, shading, cf, c);
+        look = material_look(base_mat, axis, sign, at, shading, c);
     }
     let self_row = slot_material(base_mat);
     var albedo = look.albedo;
@@ -2561,14 +1941,14 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     }
 
     if dot(detail.bevel, detail.bevel) > 0.0 {
-        let u_dir = normalize(select(c.m0.xyz, c.m1.xyz, axis == 0u));
-        let v_dir = normalize(select(c.m2.xyz, c.m1.xyz, axis == 2u));
+        let u_dir = normalize(select(c.m0, c.m1, axis == 0u));
+        let v_dir = normalize(select(c.m2, c.m1, axis == 2u));
         normal = normalize(normal + u_dir * detail.bevel.x + v_dir * detail.bevel.y);
     }
 
     // Micro-staircase specular anti-aliasing across coarse LOD transitions.
     if !SMOOTH {
-        let axis_world = select(select(c.m2.xyz, c.m1.xyz, axis == 1u), c.m0.xyz, axis == 0u);
+        let axis_world = select(select(c.m2, c.m1, axis == 1u), c.m0, axis == 0u);
         let face_n = normalize(axis_world) * select(-1.0, 1.0, sign == 1u);
         let coarse_blend = max(under_refined(key, projected), 1.0 - smoothstep(1.0, 3.0, voxel_px));
         let cos_step = dot(face_n, shading);
@@ -2639,7 +2019,7 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
         debug_albedo = clamp(vec3<f32>(h, h - 1.0, h - 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     if debug_mode() == 1u {
-        debug_albedo = textureSample(uv_reference_texture, uv_reference_sampler, voxel_face_uv(chunk_frame(v.x), cell, axis, position)).rgb;
+        debug_albedo = textureSample(uv_reference_texture, uv_reference_sampler, voxel_face_uv(cell, axis, cell_point(chunk_keys[v.x], position))).rgb;
     }
     // Environment-only level diagnostics (`HELIO_VOXEL_CHUNKS_LEVELS`).
     if voxel_levels_debug() && (!voxel_levels_half_debug() || p.x < i32(size.x / 2u)) {
@@ -2711,7 +2091,7 @@ fn scene_demand(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cell = vec3<i32>(vec3<u32>(v.y, v.y >> 6u, v.y >> 12u) & vec3<u32>(63u));
     let key = chunk_keys[v.x];
     let level = u32(key_level(key.x)) & 31u;
-    voxel_scene_demand(material, axis, sign, level, key.yzw * 64 + cell, voxel_in_cell(chunk_frame(v.x), cell, position), pixel_width(q, size, t));
+    voxel_scene_demand(material, axis, sign, level, key.yzw * 64 + cell, voxel_in_cell(cell, cell_point(key, position)), pixel_width(q, size, t));
 }
 
 // ---- 4. Shading normals and sky occlusion ----
@@ -2755,10 +2135,10 @@ fn column_top_near(slot: u32, key: vec4<i32>, cell: vec3<i32>, d: vec2<i32>) -> 
     return vec2<f32>(0.0);
 }
 
-// The ground's normal at a natural step `cell` (chunk `slot`, frame `c`):
+// The ground's normal at a natural step `cell` (chunk `slot`, axes `c`):
 // the slope of the column tops two cells away each way, in the world;
 // zero where they are not found.
-fn slope_normal(slot: u32, key: vec4<i32>, cell: vec3<i32>, c: ChunkDraw) -> vec3<f32> {
+fn slope_normal(slot: u32, key: vec4<i32>, cell: vec3<i32>, c: CellAxes) -> vec3<f32> {
     let x0 = column_top_near(slot, key, cell, vec2<i32>(-2, 0));
     let x1 = column_top_near(slot, key, cell, vec2<i32>(2, 0));
     let y0 = column_top_near(slot, key, cell, vec2<i32>(0, -2));
@@ -2769,7 +2149,7 @@ fn slope_normal(slot: u32, key: vec4<i32>, cell: vec3<i32>, c: ChunkDraw) -> vec
     let gy = select(select((y1.x - top) / 2.0, (top - y0.x) / 2.0, y0.y > 0.0), (y1.x - y0.x) / 4.0, y0.y > 0.0 && y1.y > 0.0);
     if x0.y + x1.y == 0.0 || y0.y + y1.y == 0.0 { return vec3<f32>(0.0); }
     // A cell-space normal to the world: by M's inverse transposed.
-    let n = -gx * c.i0.xyz - gy * c.i1.xyz + c.i2.xyz;
+    let n = -gx * c.i0 - gy * c.i1 + c.i2;
     // Zero (not NaN) where it cannot be normalised.
     let l = dot(n, n);
     if !(l > 1e-12) { return vec3<f32>(0.0); }
@@ -2806,7 +2186,7 @@ fn hit_face(v: vec2<u32>, ground_hint: vec3<f32>, q: vec2<u32>, size: vec2<u32>,
 // (`ground_hint`; a smooth world's at the hit; the leaf's stored slope).
 struct FaceRule {
     f: Face,
-    c: ChunkDraw,
+    c: CellAxes,
     w: f32,
     coarse: f32,
     step: bool,
@@ -2815,22 +2195,22 @@ struct FaceRule {
 }
 
 fn face_rule(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, position: vec3<f32>, pixel_m: f32, ground_hint: vec3<f32>) -> FaceRule {
-    let c = cell_frame(slot, cell);
+    let c = cell_axes(slot, cell);
     let key = chunk_keys[slot];
-    let cell_m = length(select(select(c.m2.xyz, c.m1.xyz, axis == 1u), c.m0.xyz, axis == 0u));
+    let cell_m = length(select(select(c.m2, c.m1, axis == 1u), c.m0, axis == 0u));
     let normal = face_normal(slot, cell, axis, sign, c, position);
     var out = FaceRule(Face(normal, cell_m, normal, 0.0, vec3<f32>(0.0)), c, 0.0, 0.0, false, vec3<f32>(0.0), true);
     if SMOOTH {
         // Lit by its own normal, evened out where its cells are wide enough
         // to show their sides.
         if cell_m > 1.5 * pixel_m {
-            let wide = smooth_normal(slot, key, cell, frame_point(c, position), c, true);
+            let wide = smooth_normal(slot, key, cell, cell_point(key, position), c, true);
             if dot(wide, wide) > 0.0 { out.f.shading = wide; }
         }
         return out;
     }
     let small = 1.0 - smoothstep(1.0, 3.0, params.planet.y / max(pixel_m, 1e-6));
-    out.coarse = max(under_refined(key, length(c.m0.xyz) / max(pixel_m, 1e-6)), small);
+    out.coarse = max(under_refined(key, length(c.m0) / max(pixel_m, 1e-6)), small);
     // Natural steps only: the leaf stores the heightfield's slope where it
     // holds natural tops. A feature's cells (a boulder, a tree's leaves) or an
     // edit's stand for no slope: softened, rock fields lost their form and
@@ -2889,149 +2269,6 @@ fn unpack_unit(u: u32) -> vec3<f32> {
     return normalize(n);
 }
 
-
-// `walk` crossing every box in a frame, as at levels finer than the exact
-// ones: the walk of the kernels for hits there (sun and sky samples),
-// whose rays an exact box's code would cost registers. Coarse air on
-// their way strays from the grid by up to 512 x cell / radius of its cells.
-fn walk_fine(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes: u32, counted: bool, pixel: vec2<u32>) -> WalkEnd {
-    // Over the ceiling and rising, a ray meets nothing more (the squared
-    // radius q0 + 2 b t + t^2 only grows once b + t > 0; a plane's height
-    // q0 + b t once b > 0): it ends there, t -1.
-    var q0 = params.ceiling.x + 2.0 * params.up.w * dot(params.up.xyz, org) + dot(org, org);
-    var b = params.up.w * dot(params.up.xyz, dir) + dot(org, dir);
-    if PLANE_WORLD {
-        q0 = params.ceiling.x + org.y;
-        b = dir.y;
-    }
-    var frame = chunk_frame(start.slot);
-    var key = start.key;
-    var cube_lo = start.lo;
-    var cube_hi = start.hi;
-    var real = start.real;
-    var t_prev = t_start;
-    // The axis of the side a step crossed into this box by (as `walk`).
-    var stepped = 3u;
-    var chunk = 0u;
-    for (; chunk < boxes; chunk++) {
-        let over = select(b + t_prev > 0.0 && q0 + t_prev * (2.0 * b + t_prev) > 0.0, b > 0.0 && q0 + b * t_prev > 0.0, PLANE_WORLD);
-        if over { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
-        WCOUNT(3)
-        let slot = bitcast<u32>(frame.box.z);
-        TRACE_PIXEL(chunk, slot, cube_lo, real)
-        // The ray in the frame chunk's cells.
-        let o = vec3<f32>(frame.i0.w, frame.i1.w, frame.i2.w) + vec3<f32>(dot(frame.i0.xyz, org), dot(frame.i1.xyz, org), dot(frame.i2.xyz, org));
-        let d = vec3<f32>(dot(frame.i0.xyz, dir), dot(frame.i1.xyz, dir), dot(frame.i2.xyz, dir));
-        let inv = 1.0 / select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
-        if real { cube_hi = clip_to_face(vec3<i32>(64), key); }
-        let ca = (vec3<f32>(cube_lo) - o) * inv;
-        let cb = (vec3<f32>(cube_hi) - o) * inv;
-        let cube_near = from_side(min(ca, cb), stepped, t_prev);
-        let cube_far = max(ca, cb);
-        let t_leave = min(cube_far.x, min(cube_far.y, cube_far.z));
-        // Whether the ray crosses the box in its frame (as `walk`).
-        let crosses = max(cube_near.x, max(cube_near.y, cube_near.z)) < t_leave;
-        if real && crosses {
-            // The walk over the chunk's occupied layers.
-            let ta = (vec3<f32>(0.0, 0.0, frame.box.x) - o) * inv;
-            let tb = (vec3<f32>(f32(cube_hi.x), f32(cube_hi.y), frame.box.y) - o) * inv;
-            let layers = stepped < 2u || (stepped == 2u && select(frame.box.x <= 0.0, frame.box.y >= 64.0, d.z < 0.0));
-            let lo = from_side(min(ta, tb), select(3u, stepped, layers), t_prev);
-            let hi = max(ta, tb);
-            var t0 = max(max(lo.x, max(lo.y, lo.z)), t_prev);
-            var t1 = min(min(hi.x, min(hi.y, hi.z)), t_end);
-            // Only under the chunk's plane over its solid cells.
-            let top = chunk_meta[slot].top;
-            let s0 = o.z - top.x * o.x - top.y * o.y - top.z;
-            let ds = d.z - top.x * d.x - top.y * d.y;
-            if ds > 0.0 { t1 = min(t1, -s0 / ds); } else if ds < 0.0 { t0 = max(t0, -s0 / ds); } else if s0 > 0.0 { t1 = t0; }
-            if t1 > t0 {
-                let axis0 = select(select(2u, 1u, lo.y >= lo.z), 0u, lo.x >= lo.y && lo.x >= lo.z);
-                let h = trace_chunk(slot, o, d, t0, t1, axis0, vec2<i32>(i32(frame.box.x), i32(frame.box.y)), counted);
-                if h.hit {
-                    return WalkEnd(true, h.t, slot, h.cell, h.axis, select(1u, 0u, h.positive), h.material);
-                }
-            }
-        }
-        // The cell just past the face the ray leaves the box by, in the
-        // frame chunk's cells (exact integers far from the origin), where
-        // the ray is (as `walk`); beside a box it does not cross, the
-        // cell it passes in (`passes_beside`).
-        let level = key_level(key.x);
-        var axis = select(select(2u, 1u, cube_far.y <= cube_far.z), 0u, cube_far.x <= cube_far.y && cube_far.x <= cube_far.z);
-        var local = vec3<i32>(0);
-        var cell = vec3<i32>(0);
-        var frac = vec3<f32>(0.0);
-        if crosses {
-            t_prev = max(t_leave, t_prev);
-            if t_prev >= t_end { break; }
-            let q = o + d * t_prev;
-            local = clamp(vec3<i32>(floor(q)), cube_lo, cube_hi - 1);
-            let step = select(cube_lo - 1, cube_hi, d > vec3<f32>(0.0));
-            if axis == 0u { local.x = step.x; } else if axis == 1u { local.y = step.y; } else { local.z = step.z; }
-            cell = key.yzw * 64 + local;
-            stepped = axis;
-            // Where in the next cell the ray enters: the side it crossed
-            // on the exit axis.
-            frac = clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999));
-            let entry = select(0.999, 0.0, d[axis] > 0.0);
-            if axis == 0u { frac.x = entry; } else if axis == 1u { frac.y = entry; } else { frac.z = entry; }
-        } else {
-            let beside = passes_beside(o, d, cube_near, t_leave, t_prev);
-            stepped = 3u;
-            t_prev = beside.t;
-            if t_prev >= t_end { break; }
-            local = beside.cell;
-            cell = key.yzw * 64 + local;
-            frac = beside.frac;
-        }
-        // Past a face's edge: the face across it (a plane's edge ends it).
-        var face = key.x & 7;
-        let n = i32(params.table.y >> u32(level));
-        let crossed = any(cell.xy < vec2<i32>(0)) || any(cell.xy >= vec2<i32>(n));
-        if crossed {
-            stepped = 3u;
-            if PLANE_WORLD { break; }
-            let across = across_edge(face, cell, frac, n);
-            if !across.ok { break; }
-            face = across.face;
-            cell = across.cell;
-            frac = across.frac;
-        }
-        let next = place_at(face, level, cell, frac, r, crossed);
-        if next.slot != NONE {
-            frame = chunk_frame(next.slot);
-            key = chunk_keys[next.slot];
-            cube_lo = vec3<i32>(0);
-            cube_hi = vec3<i32>(64);
-            real = true;
-        } else {
-            if next.level == LOST {
-                WCOUNT(10)
-                LOST_PIXEL
-                break;
-            }
-            if next.level == ROCK {
-                // Rock: a hit where the ray enters.
-                ROCK_END
-                return WalkEnd(true, t_prev, slot, clamp(local, vec3<i32>(0), vec3<i32>(63)), axis, select(1u, 0u, d[axis] > 0.0), rock_pair(next));
-            }
-            // Air, crossed in this frame or the finer one given.
-            if next.frame != NONE {
-                frame = chunk_frame(next.frame);
-                key = chunk_keys[next.frame];
-            }
-            cube_lo = to_frame(next.lo, next.level - (key_level(key.x)), key, true);
-            cube_hi = clip_to_face(to_frame(next.hi, next.level - (key_level(key.x)), key, false), key);
-            real = false;
-        }
-    }
-    WCOUNT(8)
-    WCOUNT_BOXES
-    return WalkEnd(false, t_prev, NONE, vec3<i32>(0), 0u, 0u, 0u);
-}
-
-
 // Where a ray from hit face `f` along `dir` starts: past the cell steps
 // a slope-lit face stands among (`Face::skip`), until it has risen a cell
 // off the slope (12 cells at most: a grazing ray).
@@ -3041,7 +2278,6 @@ fn skip_along(f: Face, dir: vec3<f32>) -> f32 {
     return f.skip * f.cell * clamp(0.75 / max(rise, 1e-3), 1.0, 12.0);
 }
 
-// WALK {
 // The share of the sky the hit at pixel `q` (distance `t`, face `f`, chunk
 // `slot`) sees: cosine-weighted rays about the planet's up, turned each
 // frame (the denoiser gathers them); an occluder near the range end shades less (no
@@ -3059,6 +2295,7 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
     // distance: these rays keep the nearer (no less than a few cells).
     if params.sky.x > 0.0 { range = clamp(params.sky.x, 4.0 * f.cell, range); }
     let org = at + f.normal * max(f.cell * 0.05, scene_surface_offset(at, pixel_width(q, size, t)));
+    let level = key_level(chunk_keys[slot].x);
     let turn = f32(params.table.w % 64u) * 0.618034;
     var open = 0.0;
     var total = 0.0;
@@ -3071,12 +2308,11 @@ fn sky_visibility(q: vec2<u32>, size: vec2<u32>, slot: u32, t: f32, f: Face) -> 
         if ceiling { dir = normalize(around - up * 0.02); }
         else if dot(dir, f.normal) <= 0.0 { continue; }
         total += 1.0;
-        let end = walk(Walk(slot, chunk_keys[slot], vec3<i32>(0), vec3<i32>(64), true), org, dir, skip_along(f, dir), range, fade_dither(q), 24u, false, q);
+        let end = walk(org, dir, skip_along(f, dir), range, fade_dither(q), 24u, level, slot, false, q);
         open += select(1.0, smoothstep(0.5, 1.0, end.t / range), end.hit && end.t < range);
     }
     return select(1.0, open / total, total > 0.0);
 }
-// } WALK
 
 // Sky visibility samples, one a 4x4 block: visibility, the sample's
 // distance (0: no hit).
@@ -3101,25 +2337,6 @@ fn sky_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     if !pass_pixel(v.x) { return; }
     var sample = vec2<f32>(1.0, 0.0);
     if v.x != NONE {
-        if exact_level(key_level(chunk_keys[v.x].x)) { return; }
-        let t = textureLoad(hit_distance, vec2<i32>(q), 0).r;
-        sample = vec2<f32>(sky_visibility_fine(q, size, v.x, t, hit_face(v, vec3<f32>(0.0), q, size, t)), t);
-    }
-    textureStore(out_sky_samples, vec2<i32>(id.xy), vec4<f32>(sample, 0.0, 0.0));
-}
-
-// `sky_sample` for the hits of exact levels (after it).
-@compute @workgroup_size(8, 8)
-fn sky_sample_far(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = rect_id(gid, 4u);
-    let size = textureDimensions(hit_distance);
-    let quarter = (size + 3u) / 4u;
-    if id.x >= quarter.x || id.y >= quarter.y { return; }
-    let q = sky_pixel(id.xy, size);
-    let v = textureLoad(hit_visibility, vec2<i32>(q), 0).xy;
-    if v.x == NONE || !ours(v.x) || !exact_level(key_level(chunk_keys[v.x].x)) { return; }
-    var sample = vec2<f32>(1.0, 0.0);
-    {
         let t = textureLoad(hit_distance, vec2<i32>(q), 0).r;
         sample = vec2<f32>(sky_visibility(q, size, v.x, t, hit_face(v, vec3<f32>(0.0), q, size, t)), t);
     }
@@ -3155,256 +2372,6 @@ fn mesh_point(q: vec2<u32>, size: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(h.xyz / h.w, 1.0);
 }
 
-// The chunk pixel `v`'s points are placed by: its hit's, else the one its
-// ray ended in at its mesh or whose box past the mesh it had
-// (`trace_pixel`), else NONE.
-fn frame_chunk(v: vec2<u32>) -> u32 {
-    return select(v.y - 1u, v.x, v.x != NONE);
-}
-
-// Where a walk from the point `org` (eye-relative) starts, for a pixel of
-// dither `r`: the node of the cut it is in, placed in the frame of chunk
-// `placed` (one near it, of this volume) to its cells' precision; without
-// one finer than the exact levels, the exact level's node over it
-// (planet-centred: to half a metre on an Earth). `kind`: 0 a walk, 1 in
-// rock (its hit pair in `rock`, `rock_pair`), 2 off the cut
-// (past a corner, or a plane's edge).
-struct PointStart {
-    walk: Walk,
-    kind: u32,
-    rock: u32,
-}
-
-fn point_start(org: vec3<f32>, placed: u32, r: i32) -> PointStart {
-    var out = PointStart(Walk(0u, vec4<i32>(0), vec3<i32>(0), vec3<i32>(0), false), 2u, 0u);
-    if placed != NONE && ours(placed) && !exact_level(key_level(chunk_keys[placed].x)) {
-        let key = chunk_keys[placed];
-        let frame = chunk_frame(placed);
-        let o = vec3<f32>(frame.i0.w, frame.i1.w, frame.i2.w) + vec3<f32>(dot(frame.i0.xyz, org), dot(frame.i1.xyz, org), dot(frame.i2.xyz, org));
-        var face = key.x & 7;
-        let level = key_level(key.x);
-        var cell = key.yzw * 64 + vec3<i32>(floor(o));
-        var frac = clamp(fract(o), vec3<f32>(0.0), vec3<f32>(0.999));
-        // Past a face's edge: the face across it (past a corner, or a
-        // plane's edge, nothing).
-        let n = i32(params.table.y >> u32(level));
-        let crossed = any(cell.xy < vec2<i32>(0)) || any(cell.xy >= vec2<i32>(n));
-        if crossed {
-            if PLANE_WORLD { return out; }
-            let across = across_edge(face, cell, frac, n);
-            if !across.ok { return out; }
-            face = across.face;
-            cell = across.cell;
-            frac = across.frac;
-        }
-        let at = place_at(face, level, cell, frac, r, crossed);
-        out.kind = 0u;
-        if at.slot != NONE {
-            out.walk = Walk(at.slot, chunk_keys[at.slot], vec3<i32>(0), vec3<i32>(64), true);
-        } else if at.level == ROCK {
-            out.kind = 1u;
-            out.rock = rock_pair(at);
-        } else if at.level == LOST {
-            out.kind = 2u;
-        } else if exact_level(at.level) {
-            out.walk = Walk(placed, vec4<i32>(key_x(face, at.level), 0, 0, 0), at.lo, at.hi, false);
-        } else {
-            let f = select(placed, at.frame, at.frame != NONE);
-            let fk = chunk_keys[f];
-            out.walk = Walk(f, fk, to_frame(at.lo, at.level - (key_level(fk.x)), fk, true), clip_to_face(to_frame(at.hi, at.level - (key_level(fk.x)), fk, false), fk), false);
-        }
-    } else {
-        if PLANE_WORLD { return out; }
-        // The face the point is over (planet-centred).
-        let c = params.up.xyz * params.up.w + org;
-        let a = abs(c);
-        var normal = vec3<i32>(0, 0, select(-1, 1, c.z > 0.0));
-        if a.x >= a.y && a.x >= a.z {
-            normal = vec3<i32>(select(-1, 1, c.x > 0.0), 0, 0);
-        } else if a.y >= a.z {
-            normal = vec3<i32>(0, select(-1, 1, c.y > 0.0), 0);
-        }
-        let level = min(i32(params.planet.z), i32(params.cut.x));
-        if !exact_level(level) { return out; }
-        out.walk.key = vec4<i32>(key_x(face_with_normal(normal), level), 0, 0, 0);
-        out.kind = 0u;
-    }
-    return out;
-}
-
-// What the point `org` (eye-relative) at pixel `q` meets along `dir` within
-// `range`: a walk from where it is (`point_start`, placed by pixel `v`'s
-// chunk: `frame_chunk`). In rock, a hit at once with no
-// chunk (slot NONE). `counted`: a primary ray's walk, for the counters.
-fn point_walk(q: vec2<u32>, org: vec3<f32>, v: vec2<u32>, dir: vec3<f32>, range: f32, counted: bool) -> WalkEnd {
-    let rock = WalkEnd(true, 0.0, NONE, vec3<i32>(0), 0u, 0u, 0u);
-    var none = rock;
-    none.hit = false;
-    let r = fade_dither(q);
-    let placed = frame_chunk(v);
-    let start = point_start(org, placed, r);
-    if start.kind == 1u { return rock; }
-    if start.kind == 2u { return none; }
-    // Off the surface a mesh stands on: a twentieth of the hit's cell.
-    var t0 = 0.0;
-    if placed != NONE && ours(placed) && !exact_level(key_level(chunk_keys[placed].x)) { t0 = 0.05 * length(chunk_frame(placed).m0.xyz); }
-    return walk(start.walk, org, dir, t0, range, r, 96u, counted, q);
-}
-
-// ---- Walks into the volume from anywhere ----
-// Any ray sees this pass's volume by walking it from where it enters it:
-// points of other volumes (their hits and meshes in shadow passes, GI
-// probes, foliage queries) and the ray streams' rays (8), from anywhere. A
-// ray enters a sphere's ceiling ball, a plane's band between its bottom
-// and its ceiling within its edges (`params.ceiling`); one that starts in
-// it enters where it starts. The walk starts there as a point's does
-// (`point_start`), placed in the frame of a drawn chunk near the point to
-// that chunk's cells' precision: the anchor's (`params.cut.w`: a drawn
-// chunk of the volume over the eye's column), a plane's anywhere (its
-// frames are one affine map), a sphere's within ANCHOR_REACH of its cells
-// (its frames stray from the sphere farther out); else the chunk a sphere's
-// exact levels find there (`placing_chunk`). Placed by a chunk other than
-// the one it then starts in, the point is placed again in that one's own
-// frame.
-struct Entry {
-    walk: Walk,
-    t: f32,
-    // 0: a walk from t; 1: in rock at t (its hit pair in
-    // `rock`); 2: the ray misses the volume (or nothing is drawn where it
-    // enters).
-    kind: u32,
-    rock: u32,
-}
-
-const ANCHOR_REACH: f32 = 512.0;
-
-// The drawn chunk whose frame places eye-relative point `p` of a sphere to
-// its cells' precision, for a ray of dither `r`, else NONE. The point's
-// exact cell at the first exact level (planet-centred f32: off by up to
-// |p| / 2^24, half a metre on an Earth) finds the drawn node over it
-// (`place_at`): its chunk; air with a frame; else a drawn chunk beside the
-// point's node in its column (`frame_near`), at the node's level (off the
-// cut: the exact level) or finer
-// (rock under the ground, air over it: air grows to the coarsest empty
-// slab over ground drawn far finer). Air of an exact level needs none: it
-// is walked in the grid's own cells.
-fn placing_chunk(p: vec3<f32>, r: i32) -> u32 {
-    if PLANE_WORLD { return params.cut.w; }
-    let level = min(i32(params.planet.z), i32(params.cut.x));
-    if !exact_level(level) { return NONE; }
-    // The face the point is over, as `point_start`'s.
-    let c = params.up.xyz * params.up.w + p;
-    let a = abs(c);
-    var normal = vec3<i32>(0, 0, select(-1, 1, c.z > 0.0));
-    if a.x >= a.y && a.x >= a.z {
-        normal = vec3<i32>(select(-1, 1, c.x > 0.0), 0, 0);
-    } else if a.y >= a.z {
-        normal = vec3<i32>(0, select(-1, 1, c.y > 0.0), 0);
-    }
-    let face = face_with_normal(normal);
-    // At t = 0 the direction plays no part.
-    let q = exact_cell(exact_ray(p, vec3<f32>(0.0, 0.0, 1.0)), face, level, 0.0);
-    let cell = vec3<i32>(floor(q));
-    let frac = clamp(fract(q), vec3<f32>(0.0), vec3<f32>(0.999));
-    let at = place_at(face, level, cell, frac, r, false);
-    if at.slot != NONE { return at.slot; }
-    // Off the cut there (air finer than its frames reach, `place_at`'s
-    // lost places): every level of the column from the exact one down.
-    var node_level = level;
-    if at.level == LOST {
-    } else if at.level == ROCK {
-        node_level = key_level(at.hi.x);
-    } else {
-        if at.frame != NONE { return at.frame; }
-        if exact_level(at.level) { return NONE; }
-        node_level = at.level;
-    }
-    for (var l = node_level; l >= 0; l--) {
-        let f = frame_near(vec4<i32>(key_x(face, l), cell_at(cell, frac, l - level) >> vec3<u32>(6u)));
-        if f != NONE { return f; }
-    }
-    return NONE;
-}
-
-fn enter_volume(org: vec3<f32>, dir: vec3<f32>, t_end: f32, r: i32) -> Entry {
-    var out = Entry(Walk(0u, vec4<i32>(0), vec3<i32>(0), vec3<i32>(0), false), 0.0, 2u, 0u);
-    let anchor = params.cut.w;
-    var t0 = 0.0;
-    var t1 = t_end;
-    if PLANE_WORLD {
-        if anchor == NONE { return out; }
-        // Between the band's bottom and the ceiling (eye-relative).
-        let bottom_y = -params.ceiling.z;
-        let ceiling_y = -params.ceiling.x;
-        if dir.y != 0.0 {
-            let ta = (bottom_y - org.y) / dir.y;
-            let tb = (ceiling_y - org.y) / dir.y;
-            t0 = max(t0, min(ta, tb));
-            t1 = min(t1, max(ta, tb));
-        } else if org.y < bottom_y || org.y > ceiling_y {
-            return out;
-        }
-        // Within its edges, in the anchor's cells.
-        let f = chunk_frame(anchor);
-        let key = chunk_keys[anchor];
-        let o = vec3<f32>(f.i0.w, f.i1.w, f.i2.w) + vec3<f32>(dot(f.i0.xyz, org), dot(f.i1.xyz, org), dot(f.i2.xyz, org));
-        let d = vec3<f32>(dot(f.i0.xyz, dir), dot(f.i1.xyz, dir), dot(f.i2.xyz, dir));
-        let lo = -vec2<f32>(key.yz * 64);
-        let hi = lo + f32(params.table.y >> u32(key_level(key.x)));
-        var entered_by = 3u;
-        for (var a = 0u; a < 2u; a++) {
-            if d[a] != 0.0 {
-                let ta = (lo[a] - o[a]) / d[a];
-                let tb = (hi[a] - o[a]) / d[a];
-                if min(ta, tb) > t0 {
-                    t0 = min(ta, tb);
-                    entered_by = a;
-                }
-                t1 = min(t1, max(ta, tb));
-            } else if o[a] < lo[a] || o[a] >= hi[a] {
-                return out;
-            }
-        }
-        // Into the cells it enters entered_by (rounding would place it beside).
-        if entered_by < 2u { t0 += 1e-3 / abs(d[entered_by]); }
-    } else {
-        // In the ceiling's ball: |c|^2 less its squared radius from the
-        // eye's (`params.ceiling.x`, from f64), as `exact_ray`'s.
-        let e = params.up.xyz * params.up.w;
-        let b = dot(e, dir) + dot(org, dir);
-        let c = params.ceiling.x + 2.0 * dot(e, org) + dot(org, org);
-        let disc = b * b - c;
-        if disc < 0.0 { return out; }
-        let s = sqrt(disc);
-        t0 = max(t0, -b - s);
-        t1 = min(t1, -b + s);
-    }
-    if t1 <= t0 { return out; }
-    let p = org + dir * t0;
-    var placed = anchor;
-    if !PLANE_WORLD {
-        var near = anchor != NONE;
-        if near {
-            let f = chunk_frame(anchor);
-            let o = vec3<f32>(f.i0.w, f.i1.w, f.i2.w) + vec3<f32>(dot(f.i0.xyz, p), dot(f.i1.xyz, p), dot(f.i2.xyz, p));
-            near = all(abs(o - 32.0) <= vec3<f32>(ANCHOR_REACH));
-        }
-        if !near { placed = placing_chunk(p, r); }
-    }
-    var start = point_start(p, placed, r);
-    // Started in another chunk than the one that placed it: placed again in
-    // its own frame (exact to its cells), as the point may lie in the chunk
-    // beside it.
-    if start.kind == 0u && start.walk.real && start.walk.slot != placed {
-        start = point_start(p, start.walk.slot, r);
-    }
-    out.walk = start.walk;
-    out.t = t0;
-    out.kind = start.kind;
-    out.rock = start.rock;
-    return out;
-}
-
 // Computes each visible terrain pixel's world shading normal and its sky
 // occlusion sample (`out_normal`, zero where a mesh stands in front or on sky
 // pixels: `publish` and `scene_demand` read that zero to skip occluded hits).
@@ -3427,7 +2394,7 @@ fn shade_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let t = textureLoad(hit_distance, p, 0).r;
     let at_hit = pixel_ray(id.xy, size) * t;
-    let reach = max(4.0 * length(chunk_frame(v.x).m0.xyz), 8.0 * pixel_width(id.xy, size, t));
+    let reach = max(4.0 * cell_size(key_level(chunk_keys[v.x].x)), 8.0 * pixel_width(id.xy, size, t));
     let f = hit_face(v, vec3<f32>(0.0), id.xy, size, t);
     textureStore(out_normal, p, vec4<f32>(to_world(f.shading), sky_at(p, at_hit, reach, size)));
 }
@@ -3882,127 +2849,49 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
 @group(1) @binding(63) var sun_occlusion_maps: texture_2d<f32>;
 @group(1) @binding(65) var<storage, read> sun_occlusion_pages: array<u32>;
 
-// Where a walk from eye-relative point `org` in base cell `c` starts: its
-// chunk, rock, or the air box it is in, crossed in the frame of a drawn
-// chunk beside it (in its column, at its level or finer: the ground under
-// air). None without one (nothing drawn near).
-struct ProbeStart {
-    walk: Walk,
-    rock: bool,
-    ok: bool,
-}
-
-fn probe_start(c: vec4<i32>, org: vec3<f32>, r: i32) -> ProbeStart {
-    var out = ProbeStart(Walk(0u, vec4<i32>(0), vec3<i32>(0), vec3<i32>(0), false), false, false);
-    if (c.w & 8) == 0 { return out; }
-    let face = c.w & 7;
-    let at = place_at(face, 0, c.xyz, vec3<f32>(0.5), r, false);
-    if at.slot != NONE {
-        let f = chunk_frame(at.slot);
-        let o = vec3<f32>(f.i0.w, f.i1.w, f.i2.w) + vec3<f32>(dot(f.i0.xyz, org), dot(f.i1.xyz, org), dot(f.i2.xyz, org));
-        out.rock = in_ground(at.slot, o);
-        out.walk = Walk(at.slot, chunk_keys[at.slot], vec3<i32>(0), vec3<i32>(64), true);
-        out.ok = !out.rock;
-        return out;
-    }
-    if at.level == ROCK {
-        out.rock = true;
-        return out;
-    }
-    if at.level == LOST { return out; }
-    if exact_level(at.level) {
-        out.walk = Walk(0u, vec4<i32>(key_x(face, at.level), 0, 0, 0), at.lo, at.hi, false);
-        out.ok = true;
-        return out;
-    }
-    var f = at.frame;
-    for (var l = at.level; l >= 0 && f == NONE; l--) {
-        f = frame_near(vec4<i32>(key_x(face, l), (c.xyz >> vec3<u32>(u32(l))) >> vec3<u32>(6u)));
-    }
-    if f == NONE { return out; }
-    let fk = chunk_keys[f];
-    let diff = at.level - (key_level(fk.x));
-    out.walk = Walk(f, fk, to_frame(at.lo, diff, fk, true), clip_to_face(to_frame(at.hi, diff, fk, false), fk), false);
-    out.ok = true;
-    return out;
-}
-
 // ---- 6. Foliage ground probes ----
 // The terrain as the ground foliage grows on (`chunks::ground`): each query
-// is a segment down a foliage tile's up, from a point its tile's
-// `probe_tiles` entry places in a base cell (located on the CPU in f64);
-// it walks the drawn cut, and where it meets a top face it
-// answers the distance, the face's normal and its cell's material (the
-// ground id foliage types are keyed by). Walls, rock and nothing drawn are
-// no ground (`helio_foliage_api`'s ground rows, `GroundQuery`/`GroundHit`).
-// A switch between levels shows its new side (dither 0): the
-// ground changes when it starts and again when it ends.
-struct ProbeTile {
-    cell: vec4<i32>,
-    frac: vec4<f32>,
-    at: vec4<f32>,
-    j0: vec4<f32>,
-    j1: vec4<f32>,
-    j2: vec4<f32>,
-}
+// is a segment down a foliage tile's up. It walks the drawn cut from a little
+// over the tile's terrain (`probe_tiles`: features taller than that, trees and
+// buildings, hold the start, and there is no ground under them), and where it
+// meets a top face it answers the distance, the face's normal and its cell's
+// material (the ground id foliage types are keyed by).
+// Walls, rock and nothing drawn are no ground (`helio_foliage_api`'s ground
+// rows, `GroundQuery`/`GroundHit`). A switch between levels shows its new
+// side (dither 0): the ground changes when it starts and again when it ends.
 
-// The eye in the queries' space; x the queries in all, y the blocks (their first
-// queries ascending, in `at.w`).
+// The eye in the queries' space; x the queries in all, y the tiles.
 struct ProbeFrame {
     eye: vec4<f32>,
     counts: vec4<u32>,
 }
 
-// Starts a probe tries, PROBE_STEP metres apart downwards.
-const PROBE_ATTEMPTS: u32 = 4u;
-const PROBE_STEP: f32 = 4.0;
-
 @group(1) @binding(58) var<uniform> probe_frame: ProbeFrame;
 @group(1) @binding(59) var<storage, read> ground_queries: array<GroundQuery>;
 @group(1) @binding(60) var<storage, read_write> ground_hits: array<GroundHit>;
-@group(1) @binding(61) var<storage, read> probe_tiles: array<ProbeTile>;
+// Each tile's first query (bits, ascending) and how far under their starts
+// its queries' walks start (m).
+@group(1) @binding(61) var<storage, read> probe_tiles: array<vec2<f32>>;
 
 @compute @workgroup_size(64)
 fn ground_probe(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= probe_frame.counts.x || id.x >= arrayLength(&ground_queries) || id.x >= arrayLength(&ground_hits) { return; }
     var hit = ground_miss();
-    // The block holding the query: the last whose first query is at or before it.
+    // The tile holding the query: the last whose first is at or before it.
     var lo = 0u;
     var hi = min(probe_frame.counts.y, arrayLength(&probe_tiles));
-    if hi == 0u || id.x < bitcast<u32>(probe_tiles[0].at.w) {
-        ground_hits[id.x] = hit;
-        return;
-    }
-    loop {
-        if hi - lo <= 1u { break; }
-        let mid = (lo + hi) / 2u;
-        if bitcast<u32>(probe_tiles[mid].at.w) <= id.x { lo = mid; } else { hi = mid; }
-    }
-    let t = lo;
-    let query = ground_queries[id.x];
-    let tile = probe_tiles[t];
-    // Walked from under the query start by the tile drop (`frac.w`), where drawn
-    // chunks are near; lower, a step at a time, where none is near enough to start
-    // from (rock ends it: the ground is over the start there).
-    // In the primary volume's frame (its tiles were placed there).
-    let up = to_local(normalize(query.up));
-    let from_eye = to_local(query.start - probe_frame.eye.xyz);
-    var drop = tile.frac.w;
-    var org = vec3<f32>(0.0);
-    var start: ProbeStart;
-    for (var attempt = 0u; attempt < PROBE_ATTEMPTS; attempt++) {
-        org = from_eye - up * drop;
-        let d = org - tile.at.xyz;
-        let c = tile.frac.xyz + vec3<f32>(dot(tile.j0.xyz, d), dot(tile.j1.xyz, d), dot(tile.j2.xyz, d));
-        start = probe_start(vec4<i32>(tile.cell.xyz + vec3<i32>(floor(c)), tile.cell.w), org, 0);
-        if start.ok || start.rock { break; }
-        drop += PROBE_STEP;
-    }
-    if start.ok {
-        let end = walk(start.walk, org, -up, 0.0, query.length - drop, 0, 96u, false, vec2<u32>(id.x & 63u, id.x >> 6u));
-        if end.hit && end.slot != NONE && end.t >= 0.0 && end.t + drop <= query.length {
-            hit = ground_answer(end, org, up, drop);
+    if hi > 0u && id.x >= bitcast<u32>(probe_tiles[0].x) {
+        while hi - lo > 1u {
+            let mid = (lo + hi) / 2u;
+            if bitcast<u32>(probe_tiles[mid].x) <= id.x { lo = mid; } else { hi = mid; }
         }
+        let query = ground_queries[id.x];
+        let drop = probe_tiles[lo].y;
+        // In the primary volume's frame.
+        let up = to_local(normalize(query.up));
+        let org = to_local(query.start - probe_frame.eye.xyz) - up * drop;
+        let end = walk(org, -up, 0.0, query.length - drop, 0, 96u, level_near(org), NONE, false, vec2<u32>(id.x & 63u, id.x >> 6u));
+        if end.hit && end.slot != NONE && end.t > 0.0 && end.t + drop <= query.length { hit = ground_answer(end, org, up, drop); }
     }
     ground_hits[id.x] = hit;
 }
@@ -4012,16 +2901,16 @@ fn ground_probe(@builtin(global_invocation_id) id: vec3<u32>) {
 // material, else none (`ground_probe`).
 fn ground_answer(end: WalkEnd, org: vec3<f32>, up: vec3<f32>, along: f32) -> GroundHit {
     var hit = ground_miss();
-    let f = cell_frame(end.slot, end.cell);
+    let f = cell_axes(end.slot, end.cell);
     let point = org - up * end.t;
     let n = face_normal(end.slot, end.cell, end.axis, end.sign, f, point);
     if dot(n, up) > 0.5 {
-        let m = shown_material(end.material, end.slot, end.cell, true, frame_point(f, point));
+        let m = shown_material(end.material, end.slot, end.cell, true, cell_point(chunk_keys[end.slot], point));
         // The turf's colour there as the draw shows it from a few metres: the
         // material's patches and clumps, without each cube's pigment. Grass of
         // ground-coloured types takes it, so past the last blades the ground
         // already reads as the meadow.
-        let at = org - up * (end.t + 0.01 * length(f.m0.xyz));
+        let at = org - up * (end.t + 0.01 * length(f.m0));
         let p = params.eye_domain.xyz + vec3<i32>(floor(params.eye_domain_frac.xyz + at / DOMAIN_UNIT));
         let colour = material_albedo(min(m, 31u), p, 0.0, 0.4, 0.0);
         hit = GroundHit(bitcast<u32>(end.t + along), pack_unit(to_world(n)), min(m, 31u), pack4x8unorm(vec4<f32>(colour, 1.0)));
@@ -4055,15 +2944,15 @@ fn ground_probe_cross(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let org = to_local(query.start - probe_frame.eye.xyz) - up * band_top;
     let q = vec2<u32>(id.x & 63u, id.x >> 6u);
-    let e = enter_volume(org, -up, band_end - band_top, 0);
-    if e.kind == 2u { return; }
+    let t = enter_volume(org, -up, band_end - band_top);
+    if t < 0.0 { return; }
     var hit = ground_miss();
-    if e.kind == 0u {
-        let end = walk(e.walk, org, -up, e.t, band_end - band_top, 0, 96u, false, q);
-        if !end.hit { return; }
-        // Solid where the band starts reaches over it: no ground.
-        if end.slot != NONE && end.t > 0.0 { hit = ground_answer(end, org, up, band_top); }
+    let end = walk(org, -up, t, band_end - band_top, 0, 96u, level_near(org), NONE, false, q);
+    if !end.hit {
+        // Rock where the band starts reaches over it: no ground.
+        return;
     }
+    if end.slot != NONE && end.t > 0.0 { hit = ground_answer(end, org, up, band_top); }
     ground_hits[id.x] = hit;
 }
 
@@ -4137,7 +3026,7 @@ fn stream_hit(t: f32, inside: bool, slot: u32, cell: vec3<i32>, axis: u32, sign:
 }
 
 // How close to a solid cell's face (in cells) an origin that names no
-// surface counts as in it, at most: far past the frames' rounding (a
+// surface counts as in it, at most: far past the grid's rounding (a
 // millionth of a cell), so a ray from a face (a consumer that started it on
 // the surface, not off it) is a hit from inside at once whichever way it
 // goes, never what rounding picks. Never more than half the contract's
@@ -4155,29 +3044,10 @@ fn cell_pair(slot: u32, c: vec3<i32>) -> u32 {
     return leaf_pair(index);
 }
 
-// The solid cell eye-relative `org` lies in or on a face of, of the drawn
-// chunk holding it (`slot`, `key`; `cell` in its cells, past its sides for
-// a neighbour in the chunk beside; `pair` its hit pair, 0 for a neighbour
-// in the chunk beside: none known): its own cell when solid (no walk then:
-// the walk's first cell would end it at once), else within ON_FACE of a
-// side whose neighbour across is solid; `found` false where none. A start
-// placed in a chunk is that chunk's; at the exact levels a start is not
-// placed (`point_start`: the walk places itself), and the chunk is the
-// drawn one at the point (`place_at`, as the walk finds it), its cells the
-// grid's own (`cell_point`).
-// `within` (m, at least ON_FACE cells): how far off a face the origin may
-// lie, for a ray that says it leaves a surface the contract's bound (twice
-// `scene_surface_offset`: the offset along the surface's normal plus the
-// point's own error, which the offset bounds). For one that names none
-// (`within` 0): ON_FACE cells, but at most `bare` (m: half the contract's
-// offset of a ray of no width at the origin), where the cell's placement
-// rounds finer than that (below the exact levels it does by 8 times or
-// more: the eye-relative origin's few ulps, 2.4e-7 |p| against `bare`'s
-// 2e-6 |p|; at them `exact_cell` is off by up to a face's cells / 2^24,
-// which a planet of Earth's or the Moon's size makes 0.6 m or 0.16 m, so
-// there the bound stays ON_FACE until that placement is exact: step 7).
-// `axis` and `sign`: the side of `cell` the origin lies off (`sign` 1 its
-// positive side); axis 3 where it lies in the cell.
+// The solid cell a point lies in or on a face of: `cell` of chunk `slot`
+// (`key`), its hit pair, and the side of it the point lies off (`sign` 1
+// its positive side; axis 3 where it lies in the cell). In rock, no chunk
+// (slot NONE). `found` false where there is none.
 struct SolidFace {
     slot: u32,
     key: vec4<i32>,
@@ -4188,461 +3058,157 @@ struct SolidFace {
     sign: u32,
 }
 
-// Check whether `org` lies on a solid face of the neighbour node `nb` found
-// across a chunk or air-box boundary (along `fallback_axis`, `org` on side
-// `fallback_sign` of the neighbour; `dist_m` the boundary distance in metres
-// for uniform ROCK nodes).
-fn probe_solid_face(
-    nb: Place,
-    org: vec3<f32>,
-    within: f32,
-    bare: f32,
-    fallback_axis: u32,
-    fallback_sign: u32,
-    dist_m: f32,
-) -> SolidFace {
-    var out = SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
-    if nb.slot != NONE {
-        let nb_key = chunk_keys[nb.slot];
-        let nb_o = cell_point(nb.slot, nb_key, org);
-        let nb_cell = length(chunk_frame(nb.slot).m0.xyz);
-        var nb_near = ON_FACE;
-        if within > 0.0 {
-            nb_near = clamp(within / nb_cell, ON_FACE, 0.5);
-        } else {
-            nb_near = min(ON_FACE, bare / nb_cell);
-        }
-        let c_nb = clamp(vec3<i32>(floor(nb_o)), vec3<i32>(0), vec3<i32>(63));
-        let d_box = max(vec3<f32>(c_nb) - nb_o, max(nb_o - vec3<f32>(c_nb + 1), vec3<f32>(0.0)));
-        let max_d = max(d_box.x, max(d_box.y, d_box.z));
-        if max_d < nb_near && solid_at(nb.slot, c_nb) {
-            out.slot = nb.slot;
-            out.key = nb_key;
-            out.cell = c_nb;
-            out.pair = cell_pair(nb.slot, c_nb);
+fn no_face() -> SolidFace {
+    return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
+}
+
+// How near a face of a cell `size` m wide counts (cells): `within` m for a
+// ray that says it leaves a surface, else ON_FACE cells, at most `bare` m.
+fn near_face(size: f32, within: f32, bare: f32) -> f32 {
+    if within > 0.0 { return clamp(within / size, ON_FACE, 0.5); }
+    return min(ON_FACE, bare / size);
+}
+
+// The solid face of the box across a side that `org` lies on: `spot` a base
+// cell just across it, `axis` the side's, `sign` the side of what is there
+// `org` is on, `apart` how far from it (m).
+fn face_across(spot: Spot, org: vec3<f32>, r: i32, within: f32, bare: f32, axis: u32, sign: u32, apart: f32) -> SolidFace {
+    var out = no_face();
+    let there = on_face(spot, org, vec3<f32>(0.0), 0.0);
+    if !there.ok { return out; }
+    let box = place_at(there.face, level_near(org), there.cell, r);
+    if box.level == ROCK {
+        if apart < select(bare, within, within > 0.0) {
+            out.pair = ROCK_PAIR | box.rock;
             out.found = true;
-            if max_d > 0.0 {
-                var ax = fallback_axis;
-                if d_box.x >= d_box.y && d_box.x >= d_box.z {
-                    ax = 0u;
-                } else if d_box.y >= d_box.z {
-                    ax = 1u;
-                } else {
-                    ax = 2u;
-                }
-                out.axis = ax;
-                out.sign = select(0u, 1u, nb_o[ax] >= f32(c_nb[ax] + 1));
-            } else if within > 0.0 {
-                out.axis = fallback_axis;
-                out.sign = fallback_sign;
-            }
-            return out;
-        }
-        // When an air-slab wall (`clo`/`chi`) coincides with an interior cell
-        // face of `nb.slot`, `nb_o` lands in the adjacent air cell inside
-        // `[0, 63]` of `nb.slot` (e.g., `z == z.y` right above occupied layer
-        // `z.y - 1`); check its face neighbours within `nb_near`.
-        let c = vec3<i32>(floor(nb_o));
-        let into = nb_o - vec3<f32>(c);
-        for (var axis = 0u; axis < 3u; axis++) {
-            var step = vec3<i32>(0);
-            if into[axis] < nb_near {
-                step[axis] = -1;
-            } else if into[axis] > 1.0 - nb_near {
-                step[axis] = 1;
-            } else {
-                continue;
-            }
-            let n = c + step;
-            if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) && solid_at(nb.slot, n) {
-                out.slot = nb.slot;
-                out.key = nb_key;
-                out.cell = n;
-                out.pair = cell_pair(nb.slot, n);
-                out.found = true;
-                out.axis = axis;
-                out.sign = select(0u, 1u, step[axis] < 0);
-                return out;
-            }
+            out.axis = axis;
+            out.sign = sign;
         }
         return out;
     }
-    if nb.level == ROCK {
-        let limit_m = select(bare, within, within > 0.0);
-        if dist_m < limit_m {
-            out.pair = rock_pair(nb);
-            out.found = true;
-            out.axis = fallback_axis;
-            out.sign = fallback_sign;
-        }
+    if box.slot == NONE { return out; }
+    let near = near_face(cell_size(box.level), within, bare);
+    let key = chunk_keys[box.slot];
+    let o = cell_point(key, org);
+    let c = clamp(vec3<i32>(floor(o)), vec3<i32>(0), vec3<i32>(63));
+    let d = max(vec3<f32>(c) - o, max(o - vec3<f32>(c + 1), vec3<f32>(0.0)));
+    let most = max(d.x, max(d.y, d.z));
+    if most >= near || !solid_at(box.slot, c) { return out; }
+    out = SolidFace(box.slot, key, c, cell_pair(box.slot, c), true, 3u, 0u);
+    if most > 0.0 {
+        out.axis = select(select(2u, 1u, d.y >= d.z), 0u, d.x >= d.y && d.x >= d.z);
+        out.sign = select(0u, 1u, o[out.axis] >= f32(c[out.axis] + 1));
+    } else if within > 0.0 {
+        out.axis = axis;
+        out.sign = sign;
     }
     return out;
 }
 
-// Look up the neighbour across a face at `face`, `level`, global cell `p_cell`
-// and fraction `p_frac` (handling cube-face edge crossings on spheres), and
-// test whether `org` lies on a solid face of that neighbour.
-fn probe_boundary_at(
-    face: i32,
-    level: i32,
-    p_cell: vec3<i32>,
-    p_frac: vec3<f32>,
-    r: i32,
-    org: vec3<f32>,
-    within: f32,
-    bare: f32,
-    axis: u32,
-    sign: u32,
-    dist_m: f32,
-) -> SolidFace {
-    var pf = face;
-    var pc = p_cell;
-    var pfr = p_frac;
-    let n_edge = i32(params.table.y >> u32(level));
-    let crossed = any(pc.xy < vec2<i32>(0)) || any(pc.xy >= vec2<i32>(n_edge));
-    if crossed {
-        if PLANE_WORLD {
-            return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
-        }
-        let across = across_edge(pf, pc, pfr, n_edge);
-        if !across.ok {
-            return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
-        }
-        pf = across.face;
-        pc = across.cell;
-        pfr = across.frac;
-    }
-    let nb = place_at(pf, level, pc, pfr, r, crossed);
-    return probe_solid_face(nb, org, within, bare, axis, sign, dist_m);
+// Whether the drawn cut is solid at base cell `spot`.
+fn solid_there(spot: Spot, org: vec3<f32>, r: i32) -> bool {
+    let there = on_face(spot, org, vec3<f32>(0.0), 0.0);
+    if !there.ok { return false; }
+    let box = place_at(there.face, level_near(org), there.cell, r);
+    if box.slot == NONE { return box.level == ROCK; }
+    return solid_at(box.slot, (there.cell - box.lo) >> vec3<u32>(u32(box.level)));
 }
 
-// Whether neighbour cell `n` of chunk `slot` (key `key`) is solid in the
-// drawn cut, resolving cross-level chunk boundaries and uniform ROCK
-// nodes via `place_at` at the caller's sub-cell fraction `frac`.
-fn solid_across(slot: u32, key: vec4<i32>, n: vec3<i32>, frac: vec3<f32>, r: i32) -> bool {
-    if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) {
-        return solid_at(slot, n);
-    }
-    let level = key_level(key.x);
-    var pf = key.x & 7;
-    var pc = key.yzw * 64 + n;
-    var pfr = clamp(frac, vec3<f32>(0.0), vec3<f32>(0.999));
-    let n_edge = i32(params.table.y >> u32(level));
-    let crossed = any(pc.xy < vec2<i32>(0)) || any(pc.xy >= vec2<i32>(n_edge));
-    if crossed {
-        if PLANE_WORLD { return false; }
-        let across = across_edge(pf, pc, pfr, n_edge);
-        if !across.ok { return false; }
-        pf = across.face;
-        pc = across.cell;
-        pfr = across.frac;
-    }
-    let nb = place_at(pf, level, pc, pfr, r, crossed);
-    if nb.slot != NONE {
-        let nb_key = chunk_keys[nb.slot];
-        let shift = level - key_level(nb_key.x);
-        let nb_c = cell_at(pc, pfr, shift) - nb_key.yzw * 64;
-        return all(nb_c >= vec3<i32>(0)) && all(nb_c <= vec3<i32>(63)) && solid_at(nb.slot, nb_c);
-    }
-    return nb.level == ROCK;
-}
-
-// Closest exposed wall of air box `[box_lo, box_hi)` (in level `level` cells
-// on `face`) within `box_near` cells of `o_rel` (relative to `box_lo`).
-fn probe_box_walls(
-    face: i32,
-    level: i32,
-    box_lo: vec3<i32>,
-    box_hi: vec3<i32>,
-    o_rel: vec3<f32>,
-    base_cell: vec3<i32>,
-    base_frac: vec3<f32>,
-    cell_m: f32,
-    box_near: f32,
-    r: i32,
-    org: vec3<f32>,
-    within: f32,
-    bare: f32,
-) -> SolidFace {
-    var best = SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
-    var best_dist = box_near + 1.0;
-    let size_box = box_hi - box_lo;
-    for (var axis = 0u; axis < 3u; axis++) {
-        let lo_d = abs(o_rel[axis]);
-        if lo_d <= box_near && lo_d < best_dist {
-            var pc = base_cell;
-            var pfr = base_frac;
-            pc[axis] = box_lo[axis] - 1;
-            pfr[axis] = 0.999;
-            let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 1u, lo_d * cell_m);
-            if hit.found {
-                best_dist = lo_d;
-                best = hit;
-            }
-        }
-        let hi_d = abs(o_rel[axis] - f32(size_box[axis]));
-        if hi_d <= box_near && hi_d < best_dist {
-            var pc = base_cell;
-            var pfr = base_frac;
-            pc[axis] = box_hi[axis];
-            pfr[axis] = 0.001;
-            let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, 0u, hi_d * cell_m);
-            if hit.found {
-                best_dist = hi_d;
-                best = hit;
-            }
-        }
-    }
-    return best;
-}
-
-fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
-    var out = SolidFace(start.slot, start.key, vec3<i32>(0), 0u, false, 3u, 0u);
-    if !start.real {
-        let level = key_level(start.key.x);
-        let face = start.key.x & 7;
-        if exact_level(level) {
-            let est = exact_cell(exact_ray(org, vec3<f32>(0.0, 0.0, 1.0)), face, level, 0.0);
-            let base = vec3<i32>(round(est));
-            let local = exact_cell_df(org, face, level, base);
-            let cell_idx = base + vec3<i32>(floor(local));
-            let cell_frac = clamp(local - floor(local), vec3<f32>(0.0), vec3<f32>(0.999));
-            let at = place_at(face, level, cell_idx, cell_frac, r, false);
-            if at.slot != NONE {
-                out.slot = at.slot;
-                out.key = chunk_keys[at.slot];
-            } else if at.level == ROCK {
-                return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), rock_pair(at), true, 3u, 0u);
-            } else if at.level != LOST {
-                let o_rel = exact_cell_df(org, face, at.level, at.lo);
-                let at_cell = params.planet.y * f32(1u << u32(at.level));
-                let box_near = max(ON_FACE, select(bare, within, within > 0.0) / at_cell);
-                let base_cell = at.lo + vec3<i32>(floor(o_rel));
-                let base_frac = clamp(fract(o_rel), vec3<f32>(0.0), vec3<f32>(0.999));
-                let hit = probe_box_walls(face, at.level, at.lo, at.hi, o_rel, base_cell, base_frac, at_cell, box_near, r, org, within, bare);
-                if hit.found { return hit; }
-                return out;
-            } else {
-                return out;
-            }
-        } else {
-            // Air box `[start.lo, start.hi]` in `start.slot`'s cells: probe
-            // across any wall `org` lies near into the neighbour chunk or rock.
-            let o_air = cell_point(start.slot, start.key, org);
-            let f_cell = length(chunk_frame(start.slot).m0.xyz);
-            let limit_m = select(bare, within, within > 0.0);
-            let box_near = max(ON_FACE, limit_m / f_cell);
-            let key_base = start.key.yzw * 64;
-            let base_cell = key_base + vec3<i32>(floor(o_air));
-            let base_frac = clamp(fract(o_air), vec3<f32>(0.0), vec3<f32>(0.999));
-            out = probe_box_walls(
-                face,
-                level,
-                key_base + start.lo,
-                key_base + start.hi,
-                o_air - vec3<f32>(start.lo),
-                base_cell,
-                base_frac,
-                f_cell,
-                box_near,
-                r,
-                org,
-                within,
-                bare,
-            );
-            // Shrunk slab (`to_frame` rounded an inner slab bound when finer
-            // than `start.slot`): step across the local cell edge itself.
-            if !out.found {
-                for (var axis = 0u; axis < 3u; axis++) {
-                    if o_air[axis] < f32(start.lo[axis]) || o_air[axis] > f32(start.hi[axis]) {
-                        let step_c = max(1e-3, limit_m / f_cell);
-                        for (var dir = 0u; dir < 2u; dir++) {
-                            let sgn = select(1.0, -1.0, dir == 0u);
-                            var po = o_air;
-                            po[axis] = o_air[axis] + sgn * step_c;
-                            let pc = key_base + vec3<i32>(floor(po));
-                            let pfr = clamp(fract(po), vec3<f32>(0.0), vec3<f32>(0.999));
-                            let hit = probe_boundary_at(face, level, pc, pfr, r, org, within, bare, axis, select(0u, 1u, dir == 0u), 0.0);
-                            if hit.found { return hit; }
-                        }
-                    }
-                }
-            }
-            return out;
-        }
-    }
-    let o = cell_point(out.slot, out.key, org);
-    let c = vec3<i32>(floor(o));
-    let cell = length(chunk_frame(out.slot).m0.xyz);
-    var near = ON_FACE;
-    if within > 0.0 {
-        near = clamp(within / cell, ON_FACE, 0.5);
-    } else {
-        // Exact-level placement uses 48-bit df32 chunk-relative math (`exact_cell_df`),
-        // so its rounding error is far below `bare / cell`.
-        near = min(ON_FACE, bare / cell);
-    }
-    let inside_c = all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63));
-    let into = o - vec3<f32>(c);
-    if !inside_c {
-        // One-ULP frame rounding between adjacent chunks (after `enter_volume`'s
-        // single re-placement) can land `o` just outside `[0, 64)` of `out.slot`,
-        // putting `c` inside the neighbouring chunk across the boundary. Probe
-        // `c` itself before checking `c`'s face neighbours.
-        let over_lo = max(-o, vec3<f32>(0.0));
-        let over_hi = max(o - vec3<f32>(64.0), vec3<f32>(0.0));
-        let over = max(over_lo, over_hi);
-        var c_axis = 2u;
-        if over.x >= over.y && over.x >= over.z {
-            c_axis = 0u;
-        } else if over.y >= over.z {
-            c_axis = 1u;
-        }
-        let c_sign = select(0u, 1u, over_lo[c_axis] >= over_hi[c_axis]);
-        let hit = probe_boundary_at(
-            out.key.x & 7,
-            key_level(out.key.x),
-            out.key.yzw * 64 + c,
-            clamp(into, vec3<f32>(0.0), vec3<f32>(0.999)),
-            r,
-            org,
-            within,
-            bare,
-            c_axis,
-            c_sign,
-            over[c_axis] * cell,
-        );
-        if hit.found { return hit; }
-    }
-    let solid_c = inside_c && solid_at(out.slot, c);
-    if solid_c && within <= 0.0 {
-        out.cell = c;
-        out.pair = cell_pair(out.slot, c);
-        out.found = true;
-        return out;
-    }
-    if solid_c {
-        // Recognised origin slightly inside a solid cell: resolve the closest
-        // exposed face within `near` (whose neighbour across is air) so the
-        // walk leaves it cleanly (`STEPS`) instead of binding to the wrong
-        // perpendicular axis at a tread/riser or branch-step crease.
-        var best_dist = near + 1.0;
-        var best_axis = 3u;
-        var best_sign = 0u;
+// The solid cell eye-relative `org` lies in or on a face of, in the drawn
+// cut: its own cell when solid (no walk then: the walk's first cell would
+// end it at once), else within `near_face` of a side whose neighbour across
+// is solid, in its box or in the one beside.
+// `within` (m; 0 for a ray that names no surface): how far off a face the
+// origin may lie, for a ray that says it leaves a surface the contract's
+// bound (twice `scene_surface_offset`: the offset along the surface's normal
+// plus the point's own error, which the offset bounds). `bare` (m): half the
+// contract's offset of a ray of no width at the origin, at most for one that
+// names none; the origin's place in the grid rounds finer than that by 8
+// times or more (its few ulps, 2.4e-7 |p| against `bare`'s 2e-6 |p|).
+fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
+    let spot = grid_spot(org, vec3<f32>(0.0), 0.0);
+    if !spot.ok { return no_face(); }
+    let box = place_at(spot.face, level_near(org), spot.cell, r);
+    if box.level == LOST { return no_face(); }
+    if box.level == ROCK { return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), ROCK_PAIR | box.rock, true, 3u, 0u); }
+    // The origin in the box, in cells of its level.
+    let level = u32(box.level);
+    let size = cell_size(box.level);
+    let near = near_face(size, within, bare);
+    let o = (vec3<f32>(params.faces[spot.face].cell.xyz - box.lo) + spot.at) / f32(1u << level);
+    var out = no_face();
+    if box.slot == NONE {
+        // Air: across its walls near the origin.
+        let reach = max(ON_FACE, select(bare, within, within > 0.0) / size);
+        var best = NEVER;
+        let wide = vec3<f32>((box.hi - box.lo) >> vec3<u32>(level));
         for (var axis = 0u; axis < 3u; axis++) {
-            var step = vec3<i32>(0);
-            var dist_c = 0.0;
-            if into[axis] < near {
-                step[axis] = -1;
-                dist_c = into[axis];
-            } else if into[axis] > 1.0 - near {
-                step[axis] = 1;
-                dist_c = 1.0 - into[axis];
-            } else {
-                continue;
-            }
-            if dist_c >= best_dist { continue; }
-            let n = c + step;
-            var pfr = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
-            pfr[axis] = select(0.001, 0.999, step[axis] < 0);
-            if !solid_across(out.slot, out.key, n, pfr, r) {
-                best_dist = dist_c;
-                best_axis = axis;
-                best_sign = select(0u, 1u, step[axis] > 0);
-            }
-        }
-        // Surface ray offset along a tilted depth normal can land deeper than
-        // `near` inside a solid voxel on thin trunks, branches or step creases:
-        // leave its closest exposed face (up to half a cell) instead of
-        // falling through to `START_FACE` (black). Interior rock cells have
-        // no exposed face and remain blocked.
-        if best_axis >= 3u && near < 0.5 {
-            var best_fb = 0.51;
-            for (var axis = 0u; axis < 3u; axis++) {
-                let lo_d = into[axis];
-                if lo_d < best_fb {
-                    var n = c;
-                    n[axis] -= 1;
-                    var pfr = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
-                    pfr[axis] = 0.999;
-                    if !solid_across(out.slot, out.key, n, pfr, r) {
-                        best_fb = lo_d;
-                        best_axis = axis;
-                        best_sign = 0u;
-                    }
-                }
-                let hi_d = 1.0 - into[axis];
-                if hi_d < best_fb {
-                    var n = c;
-                    n[axis] += 1;
-                    var pfr = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
-                    pfr[axis] = 0.001;
-                    if !solid_across(out.slot, out.key, n, pfr, r) {
-                        best_fb = hi_d;
-                        best_axis = axis;
-                        best_sign = 1u;
-                    }
+            for (var up = 0u; up < 2u; up++) {
+                let apart = abs(o[axis] - select(0.0, wide[axis], up == 1u));
+                if apart > reach || apart >= best { continue; }
+                var beside = spot;
+                beside.cell[axis] = select(box.lo[axis] - 1, box.hi[axis], up == 1u);
+                let hit = face_across(beside, org, r, within, bare, axis, 1u - up, apart * size);
+                if hit.found {
+                    best = apart;
+                    out = hit;
                 }
             }
-        }
-        out.cell = c;
-        out.pair = cell_pair(out.slot, c);
-        out.found = true;
-        if best_axis < 3u {
-            out.axis = best_axis;
-            out.sign = best_sign;
         }
         return out;
     }
-    var best_air_dist = near + 1.0;
+    let c = clamp(vec3<i32>(floor(o)), vec3<i32>(0), vec3<i32>(63));
+    let into = clamp(o - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0));
+    out.slot = box.slot;
+    out.key = chunk_keys[box.slot];
+    if solid_at(box.slot, c) {
+        out.cell = c;
+        out.pair = cell_pair(box.slot, c);
+        out.found = true;
+        if within <= 0.0 { return out; }
+        // A surface's origin slightly inside a solid cell: its closest
+        // exposed face within `near` (whose neighbour across is air), so the
+        // walk leaves it cleanly (`STEPS`) instead of binding to the wrong
+        // perpendicular axis at a tread and riser's crease. One offset along
+        // a tilted normal can land deeper in thin trunks, branches or steps:
+        // the closest exposed face then, up to half a cell. A cell in rock
+        // has none and stays blocked.
+        var best = 0.51;
+        for (var axis = 0u; axis < 3u; axis++) {
+            for (var up = 0u; up < 2u; up++) {
+                let apart = select(into[axis], 1.0 - into[axis], up == 1u);
+                if apart >= best { continue; }
+                var beside = spot;
+                beside.cell[axis] = box.lo[axis] + ((c[axis] + i32(up)) << level) - i32(1u - up);
+                if solid_there(beside, org, r) { continue; }
+                best = apart;
+                out.axis = axis;
+                out.sign = up;
+            }
+        }
+        return out;
+    }
+    var best = near;
     for (var axis = 0u; axis < 3u; axis++) {
-        var step = vec3<i32>(0);
-        var dist_c = 0.0;
-        if into[axis] < near {
-            step[axis] = -1;
-            dist_c = into[axis];
-        } else if into[axis] > 1.0 - near {
-            step[axis] = 1;
-            dist_c = 1.0 - into[axis];
-        } else {
+        let up = into[axis] > 0.5;
+        let apart = min(into[axis], 1.0 - into[axis]);
+        if apart >= best { continue; }
+        var n = c;
+        n[axis] += select(-1, 1, up);
+        if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) {
+            if solid_at(box.slot, n) {
+                best = apart;
+                // The origin is off the side of `n` facing back across.
+                out = SolidFace(box.slot, chunk_keys[box.slot], n, cell_pair(box.slot, n), true, axis, select(1u, 0u, up));
+            }
             continue;
         }
-        if dist_c >= best_air_dist { continue; }
-        let n = c + step;
-        let inside = all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63));
-        if inside {
-            if solid_at(out.slot, n) {
-                best_air_dist = dist_c;
-                out.cell = n;
-                out.pair = cell_pair(out.slot, n);
-                out.found = true;
-                // The origin is off the side of `n` facing back across.
-                out.axis = axis;
-                out.sign = select(0u, 1u, step[axis] < 0);
-            }
-        } else {
-            // Across a chunk side: resolve any level's neighbour (finer, same,
-            // coarser, or uniform rock) via `place_at`.
-            let p_cell = out.key.yzw * 64 + n;
-            var p_frac = clamp(into, vec3<f32>(0.0), vec3<f32>(0.999));
-            p_frac[axis] = select(0.001, 0.999, step[axis] < 0);
-            let hit = probe_boundary_at(
-                out.key.x & 7,
-                key_level(out.key.x),
-                p_cell,
-                p_frac,
-                r,
-                org,
-                within,
-                bare,
-                axis,
-                select(0u, 1u, step[axis] < 0),
-                dist_c * cell,
-            );
-            if hit.found {
-                best_air_dist = dist_c;
-                out = hit;
-            }
+        var beside = spot;
+        beside.cell[axis] = select(box.lo[axis] - 1, box.hi[axis], up);
+        let hit = face_across(beside, org, r, within, bare, axis, select(1u, 0u, up), apart * size);
+        if hit.found {
+            best = apart;
+            out = hit;
         }
     }
     // A surface ray from a natural terrain slope riser can land farther than
@@ -4651,24 +3217,18 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
     // slope normal (`leaf_normals`) so edits, walls, overhangs and feature
     // stamps keep crisp contact shadows without light leaks.
     if within > 0.0 && !out.found && near < 0.5 {
-        var best_air_fb = 0.5;
+        best = 0.5;
         for (var axis = 0u; axis < 3u; axis++) {
-            let step_sign = select(-1, 1, into[axis] > 0.5);
-            let dist_c = min(into[axis], 1.0 - into[axis]);
-            if dist_c >= best_air_fb { continue; }
+            let up = into[axis] > 0.5;
+            let apart = min(into[axis], 1.0 - into[axis]);
+            if apart >= best { continue; }
             var n = c;
-            n[axis] += step_sign;
-            if any(n < vec3<i32>(0)) || any(n > vec3<i32>(63)) { continue; }
-            if !solid_at(out.slot, n) { continue; }
-            let leaf = stored_leaf(out.slot, n);
-            if leaf == NONE { continue; }
-            if ((leaf_normals[leaf >> 1u] >> ((leaf & 1u) * 16u)) & 0xffffu) == 0u { continue; }
-            best_air_fb = dist_c;
-            out.cell = n;
-            out.pair = cell_pair(out.slot, n);
-            out.found = true;
-            out.axis = axis;
-            out.sign = select(0u, 1u, step_sign < 0);
+            n[axis] += select(-1, 1, up);
+            if any(n < vec3<i32>(0)) || any(n > vec3<i32>(63)) || !solid_at(box.slot, n) { continue; }
+            let leaf = stored_leaf(box.slot, n);
+            if leaf == NONE || ((leaf_normals[leaf >> 1u] >> ((leaf & 1u) * 16u)) & 0xffffu) == 0u { continue; }
+            best = apart;
+            out = SolidFace(box.slot, chunk_keys[box.slot], n, cell_pair(box.slot, n), true, axis, select(1u, 0u, up));
         }
     }
     return out;
@@ -4700,201 +3260,16 @@ fn lets_light_through(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     return material_transmission(slot_material(shown_material(cell_pair(s, o.yzw), s, o.yzw, false, vec3<f32>(o.yzw) + 0.5))) > 0.0;
 }
 
-// 48-bit float (hi, lo) arithmetic for Earth-scale exact-cell placement (`exact_cell_df`).
-const DF_HALF_PI: vec2<f32> = vec2<f32>(1.5707963705062866, -4.371138828673793e-08);
-const DF_QUARTER_PI: vec2<f32> = vec2<f32>(0.7853981852531433, -2.1855694143368964e-08);
-
-fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let v = s - a;
-    return vec2<f32>(s, (a - (s - v)) + (b - v));
-}
-
-fn df_quick_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    return vec2<f32>(s, b - (s - a));
-}
-
-fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let s = df_two_sum(a.x, b.x);
-    let t = df_two_sum(a.y, b.y);
-    let c = s.y + t.x;
-    let v = df_quick_sum(s.x, c);
-    return df_quick_sum(v.x, t.y + v.y);
-}
-
-fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    return df_add(a, -b);
-}
-
-fn df_split(a: f32) -> vec2<f32> {
-    let c = 4097.0 * a;
-    let big = c - a;
-    let hi = c - big;
-    return vec2<f32>(hi, a - hi);
-}
-
-fn df_two_prod(a: f32, b: f32) -> vec2<f32> {
-    let p = a * b;
-    let sa = df_split(a);
-    let sb = df_split(b);
-    let err = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
-    return vec2<f32>(p, err);
-}
-
-fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let p = df_two_prod(a.x, b.x);
-    return df_quick_sum(p.x, p.y + a.x * b.y + a.y * b.x);
-}
-
-fn df_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let q1 = a.x / b.x;
-    let r = df_sub(a, df_mul(b, vec2<f32>(q1, 0.0)));
-    let q2 = r.x / b.x;
-    let r2 = df_sub(r, df_mul(b, vec2<f32>(q2, 0.0)));
-    let q3 = r2.x / b.x;
-    return df_add(df_quick_sum(q1, q2), vec2<f32>(q3, 0.0));
-}
-
-fn df_from_u32(n: u32) -> vec2<f32> {
-    return df_quick_sum(f32(n & 0xffff0000u), f32(n & 0x0000ffffu));
-}
-
-fn df_from_i32(n: i32) -> vec2<f32> {
-    let s = select(1.0, -1.0, n < 0);
-    let u = u32(abs(n));
-    return df_from_u32(u) * s;
-}
-
-// 48-bit (sin(theta), cos(theta)) for |theta| <= pi/4: quarters angle so Taylor
-// series reaches < 1e-16 before two double-angle steps.
-fn df_sincos_quarter(theta: vec2<f32>) -> array<vec2<f32>, 2> {
-    let u = theta * 0.25;
-    let u2 = df_mul(u, u);
-    // sin(u) = u * (1 - u2/6 + u2^2/120 - u2^3/5040 + u2^4/362880 - u2^5/39916800)
-    var sp = vec2<f32>(-1.0 / 39916800.0, 0.0);
-    sp = df_add(vec2<f32>(1.0 / 362880.0, 0.0), df_mul(u2, sp));
-    sp = df_add(vec2<f32>(-1.0 / 5040.0, 0.0), df_mul(u2, sp));
-    sp = df_add(vec2<f32>(1.0 / 120.0, 0.0), df_mul(u2, sp));
-    sp = df_add(vec2<f32>(-1.0 / 6.0, 0.0), df_mul(u2, sp));
-    sp = df_add(vec2<f32>(1.0, 0.0), df_mul(u2, sp));
-    var s = df_mul(u, sp);
-    // cos(u) = 1 - u2/2 + u2^2/24 - u2^3/720 + u2^4/40320 - u2^5/3628800 + u2^6/479001600
-    var cp = vec2<f32>(1.0 / 479001600.0, 0.0);
-    cp = df_add(vec2<f32>(-1.0 / 3628800.0, 0.0), df_mul(u2, cp));
-    cp = df_add(vec2<f32>(1.0 / 40320.0, 0.0), df_mul(u2, cp));
-    cp = df_add(vec2<f32>(-1.0 / 720.0, 0.0), df_mul(u2, cp));
-    cp = df_add(vec2<f32>(1.0 / 24.0, 0.0), df_mul(u2, cp));
-    cp = df_add(vec2<f32>(-0.5, 0.0), df_mul(u2, cp));
-    var c = df_add(vec2<f32>(1.0, 0.0), df_mul(u2, cp));
-    // Double twice: u -> 2u -> 4u = theta.
-    for (var k = 0; k < 2; k++) {
-        let ns = df_mul(df_mul(vec2<f32>(2.0, 0.0), s), c);
-        let nc = df_sub(df_mul(c, c), df_mul(s, s));
-        s = ns;
-        c = nc;
-    }
-    return array<vec2<f32>, 2>(s, c);
-}
-
-fn df_axis_dot(qx: vec2<f32>, qy: vec2<f32>, qz: vec2<f32>, axis: vec3<i32>) -> vec2<f32> {
-    if axis.x != 0 { return qx * f32(axis.x); }
-    if axis.y != 0 { return qy * f32(axis.y); }
-    return qz * f32(axis.z);
-}
-
-fn df_atan_small(num: vec2<f32>, den: vec2<f32>) -> vec2<f32> {
-    if abs(num.x) <= 0.1 * abs(den.x) && den.x > 0.0 {
-        let t = df_div(num, den);
-        let t2 = df_mul(t, t);
-        var p = vec2<f32>(1.0 / 9.0, 0.0);
-        p = df_add(vec2<f32>(-1.0 / 7.0, 0.0), df_mul(t2, p));
-        p = df_add(vec2<f32>(0.2, 0.0), df_mul(t2, p));
-        p = df_add(vec2<f32>(-1.0 / 3.0, 0.0), df_mul(t2, p));
-        p = df_add(vec2<f32>(1.0, 0.0), df_mul(t2, p));
-        return df_mul(t, p);
-    }
-    return vec2<f32>(atan2(num.x, den.x), 0.0);
-}
-
-// Eye-relative `p` in exact-level grid cells relative to `base`, using 48-bit
-// `df32` chunk-relative math (`params.eye_hi/lo + p`, `tan0` / `(sin0, cos0)`
-// from `theta_0`, and exact layer offset).
-fn exact_cell_df(p: vec3<f32>, face: i32, level: i32, base: vec3<i32>) -> vec3<f32> {
-    let qx = df_add(vec2<f32>(params.eye_hi.x, params.eye_lo.x), vec2<f32>(p.x, 0.0));
-    let qy = df_add(vec2<f32>(params.eye_hi.y, params.eye_lo.y), vec2<f32>(p.y, 0.0));
-    let qz = df_add(vec2<f32>(params.eye_hi.z, params.eye_lo.z), vec2<f32>(p.z, 0.0));
-    let qn = df_axis_dot(qx, qy, qz, face_n(face));
-    let qa = df_axis_dot(qx, qy, qz, face_a(face));
-    let qb = df_axis_dot(qx, qy, qz, face_b(face));
-    let delta = df_div(df_mul(DF_HALF_PI, df_from_u32(1u << u32(level))), df_from_u32(params.table.y));
-    let ta = df_sub(df_mul(df_from_i32(base.x), delta), DF_QUARTER_PI);
-    let tb = df_sub(df_mul(df_from_i32(base.y), delta), DF_QUARTER_PI);
-    let sca = df_sincos_quarter(ta);
-    let scb = df_sincos_quarter(tb);
-    let ia = df_div(df_atan_small(df_sub(df_mul(sca[1], qa), df_mul(sca[0], qn)), df_add(df_mul(sca[1], qn), df_mul(sca[0], qa))), delta).x;
-    let jb = df_div(df_atan_small(df_sub(df_mul(scb[1], qb), df_mul(scb[0], qn)), df_add(df_mul(scb[1], qn), df_mul(scb[0], qb))), delta).x;
-    let ex = vec2<f32>(params.eye_hi.x, params.eye_lo.x);
-    let ey = vec2<f32>(params.eye_hi.y, params.eye_lo.y);
-    let ez = vec2<f32>(params.eye_hi.z, params.eye_lo.z);
-    let e_dot_p = df_add(df_add(df_mul(ex, vec2<f32>(p.x, 0.0)), df_mul(ey, vec2<f32>(p.y, 0.0))), df_mul(ez, vec2<f32>(p.z, 0.0)));
-    let p_dot_p = df_add(df_add(df_two_prod(p.x, p.x), df_two_prod(p.y, p.y)), df_two_prod(p.z, p.z));
-    let q2_r2 = df_add(vec2<f32>(params.planet.w, 0.0), df_add(df_mul(vec2<f32>(2.0, 0.0), e_dot_p), p_dot_p));
-    let layer_size = df_mul(vec2<f32>(params.planet.y, 0.0), df_from_u32(1u << u32(level)));
-    let h0 = df_mul(df_from_i32(base.z), layer_size);
-    let r_df = vec2<f32>(params.planet.x, 0.0);
-    let r0 = df_add(r_df, h0);
-    let diff = df_sub(q2_r2, df_mul(h0, df_add(df_mul(vec2<f32>(2.0, 0.0), r_df), h0)));
-    let rq = sqrt(max(r0.x * r0.x + diff.x, 0.0));
-    let k = df_div(diff, df_mul(vec2<f32>(rq + r0.x, 0.0), layer_size)).x;
-    return vec3<f32>(ia, jb, k);
-}
-
-// Eye-relative point `p` in the cells of chunk `slot` (key `key`),
-// continuous: in its frame below the exact levels, in the grid's own cells
-// at them (`exact_cell_df`: 48-bit chunk-relative math).
-fn cell_point(slot: u32, key: vec4<i32>, p: vec3<f32>) -> vec3<f32> {
-    let level = key_level(key.x);
-    if exact_level(level) {
-        return exact_cell_df(p, key.x & 7, level, key.yzw * 64);
-    }
-    let f = chunk_frame(slot);
-    return vec3<f32>(f.i0.w, f.i1.w, f.i2.w) + vec3<f32>(dot(f.i0.xyz, p), dot(f.i1.xyz, p), dot(f.i2.xyz, p));
-}
-
-// Where a ray from eye-relative `org` along `dir` (the volume's frame)
-// leaves cell `c` of chunk `slot` (key `key`; `c` may lie past its sides),
-// a hundredth of a cell past its face: in the chunk's frame below the
-// exact levels, by the grid's own cell sides at them (`box_exit`).
-fn cell_exit(slot: u32, key: vec4<i32>, c: vec3<i32>, org: vec3<f32>, dir: vec3<f32>) -> f32 {
-    let level = key_level(key.x);
-    if exact_level(level) {
-        let at = key.yzw * 64 + c;
-        let s = box_exit(exact_ray(org, dir), key.x & 7, level, at, at + vec3<i32>(1), 0.0);
-        return max(s.t1, 0.0) + 0.01 * params.planet.y * f32(1u << u32(level));
-    }
-    let f = chunk_frame(slot);
-    let o = cell_point(slot, key, org);
-    let d = vec3<f32>(dot(f.i0.xyz, dir), dot(f.i1.xyz, dir), dot(f.i2.xyz, dir));
-    let side = vec3<f32>(c) + select(vec3<f32>(0.0), vec3<f32>(1.0), d > vec3<f32>(0.0));
-    let far = select((side - o) / d, vec3<f32>(1e30), d == vec3<f32>(0.0));
-    return max(min(far.x, min(far.y, far.z)), 0.0) + 0.01 * length(f.m0.xyz);
-}
-
 // Where each ray of a nearest-hit stream starts in this volume
 // (`ray_enter_nearest`, a row a ray, or `ray_enter_runs`, a row a run of
-// rays from one origin; read by the walk's kernel after it):
-// the entry (`enter_volume`, `placing_chunk`, `on_solid_face`) and the walk
-// run as kernels of their own, so the walk's keeps the registers of
-// the old GI probe walk's (1.39 ms fused, 1.32 ms split, on 174 080 GI rays). `key`, `lo.xyz`,
-// `hi.xyz`: the walk's start (`Walk`), `lo.w` its chunk, `hi.w` what it is
-// (`START_*`); `at`: the time it starts at (bits), its hit pair, its cell
-// (6 bits an axis), and whether the walk starts in a chunk (`Walk::real`,
-// bit 0; THROUGH: past a cell that lets light through, from its face).
+// rays from one origin; read by the walk's kernel after it): the entry
+// (`enter_volume`, `on_solid_face`) and the walk run as kernels of their
+// own, so the walk's keeps its registers. `what`: START_* (x) and the
+// chunk of a solid cell the ray starts in (y); `at`: the time it starts at
+// (bits), its hit pair, its cell (6 bits an axis), and what it leaves
+// (THROUGH, STEPS, ON_TERRAIN).
 struct RayStart {
-    key: vec4<i32>,
-    lo: vec4<i32>,
-    hi: vec4<i32>,
+    what: vec4<i32>,
     at: vec4<u32>,
 }
 @group(1) @binding(73) var<storage, read_write> ray_starts: array<RayStart>;
@@ -4907,9 +3282,8 @@ struct RayStart {
 // or this tracer's own hits.
 @group(1) @binding(75) var<storage, read> stream_origins: array<u32>;
 
-// A walk from `at.x`; rock where it enters it (from inside where it starts
-// there); no ray, or one that misses the volume; on a solid cell's face
-// (inside, in cell `at.z` of chunk `lo.w`).
+// A walk from `at.x`; rock where it starts; no ray, or one that misses the
+// volume; on a solid cell's face (inside, in cell `at.z` of chunk `what.y`).
 const START_WALK: i32 = 0;
 const START_ROCK: i32 = 1;
 const START_MISS: i32 = 2;
@@ -4931,7 +3305,7 @@ const STEPS: u32 = 4u;
 const ON_TERRAIN: u32 = 8u;
 
 fn start_missed() -> RayStart {
-    return RayStart(vec4<i32>(0), vec4<i32>(0), vec4<i32>(0, 0, 0, START_MISS), vec4<u32>(0u));
+    return RayStart(vec4<i32>(START_MISS, 0, 0, 0), vec4<u32>(0u));
 }
 
 // How eye-relative `org`, found at smooth cell `face` (`on_solid_face`),
@@ -4949,14 +3323,13 @@ fn on_ground(face: SolidFace, org: vec3<f32>, dir: vec3<f32>, within: f32, bare:
     if owner.x < 0 { return OnGround(true, true, 0.0); }
     let slot = u32(owner.x);
     let key = chunk_keys[slot];
-    let f = cell_frame(slot, owner.yzw);
-    let o = cell_point(slot, key, org);
-    let cell = length(f.m2.xyz);
+    let o = cell_point(key, org);
+    let cell = cell_size(key_level(key.x));
     let deep = smooth_depth(slot, owner.yzw, o) * cell;
     // Of a ray that names no surface: in the ground, or on it.
     if within <= 0.0 { return OnGround(deep >= -min(bare, ON_FACE * cell), true, 0.0); }
     if deep < -within { return OnGround(false, false, 0.0); }
-    let n = smooth_normal(slot, key, owner.yzw, o, f, false);
+    let n = smooth_normal(slot, key, owner.yzw, o, cell_axes(slot, owner.yzw), false);
     let rise = dot(n, dir);
     // Past the depth the origin's own error explains, or into the ground.
     if deep > max(within, 0.5 * cell) || dot(n, n) == 0.0 { return OnGround(true, true, 0.0); }
@@ -4974,103 +3347,68 @@ fn on_ground(face: SolidFace, org: vec3<f32>, dir: vec3<f32>, within: f32, bare:
 fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart {
     var out = start_missed();
     let org = stream_origin(ray);
-    let e = enter_volume(org, to_local(ray.dir), reach, fade_dither(vec2<u32>(index & 63u, index >> 6u)));
-    if e.kind == 2u { return out; }
-    out.at.x = bitcast<u32>(e.t);
-    if e.kind == 1u {
-        if e.t < reach { out.hi.w = START_ROCK; }
-        out.at.y = e.rock;
-        return out;
-    }
+    let dir = to_local(ray.dir);
+    var start = enter_volume(org, dir, reach);
+    if start < 0.0 { return out; }
     // From the origin itself (it starts in the volume) on a solid cell's
     // face: in the cell; a cell that lets light through (`lets_light_through`)
     // is passed, the walk starting where the ray leaves it (THROUGH).
-    var w = e.walk;
-    var start = e.t;
-    var through = 0u;
-    if e.t <= 0.0 {
+    if start == 0.0 {
         let bare = 0.5 * scene_surface_offset(ray.origin, 0.0);
-        var face = on_solid_face(e.walk, org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within, bare);
+        var face = on_solid_face(org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within, bare);
         // A smooth cell is found by its samples; whether the origin is on or
         // in its ground, and where the ray leaves it, by their blend.
         var ground = OnGround(face.found, true, 0.0);
         if SMOOTH && face.found && face.slot != NONE {
-            ground = on_ground(face, org, to_local(ray.dir), within, bare);
+            ground = on_ground(face, org, dir, within, bare);
             face.found = ground.on;
         }
         if face.found {
             if face.slot != NONE && lets_light_through(face.slot, face.key, face.cell) {
-                // Placed again where the ray leaves the cell (in the chunk
-                // beside, for a cell past the start chunk's side).
-                let dir = to_local(ray.dir);
-                let past = cell_exit(face.slot, face.key, face.cell, org, dir);
-                if past >= reach { return out; }
-                let p = enter_volume(org + dir * past, dir, reach - past, fade_dither(vec2<u32>(index & 63u, index >> 6u)));
-                if p.kind == 2u { return out; }
-                if p.kind == 1u {
-                    out.at.x = bitcast<u32>(past + p.t);
-                    if past + p.t < reach { out.hi.w = START_ROCK; }
-                    out.at.y = p.rock;
-                    return out;
-                }
-                w = p.walk;
-                start = past + p.t;
-                through = THROUGH;
+                start = cell_exit(face.key, face.cell, org, dir);
+                if start >= reach { return out; }
+                out.at.w = THROUGH;
             } else if within > 0.0 && select(face.axis < 3u, !ground.inside, SMOOTH) {
                 // Off the terrain's own face: walked from the origin, the
                 // face kept for the steps it stands among (`steps_start`;
-                // none known in a Solid node beside). If rounding or
-                // a tilted shading normal landed `org` slightly inside a solid
-                // cell on its exposed face and the ray leaves that face, nudge
-                // `start` past the face plane into the adjacent air cell.
+                // none known in a Solid node beside).
+                out.at.w = ON_TERRAIN;
                 if face.slot != NONE {
-                    let o = cell_owner(face.slot, face.key, face.cell);
-                    if o.x >= 0 {
-                        COUNT(252)
-                        let c = vec3<u32>(o.yzw);
-                        out.at.y = c.x | (c.y << 6u) | (c.z << 12u) | (face.axis << 18u) | (face.sign << 20u);
-                        out.at.z = u32(o.x);
-                        through = STEPS;
-                        let fslot = u32(o.x);
-                        let fcell = o.yzw;
-                        let pt = cell_point(fslot, chunk_keys[fslot], org);
-                        if SMOOTH {
-                            start = max(start, ground.leave);
-                        } else if all(fcell >= vec3<i32>(0)) && all(fcell <= vec3<i32>(63)) && all(vec3<i32>(floor(pt)) == fcell) && solid_at(fslot, fcell) {
-                            let cf = cell_frame(fslot, fcell);
-                            let dir_l = to_local(ray.dir);
-                            let d_cell = dot(select(select(cf.i2.xyz, cf.i1.xyz, face.axis == 1u), cf.i0.xyz, face.axis == 0u), dir_l);
-                            let axis_m = length(select(select(cf.m2.xyz, cf.m1.xyz, face.axis == 1u), cf.m0.xyz, face.axis == 0u));
-                            let plane = f32(fcell[face.axis]) + f32(face.sign);
-                            if (face.sign == 1u && d_cell > 1e-6) || (face.sign == 0u && d_cell < -1e-6) {
-                                let nudge = (plane - pt[face.axis]) / d_cell + 2e-3 * axis_m;
-                                start = max(start, min(nudge, 0.5 * axis_m));
+                    COUNT(252)
+                    let c = vec3<u32>(face.cell);
+                    out.at.y = c.x | (c.y << 6u) | (c.z << 12u) | (face.axis << 18u) | (face.sign << 20u);
+                    out.at.z = face.slot;
+                    out.at.w = STEPS;
+                    if SMOOTH {
+                        start = ground.leave;
+                    } else {
+                        // Rounding, or a tilted shading normal, can land the
+                        // origin slightly inside the solid cell on its exposed
+                        // face: a ray that leaves that face starts past it, in
+                        // the air cell beside.
+                        let o = cell_point(face.key, org);
+                        if all(vec3<i32>(floor(o)) == face.cell) {
+                            let axes = cell_axes(face.slot, face.cell);
+                            let inverse = select(select(axes.i2, axes.i1, face.axis == 1u), axes.i0, face.axis == 0u);
+                            let rate = dot(inverse, dir);
+                            let deep = f32(face.cell[face.axis]) + f32(face.sign) - o[face.axis];
+                            if abs(rate) * cell_size(key_level(face.key.x)) > 1e-6 && (rate > 0.0) == (face.sign == 1u) {
+                                let size = cell_size(key_level(face.key.x));
+                                start = min(deep / rate + 2e-3 * size, 0.5 * size);
                             }
                         }
-                    } else {
-                        through = ON_TERRAIN;
                     }
-                } else {
-                    through = ON_TERRAIN;
                 }
-            } else if face.slot == NONE {
-                out.hi.w = START_ROCK;
-                out.at = vec4<u32>(0u, face.pair, 0u, 0u);
-                return out;
             } else {
+                out.what = vec4<i32>(select(START_FACE, START_ROCK, face.slot == NONE), bitcast<i32>(face.slot), 0, 0);
                 let c = vec3<u32>(clamp(face.cell, vec3<i32>(0), vec3<i32>(63)));
-                out.hi.w = START_FACE;
-                out.lo.w = i32(face.slot);
                 out.at = vec4<u32>(0u, face.pair, c.x | (c.y << 6u) | (c.z << 12u), 0u);
                 return out;
             }
         }
     }
     out.at.x = bitcast<u32>(start);
-    out.key = w.key;
-    out.lo = vec4<i32>(w.lo, i32(w.slot));
-    out.hi = vec4<i32>(w.hi, START_WALK);
-    out.at.w = u32(w.real) | through;
+    out.what.x = START_WALK;
     return out;
 }
 
@@ -5084,14 +3422,14 @@ struct StreamEnd {
 
 fn stream_walk(index: u32, ray: SceneRay, s: RayStart, reach: f32) -> StreamEnd {
     let t = bitcast<f32>(s.at.x);
-    if s.hi.w != START_WALK {
+    if s.what.x != START_WALK {
         let c = vec3<i32>(vec3<u32>(s.at.z, s.at.z >> 6u, s.at.z >> 12u) & vec3<u32>(63u));
-        let slot = select(NONE, u32(s.lo.w), s.hi.w == START_FACE);
-        return StreamEnd(s.hi.w != START_MISS && t < reach, WalkEnd(true, t, slot, c, 0u, 0u, s.at.y), s.hi.w == START_FACE || t <= 0.0);
+        return StreamEnd(s.what.x != START_MISS && t < reach, WalkEnd(true, t, bitcast<u32>(s.what.y), c, 0u, 0u, s.at.y), true);
     }
     let q = vec2<u32>(index & 63u, index >> 6u);
-    let start = Walk(u32(s.lo.w), s.key, s.lo.xyz, s.hi.xyz, (s.at.w & 1u) != 0u);
-    let end = walk(start, stream_origin(ray), to_local(ray.dir), t, reach, fade_dither(q), stream_boxes(), false, q);
+    let org = stream_origin(ray);
+    let dir = to_local(ray.dir);
+    let end = walk(org, dir, t, reach, fade_dither(q), stream_boxes(), level_near(org + dir * t), NONE, false, q);
     // Its first cell solid where it starts: from inside.
     return StreamEnd(end.hit && end.t < reach, end, end.t <= 0.0);
 }
@@ -5132,17 +3470,17 @@ fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
     var s = start_missed();
     if ray.t_max <= 0.0 {
         // No first ray: the others place themselves.
-        s.hi.w = START_RAYS;
+        s.what.x = START_RAYS;
     } else if stream_sees(ray) {
         s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), stream_within(ray, origin));
-        if s.hi.w != START_MISS && bitcast<f32>(s.at.x) > 0.0 && (s.at.w & STEPS) == 0u { s.hi.w = START_RAYS; }
+        if s.what.x != START_MISS && bitcast<f32>(s.at.x) > 0.0 && (s.at.w & STEPS) == 0u { s.what.x = START_RAYS; }
     }
     run_starts[row] = s;
 }
 
 // Whether ray `index` starts from its run's row (`ray_enter_runs`).
 fn run_start(index: u32) -> bool {
-    return stream_run() > 1u && run_starts[index / stream_run()].hi.w != START_RAYS;
+    return stream_run() > 1u && run_starts[index / stream_run()].what.x != START_RAYS;
 }
 
 // The starts of a nearest-hit stream's rays, within what each row leaves
@@ -5166,9 +3504,9 @@ fn ray_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if row >= ray_header.count { return; }
     var start: RayStart;
     if run_start(row) { start = run_starts[row / stream_run()]; } else { start = ray_starts[row]; }
-    if start.hi.w == START_MISS { return; }
+    if start.what.x == START_MISS { return; }
     let ray = stream_rays[row];
-    if start.hi.w == START_WALK && (start.at.w & STEPS) != 0u {
+    if start.what.x == START_WALK && (start.at.w & STEPS) != 0u {
         start.at.x = bitcast<u32>(max(bitcast<f32>(start.at.x), steps_start(start, ray)));
     }
     let s = stream_walk(row, ray, start, scene_hit_reach(ray, stream_hits[row]));
@@ -5428,7 +3766,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     var start = stream_enter(i, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface));
     // A ray from a cell that lets light through starts past it, one from
     // its own steps past them: the pages answer from there too.
-    let walks = start.hi.w == START_WALK;
+    let walks = start.what.x == START_WALK;
     var past = select(0.0, bitcast<f32>(start.at.x), walks && (start.at.w & THROUGH) != 0u);
     var skip = -1.0;
     var receiver_n = vec3<f32>(0.0);
@@ -5519,9 +3857,13 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
         max(scene_ray_footprint(ray, hit.t), 0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     f.position = stream_origin(ray) + f.dir * hit.t;
     f.normal = -f.dir;
-    f.shading = -f.dir;
+    if f.slot == NONE && !scene_hit_inside(hit) {
+        // Rock met before any chunk: the side of the grid it was met by.
+        f.normal = grid_axis(f.position, f.axis) * select(-1.0, 1.0, f.sign == 1u);
+    }
+    f.shading = f.normal;
     if f.slot != NONE {
-        f.material = shown_material(pair, f.slot, f.cell, f.axis == 2u && f.sign == 1u, cell_point(f.slot, chunk_keys[f.slot], f.position));
+        f.material = shown_material(pair, f.slot, f.cell, f.axis == 2u && f.sign == 1u, cell_point(chunk_keys[f.slot], f.position));
         if !scene_hit_inside(hit) {
             let rule = face_rule(f.slot, f.cell, f.axis, f.sign, f.position, f.footprint, vec3<f32>(0.0));
             var lit = rule.f;
@@ -5545,8 +3887,7 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
 fn diffuse_surface(f: StreamFace) -> SurfaceData {
     var at = f.position;
     if f.slot != NONE {
-        let c = cell_frame(f.slot, f.cell);
-        at = vec3<f32>(c.m0.w, c.m1.w, c.m2.w) + mat3x3<f32>(c.m0.xyz, c.m1.xyz, c.m2.xyz) * (vec3<f32>(f.cell) + 0.5);
+        at = cell_centre(cell_axes(f.slot, f.cell), f.cell, cell_point(chunk_keys[f.slot], f.position), f.position);
     }
     let p = params.eye_domain.xyz + vec3<i32>(floor(params.eye_domain_frac.xyz + at / DOMAIN_UNIT));
     let albedo = clamp(material_albedo(f.material, p, 0.0, f.footprint, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));

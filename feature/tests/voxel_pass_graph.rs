@@ -2011,38 +2011,35 @@ fn spawn_box(world: &mut pulsar_scenedb::World, centre: Vec3, half: Vec3, colour
     world.insert(entity, object);
 }
 
-/// Earth-scale (`R = 6,360,000 m`) zero-width rays leaving `exact_level`
-/// voxel faces with `Stream::with_origins()` (`SceneHit::origin` or
-/// `ORIGIN_SURFACE`) at `surface_offset(p, 0.0)`: 48-bit `df32` chunk-relative
-/// `exact_cell_df` math and `on_solid_face`'s exposed-face resolution
-/// (`within > 0.0`) must let every outward grazing ray walk cleanly without
+/// Earth-scale (`R = 6,360,000 m`) zero-width rays leaving coarse voxel
+/// faces (820 m cells and wider) with `Stream::with_origins()`
+/// (`SceneHit::origin` or `ORIGIN_SURFACE`) at `surface_offset(p, 0.0)`: the
+/// grid measured from the eye (`cell_point`) and `on_solid_face`'s
+/// exposed-face resolution (`within > 0.0`) must let every outward grazing ray walk cleanly without
 /// false self-hit or self-occlusion, while a zero-width ray starting inside the
 /// same face without an origin still reports `inside` (`t == 0.0`).
 #[test]
-fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
+fn earth_scale_zero_width_origin_rays_leave_cleanly() {
     use helio_frame_api::rays::stream::{
         surface_offset, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, SurfaceDetail,
         TracerId, MASK_ALL,
     };
     use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};
     use helio_pass_voxel_planet::chunks::{
-        exact_level, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+        residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
     };
 
     let _gpu = gpu_serial();
     let Some(gpu) = common::gpu() else {
-        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: earth_scale_zero_width_exact_cell");
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: earth_scale_zero_width_origin_rays");
         return;
     };
 
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
     let grid = planet.grid();
-    let exact = exact_level(grid);
-    assert!(
-        exact < grid.levels(),
-        "default Earth planet must have exact_level < {} (got {exact})",
-        grid.levels()
-    );
+    // 820 m cells.
+    let coarse = 13;
+    assert!(coarse < grid.levels());
 
     let mut chunks = ChunkWorld::of_planet(
         &gpu.device,
@@ -2063,7 +2060,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     chunks.sync_edits(VolumeId(0), &planet);
 
     // Orbital viewpoint 250 km over a sloped spot so every resident surface
-    // chunk in front of the eye is at `exact_level` or coarser.
+    // chunk in front of the eye is of `coarse` cells or wider.
     let dir = glam::DVec3::new(0.37, 0.81, 0.45).normalize();
     let up = planet.surface_point(dir, 0.0).normalize();
     let eye = planet.surface_point(dir, 250_000.0);
@@ -2126,17 +2123,17 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     }
     assert!(settled, "Earth-scale orbital residency did not settle");
 
-    // Verify exact-level chunks are actually present in the resident set.
-    let exact_chunks = (0..chunks.chunk_count() as u32)
+    // Verify coarse chunks are actually present in the resident set.
+    let coarse_chunks = (0..chunks.chunk_count() as u32)
         .filter_map(|slot| chunks.chunk_at(slot))
-        .filter(|(key, _)| key.level >= exact)
+        .filter(|(key, _)| key.level >= coarse)
         .count();
     assert!(
-        exact_chunks > 0,
-        "expected resident chunks at exact_level >= {exact}"
+        coarse_chunks > 0,
+        "expected resident chunks of level >= {coarse}"
     );
 
-    // 1. Primary Nearest rays hitting the Earth-scale exact-level terrain.
+    // 1. Primary Nearest rays hitting the coarse terrain.
     let mut primary_rays = Vec::new();
     for iy in -6..=6 {
         for ix in -6..=6 {
@@ -2171,7 +2168,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     }
     assert!(
         samples.len() >= 50,
-        "expected >= 50 exact-level primary hits, got {}",
+        "expected >= 50 coarse primary hits, got {}",
         samples.len()
     );
 
@@ -2220,7 +2217,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
             .to_vec()
         };
 
-    // 2. Zero-width grazing rays leaving exact-level hits at `surface_offset(p - eye, 0.0)`
+    // 2. Zero-width grazing rays leaving coarse hits at `surface_offset(p - eye, 0.0)`
     //    with `Stream::with_origins()` carrying either the hit's exact origin word or
     //    `SceneHit::ORIGIN_SURFACE`.
     let mut rays = Vec::with_capacity(samples.len() * 2);
@@ -2285,13 +2282,13 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
         .count();
 
     eprintln!(
-        "Earth-scale exact_level ({} rays): self_hit exact={self_hit_exact} surface={self_hit_surface}; \
+        "Earth-scale, level 13 on ({} rays): self_hit exact={self_hit_exact} surface={self_hit_surface}; \
          self_occluded exact={self_occl_exact} surface={self_occl_surface} (distant_terrain_occluded exact={blocked_exact} surface={blocked_surface})",
         rays.len()
     );
     assert_eq!(
         self_hit_exact, 0,
-        "exact-cell origin zero-width Nearest rays hit inside on departure"
+        "named-origin zero-width Nearest rays hit inside on departure"
     );
     assert_eq!(
         self_hit_surface, 0,
@@ -2299,7 +2296,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     );
     assert_eq!(
         self_occl_exact, 0,
-        "exact-cell origin zero-width Occlusion rays self-occluded on departure"
+        "named-origin zero-width Occlusion rays self-occluded on departure"
     );
     assert_eq!(
         self_occl_surface, 0,

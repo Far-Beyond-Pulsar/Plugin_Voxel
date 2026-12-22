@@ -361,13 +361,12 @@ struct ChunkJob {
     detail: u32,
 }
 
-/// `ChunkStatic` of chunk_draw.wgsl: a chunk's frame, written when it is
-/// generated (its layers when they are read back).
+/// `ChunkStatic` of chunk_draw.wgsl: a chunk's raster box, written when it
+/// is generated (its layers when they are read back).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ChunkStatic {
     m: [[f32; 4]; 3],
-    inv: [[f32; 4]; 3],
     origin_hi: [f32; 4],
     origin_lo: [f32; 4],
     /// Lowest and one past the highest occupied layer, slot (bits), flags
@@ -376,13 +375,9 @@ struct ChunkStatic {
 }
 
 /// A chunk record's size in vec4s (`chunk_records.wgsl`):
-/// its slot, its `ChunkStatic` (9), its key; and in bytes.
+/// its slot, its `ChunkStatic` (6), its key; and in bytes.
 const RECORD_VEC4S: usize = 2 + std::mem::size_of::<ChunkStatic>() / 16;
 const RECORD_BYTES: usize = RECORD_VEC4S * 16;
-
-/// A volume's eye column (face, i, j), first exact level and form, as
-/// its anchor was placed for (`ChunkWorld::place_anchors`).
-type AnchorColumn = ((u8, i32, i32), u32, bool);
 
 /// `RAY_VOLUME_MOVABLE` of chunk_draw.wgsl: a volume's ray parameters'
 /// `volume.w` when it has moved since it was added.
@@ -436,13 +431,11 @@ struct DrawParams {
     /// over the ceiling), from f64; z: a plane's eye height over its band's
     /// bottom (its world's lowest solid).
     ceiling: [f32; 4],
-    /// The planet's radius and voxel (m), its first exact level
-    /// ([`exact_level`]), the eye's squared radius less the planet's (from
-    /// f64).
+    /// The planet's radius and voxel (m); by how many of its cells a ray's
+    /// way across a base chunk bends ([`bend`]); a base cell's angle.
     planet: [f32; 4],
-    /// x: the octree's coarsest level; y: nodes fading; z: the chunk an
-    /// eye under the ground walks from; w: the volume's anchor
-    /// (`ChunkWorld::place_anchors`).
+    /// x: the octree's coarsest level; y: nodes fading; z: the chunk over
+    /// an eye under the ground.
     cut: [u32; 4],
     /// x: the sky rays' reach (m) with GI probes, else 0; y: the sun's
     /// angular radius (radians); z: the cosine of the atmosphere's
@@ -481,6 +474,8 @@ struct DrawParams {
     cull: [u32; 4],
     /// Optional camera clip plane in this volume's eye-relative frame.
     clip_plane: [f32; 4],
+    /// The eye on each face's grid.
+    faces: [FaceEye; 6],
 }
 
 /// A pass rectangle's origin's alignment (pixels): whole workgroups of
@@ -646,105 +641,70 @@ struct ChunkMaterials {
     detail: [f32; 4],
 }
 
-/// A chunk's affine frame: world = origin + m * cell coordinates.
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    origin: DVec3,
-    m: DMat3,
-    inv: DMat3,
+/// `FaceEye` of chunk_grid.wgsl: an eye on one face's grid.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct FaceEye {
+    /// For each index, in the plane of its axis and the face's normal: the
+    /// cosine and the sine of the eye's angle from the normal, its distance
+    /// from the centre line, and where in its cell it is.
+    index: [[f32; 4]; 2],
+    /// Its cell; where in its layer (f32 bits).
+    cell: [i32; 4],
 }
 
-/// The affine frame of chunk `cz` over `tile`: the grid mapping's central
-/// differences across the chunk, about its middle column at height `z`
-/// (cells in the chunk: its columns' mean top, its ground). Across a chunk
-/// the sphere curves `512 x cell / radius` of a cell from it (0.5 at the
-/// coarsest level on Earth, where tiles span 600 km), and columns, which
-/// meet at the planet's centre, lean `32 x cell / radius` a cell from it
-/// per cell of height: about the ground neighbours agree to a twentieth of
-/// a cell, about a 64-cell chunk's middle they parted by cells where the
-/// ground lay far below it (docs/chunk-octree.md).
-fn chunk_frame(grid: &Grid, tile: Footprint, cz: i32, z: f64) -> Frame {
-    let s = f64::from(1u32 << tile.level);
-    let half = f64::from(CHUNK / 2) * s;
-    let centre = [
-        f64::from(tile.cx * CHUNK) * s + half,
-        f64::from(tile.cy * CHUNK) * s + half,
-        (f64::from(cz * CHUNK) + z) * s,
-    ];
-    let at = |d: [f64; 3]| {
-        grid.position(
-            tile.face,
-            [centre[0] + d[0], centre[1] + d[1], centre[2] + d[2]],
-        )
-    };
-    let n = f64::from(CHUNK);
-    let u = (at([half, 0.0, 0.0]) - at([-half, 0.0, 0.0])) / n;
-    let v = (at([0.0, half, 0.0]) - at([0.0, -half, 0.0])) / n;
-    let w = (at([0.0, 0.0, half]) - at([0.0, 0.0, -half])) / n;
-    let m = DMat3::from_cols(u, v, w);
-    Frame {
-        origin: at([0.0; 3]) - m * DVec3::new(n / 2.0, n / 2.0, z),
-        m,
-        inv: m.inverse(),
-    }
-}
-
-/// The first level drawing walks in the grid's own cells (chunk_draw.wgsl
-/// `exact_level`), not in chunks' affine frames: where a frame strays from
-/// the sphere by a twentieth of a cell across a chunk (512 x cell /
-/// radius: a height and a slope a cell's haze and light show), and
-/// planet-centred f32 positions err by under a fiftieth of one. Level 13
-/// on an Earth at 0.1 m voxels (820 m cells), level 2 on a 3 km world.
-/// None on a plane.
-pub fn exact_level(grid: &Grid) -> u32 {
-    if grid.is_plane() {
-        return u32::MAX;
-    }
-    (0..grid.levels())
-        .find(|&level| {
-            let cell = grid.level_size(level);
-            512.0 * cell / grid.radius() >= 0.05
-                && cell >= 50.0 * grid.radius() * f64::from(f32::EPSILON)
-        })
-        .unwrap_or(grid.levels())
-}
-
-/// Cells an exact chunk's own cells reach past its frame's box (its raster
-/// box grows by them): the grid's points over its occupied layers in its
-/// frame, beyond the box, and half a cell.
-fn reach_past(grid: &Grid, tile: Footprint, cz: i32, frame: &Frame, z: (f32, f32)) -> f32 {
-    let s = f64::from(1u32 << tile.level);
-    let mut excess = 0.0f64;
-    for a in 0..=8 {
-        for b in 0..=8 {
-            for k in [z.0, z.1] {
-                let local = DVec3::new(f64::from(a * 8), f64::from(b * 8), f64::from(k));
-                let at = grid.position(
-                    tile.face,
-                    [
-                        (f64::from(tile.cx * CHUNK) + local.x) * s,
-                        (f64::from(tile.cy * CHUNK) + local.y) * s,
-                        (f64::from(cz * CHUNK) + local.z) * s,
-                    ],
-                );
-                let f = frame.inv * (at - frame.origin);
-                excess = excess
-                    .max(-f.x)
-                    .max(f.x - 64.0)
-                    .max(-f.y)
-                    .max(f.y - 64.0)
-                    .max(f64::from(z.0) - f.z)
-                    .max(f.z - f64::from(z.1));
-            }
+impl FaceEye {
+    /// The eye at `eye` (the volume's frame) on `face` of `grid`. The whole
+    /// parts are exact and the fractions from f64: the shader places cells
+    /// by their difference, to the precision of their distance.
+    fn new(grid: &Grid, face: u8, eye: DVec3) -> Self {
+        let [n, a, b] = crate::grid::face_axes(face);
+        let layer = grid.height(eye) / grid.voxel_size();
+        // An eye very high: the rest in the fraction.
+        let k = layer.floor().clamp(-1e9, 1e9);
+        let mut out = Self {
+            cell: [0, 0, k as i32, ((layer - k) as f32).to_bits() as i32],
+            ..Self::default()
+        };
+        for (axis, along) in [a, b].into_iter().enumerate() {
+            let (across, normal) = (eye.dot(along), eye.dot(n));
+            let (at, [c, s, r]) = if grid.is_plane() {
+                (
+                    across / grid.voxel_size() + f64::from(grid.origin_index()),
+                    [1.0, 0.0, 0.0],
+                )
+            } else {
+                let angle = across.atan2(normal);
+                (
+                    grid.index_of_angle(angle),
+                    [angle.cos(), angle.sin(), across.hypot(normal)],
+                )
+            };
+            out.cell[axis] = at.floor() as i32;
+            out.index[axis] = [c, s, r, at - at.floor()].map(|v| v as f32);
         }
+        out
     }
-    (excess + 0.5) as f32
 }
 
-/// Chunk `cz` of `tile` in `slot` as drawing reads it, with occupied layers
-/// `z` and its frame made about height `about` (cells in the chunk); at an
-/// exact level (from `exact`) how far its cells reach past the frame's box
-/// (m.x_axis.w).
+/// By how many cells a straight way across a chunk of `level` bends from a
+/// line in the grid's cells: a chunk's chord over the sphere. Half a cell at
+/// an Earth's coarsest level, whose tiles span 600 km. None on a plane.
+fn bend(grid: &Grid, level: u32) -> f64 {
+    if grid.is_plane() {
+        return 0.0;
+    }
+    let chunk = f64::from(CHUNK);
+    chunk * chunk / 8.0 * grid.level_size(level) / grid.radius()
+}
+
+/// The raster box of chunk `cz` over `tile` (`ChunkStatic`), in `slot`, with
+/// occupied layers `z`: the grid mapping's central differences across the
+/// chunk, about its middle column at height `about` (cells in the chunk: its
+/// columns' mean top, its ground), as one affine map. Columns meet at the
+/// planet's centre and lean from it: about the ground it holds the cells it
+/// is drawn for, and where they bend from it by more than `SEED_REACH`
+/// allows for it says how far they reach past it (m.x_axis.w).
 fn chunk_static(
     grid: &Grid,
     tile: Footprint,
@@ -752,27 +712,55 @@ fn chunk_static(
     slot: u32,
     z: (f32, f32),
     about: f32,
-    exact: u32,
 ) -> ChunkStatic {
-    let frame = chunk_frame(grid, tile, cz, f64::from(about));
-    let (m, inv) = (frame.m.as_mat3(), frame.inv.as_mat3());
-    let (origin_hi, origin_lo) = split(frame.origin);
-    let flags = u32::from(frame.m.determinant() < 0.0) | (tile.level << 8);
-    let grow = if tile.level >= exact {
-        reach_past(grid, tile, cz, &frame, z)
-    } else {
-        0.0
+    let s = f64::from(1u32 << tile.level);
+    let n = f64::from(CHUNK);
+    // A point of the chunk's cells.
+    let point = |p: DVec3| {
+        grid.position(
+            tile.face,
+            [
+                (f64::from(tile.cx) * n + p.x) * s,
+                (f64::from(tile.cy) * n + p.y) * s,
+                (f64::from(cz) * n + p.z) * s,
+            ],
+        )
     };
+    let centre = DVec3::new(n / 2.0, n / 2.0, f64::from(about));
+    let across =
+        |axis: DVec3| (point(centre + axis * n / 2.0) - point(centre - axis * n / 2.0)) / n;
+    let m = DMat3::from_cols(across(DVec3::X), across(DVec3::Y), across(DVec3::Z));
+    let origin = point(centre) - m * centre;
+    let reach = if bend(grid, tile.level) < 0.05 {
+        0.0
+    } else {
+        // The grid's points over its occupied layers in the box's cells,
+        // beyond them, and half a cell.
+        let inverse = m.inverse();
+        let mut past = 0.0f64;
+        for a in 0..=8 {
+            for b in 0..=8 {
+                for k in [z.0, z.1] {
+                    let cell = DVec3::new(f64::from(a * 8), f64::from(b * 8), f64::from(k));
+                    let at = inverse * (point(cell) - origin);
+                    let lo = DVec3::new(0.0, 0.0, f64::from(z.0));
+                    let hi = DVec3::new(n, n, f64::from(z.1));
+                    past = past
+                        .max((lo - at).max_element())
+                        .max((at - hi).max_element());
+                }
+            }
+        }
+        (past + 0.5) as f32
+    };
+    let columns = m.as_mat3();
+    let (origin_hi, origin_lo) = split(origin);
+    let flags = u32::from(m.determinant() < 0.0) | (tile.level << 8);
     ChunkStatic {
         m: [
-            m.x_axis.extend(grow).to_array(),
-            m.y_axis.extend(0.0).to_array(),
-            m.z_axis.extend(0.0).to_array(),
-        ],
-        inv: [
-            inv.row(0).extend(0.0).to_array(),
-            inv.row(1).extend(0.0).to_array(),
-            inv.row(2).extend(0.0).to_array(),
+            columns.x_axis.extend(reach).to_array(),
+            columns.y_axis.extend(0.0).to_array(),
+            columns.z_axis.extend(0.0).to_array(),
         ],
         origin_hi,
         origin_lo,
@@ -1785,10 +1773,6 @@ pub struct ChunkWorld {
     /// removed ones still drawn.
     volumes: Vec<Option<volumes::Volume>>,
     primary: Option<u16>,
-    /// Each volume's anchor this draw (`place_anchors`), by index, and the
-    /// drawn set's version and eye columns they were placed for.
-    anchors: Vec<u32>,
-    anchors_for: Option<(u64, Vec<Option<AnchorColumn>>)>,
     /// Where each volume but the primary was at the last update (foliage's
     /// ground changes where one near the eye moves).
     ground_placed: FxHashMap<u16, crate::volume::VolumeTransform>,
@@ -2137,34 +2121,6 @@ fn uniform(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayou
 
 /// The chunk shaders as compiled for a world form and terrain program:
 /// generation, then drawing (with diagnostic counters when `counting`).
-/// The draw shader's walk templates (`// WALK {` .. `// } WALK`) twice:
-/// with `walk` (`sky_visibility`), and with `walk_fine`
-/// (`sky_visibility_fine`: the kernel for hits finer than the exact levels).
-fn walk_templates(source: &str) -> String {
-    // Past a marker's line (checkouts may end lines with \r\n).
-    let past_line =
-        |text: &str, at: usize| text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
-    let mut out = String::with_capacity(source.len() * 2);
-    let mut rest = source;
-    while let Some(start) = rest.find("// WALK {") {
-        let end = rest[start..]
-            .find("// } WALK")
-            .expect("closed walk template")
-            + start;
-        let body = &rest[past_line(rest, start)..end];
-        out.push_str(&rest[..start]);
-        out.push_str(body);
-        out.push_str(
-            &body
-                .replace("walk(Walk(", "walk_fine(Walk(")
-                .replace("fn sky_visibility(", "fn sky_visibility_fine("),
-        );
-        rest = &rest[past_line(rest, end)..];
-    }
-    out.push_str(rest);
-    out
-}
-
 pub fn shader_sources(
     form: Form,
     program: &crate::terrain::TerrainProgram,
@@ -2221,7 +2177,7 @@ fn draw_source(form: Form, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -2230,14 +2186,11 @@ fn draw_source(form: Form, counting: bool) -> String {
         .replace("WCOUNT(10)", &wcount(10))
         // Lost places by reason (`lost_at`: counters 5, 6, 7, 11, 12, 13, 15).
         .replace("LOST_SITE", if counting { "atomicAdd(&counters[array<u32, 7>(5u, 6u, 7u, 11u, 12u, 13u, 15u)[site]], 1u);" } else { "" })
-        // Where the last search past the top began: face | level << 8,
-        // cell (counters[200..204]).
-        .replace("LOST_WHERE", if counting { "atomicStore(&counters[200], u32(face | (level << 8u))); atomicStore(&counters[201], bitcast<u32>(cell.x)); atomicStore(&counters[202], bitcast<u32>(cell.y)); atomicStore(&counters[203], bitcast<u32>(cell.z));" } else { "" })
         // The last lost ray's pixel (counters[14]).
         .replace("LOST_PIXEL", if counting { "if counted { atomicStore(&counters[14], pixel.x | (pixel.y << 16u)); }" } else { "" })
         // Walks ending on a Solid node's box, the last one's pixel and node
         // (counters[240..246]).
-        .replace("ROCK_END", if counting { "if counted { atomicAdd(&counters[240], 1u); atomicStore(&counters[241], pixel.x | (pixel.y << 16u)); atomicStore(&counters[242], u32(next.hi.x)); atomicStore(&counters[243], bitcast<u32>(next.lo.x)); atomicStore(&counters[244], bitcast<u32>(next.lo.y)); atomicStore(&counters[245], bitcast<u32>(next.lo.z)); }" } else { "" })
+        .replace("ROCK_END", if counting { "if counted { atomicAdd(&counters[240], 1u); atomicStore(&counters[241], pixel.x | (pixel.y << 16u)); atomicStore(&counters[242], u32(key_x(spot.face, 0))); atomicStore(&counters[243], bitcast<u32>(spot.cell.x)); atomicStore(&counters[244], bitcast<u32>(spot.cell.y)); atomicStore(&counters[245], bitcast<u32>(spot.cell.z)); }" } else { "" })
         .replace("WCOUNT_BOXES", if counting { "if counted { atomicAdd(&counters[9], chunk); }" } else { "" })
         // Rays found on the terrain's own face (`stream_enter`, counters[252]).
         .replace("COUNT(252)", &count(252))
@@ -2256,9 +2209,9 @@ fn draw_source(form: Form, counting: bool) -> String {
         // Diagnostics (counting builds): the chunks one pixel's ray visits
         // (`HELIO_VOXEL_CHUNKS_DEBUG_PIXEL=x,y`), from counters[16].
         .replace(
-            "TRACE_PIXEL(chunk, slot, cube_lo, real)",
+            "TRACE_PIXEL",
             if counting {
-                "if counted && all(pixel == params.debug.zw) && chunk < 24u { atomicStore(&counters[16u + chunk * 5u], slot); atomicStore(&counters[17u + chunk * 5u], bitcast<u32>(cube_lo.x)); atomicStore(&counters[18u + chunk * 5u], bitcast<u32>(cube_lo.y)); atomicStore(&counters[19u + chunk * 5u], bitcast<u32>(cube_lo.z)); atomicStore(&counters[20u + chunk * 5u], u32(real) + 2u * u32(key_level(key.x))); atomicStore(&counters[4], chunk + 1u); }"
+                "if counted && all(pixel == params.debug.zw) && chunk < 24u { atomicStore(&counters[16u + chunk * 5u], box.slot); atomicStore(&counters[17u + chunk * 5u], bitcast<u32>(box.lo.x)); atomicStore(&counters[18u + chunk * 5u], bitcast<u32>(box.lo.y)); atomicStore(&counters[19u + chunk * 5u], bitcast<u32>(box.lo.z)); atomicStore(&counters[20u + chunk * 5u], u32(box.slot != NONE) + 2u * u32(box.level)); atomicStore(&counters[4], chunk + 1u); }"
             } else {
                 ""
             },
@@ -2441,7 +2394,7 @@ impl ChunkWorld {
         });
         let probe_tiles = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk probe tiles"),
-            size: (PROBE_TILES * std::mem::size_of::<ground::ProbeTile>()) as u64,
+            size: (PROBE_TILES * std::mem::size_of::<[f32; 2]>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2766,8 +2719,6 @@ impl ChunkWorld {
             chunk_pages: 0.0,
             volumes: Vec::new(),
             primary: None,
-            anchors: Vec::new(),
-            anchors_for: None,
             ground_placed: FxHashMap::default(),
             unplanned: Vec::new(),
             plan_sent: None,
@@ -3296,7 +3247,7 @@ impl ChunkWorld {
                 detail,
             });
             // Layers not read back yet: the whole chunk.
-            let record = chunk_static(&grid, fp, cz, slot, (0.0, 64.0), 32.0, vol.exact_level);
+            let record = chunk_static(&grid, fp, cz, slot, (0.0, 64.0), 32.0);
             self.write_record(slot, &record, key.table_key());
             self.slot_keys[slot as usize] = key.table_key();
             readback.chunks.push((key, slot, self.serial));
@@ -3861,7 +3812,7 @@ impl ChunkWorld {
                         let c = self.nodes.get_mut(&key).unwrap();
                         c.z = Some((w[1], w[2]));
                         c.flags = w[3];
-                        // Its frame about its columns' mean top (its ground),
+                        // Its box about its columns' mean top (its ground),
                         // else its occupied layers.
                         let surface = (w[3] as u32) >> 16;
                         let about = if surface == 0xffff {
@@ -3876,7 +3827,6 @@ impl ChunkWorld {
                             c.slot,
                             (w[1] as f32, w[2] as f32),
                             about,
-                            vol.exact_level,
                         );
                         let slot = c.slot;
                         self.write_record(slot, &record, self.slot_keys[slot as usize]);
@@ -4685,6 +4635,8 @@ impl ChunkWorld {
                 self.ground_changes
                     .drain(..self.ground_changes.len() - GROUND_CHANGES);
             }
+        } else {
+            self.ground_later.clear();
         }
         // The occluders: chunks generated or dug in place where drawn, and
         // chunks drawn finer than before (the cut refining: what the sun's
@@ -5204,7 +5156,8 @@ impl ChunkWorld {
     }
 
     /// Whether nothing waits to be generated or read back, and no
-    /// switch between levels is fading (fades move with drawn frames).
+    /// switch between levels is fading (fades move with drawn frames) or
+    /// still to change foliage's ground.
     pub fn residency_settled(&self) -> bool {
         // Each volume's plan shown was made for its edits: what they changed
         // where the cut draws air (no node to mark) is planned.
@@ -5219,6 +5172,7 @@ impl ChunkWorld {
             && self.pending.is_none()
             && self.readbacks.is_empty()
             && self.drawn_set.fading() == 0
+            && self.ground_later.is_empty()
     }
 
     /// What keeps the world from settling ([`Self::settled`]'s terms), for
@@ -5240,12 +5194,13 @@ impl ChunkWorld {
             })
             .collect();
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {}",
+            "{}; unplanned {} pending {} readbacks {} fading {} ground {}",
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
             self.readbacks.len(),
             self.drawn_set.fading(),
+            self.ground_later.len(),
         )
     }
 
@@ -5548,8 +5503,8 @@ impl ChunkWorld {
                 [
                     g.grid.radius() as f32,
                     g.grid.voxel_size() as f32,
-                    g.exact_level.min(99) as f32,
-                    (eye.length_squared() - g.grid.radius() * g.grid.radius()) as f32,
+                    bend(&g.grid, 0) as f32,
+                    g.grid.delta() as f32,
                 ]
             }),
             cut: [
@@ -5559,9 +5514,7 @@ impl ChunkWorld {
                     Some(g) if v.ortho.is_none() => self.eye_chunk(g, eye),
                     _ => u32::MAX,
                 },
-                grid.and_then(|g| self.anchors.get(usize::from(g.index)))
-                    .copied()
-                    .unwrap_or(u32::MAX),
+                0,
             ],
             // A camera's pixels' sky rays (`set_sky_reach`).
             sky: [
@@ -5642,6 +5595,12 @@ impl ChunkWorld {
                     [local_n.x, local_n.y, local_n.z, v.clip_plane[3]]
                 }
             },
+            faces: std::array::from_fn(|face| match grid {
+                Some(g) if g.grid.faces().contains(&(face as u8)) => {
+                    FaceEye::new(&g.grid, face as u8, eye)
+                }
+                _ => FaceEye::default(),
+            }),
         }
     }
 
@@ -5888,77 +5847,6 @@ impl ChunkWorld {
             out.insert((self.slot_keys[c.slot as usize][0] >> 16) as u16);
         }
         out
-    }
-
-    /// Each volume's anchor for the walks that enter it from elsewhere
-    /// (`enter_volume`), for an eye at `eye` (world): the finest drawn chunk
-    /// finer than its exact levels over the eye's column (a sphere's frames
-    /// hold near their chunks), else a plane's coarsest drawn chunk (its
-    /// frames are one affine map); none with a single volume and no ray
-    /// stream traced. Placed again only when the drawn set or an eye's
-    /// column changes.
-    fn place_anchors(&mut self, eye: DVec3) {
-        if self.volumes.iter().flatten().count() < 2 && self.rays_wanted.is_empty() {
-            self.anchors.clear();
-            self.anchors_for = None;
-            return;
-        }
-        // Each volume's eye column (face, i, j), exact level and form.
-        let columns: Vec<Option<AnchorColumn>> = self
-            .volumes
-            .iter()
-            .map(|v| {
-                v.as_ref().map(|v| {
-                    let (cell, _) = v.grid.locate(v.transform.to_local(eye));
-                    (
-                        (cell.face, cell.i, cell.j),
-                        v.exact_level,
-                        v.grid.is_plane(),
-                    )
-                })
-            })
-            .collect();
-        let version = self.drawn_set.version();
-        if self
-            .anchors_for
-            .as_ref()
-            .is_some_and(|(v, c)| *v == version && *c == columns)
-        {
-            return;
-        }
-        self.anchors.clear();
-        self.anchors.resize(self.volumes.len(), u32::MAX);
-        // Each volume's best chunk: over the column, its level, slot.
-        let mut best: Vec<Option<(bool, u32, u32)>> = vec![None; self.volumes.len()];
-        for c in &self.drawn_set.list {
-            let key = self.slot_keys[c.slot as usize];
-            let index = (key[0] >> 16) as usize;
-            let Some(Some(((face, i, j), exact, plane))) = columns.get(index) else {
-                continue;
-            };
-            let level = ((key[0] >> 8) & 0xff) as u32;
-            if !plane && level >= *exact {
-                continue;
-            }
-            let over = (key[0] & 0xff) as u8 == *face
-                && (i >> level).div_euclid(CHUNK) == key[1]
-                && (j >> level).div_euclid(CHUNK) == key[2];
-            if !over && !plane {
-                continue;
-            }
-            let better = best[index].is_none_or(|(o, l, _)| {
-                (over && !o) || (over == o && if over { level < l } else { level > l })
-            });
-            if better {
-                best[index] = Some((over, level, c.slot));
-            }
-        }
-        for (anchor, best) in self.anchors.iter_mut().zip(best) {
-            if let Some((_, _, slot)) = best {
-                *anchor = slot;
-            }
-        }
-        self.anchors_for = Some((version, columns));
     }
 
     /// Ray streams needing `kernels` will be traced through this world
@@ -7285,11 +7173,9 @@ impl ChunkWorld {
             for (index, group, rect) in groups {
                 let p = self.pipelines_of(*index);
                 pass.set_bind_group(0, group, &[]);
-                for pipeline in [&p.sky_sample, &p.sky_sample_far] {
-                    pass.set_pipeline(pipeline);
-                    let (x, y) = rect_groups(*rect, 32);
-                    pass.dispatch_workgroups(x, y, 1);
-                }
+                pass.set_pipeline(&p.sky_sample);
+                let (x, y) = rect_groups(*rect, 32);
+                pass.dispatch_workgroups(x, y, 1);
             }
         }
         {
@@ -7425,7 +7311,6 @@ impl ChunkWorld {
             clip_plane: [0.0; 4],
             space,
         };
-        self.place_anchors(eye);
         let (moved, prev) = self.volume_motions(encoder, &input, eye_index);
         let timing_ring = self
             .timing_now
@@ -7631,11 +7516,10 @@ impl ChunkWorld {
 
     /// Answer foliage's ground queries (`chunks::ground`): `queries` (render space,
     /// `tiles.len()` tiles of `per_tile` each) walked down the drawn cut into `hits`, for
-    /// an eye at world `eye` and render-space `camera`. After [`Self::draw`] (its cut and
+    /// the drawn eye at render-space `camera`. After [`Self::draw`] (its cut and
     /// bind group); recorded on `encoder`.
     ///
-    /// A walk starts only where drawn chunks are near: each tile's queries are walked
-    /// from a little over the highest terrain `planet` has at the tile's corners and
+    /// Each tile's queries are walked from a little over the highest terrain `planet` has at the tile's corners and
     /// centre (overhangs included), the same segments below that. Features taller than
     /// that start the walk in them: no ground under a tree's trunk or in a building.
     ///
@@ -7651,7 +7535,6 @@ impl ChunkWorld {
         hits: &wgpu::Buffer,
         tiles: &[helio_foliage_api::AskedTile],
         planet: &Planet,
-        eye: DVec3,
         camera: Vec3,
     ) -> bool {
         if !self.drawable {
@@ -7670,7 +7553,6 @@ impl ChunkWorld {
         };
         let vol = self.volumes[usize::from(primary)].as_ref().unwrap();
         let (grid, transform) = (vol.grid, vol.transform);
-        let eye = transform.to_local(eye);
         let queries_in_all = tiles
             .iter()
             .take(PROBE_TILES)
@@ -7678,7 +7560,7 @@ impl ChunkWorld {
             .max()
             .unwrap_or(0);
         let margin = planet.overhang_height() + PROBE_MARGIN_M;
-        let places: Vec<ground::ProbeTile> = tiles
+        let places: Vec<[f32; 2]> = tiles
             .iter()
             .take(PROBE_TILES)
             .map(|t| {
@@ -7704,8 +7586,10 @@ impl ChunkWorld {
                         )) - grid.radius()
                     })
                     .fold(f64::NEG_INFINITY, f64::max);
-                ground::ProbeTile::new(&grid, f, t.start_height, top + margin, eye, t.first)
-                    .unwrap_or_default()
+                [
+                    f32::from_bits(t.first),
+                    (t.start_height - (top + margin)).max(0.0) as f32,
+                ]
             })
             .collect();
         if places.is_empty() || queries_in_all == 0 {
@@ -8306,11 +8190,9 @@ fn bucket_drawn_slots(
 
 #[cfg(test)]
 mod tests {
-    use super::{moved_from, walk_templates, world_moved_from, CostLine, GenCost};
+    use super::{moved_from, world_moved_from, CostLine, GenCost};
     use glam::{DVec3, Mat4};
 
-    /// Both walks come out of the templates whatever ends the lines (a
-    /// checkout's \r\n lost the fine ones).
     /// A batch's fixed part apart from its tiles': batches of spread sizes
     /// find both; batches of one size find neither (no line).
     #[test]
@@ -8420,36 +8302,6 @@ mod tests {
         // Still: the identity.
         let still = world_moved_from(&now, &now, eye);
         assert!(still.abs_diff_eq(Mat4::IDENTITY, 1e-6), "{still}");
-    }
-
-    #[test]
-    fn walk_templates_expand_with_any_line_ends() {
-        for end in ["\n", "\r\n"] {
-            let source = [
-                "head",
-                "// WALK {",
-                "fn sky_visibility() { walk(Walk(0)); }",
-                "// } WALK",
-                "tail",
-                "",
-            ]
-            .join(end);
-            let out = walk_templates(&source);
-            assert!(
-                out.contains("fn sky_visibility() { walk(Walk(0)); }"),
-                "{out:?}"
-            );
-            assert!(
-                out.contains("fn sky_visibility_fine() { walk_fine(Walk(0)); }"),
-                "{out:?}"
-            );
-            assert!(
-                !out.contains("WALK {")
-                    && out.starts_with("head")
-                    && out.trim_end().ends_with("tail"),
-                "{out:?}"
-            );
-        }
     }
 
     #[test]
