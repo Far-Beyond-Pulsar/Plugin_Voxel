@@ -1524,6 +1524,57 @@ impl Planet {
             _ => self.terrain_material(cell),
         }
     }
+    /// The solid runs `[bottom, top)` of base column `(i, j)`, in layers from
+    /// the lowest up: its ground and edits, features left out. The first has
+    /// no bottom (`None`). Only the layers the volume or an edit can change
+    /// are sampled, so a column costs its caves and edits, not its height.
+    pub fn solid_runs(&self, face: u8, i: i32, j: i32) -> Vec<(Option<i32>, i32)> {
+        let volume = self.volume_column(face, i, j, 0);
+        let mut sampled = vec![(volume.top - volume.below, volume.top + volume.above)];
+        for brush in self
+            .large_brushes(face, i, j, None, 0)
+            .iter()
+            .chain(&self.face_brushes(&self.edits.recent, face, i, j, None, 0))
+        {
+            // Half cells, a cell's centre at an odd one.
+            sampled.push((brush.k_lo.div_euclid(2), brush.k_hi.div_euclid(2) + 1));
+        }
+        let key = BrickKey::of_cell(face, 0, i, j, 0).column();
+        if let Some(bricks) = self.edits.baked.column(&key) {
+            sampled.extend(bricks.iter().map(|(k, _)| (k * BRICK, (k + 1) * BRICK)));
+        }
+        sampled.sort_unstable();
+
+        let mut runs: Vec<(Option<i32>, i32)> = Vec::new();
+        // Joins the solid layers `[bottom, top)` to the runs.
+        let mut solid = |bottom: Option<i32>, top: i32| match runs.last_mut() {
+            Some(run) if bottom.is_some_and(|bottom| bottom <= run.1) => run.1 = run.1.max(top),
+            _ => runs.push((bottom, top)),
+        };
+        let mut column = None;
+        // Where no edit and no volume reaches, the heightfield decides.
+        let mut done = None;
+        for (low, high) in sampled {
+            let low = done.map_or(low, |done: i32| low.max(done));
+            if low >= high {
+                continue;
+            }
+            let natural = low.min(volume.top);
+            if done.is_none_or(|done| done < natural) {
+                solid(done, natural);
+            }
+            for k in low..high {
+                if self.kind_in(&mut column, Cell::new(face, i, j, k), Matter::Ground) == 1 {
+                    solid(Some(k), k + 1);
+                }
+            }
+            done = Some(high);
+        }
+        if done.is_none_or(|done| done < volume.top) {
+            solid(done, volume.top);
+        }
+        runs
+    }
     /// The terrain's own top over base column `(i, j)`: one over its highest
     /// solid cell, caves and overhangs included, edits and features
     /// ignored. A host deciding features from it decides a region the same
@@ -2425,6 +2476,81 @@ mod tests {
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
+    }
+
+    /// A column's runs are its solid cells, whatever made them: the natural
+    /// ground with its caves, brushes still recent, baked or large.
+    #[test]
+    fn solid_runs_are_the_solid_cells() {
+        for surface in [Surface::Blocks, Surface::Smooth] {
+            let recipe = PlanetRecipe {
+                surface,
+                ..PlanetRecipe::default()
+            };
+            runs_are_the_solid_cells(Planet::new(recipe).unwrap());
+        }
+    }
+
+    fn runs_are_the_solid_cells(mut planet: Planet) {
+        let (voxel, face) = (planet.grid().voxel_size(), 2u8);
+        let middle = planet.grid().cells() / 2;
+        let top = planet.generated_top(face, middle, middle, 0);
+        // More brushes than stay recent, over and under the ground, small
+        // and larger than what bakes into cells.
+        let mut rng = 1u32;
+        let mut random = |n: i32| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as i32 % (2 * n + 1) - n
+        };
+        for n in 0..RECENT_BRUSHES as i32 * 2 {
+            let at = Cell::new(
+                face,
+                middle + random(20),
+                middle + random(20),
+                top + random(60),
+            );
+            planet
+                .apply(Brush {
+                    center: planet.grid().cell_center(at).to_array(),
+                    radius: voxel
+                        * if n % 40 == 0 {
+                            40.0
+                        } else {
+                            f64::from(2 + n % 9)
+                        },
+                    shape: if n % 3 == 0 {
+                        BrushShape::Cube
+                    } else {
+                        BrushShape::Sphere
+                    },
+                    op: if n % 2 == 0 {
+                        BrushOp::Remove
+                    } else {
+                        BrushOp::Add
+                    },
+                    material: material::STONE,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        let mut split = 0;
+        for (di, dj) in (0..400).map(|n| (n % 20 * 3 - 30, n / 20 * 3 - 30)) {
+            let (i, j) = (middle + di, middle + dj);
+            let runs = planet.solid_runs(face, i, j);
+            split += usize::from(runs.len() > 1);
+            assert!(runs.windows(2).all(|w| Some(w[0].1) < w[1].0), "{runs:?}");
+            for k in top - 400..top + 400 {
+                let in_run = runs
+                    .iter()
+                    .any(|&(low, high)| low.is_none_or(|low| low <= k) && k < high);
+                let solid = planet.solid_of(Cell::new(face, i, j, k), Matter::Ground);
+                assert_eq!(
+                    in_run, solid,
+                    "column {i} {j}, layer {k}, top {top}: {runs:?}"
+                );
+            }
+        }
+        assert!(split > 50, "only {split} columns had more than one run");
     }
 
     /// Over a feature (a tree on Earth), every query of all matter stops at

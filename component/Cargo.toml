@@ -14,6 +14,8 @@ pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_world_registry = { workspace = true }
+# Where a terrain is solid, for whoever simulates on it.
+pulsar_solids = { workspace = true }
 pulsar_events = { workspace = true }
 pulsar_class = { workspace = true }
 helio_component = { workspace = true }
