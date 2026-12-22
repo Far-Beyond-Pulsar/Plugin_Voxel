@@ -1353,182 +1353,6 @@ fn terrain_under_an_atmosphere_is_lit_at_every_height() {
     assert!(pollster::block_on(validation.pop()).is_none());
 }
 
-/// A host's save asks the pass for the edited chunks through the frame
-/// (a keep request in `VolumeRequests`): the pass asks for frames until it
-/// answers into the volume's inbox, once, with the planet shown and its
-/// world's kept chunks. Given back with the loaded
-/// planet (`PlanetFrame::kept`), a new world restores the edited chunks by
-/// copy instead of generating them; chunks of another history are refused.
-#[test]
-fn saved_edited_chunks_come_back_through_the_frame() {
-    let _gpu = gpu_serial();
-    use helio_pass_voxel_planet::chunks::KeptChunks;
-    use helio_pass_voxel_planet::engine::{
-        VolumeAnswer, VolumeAnswers, VolumeFrame, VolumeRequests,
-    };
-    use helio_pass_voxel_planet::{Brush, BrushOp, BrushShape};
-    let Some(mut editor) = editor(160, 90) else {
-        return;
-    };
-    editor.renderer.set_editor_mode(false);
-    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
-    let dir = glam::DVec3::new(0.2, 1.0, 0.3);
-    let ground = planet.surface_point(dir, 0.0);
-    let up = ground.normalize();
-    let side = up.any_orthonormal_vector();
-    let fwd = up.cross(side);
-    for k in 0..300 {
-        let (a, b) = (f64::from(k % 20) - 9.5, f64::from(k / 20) - 7.0);
-        let center = ground + side * (a * 2.0) + fwd * (b * 2.0 + 20.0) + up * 2.0;
-        planet
-            .apply(Brush {
-                center: center.to_array(),
-                radius: 4.0,
-                shape: BrushShape::Sphere,
-                op: BrushOp::Remove,
-                material: 0,
-                height: 0.0,
-            })
-            .unwrap();
-    }
-    let planet = Arc::new(planet);
-    let eye = ground + up * 6.0;
-    let forward = (fwd - up * 0.3).normalize().as_vec3();
-    let camera = Camera::perspective_look_to(
-        eye,
-        forward,
-        up.as_vec3(),
-        std::f32::consts::FRAC_PI_4,
-        16.0 / 9.0,
-        0.05,
-        40_000_000.0,
-    );
-    let frame = |planet: &Arc<Planet>, kept: Option<Arc<KeptChunks>>, requests| {
-        Some(PlanetFrame {
-            volumes: vec![VolumeFrame {
-                kept,
-                requests,
-                ..VolumeFrame::new(helio_pass_voxel_planet::VoxelVolume::new(
-                    0,
-                    planet.clone(),
-                    helio_pass_voxel_planet::VolumeTransform::IDENTITY,
-                ))
-            }],
-            sun: up.as_vec3(),
-        })
-    };
-    // Settled, it counts the edited chunks restored and generated.
-    let settle = |editor: &mut Editor| {
-        let started = std::time::Instant::now();
-        let (mut restored, mut generated) = (0, 0);
-        loop {
-            editor.render(&camera);
-            let pass = editor.renderer.find_pass::<ChunkPass>().unwrap();
-            restored += pass.stats().restored_chunks;
-            generated += pass.stats().generated_edited;
-            if pass.has_world() && !pass.needs_frame() {
-                return (restored, generated);
-            }
-            assert!(
-                started.elapsed().as_secs() < 300,
-                "residency did not settle"
-            );
-        }
-    };
-    let validation = editor
-        .device
-        .push_error_scope(wgpu::ErrorFilter::Validation);
-    let answers = Arc::new(VolumeAnswers::default());
-    let asking = |keep| VolumeRequests {
-        keep,
-        answers: Some(answers.clone()),
-        ..Default::default()
-    };
-    editor.show(frame(&planet, None, asking(None)));
-    let (_, edited) = settle(&mut editor);
-    assert!(edited > 50, "{edited} edited chunks generated");
-
-    editor.show(frame(&planet, None, asking(Some(1))));
-    let mut frames = 0;
-    let (shown, kept) = loop {
-        editor.render(&camera);
-        frames += 1;
-        let answer = answers.take().into_iter().find_map(|a| match a {
-            VolumeAnswer::Kept { id, planet, chunks } => Some((id, planet, chunks)),
-            _ => None,
-        });
-        if let Some((id, shown, kept)) = answer {
-            assert_eq!(id, 1, "the keep request answered");
-            break (shown, kept);
-        }
-        assert!(
-            editor
-                .renderer
-                .find_pass::<ChunkPass>()
-                .unwrap()
-                .needs_frame(),
-            "a keep request waits for frames"
-        );
-        assert!(frames < 200, "no kept chunks after {frames} frames");
-    };
-    assert!(Arc::ptr_eq(&shown, &planet));
-    // Answered once: the request still published asks nothing more.
-    for _ in 0..8 {
-        editor.render(&camera);
-    }
-    assert!(answers.take().is_empty(), "a keep request answered twice");
-    assert!(kept.len() > 50, "{} chunks kept", kept.len());
-    let bytes = kept.to_bytes();
-
-    // Loaded: a planet from the edit snapshot, a new world with the chunks.
-    let loaded =
-        Arc::new(Planet::from_snapshot(PlanetRecipe::default(), &planet.snapshot()).unwrap());
-    let chunks = Arc::new(KeptChunks::from_bytes(&bytes).unwrap());
-    editor.show(None);
-    editor.render(&camera);
-    editor.show(frame(
-        &loaded,
-        Some(chunks.clone()),
-        VolumeRequests::default(),
-    ));
-    let (restored, generated) = settle(&mut editor);
-    let pass = editor.renderer.find_pass::<ChunkPass>().unwrap();
-    assert_eq!(pass.kept_loaded(), Some(&Ok(kept.len())));
-    eprintln!("KEPT_THROUGH_FRAME {} chunks ({} KiB) after {frames} frames; loaded: {restored} restored, {generated} generated ({edited} generated before)", kept.len(), bytes.len() / 1024);
-    assert!(
-        restored > 50 && generated * 4 < restored,
-        "{restored} restored, {generated} generated"
-    );
-
-    // Another history: refused, generated as before.
-    let mut other = (*loaded).clone();
-    other
-        .apply(Brush {
-            center: ground.to_array(),
-            radius: 1.0,
-            shape: BrushShape::Sphere,
-            op: BrushOp::Remove,
-            material: 0,
-            height: 0.0,
-        })
-        .unwrap();
-    editor.show(None);
-    editor.render(&camera);
-    editor.show(frame(
-        &Arc::new(other),
-        Some(chunks),
-        VolumeRequests::default(),
-    ));
-    editor.render(&camera);
-    assert!(editor
-        .renderer
-        .find_pass::<ChunkPass>()
-        .unwrap()
-        .kept_loaded()
-        .is_some_and(|r| r.is_err()));
-    assert!(pollster::block_on(validation.pop()).is_none());
-}
-
 /// The pixels' sky rays stop where the frame's indirect diffuse resolves
 /// occlusion (`helio_frame_api::lighting::indirect_occlusion`): GI's offer,
 /// with its pixels' gather (its default) where its rays start off the
@@ -2187,38 +2011,35 @@ fn spawn_box(world: &mut pulsar_scenedb::World, centre: Vec3, half: Vec3, colour
     world.insert(entity, object);
 }
 
-/// Earth-scale (`R = 6,360,000 m`) zero-width rays leaving `exact_level`
-/// voxel faces with `Stream::with_origins()` (`SceneHit::origin` or
-/// `ORIGIN_SURFACE`) at `surface_offset(p, 0.0)`: 48-bit `df32` chunk-relative
-/// `exact_cell_df` math and `on_solid_face`'s exposed-face resolution
-/// (`within > 0.0`) must let every outward grazing ray walk cleanly without
+/// Earth-scale (`R = 6,360,000 m`) zero-width rays leaving coarse voxel
+/// faces (820 m cells and wider) with `Stream::with_origins()`
+/// (`SceneHit::origin` or `ORIGIN_SURFACE`) at `surface_offset(p, 0.0)`: the
+/// grid measured from the eye (`cell_point`) and `on_solid_face`'s
+/// exposed-face resolution (`within > 0.0`) must let every outward grazing ray walk cleanly without
 /// false self-hit or self-occlusion, while a zero-width ray starting inside the
 /// same face without an origin still reports `inside` (`t == 0.0`).
 #[test]
-fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
+fn earth_scale_zero_width_origin_rays_leave_cleanly() {
     use helio_frame_api::rays::stream::{
         surface_offset, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, SurfaceDetail,
         TracerId, MASK_ALL,
     };
     use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};
     use helio_pass_voxel_planet::chunks::{
-        exact_level, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+        residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
     };
 
     let _gpu = gpu_serial();
     let Some(gpu) = common::gpu() else {
-        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: earth_scale_zero_width_exact_cell");
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: earth_scale_zero_width_origin_rays");
         return;
     };
 
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
     let grid = planet.grid();
-    let exact = exact_level(grid);
-    assert!(
-        exact < grid.levels(),
-        "default Earth planet must have exact_level < {} (got {exact})",
-        grid.levels()
-    );
+    // 820 m cells.
+    let coarse = 13;
+    assert!(coarse < grid.levels());
 
     let mut chunks = ChunkWorld::of_planet(
         &gpu.device,
@@ -2229,7 +2050,6 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
             detail_pages: 16_384,
             footprints: 1_024,
             bricks: 65_536,
-            kept_bytes: 256 << 20,
             counters: false,
         },
     );
@@ -2240,7 +2060,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     chunks.sync_edits(VolumeId(0), &planet);
 
     // Orbital viewpoint 250 km over a sloped spot so every resident surface
-    // chunk in front of the eye is at `exact_level` or coarser.
+    // chunk in front of the eye is of `coarse` cells or wider.
     let dir = glam::DVec3::new(0.37, 0.81, 0.45).normalize();
     let up = planet.surface_point(dir, 0.0).normalize();
     let eye = planet.surface_point(dir, 250_000.0);
@@ -2303,17 +2123,17 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     }
     assert!(settled, "Earth-scale orbital residency did not settle");
 
-    // Verify exact-level chunks are actually present in the resident set.
-    let exact_chunks = (0..chunks.chunk_count() as u32)
+    // Verify coarse chunks are actually present in the resident set.
+    let coarse_chunks = (0..chunks.chunk_count() as u32)
         .filter_map(|slot| chunks.chunk_at(slot))
-        .filter(|(key, _)| key.level >= exact)
+        .filter(|(key, _)| key.level >= coarse)
         .count();
     assert!(
-        exact_chunks > 0,
-        "expected resident chunks at exact_level >= {exact}"
+        coarse_chunks > 0,
+        "expected resident chunks of level >= {coarse}"
     );
 
-    // 1. Primary Nearest rays hitting the Earth-scale exact-level terrain.
+    // 1. Primary Nearest rays hitting the coarse terrain.
     let mut primary_rays = Vec::new();
     for iy in -6..=6 {
         for ix in -6..=6 {
@@ -2348,7 +2168,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     }
     assert!(
         samples.len() >= 50,
-        "expected >= 50 exact-level primary hits, got {}",
+        "expected >= 50 coarse primary hits, got {}",
         samples.len()
     );
 
@@ -2397,7 +2217,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
             .to_vec()
         };
 
-    // 2. Zero-width grazing rays leaving exact-level hits at `surface_offset(p - eye, 0.0)`
+    // 2. Zero-width grazing rays leaving coarse hits at `surface_offset(p - eye, 0.0)`
     //    with `Stream::with_origins()` carrying either the hit's exact origin word or
     //    `SceneHit::ORIGIN_SURFACE`.
     let mut rays = Vec::with_capacity(samples.len() * 2);
@@ -2462,13 +2282,13 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
         .count();
 
     eprintln!(
-        "Earth-scale exact_level ({} rays): self_hit exact={self_hit_exact} surface={self_hit_surface}; \
+        "Earth-scale, level 13 on ({} rays): self_hit exact={self_hit_exact} surface={self_hit_surface}; \
          self_occluded exact={self_occl_exact} surface={self_occl_surface} (distant_terrain_occluded exact={blocked_exact} surface={blocked_surface})",
         rays.len()
     );
     assert_eq!(
         self_hit_exact, 0,
-        "exact-cell origin zero-width Nearest rays hit inside on departure"
+        "named-origin zero-width Nearest rays hit inside on departure"
     );
     assert_eq!(
         self_hit_surface, 0,
@@ -2476,7 +2296,7 @@ fn earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly() {
     );
     assert_eq!(
         self_occl_exact, 0,
-        "exact-cell origin zero-width Occlusion rays self-occluded on departure"
+        "named-origin zero-width Occlusion rays self-occluded on departure"
     );
     assert_eq!(
         self_occl_surface, 0,

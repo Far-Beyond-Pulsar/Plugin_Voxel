@@ -11,7 +11,7 @@ mod common;
 use common::{gpu, Gpu};
 use glam::{DQuat, DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{Capacity, ChunkWorld, ResidencyConfig, VolumeId};
-use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswer, VolumeAnswers};
+use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::grid::Shape;
 use helio_pass_voxel_planet::layers::TerrainLayers;
 use helio_pass_voxel_planet::planet::Matter;
@@ -33,7 +33,6 @@ const CAPACITY: Capacity = Capacity {
     detail_pages: 16384,
     footprints: 1024,
     bricks: 65536,
-    kept_bytes: 256 << 20,
     counters: false,
 };
 
@@ -118,14 +117,7 @@ struct Picks {
 impl Picks {
     /// The answers so far.
     fn results(&self) -> Vec<PickResult> {
-        self.answers
-            .take()
-            .into_iter()
-            .filter_map(|a| match a {
-                VolumeAnswer::Pick(r) => Some(r),
-                _ => None,
-            })
-            .collect()
+        self.answers.take()
     }
 }
 
@@ -488,7 +480,7 @@ fn a_planet_a_moon_and_a_block_draw_as_one_scene() {
     // draw to its root chunks.)
     let right = forward.cross(up).normalize();
     let ground = earth.surface_point(eye + across * 9.0 + right * 5.0, 0.0);
-    let block_at = ground - up * 1.0;
+    let block_at = ground - up * 2.0;
     let block = VoxelVolume::new(
         5,
         Arc::new(block()),

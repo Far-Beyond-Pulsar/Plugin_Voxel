@@ -3,6 +3,7 @@ name = "voxel_editor"
 version = "0.1.0"
 edition = "2024"
 description = "Voxel worlds (pulsar.voxel): the editor crate -- the voxel terrain's inspector editors and the level editor's voxel tools, over the plugin's component crate; the plugin's root crate registers the tools"
+license = "MPL-2.0"
 
 [lib]
 name = "voxel_editor"
@@ -22,6 +23,8 @@ ui_level_editor = { workspace = true }
 rust-i18n = { workspace = true }
 ui_common = { workspace = true }
 engine_backend = { workspace = true }
+# Whether this machine writes a shared project's files (`save`).
+engine_fs = { workspace = true }
 glam = { workspace = true }
 pulsar_scenedb = { workspace = true }
 tracing = { workspace = true }

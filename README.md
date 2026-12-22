@@ -82,4 +82,5 @@ Helio's repository; this repository's history starts with that move
 
 ## License
 
-MIT, as the rest of Pulsar (`LICENSE.md`).
+Mozilla Public License 2.0, as `LICENSE` states. Every crate in this
+repository carries the same licence (`license = "MPL-2.0"`).

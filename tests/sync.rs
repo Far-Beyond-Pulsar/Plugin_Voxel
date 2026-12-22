@@ -60,7 +60,7 @@ fn no_setting_loses_an_edit() {
         .get_mut::<VoxelTerrainComponent>(entity)
         .unwrap()
         .edits
-        .push(edit);
+        .push(0, edit);
     // A new journal adopts the terrain it is on.
     assert_eq!(sync_edit_journals(&mut world), 0);
     assert_eq!((edits(&world), projected(&world)), (1, 1));
@@ -99,7 +99,7 @@ fn no_setting_loses_an_edit() {
             .get_mut::<VoxelTerrainComponent>(entity)
             .unwrap()
             .edits
-            .push(edit);
+            .push(0, edit);
     }
     resize(&mut world, 1_000.0);
     assert_eq!(projected(&world), 1);
@@ -298,14 +298,17 @@ fn features_are_part_of_the_ground() {
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .edits
-        .push(helio_voxel_data::VoxelBrushEdit {
-            center: [0.0, 1_000.0, 0.0],
-            radius: 1.0,
-            shape: helio_voxel_data::VoxelBrushShape::Sphere,
-            op: helio_voxel_data::VoxelBrushOp::Remove,
-            material: 0,
-            height: Default::default(),
-        });
+        .push(
+            0,
+            helio_voxel_data::VoxelBrushEdit {
+                center: [0.0, 1_000.0, 0.0],
+                radius: 1.0,
+                shape: helio_voxel_data::VoxelBrushShape::Sphere,
+                op: helio_voxel_data::VoxelBrushOp::Remove,
+                material: 0,
+                height: Default::default(),
+            },
+        );
     assert_eq!(sync.poll(&mut world), 0, "the journal adopts its grid");
     world
         .get_mut::<VoxelTerrainComponent>(terrain)
@@ -346,7 +349,7 @@ fn a_journal_moved_to_its_grid_is_not_moved_again() {
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .edits
-        .push(edit);
+        .push(0, edit);
     assert_eq!(sync.poll(&mut world), 0, "the journal adopts its grid");
     assert_eq!(sync.poll(&mut world), 0);
     world
@@ -368,6 +371,6 @@ fn a_journal_moved_to_its_grid_is_not_moved_again() {
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .edits
-        .push(edit);
+        .push(0, edit);
     assert_eq!(sync.poll(&mut world), 0, "edits on the current grid stay");
 }

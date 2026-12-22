@@ -238,10 +238,7 @@ impl Volumes {
     fn solid_filtered(&self, space: Option<u32>, p: DVec3, matter: Matter) -> bool {
         self.locate_filtered(space, p)
             .into_iter()
-            .any(|(i, local)| {
-                let planet = &self.volumes[i].planet;
-                planet.solid_of(planet.grid().locate(local).0, matter)
-            })
+            .any(|(i, local)| self.volumes[i].planet.solid_point(local, matter))
     }
 
     /// The nearest hit of a ray from world `origin` along `direction`
@@ -280,7 +277,7 @@ impl Volumes {
         self.locate_filtered(Some(space), p)
     }
 
-    /// Whether world point `p` is in a solid cell of any volume.
+    /// Whether world point `p` is in the solid of any volume.
     pub fn solid(&self, p: DVec3, matter: Matter) -> bool {
         self.solid_filtered(None, p, matter)
     }

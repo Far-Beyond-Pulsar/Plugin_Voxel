@@ -1,7 +1,7 @@
 //! The CPU voxel world of a terrain entity, and its scripting surface.
 //!
 //! A terrain component names a registered generator, its seed and settings,
-//! and an ordered edit journal. [`world_recipe`] turns that into the world
+//! and an ordered edit journal. [`entity_source`] turns that into the world
 //! both the renderer and gameplay code use, so a block script, the sculpt
 //! tool and the renderer always agree on every cell. Positions are world
 //! metres; the terrain entity sits at the origin.
@@ -10,7 +10,7 @@
 //! [`VoxelTerrainComponent`]: blocks (`get_block`, `set_block`,
 //! `fill_sphere`, `fill_cube`, `raycast_distance`), and every setting of
 //! the world, read and written: `world_shape`, `planet_radius`,
-//! `plane_size`, `voxel_size`, `seed`, `air`, `air_density`, `air_tint_*`,
+//! `plane_size`, `voxel_size`, `is_smooth`, `seed`, `air`, `air_density`, `air_tint_*`,
 //! `air_haze`, `is_editable` and their `set_*`; its features by preset
 //! (`use_feature_preset`). Material ids are the
 //! engine terrain materials (`helio_pass_voxel_planet::terrain::material`);
@@ -27,17 +27,16 @@ use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
 pub use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
-    grid::Shape, terrain,
+    grid::{Shape, Surface},
+    terrain,
 };
-use helio_voxel_data::{
-    VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditBase, VoxelEditJournal,
-};
+use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
 use pulsar_scenedb::{Entity, World};
 
 use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
 
 use crate::{
-    VoxelAir, VoxelLayerKind, VoxelTerrainComponent, VoxelTerrainLayer,
+    VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
     VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
 };
 
@@ -52,39 +51,27 @@ pub fn material_colour(id: u32) -> [f32; 3] {
     [colour[0], colour[1], colour[2]]
 }
 
-/// The world of a terrain form, generator and features (grown with the
-/// generator's seed in cells of the voxel size).
-pub fn world_recipe(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
-    features: &FeatureRecipe,
-) -> PlanetRecipe {
-    let mut recipe = ground_recipe(shape, planet_radius, plane_size, voxel_size, source);
-    recipe.features = features.grow(voxel_size, recipe.terrain.seed);
-    recipe
-}
-
-/// The world without its features.
+/// The world `component` describes at its owner's `scale`, filled by
+/// `terrain`, without its features.
 fn ground_recipe(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
+    component: &VoxelTerrainComponent,
+    scale: f64,
+    terrain: TerrainSource,
 ) -> PlanetRecipe {
     PlanetRecipe {
-        shape: match shape {
+        shape: match component.shape {
             VoxelWorldShape::Sphere => Shape::Sphere,
             VoxelWorldShape::Plane => Shape::Plane,
             VoxelWorldShape::InfinitePlane => Shape::InfinitePlane,
         },
-        radius_m: planet_radius,
-        plane_size_m: plane_size,
-        voxel_size_m: voxel_size,
-        terrain: source,
+        surface: match component.surface {
+            VoxelSurface::Blocks => Surface::Blocks,
+            VoxelSurface::Smooth => Surface::Smooth,
+        },
+        radius_m: component.planet_radius * scale,
+        plane_size_m: component.plane_size * scale,
+        voxel_size_m: component.voxel_size * scale,
+        terrain,
         ..PlanetRecipe::default()
     }
 }
@@ -244,13 +231,7 @@ pub fn entity_source(
         settings: generator_settings(world, entity, component),
     };
     Ok(WorldSource {
-        recipe: ground_recipe(
-            component.shape,
-            component.planet_radius * scale,
-            component.plane_size * scale,
-            component.voxel_size * scale,
-            source,
-        ),
+        recipe: ground_recipe(component, scale, source),
         features: feature_recipe(&component.features),
     })
 }
@@ -263,14 +244,7 @@ pub fn entity_grid(
     component: &VoxelTerrainComponent,
 ) -> Result<Grid, String> {
     let (_, scale) = owner_transform(world, entity)?;
-    ground_recipe(
-        component.shape,
-        component.planet_radius * scale,
-        component.plane_size * scale,
-        component.voxel_size * scale,
-        TerrainSource::default(),
-    )
-    .grid()
+    ground_recipe(component, scale, TerrainSource::default()).grid()
 }
 
 /// The world of a terrain instance entity: its generated terrain with its
@@ -300,79 +274,12 @@ pub fn terrain_world(world: &World, entity: Entity) -> Result<Arc<Planet>, Strin
     })
 }
 
-/// Edits a level keeps listed (undoable) when it folds older ones into its
-/// journal's base ([`compact_journal`]).
-pub const LISTED_EDITS: usize = 4096;
-
-/// The world of `recipe` with a journal's edits: its base snapshot loaded,
-/// then the listed edits applied.
+/// The world of `recipe` with a journal's edits, which must be read.
 pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<Planet, String> {
-    journal_planet_to(recipe, edits, edits.len())
-}
-
-/// [`journal_planet`] with only the first `count` edits (not fewer than the
-/// base holds).
-fn journal_planet_to(
-    recipe: PlanetRecipe,
-    edits: &VoxelEditJournal,
-    count: usize,
-) -> Result<Planet, String> {
-    let mut planet = match edits.base() {
-        Some(base) => {
-            let planet = Planet::from_snapshot(recipe, &base.snapshot)
-                .map_err(|e| format!("voxel edits: {e}"))?;
-            if planet.edits().len() != base.brushes {
-                return Err(format!(
-                    "voxel edits: the base holds {} edits, its snapshot {}",
-                    base.brushes,
-                    planet.edits().len()
-                ));
-            }
-            planet
-        }
-        None => Planet::new(recipe)?,
-    };
-    let start = edits.base_len();
-    for edit in edits.iter_from(start).take(count.saturating_sub(start)) {
-        planet.apply(planet_brush(edit))?;
-    }
+    let mut planet = Planet::new(recipe)?;
+    let brushes: Vec<Brush> = edits.iter_from(0).map(planet_brush).collect();
+    planet.apply_all(&brushes)?;
     Ok(planet)
-}
-
-/// A base for `edits` folding all but its latest `keep` edits into a
-/// snapshot of the world they left, or `None` when there is nothing more
-/// to fold. [`VoxelEditJournal::compact`] takes it.
-pub fn compact_journal(
-    recipe: PlanetRecipe,
-    edits: &VoxelEditJournal,
-    keep: usize,
-) -> Result<Option<VoxelEditBase>, String> {
-    let brushes = edits.len().saturating_sub(keep);
-    if brushes <= edits.base_len() {
-        return Ok(None);
-    }
-    let planet = journal_planet_to(recipe, edits, brushes)?;
-    let hash = edits.prefix_hash(brushes).expect("after the base");
-    Ok(Some(VoxelEditBase {
-        brushes,
-        hash,
-        snapshot: planet.snapshot().into(),
-    }))
-}
-
-/// The terrains of `world` with more than [`LISTED_EDITS`] listed edits,
-/// with what compacting them needs ([`compact_journal`]): copied out, so a
-/// caller builds the bases without holding the scene.
-pub fn journals_to_compact(world: &World) -> Vec<(Entity, PlanetRecipe, VoxelEditJournal)> {
-    world
-        .query::<&VoxelTerrainComponent>()
-        .into_iter()
-        .filter(|(_, c)| c.edits.len() - c.edits.base_len() > LISTED_EDITS && is_generated(c))
-        .filter_map(|(entity, c)| {
-            let source = entity_source(world, entity, c).ok()?;
-            Some((entity, source.grown(), c.edits.clone()))
-        })
-        .collect()
 }
 
 /// Append edits to a terrain's journal after checking that each applies
@@ -424,7 +331,7 @@ pub fn append_edits(
     let mut component = world
         .get_mut::<VoxelTerrainComponent>(entity)
         .ok_or("the entity has no voxel terrain")?;
-    component.edits.extend(edits);
+    component.edits.extend(crate::author(), edits);
     component.source_revision = component.source_revision.wrapping_add(1);
     Ok(())
 }
@@ -761,8 +668,7 @@ impl VoxelTerrainComponent {
         if grid.radial(p) > planet.outer_radius() {
             return Ok(0.0);
         }
-        let (cell, _) = grid.locate(p);
-        if !planet.solid_of(cell, Matter::Ground) {
+        if !planet.solid_point(p, Matter::Ground) {
             return Ok(0.0);
         }
         let lifted = planet.surface_point_of(p, 0.5, Matter::Ground);
@@ -884,6 +790,22 @@ impl VoxelTerrainComponent {
             }
         };
         terrain_mut(world, entity)?.shape = shape;
+        Ok(())
+    }
+
+    /// Whether the ground is smooth (else blocks).
+    #[world_method(pure, category = "Voxel|World")]
+    fn is_smooth(world: &World, entity: Entity) -> Result<bool, String> {
+        Ok(terrain(world, entity)?.surface == VoxelSurface::Smooth)
+    }
+
+    #[world_method(category = "Voxel|World")]
+    fn set_smooth(world: &mut World, entity: Entity, smooth: bool) -> Result<(), String> {
+        terrain_mut(world, entity)?.surface = if smooth {
+            VoxelSurface::Smooth
+        } else {
+            VoxelSurface::Blocks
+        };
         Ok(())
     }
 
@@ -1020,22 +942,6 @@ impl VoxelTerrainComponent {
     #[world_method(category = "Voxel|Environment")]
     fn set_air_haze(world: &mut World, entity: Entity, haze: f64) -> Result<(), String> {
         terrain_mut(world, entity)?.air_haze = non_negative(haze, "haze")?;
-        Ok(())
-    }
-
-    /// How smooth the world's surfaces are lit (0: blocks, 1: the smooth
-    /// surface its voxels approximate).
-    #[world_method(pure, category = "Voxel|Appearance")]
-    fn smoothness(world: &World, entity: Entity) -> Result<f64, String> {
-        Ok(f64::from(terrain(world, entity)?.smoothness))
-    }
-
-    #[world_method(category = "Voxel|Appearance")]
-    fn set_smoothness(world: &mut World, entity: Entity, smoothness: f64) -> Result<(), String> {
-        if !smoothness.is_finite() {
-            return Err("smoothness must be finite".into());
-        }
-        terrain_mut(world, entity)?.smoothness = smoothness.clamp(0.0, 1.0) as f32;
         Ok(())
     }
 
@@ -1194,96 +1100,5 @@ impl VoxelTerrainLayersComponent {
     ) -> Result<(), String> {
         layer_mut(&mut layers_mut(world, entity)?.stack, index)?.coverage = coverage;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod journal_tests {
-    use super::*;
-
-    /// A level saved with its old edits folded into a base loads the same
-    /// world as every edit replayed, and keeps taking edits.
-    #[test]
-    fn compacted_journals_save_and_load_the_same_world() {
-        let recipe = PlanetRecipe {
-            shape: Shape::Plane,
-            plane_size_m: 512.0,
-            ..PlanetRecipe::default()
-        };
-        let ground = Planet::new(recipe.clone())
-            .unwrap()
-            .surface_point(DVec3::ZERO, 0.0);
-        let edit = |n: usize| VoxelBrushEdit {
-            center: (ground
-                + DVec3::new(
-                    (n % 70) as f64 * 0.13 - 4.0,
-                    (n % 9) as f64 * 0.1 - 0.6,
-                    (n / 70) as f64 * 0.11 - 4.0,
-                ))
-            .to_array(),
-            radius: if n % 400 == 3 {
-                4.0
-            } else {
-                0.15 + (n % 4) as f64 * 0.1
-            },
-            shape: if n % 2 == 0 {
-                VoxelBrushShape::Sphere
-            } else {
-                VoxelBrushShape::Cube
-            },
-            op: [VoxelBrushOp::Remove, VoxelBrushOp::Add, VoxelBrushOp::Paint][n % 3],
-            material: 1 + (n % 9) as u32,
-            height: 0.0,
-        };
-        let full: VoxelEditJournal = (0..LISTED_EDITS + 900).map(edit).collect();
-        let replayed = journal_planet(recipe.clone(), &full).unwrap();
-
-        let mut saved = full.clone();
-        let base = compact_journal(recipe.clone(), &saved, LISTED_EDITS)
-            .unwrap()
-            .expect("old edits to fold");
-        assert_eq!(base.brushes, 900);
-        assert!(saved.compact(base));
-        assert_eq!(saved, full);
-        assert!(
-            compact_journal(recipe.clone(), &saved, LISTED_EDITS)
-                .unwrap()
-                .is_none(),
-            "nothing more to fold"
-        );
-        let json = serde_json::to_string(&saved).unwrap();
-        let mut loaded: VoxelEditJournal = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded.listed().count(), LISTED_EDITS);
-
-        let world = journal_planet(recipe.clone(), &loaded).unwrap();
-        assert_eq!(
-            (world.edits().len(), world.edits().hash()),
-            (replayed.edits().len(), replayed.edits().hash())
-        );
-        let g = *world.grid();
-        let (cell, _) = g.locate(ground);
-        for di in -40..40 {
-            for dk in -60..20 {
-                let c = helio_pass_voxel_planet::Cell::new(
-                    cell.face,
-                    cell.i + di,
-                    cell.j + di / 2,
-                    cell.k + dk,
-                );
-                assert_eq!(world.material(c), replayed.material(c), "{c:?}");
-            }
-        }
-        // Edits continue on the loaded journal.
-        loaded.push(edit(7));
-        assert!(loaded.starts_with(&full));
-        let mut more = full.clone();
-        more.push(edit(7));
-        assert_eq!(
-            journal_planet(recipe.clone(), &loaded)
-                .unwrap()
-                .edits()
-                .hash(),
-            journal_planet(recipe, &more).unwrap().edits().hash()
-        );
     }
 }

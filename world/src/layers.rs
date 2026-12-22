@@ -67,19 +67,13 @@ pub enum LayerKind {
     /// layers before it step into terraces `height_m` tall, flat treads
     /// joined by cliffs over the last `ratio` of each step (0.1: sheer).
     Cliffs,
-    /// Rivers and lakes from the planet's drainage (its maps): valleys cut
-    /// into the layers before it along every river, from a source draining
-    /// `region_km` x `region_km` of wet land to the sea. At a source the
-    /// valley sinks `height_m` under the filled terrain, its floodplain is
-    /// `scale_km` wide with a channel `ratio2` of it, `base_m` deep; the
-    /// floodplain and channel grow with the square root of the discharge,
-    /// incision and depth with its fourth root. The valley walls slope
-    /// `ratio` (rise over run), their shoulders rounded over `ratio3` m.
-    /// `coverage` is how much the drainage has worn the planet (0: not at
-    /// all): ranges lowered along their rivers, sediment filling basins
-    /// into plains and fanning out where it leaves the ranges. `octaves`
-    /// refines the drainage below the maps into streams that many levels
-    /// (each four times finer, at most three: creeks).
+    /// Rain wears the layers before it, on the whole planet and then tile by
+    /// tile down to fifty metres ([`crate::relief`]): they rise as rock and
+    /// streams cut them into ranges, valleys and plains whose rivers all
+    /// reach the sea. `coverage` is how hard the water cuts (1: Earth's; more
+    /// lowers the ranges and widens the plains). A stream's channel shows
+    /// from `region_km` x `region_km` of wet land drained; channels are
+    /// `ratio` times as wide as Earth's and at most `base_m` deep.
     Rivers,
 }
 
@@ -220,14 +214,10 @@ impl Layer {
                 ..base
             },
             Rivers => Self {
-                height_m: 30.0,
-                base_m: 2.0,
-                scale_km: 0.25,
-                region_km: 50.0,
-                octaves: 3,
-                ratio: 0.3,
-                ratio2: 0.12,
-                ratio3: 6.0,
+                base_m: 6.0,
+                region_km: 1.5,
+                coverage: 1.0,
+                ratio: 1.0,
                 ..base
             },
         }
@@ -495,7 +485,7 @@ impl Climate {
             continentality_km: 2_000.0,
             rain_shadow_m: 2_000.0,
             ocean: true,
-            texel_km: 25.0,
+            texel_km: 50.0,
         }
     }
 
@@ -581,10 +571,10 @@ impl Default for TerrainLayers {
 }
 
 impl TerrainLayers {
-    /// Continents and ocean basins, ridged mountain ranges with branching
-    /// erosion gullies, hills, river valleys and lakes from the planet's
-    /// drainage, and metre-scale roughness; karst cave networks, ledged
-    /// cliffs; Earth's climate over meadows, dry lands, rock, strata and snow.
+    /// Continents and ocean basins, mountains and hills worn into valleys by
+    /// their rivers, gullies and metre-scale roughness; karst cave networks,
+    /// ledged cliffs; Earth's climate over meadows, dry grassland, deserts,
+    /// rock, strata and snow.
     pub fn earth() -> Self {
         use LayerKind::*;
         Self {
@@ -595,9 +585,18 @@ impl TerrainLayers {
                     mask: LayerMask::Land,
                     ..Layer::new(Mountains)
                 },
-                Layer::new(Erosion),
                 Self::earth_hills(),
+                // Everything the water does not show finer than fifty metres
+                // comes after it.
                 Layer::new(Rivers),
+                Layer {
+                    mask: LayerMask::AboveDeepSea,
+                    height_m: 9.0,
+                    scale_km: 0.2,
+                    octaves: 4,
+                    ratio: 0.6,
+                    ..Layer::new(Erosion)
+                },
                 Layer {
                     mask: LayerMask::AboveDeepSea,
                     ..Layer::new(Roughness)
@@ -636,12 +635,12 @@ impl TerrainLayers {
         earth
             .layers
             .retain(|l| l.kind != Continents && l.kind != Rivers);
-        // The desert's hills stay gentle under its dunes.
-        for l in earth.layers.iter_mut().filter(|l| l.kind == Hills) {
-            *l = Layer {
-                mask: l.mask,
-                ..Layer::new(Hills)
-            };
+        // The desert's hills stay gentle under its dunes, and no rivers have
+        // cut its larger gullies.
+        for l in &mut earth.layers {
+            if matches!(l.kind, Hills | Erosion) {
+                *l = Layer::new(l.kind);
+            }
         }
         for l in &mut earth.layers {
             l.mask = LayerMask::Everywhere;
@@ -820,7 +819,7 @@ impl TerrainLayers {
             .any(|l| l.kind == LayerKind::Rivers && l.mask != LayerMask::Everywhere)
         {
             return Err(
-                "a Rivers layer is not masked: rivers carve land and end at the sea".into(),
+                "a Rivers layer is not masked: rivers wear the land and end at the sea".into(),
             );
         }
         for kind in [LayerKind::Warp, LayerKind::Continents, LayerKind::Rivers] {
@@ -847,6 +846,28 @@ impl TerrainLayers {
         Ok(())
     }
 
+    /// How many enabled layers a Rivers layer has below it.
+    fn rivers_at(&self) -> Option<usize> {
+        self.layers
+            .iter()
+            .filter(|l| l.enabled)
+            .position(|l| l.kind == LayerKind::Rivers)
+    }
+
+    /// The constants of the ground the planet maps are baked from: the
+    /// layers a Rivers layer wears, or the whole stack.
+    pub fn ground(&self, grid: &Grid, seed: u32) -> Result<LandformConstants, String> {
+        let layers = self.layers.iter().filter(|l| l.enabled).cloned();
+        let below = Self {
+            layers: match self.rivers_at() {
+                Some(n) => layers.take(n).collect(),
+                None => layers.collect(),
+            },
+            ..self.clone()
+        };
+        Ok(below.compile(grid, seed)?.0)
+    }
+
     /// The interpreter's constants and volume layer on `grid`.
     pub fn compile(
         &self,
@@ -854,6 +875,10 @@ impl TerrainLayers {
         seed: u32,
     ) -> Result<(LandformConstants, Option<VolumeLayer>), String> {
         self.validate()?;
+        // What a Rivers layer wears comes to its tiles by the planet maps
+        // ([`Self::ground`]): the column starts from them.
+        let first = self.rivers_at().unwrap_or(0);
+        let own = || self.layers.iter().filter(|l| l.enabled).skip(first);
         let units = |metres: f64| (metres * f64::from(HEIGHT_ONE)).round() as i32;
         let shift = |metres: f64| ((metres / DOMAIN_UNIT).log2().round().clamp(1.0, 30.0)) as u32;
         let mut state = seed.wrapping_mul(0x9E37_79B9);
@@ -877,7 +902,7 @@ impl TerrainLayers {
         let mut display = 0;
         let mut continents = 0;
         let mut warps = 0;
-        for (index, l) in self.layers.iter().filter(|l| l.enabled).enumerate() {
+        for (index, l) in own().enumerate() {
             let tag = (index as u32) << 8;
             let mask = match l.mask {
                 LayerMask::Everywhere => 0,
@@ -1103,11 +1128,21 @@ impl TerrainLayers {
                 soil,
                 seed as i32,
             ],
-            levels: [0, continents, 0, units(-8.0)],
+            // Shores lie at the sea's level where there is one.
+            levels: [
+                0,
+                continents,
+                0,
+                if continents == 0 {
+                    i32::MIN
+                } else {
+                    units(2.0)
+                },
+            ],
             shape: [display, 16, 0, i32::from(grid.is_plane())],
             style: [style, id(&self.surface), id(&self.soil), id(&self.rock)],
             stack: [
-                self.layers.iter().filter(|l| l.enabled).count() as i32,
+                own().count() as i32,
                 erosion_sum.max(1),
                 grid.sphere_constants()[2] as i32,
                 warps,
@@ -1144,15 +1179,10 @@ impl TerrainLayers {
             .iter()
             .find(|l| l.enabled && l.kind == LayerKind::Rivers)
             .map(|l| crate::planet_maps::RiverSpec {
-                source_km2: l.region_km * l.region_km,
-                incision_m: l.height_m.max(0.0),
-                floodplain_m: l.scale_km.max(0.0) * 1_000.0,
-                channel_ratio: l.ratio2.clamp(0.0, 1.0),
-                depth_m: l.base_m.max(0.0),
-                wall: l.ratio,
-                rounding_m: l.ratio3,
-                erosion: l.coverage.clamp(0.0, 4.0),
-                streams: l.octaves.min(crate::streams::MAX_LEVELS),
+                source_km2: (l.region_km * l.region_km).clamp(0.01, 1.0e6),
+                wear: l.coverage.clamp(0.05, 8.0),
+                width: l.ratio.clamp(0.0, 10.0),
+                depth_m: l.base_m.clamp(0.0, 60.0),
             });
         let spec = crate::planet_maps::MapSpec {
             climate: self.climate.spec(),
@@ -1168,7 +1198,14 @@ impl TerrainLayers {
         let (constants, volumes) = self.compile(grid, seed)?;
         let maps = self
             .map_spec(seed)
-            .map(|spec| crate::planet_maps::maps(&spec, &constants, grid));
+            .map(|spec| {
+                Ok::<_, String>(crate::planet_maps::maps(
+                    &spec,
+                    &self.ground(grid, seed)?,
+                    grid,
+                ))
+            })
+            .transpose()?;
         Ok(LandformField::new(grid, constants, volumes, maps))
     }
 
@@ -1320,36 +1357,36 @@ mod tests {
             ..Layer::new(LayerKind::Cliffs)
         });
         for shape in [Shape::Sphere, Shape::Plane] {
-            let planet = planet(shape, 6_371_000.0, &stack);
+            // Wide enough for land the rain leaves high.
+            let planet = Planet::new(PlanetRecipe {
+                shape,
+                plane_size_m: 100_000.0,
+                terrain: stack.source(7),
+                ..Default::default()
+            })
+            .unwrap();
             check_field(&planet, 3_000).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
             let g = planet.grid();
-            let n = g.cells();
-            let face = if g.is_plane() {
-                crate::grid::PLANE_FACE
-            } else {
-                2
-            };
             let step = (crate::terrain::HEIGHT_ONE as f64 * 30.0) as i32;
             let (mut on_tread, mut samples, mut steep) = (0, 0, 0);
-            // Land columns across the face (the ocean floor is flat anyway).
-            for t in 0..40_000 {
-                let (i, j) = (
-                    ((t * 7_919) % 199) * (n / 200),
-                    (t.wrapping_mul(104_729) % 197) * (n / 200) + t % 64,
-                );
+            // Land columns (the ocean floor is flat anyway).
+            let mut spots = crate::terrain::Spots::new(g, 40, 40_000, 7_919);
+            for _ in 0..40_000 {
+                let (face, i, j) = spots.column();
+                let i = i.min(g.cells() - 2);
                 let h = planet.field().height(crate::terrain::Column {
-                    face: face,
-                    i: i,
-                    j: j,
+                    face,
+                    i,
+                    j,
                     level: 0,
                 });
                 if h <= 50 * crate::terrain::HEIGHT_ONE {
                     continue;
                 }
                 let h1 = planet.field().height(crate::terrain::Column {
-                    face: face,
+                    face,
                     i: i + 1,
-                    j: j,
+                    j,
                     level: 0,
                 });
                 samples += 1;
@@ -1498,7 +1535,7 @@ mod tests {
         let maps = crate::planet_maps::MapView {
             header: &k.maps,
             tables: &[],
-            streams: None,
+            relief: None,
         };
         let gully = (-100i32 as u32) & 0xff;
         let id = |m: u32| m & material::ID;
