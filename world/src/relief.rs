@@ -2092,6 +2092,8 @@ mod tests {
     }
 
     /// The processor time (ms) this thread has used.
+    // Linux's own counters: no project file.
+    #[allow(clippy::disallowed_methods)]
     fn busy_ms() -> f64 {
         let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
         s.split(' ')
