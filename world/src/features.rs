@@ -328,6 +328,9 @@ pub struct CompiledFeatures {
     /// any footprint keeps, and the most candidate blocks they span.
     pub levels: Vec<LevelLayout>,
     pub stride: usize,
+    /// Columns of samples a footprint's chunks have a side: one past its 64
+    /// cells' in a smooth world.
+    columns: i64,
     pub blocks: usize,
 }
 
@@ -539,6 +542,7 @@ impl CompiledFeatures {
             above: above.max(0),
             below: below.max(0),
             levels: Vec::new(),
+            columns: 64 + i64::from(grid.is_smooth()),
             stride: 0,
             blocks: 0,
         };
@@ -668,7 +672,7 @@ impl CompiledFeatures {
     /// after another.
     fn layout(&self, level: u32) -> LevelLayout {
         let near = self.near(level);
-        let width = 64i64 << level;
+        let width = self.columns << level;
         let mut spawns = vec![SquareGrid::default(); near];
         let mut margins = vec![0i64; near];
         for s in (0..near).rev() {

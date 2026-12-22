@@ -9,8 +9,8 @@
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
 //! - Where a terrain is solid, for other plugins ([`solids`]).
-//! - File formats: the edit journal and kept chunks (in the component),
-//!   ready-made worlds ([`presets`]).
+//! - File formats: the edit journal (in the component) and its file beside
+//!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
 //!   `helio_pass_voxel_planet::VoxelFeature`) and its settings
 //!   ([`configure_renderer`], `VOXELS`), and the terrain's
@@ -24,6 +24,7 @@
 
 pub mod component;
 mod component_runtime;
+pub mod edit_files;
 pub mod features;
 pub mod others;
 pub mod presets;
@@ -35,7 +36,7 @@ pub mod world;
 
 pub use component::*;
 pub use features::*;
-/// The terrain's data formats: the edit journal, brushes, kept chunks.
+/// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 
 use helio_pass_voxel_planet::terrain::material;

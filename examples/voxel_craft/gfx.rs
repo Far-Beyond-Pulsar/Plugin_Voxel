@@ -104,8 +104,8 @@ struct PassTimings {
     cpu: Vec<f64>,
     cycles: Vec<f64>,
     /// The voxel pass's residency over the window: chunks generated,
-    /// evicted, evicted never drawn, level switches; the last frame's.
-    residency: [usize; 4],
+    /// evicted, evicted never drawn; the last frame's.
+    residency: [usize; 3],
     last_stats: Option<helio_pass_voxel_planet::chunks::UpdateStats>,
 }
 
@@ -133,7 +133,6 @@ impl PassTimings {
                 s.generated_chunks,
                 s.evicted_chunks,
                 s.evicted_unseen,
-                s.switches,
             ]) {
                 *sum += n;
             }
@@ -219,9 +218,9 @@ impl PassTimings {
             log::info!("[stats] {name} {value}");
         }
         if let Some(s) = self.last_stats {
-            let [generated, evicted, unseen, switches] = self.residency;
+            let [generated, evicted, unseen] = self.residency;
             log::info!(
-                "[timings] residency over the window: generated {generated} chunks, evicted {evicted} ({unseen} never drawn), switches {switches}; now requests {}, resident {}, drawn {}, fading {}",
+                "[timings] residency over the window: generated {generated} chunks, evicted {evicted} ({unseen} never drawn); now requests {}, resident {}, drawn {}, fading {}",
                 s.requests,
                 s.resident_chunks,
                 s.drawn_chunks,
@@ -254,7 +253,7 @@ impl PassTimings {
                 at(1.0)
             );
         }
-        self.residency = [0; 4];
+        self.residency = [0; 3];
         self.voxel = (0, [0.0; 6]);
         self.frames = 0;
         self.total = 0.0;
@@ -568,7 +567,7 @@ impl Gfx {
                 voxel: (0, [0.0; 6]),
                 cpu: Vec::new(),
                 cycles: Vec::new(),
-                residency: [0; 4],
+                residency: [0; 3],
                 last_stats: None,
                 generation: [0.0; 7],
                 generated: [0; 2],

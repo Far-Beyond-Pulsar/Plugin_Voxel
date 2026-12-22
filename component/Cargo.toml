@@ -33,6 +33,9 @@ helio-feature-api = { workspace = true }
 helio-settings = { workspace = true }
 # The world builder's thread runs on the host's task system.
 helio-tasks = { workspace = true }
+# The edits' files beside the level (`edit_files`).
+engine_fs = { workspace = true }
+engine_state = { workspace = true }
 # The plugin's api (data formats) and feature crates.
 helio-voxel-data = { workspace = true }
 helio-pass-voxel-planet = { workspace = true }

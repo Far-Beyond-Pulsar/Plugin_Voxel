@@ -101,7 +101,7 @@ fn fingerprint(store: &EditStore) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (key, brick) in bricks {
         key.hash(&mut h);
-        brick.cells.hash(&mut h);
+        brick.unpack().cells.hash(&mut h);
     }
     h.finish()
 }
@@ -139,10 +139,10 @@ fn bake_cost_against_history() {
                 let t = Instant::now();
                 for fb in &faces {
                     if faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF) {
-                        store.bake(&grid, fb, brush.op);
+                        store.bake(&grid, 0, &[(fb, brush.op)]);
                     } else {
                         store.apply_over(&grid, fb, brush.op);
-                        store.bake_at(&grid, fb, brush.op, bake_level(fb));
+                        store.bake(&grid, bake_level(fb), &[(fb, brush.op)]);
                     }
                 }
                 ms.push(t.elapsed().as_secs_f64() * 1e3);

@@ -1,18 +1,43 @@
 //! What each node of the chunk octree holds (`docs/chunk-octree.md`): from
 //! its footprint's measured (or estimated) ranges and the edits over it,
-//! a node is Mixed (generated into a chunk), Buried (the field's volume
-//! under its surface: rock until a ray reaches it), or uniform Empty or
-//! Solid (drawn without data).
+//! a node is Mixed (generated into a chunk) or uniform, Empty or Solid
+//! (drawn without data).
 
 use super::CHUNK;
 use crate::edit_store::EditStore;
-use crate::edits::{center_half, FaceBrush};
+use crate::edits::FaceBrush;
 use crate::grid::Grid;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Cells of its level a node's descendants' surface may lie past its
 /// footprint's band (`EditView::classify`).
 const DESCENT: i32 = 2;
+
+/// Chunk `c` of `level` along an axis: its half-cell bounds there
+/// (inclusive), as far past them as `grid`'s samples read a brush from
+/// (`Grid::brush_margin`).
+pub fn span_half(grid: &Grid, level: u32, c: i32) -> (i64, i64) {
+    let shift = level + 1;
+    let margin = 2 * grid.brush_margin(level);
+    (
+        (i64::from(c * CHUNK) << shift) - margin,
+        (i64::from(c * CHUNK + CHUNK) << shift) - 1 + margin,
+    )
+}
+
+/// The nodes (footprint column, footprint row, layer) whose chunk reads baked
+/// brick `(bi, bj, bk)`: its own (a chunk is eight bricks across) and, in a
+/// smooth world, those before it along each axis whose last samples are the
+/// brick's first.
+pub fn brick_nodes(grid: &Grid, brick: [i32; 3]) -> impl Iterator<Item = [i32; 3]> {
+    let before = brick.map(|b| i32::from(grid.is_smooth() && b & 7 == 0));
+    (0..8).filter_map(move |n| {
+        let step = [n & 1, (n >> 1) & 1, n >> 2];
+        (0..3)
+            .all(|a| step[a] <= before[a])
+            .then(|| std::array::from_fn(|a| (brick[a] >> 3) - step[a]))
+    })
+}
 
 /// The 64x64 columns of one level over a stack of nodes: the unit of
 /// column generation and of classification, in volume `volume` (a world's
@@ -38,16 +63,13 @@ impl Footprint {
         }
     }
 
-    /// Its columns' half-cell bounds along i and j (inclusive).
-    pub fn span_half(self) -> ((i64, i64), (i64, i64)) {
-        let shift = self.level + 1;
-        let span = |c: i32| {
-            (
-                i64::from(c * CHUNK) << shift,
-                (i64::from(c * CHUNK + CHUNK) << shift) - 1,
-            )
-        };
-        (span(self.cx), span(self.cy))
+    /// Its columns' half-cell bounds along i and j (inclusive), as far past
+    /// them as `grid`'s samples read a brush from.
+    pub fn span_half(self, grid: &Grid) -> ((i64, i64), (i64, i64)) {
+        (
+            span_half(grid, self.level, self.cx),
+            span_half(grid, self.level, self.cy),
+        )
     }
 }
 
@@ -135,49 +157,38 @@ impl NodeKey {
 pub enum Kind {
     /// A surface may cross it: generated into a chunk.
     Mixed,
-    /// The field's volume (caves) under the surface band: drawn as rock
-    /// until a ray hits it, then generated.
-    Buried,
     Empty,
     Solid,
 }
 
-/// Layers (level cells, [lo, hi)) a footprint's field may change: its
-/// volume (caves, overhangs) and the band around its surface.
+/// Layers (level cells, [lo, hi)) a footprint's field may change: from the
+/// lowest cave or ground its level shows to the highest ground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ranges {
-    pub volume: (i32, i32),
-    pub surface: (i32, i32),
-}
+pub struct Ranges(pub i32, pub i32);
 
 impl Ranges {
     /// A child footprint's ranges from its parent's: the same heights in
     /// cells half as tall, widened by a parent cell (a level stays within
     /// its parent's cell of the parent's surface).
     pub fn child(self) -> Self {
-        let half = |(lo, hi): (i32, i32)| (lo.saturating_mul(2) - 2, hi.saturating_mul(2) + 2);
-        Self {
-            volume: half(self.volume),
-            surface: half(self.surface),
-        }
+        Self(self.0.saturating_mul(2) - 2, self.1.saturating_mul(2) + 2)
     }
 
     /// The ranges holding all of `parts` (none if none is).
     pub fn hull(parts: &[Option<Ranges>]) -> Option<Self> {
-        let join = |a: (i32, i32), b: (i32, i32)| (a.0.min(b.0), a.1.max(b.1));
-        parts.iter().flatten().copied().reduce(|a, b| Self {
-            volume: join(a.volume, b.volume),
-            surface: join(a.surface, b.surface),
-        })
+        parts
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(|a, b| Self(a.0.min(b.0), a.1.max(b.1)))
     }
 }
 
 /// A footprint's nodes by layer: Mixed in `mixed` (chunk layers,
-/// inclusive), Buried in `buried`, else uniform ([`EditView::kind`]).
+/// inclusive), else uniform ([`EditView::kind`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Class {
     pub mixed: Vec<(i32, i32)>,
-    pub buried: (i32, i32),
     /// The field's volume floor (level cells): rock under it, unless an
     /// edit says otherwise.
     volume_floor: i32,
@@ -215,11 +226,6 @@ pub struct EditView {
     pub bricks: std::sync::Arc<BrickIndex>,
     /// Bumped whenever the edits change.
     pub version: u64,
-    /// Base layers under the surface where any level's cells may differ
-    /// from the heightfield (`TerrainField::volume_bounds`): caves a coarse
-    /// level cannot show still lie there, so its nodes are Buried, not
-    /// Solid, and refine towards them.
-    pub volume_depth: i32,
 }
 
 /// Where an edit store's bricks are, at every level they show and over
@@ -319,40 +325,36 @@ impl BrickIndex {
         };
         for k in keys {
             let level = u32::from(k.level);
-            run.footprints.insert(Footprint {
-                volume: self.volume,
-                face: k.face,
-                level,
-                cx: k.bi >> 3,
-                cy: k.bj >> 3,
-            });
             let (lo, hi) = ((k.bk * 8) << level, (k.bk * 8 + 8) << level);
             self.layers = Some(
                 self.layers
                     .map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))),
             );
-            // A node marked is marked with its ancestors.
-            let mut node = NodeKey {
-                volume: self.volume,
-                face: k.face,
-                level,
-                cx: k.bi >> 3,
-                cy: k.bj >> 3,
-                cz: k.bk >> 3,
-            };
-            loop {
-                if self.holds_node(&node) {
-                    break;
+            for [cx, cy, cz] in brick_nodes(grid, [k.bi, k.bj, k.bk]) {
+                // A node marked is marked with its ancestors.
+                let mut node = NodeKey {
+                    volume: self.volume,
+                    face: k.face,
+                    level,
+                    cx,
+                    cy,
+                    cz,
+                };
+                run.footprints.insert(node.footprint());
+                loop {
+                    if self.holds_node(&node) {
+                        break;
+                    }
+                    let layers = run.nodes.entry(node.footprint()).or_default();
+                    if layers.contains(&node.cz) {
+                        break;
+                    }
+                    layers.push(node.cz);
+                    if node.level >= top {
+                        break;
+                    }
+                    node = node.parent();
                 }
-                let layers = run.nodes.entry(node.footprint()).or_default();
-                if layers.contains(&node.cz) {
-                    break;
-                }
-                layers.push(node.cz);
-                if node.level >= top {
-                    break;
-                }
-                node = node.parent();
             }
         }
         self.runs.push(std::sync::Arc::new(run));
@@ -672,7 +674,7 @@ impl EditView {
     /// indices: at any size (one too small to change a cell of this level
     /// still makes the nodes it crosses Mixed, so the cut refines to it).
     fn shapes_over(&self, fp: Footprint) -> impl Iterator<Item = (usize, &FaceBrush)> {
-        let (i, j) = fp.span_half();
+        let (i, j) = fp.span_half(&self.grid);
         self.brushes_near(fp.face, i, j, 0)
             .into_iter()
             .map(|n| (n as usize, &self.faces[n as usize]))
@@ -719,7 +721,8 @@ impl EditView {
         );
         // The footprint's directions in the brushes' (domain) space: its
         // middle, and the angle to its farthest corner cell (its edges are
-        // great circles) and two base cells more.
+        // great circles) and two base cells more (as far as its samples read
+        // the brush from).
         let size = CHUNK << fp.level;
         let (i0, j0) = (fp.cx * size, fp.cy * size);
         let towards = |i: i32, j: i32| grid.domain_point(fp.face, i, j, 0).as_dvec3().normalize();
@@ -729,7 +732,7 @@ impl EditView {
             .map(|&(a, b)| middle.angle_between(towards(i0 + a * (size - 1), j0 + b * (size - 1))))
             .fold(0.0, f64::max)
             * 1.01
-            + 2.0 * grid.voxel_size() / grid.radius();
+            + (2 + grid.brush_margin(fp.level)) as f64 * grid.voxel_size() / grid.radius();
         let t = if d > 0.0 {
             middle.angle_between(centre / d)
         } else {
@@ -778,15 +781,15 @@ impl EditView {
             .map(|cz| (cz * CHUNK, cz * CHUNK + CHUNK))
     }
 
-    /// `fp`'s nodes from its `ranges`: the field's surface band and every
-    /// edit's are Mixed (merged where fewer than two chunks apart), the
-    /// rest of the field's volume Buried, the rest uniform. The field's
+    /// `fp`'s nodes from its `ranges`: the field's volume (its surface, and
+    /// the caves its level shows) and every edit's bands are Mixed (merged
+    /// where fewer than two chunks apart), the rest uniform. The field's
     /// band is widened by `DESCENT` cells: a node's descendants keep their
     /// surface within a cell of its own (coarse cells round their tops
     /// down), so a node beside the band may hold their ground.
     pub fn classify(&self, fp: Footprint, ranges: Ranges) -> Class {
         let mut bands: Vec<(i32, i32)> = Vec::new();
-        let field = (ranges.surface.0 - DESCENT, ranges.volume.1 + DESCENT);
+        let field = (ranges.0 - DESCENT, ranges.1 + DESCENT);
         if field.1 > field.0 {
             bands.push(field);
         }
@@ -811,15 +814,9 @@ impl EditView {
                 _ => mixed.push((a, b)),
             }
         }
-        let floor = ranges
-            .volume
-            .0
-            .min(ranges.surface.0 - (self.volume_depth >> fp.level) - DESCENT);
-        let buried = (floor.div_euclid(CHUNK), (field.0 - 1).div_euclid(CHUNK));
         Class {
             mixed,
-            buried,
-            volume_floor: floor,
+            volume_floor: field.0,
             shapes,
         }
     }
@@ -834,11 +831,7 @@ impl EditView {
             fp.cy * CHUNK + CHUNK / 2,
             key.cz * CHUNK + CHUNK / 2,
         );
-        let centre = [
-            center_half(i, fp.level),
-            center_half(j, fp.level),
-            center_half(z, fp.level),
-        ];
+        let centre = [i, j, z].map(|v| self.grid.sample_half(v, fp.level));
         let mut point = None;
         self.shapes_over(fp)
             .collect::<Vec<_>>()
@@ -855,11 +848,10 @@ impl EditView {
     }
 
     /// Node `cz` of `fp`, of class `class`. Outside every surface band a
-
     /// node lies wholly inside or outside each brush: at the cell under the
     /// footprint's centre in its middle layer, the last brush that adds or
-    /// removes there decides; else the field's buried volume, rock under
-    /// it and air over it.
+    /// removes there decides; else the field, rock under its volume and air
+    /// over it.
     pub fn kind(&self, fp: Footprint, class: &Class, cz: i32) -> Kind {
         if class.mixed.iter().any(|&(a, b)| (a..=b).contains(&cz)) {
             return Kind::Mixed;
@@ -869,11 +861,7 @@ impl EditView {
             fp.cy * CHUNK + CHUNK / 2,
             cz * CHUNK + CHUNK / 2,
         );
-        let centre = [
-            center_half(i, fp.level),
-            center_half(j, fp.level),
-            center_half(z, fp.level),
-        ];
+        let centre = [i, j, z].map(|v| self.grid.sample_half(v, fp.level));
         let mut point = None;
         let brush = class
             .shapes
@@ -888,7 +876,6 @@ impl EditView {
         match brush {
             Some(b) if b.op() == 1 => Kind::Solid,
             Some(_) => Kind::Empty,
-            None if (class.buried.0..=class.buried.1).contains(&cz) => Kind::Buried,
             None if z < class.volume_floor => Kind::Solid,
             None => Kind::Empty,
         }

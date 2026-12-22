@@ -36,9 +36,10 @@
 //!   brushes reads do not show yet shows them first, so it never shows
 //!   part of an edit either.
 
-use crate::edits::{center_half, meets, Brush, Cube, FaceBrush, Meets};
+use crate::edits::{apply_depths, meets, Brush, Cube, FaceBrush, Meets};
 use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
-use crate::planet::{Matter, Planet, RayHit, Walked};
+use crate::planet::{Matter, Planet, RayHit, Seen, Walked};
+use crate::smooth::{self, Corners, FAR};
 use crate::terrain::material;
 use glam::DVec3;
 use rayon::prelude::*;
@@ -108,6 +109,10 @@ pub struct Brick {
     /// Each cell's material as `Planet::sample_kind` gives it (0 on a solid
     /// cell: the terrain's rule), when any is not 0.
     materials: Option<Box<[u8]>>,
+    /// A smooth world's distances ([`crate::smooth`]) with the features and
+    /// without them, where the surface is near the brick (else its cells are
+    /// far on their side of it).
+    distances: Option<Box<[[i8; 2]]>>,
     /// The query tick it was last read or wanted at (eviction).
     used: AtomicU64,
 }
@@ -118,6 +123,7 @@ impl Brick {
             all: [0; WORDS],
             ground: [0; WORDS],
             materials: None,
+            distances: None,
             used: AtomicU64::new(tick),
         }
     }
@@ -131,7 +137,13 @@ impl Brick {
         let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
         let mut brick = Self::air(tick);
         for (index, cell) in cells.iter().enumerate() {
-            brick.set(index, cell.kind == 1, cell.ground, cell.material);
+            brick.set(index, cell.all > 0, cell.ground > 0, cell.material);
+        }
+        if cells
+            .iter()
+            .any(|c| [c.all, c.ground].iter().any(|d| i32::from(d.abs()) != FAR))
+        {
+            brick.distances = Some(cells.iter().map(|c| [c.all, c.ground]).collect());
         }
         brick
     }
@@ -163,6 +175,15 @@ impl Brick {
         words[index / 64] & (1 << (index % 64)) != 0
     }
 
+    /// Cell `index`'s distance to the surface of `matter`.
+    fn distance(&self, index: usize, matter: Matter) -> i32 {
+        match &self.distances {
+            Some(distances) => i32::from(distances[index][usize::from(matter == Matter::Ground)]),
+            None if self.solid(index, matter) => FAR,
+            None => -FAR,
+        }
+    }
+
     fn raw_material(&self, index: usize) -> u32 {
         self.materials.as_ref().map_or(0, |m| u32::from(m[index]))
     }
@@ -172,6 +193,7 @@ impl Brick {
             all: self.all,
             ground: self.ground,
             materials: self.materials.clone(),
+            distances: self.distances.clone(),
             used: AtomicU64::new(self.used.load(Ordering::Relaxed)),
         }
     }
@@ -183,6 +205,10 @@ impl Brick {
     /// crosses: a brush costs its surface, not its volume.
     fn apply(&mut self, grid: &Grid, key: BrickKey, stamps: &Stamps) {
         let lo = key.origin();
+        if grid.is_smooth() {
+            self.apply_depths(grid, key, stamps);
+            return;
+        }
         for fb in stamps.faces.iter().filter(|fb| fb.face() == key.face) {
             match meets(
                 fb,
@@ -214,6 +240,58 @@ impl Brick {
                 }
             }
         }
+    }
+
+    /// [`Self::apply`] in a smooth world: every cell keeps its depth in the
+    /// brushes near it.
+    fn apply_depths(&mut self, grid: &Grid, key: BrickKey, stamps: &Stamps) {
+        let [i0, j0, k0] = key.origin();
+        let points = &stamps.points;
+        let half = QUERY_BRICK / 2;
+        let near: Vec<FaceBrush> = stamps
+            .faces
+            .iter()
+            .filter(|fb| fb.face() == key.face)
+            .filter(|fb| {
+                // Its middle is under 16 cells from any of its cells, the
+                // reach of a brush's depth.
+                let [i, j, k] = [i0 + half, j0 + half, k0 + half];
+                let point = || points.point(key.face, i, j, k, 0);
+                fb.depth(points.sample_half([i, j, k], 0), point, 0, grid) > -smooth::EDIT_FAR
+            })
+            .copied()
+            .collect();
+        if near.is_empty() {
+            return;
+        }
+        let mut distances: Box<[[i8; 2]]> = (0..CELLS)
+            .map(|c| [Matter::All, Matter::Ground].map(|m| self.distance(c, m) as i8))
+            .collect();
+        for j in j0..j0 + QUERY_BRICK {
+            for i in i0..i0 + QUERY_BRICK {
+                let column = points.column(key.face, i, j, 0);
+                for k in k0..k0 + QUERY_BRICK {
+                    let index = BrickKey::index(Cell::new(key.face, i, j, k));
+                    let sample = points.sample_half([i, j, k], 0);
+                    let mut material = self.raw_material(index);
+                    let edited = |distance: i8, material: u32| {
+                        let point = || points.at(column, k, 0);
+                        let brushes = near.iter().copied();
+                        let distance = i32::from(distance);
+                        let (distance, material) =
+                            apply_depths(brushes, sample, point, 0, grid, distance, material);
+                        (distance.clamp(-FAR, FAR) as i8, material)
+                    };
+                    let [all, ground] = distances[index];
+                    let all = edited(all, material);
+                    material = all.1;
+                    let ground = edited(ground, 0).0;
+                    distances[index] = [all.0, ground];
+                    self.set(index, all.0 > 0, ground > 0, material);
+                }
+            }
+        }
+        self.distances = Some(distances);
     }
 
     /// Brush `fb` over every cell.
@@ -250,7 +328,7 @@ impl Brick {
             for i in at[0]..at[0] + 8 {
                 let mut column = None;
                 for k in at[2]..at[2] + 8 {
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    let center = points.sample_half([i, j, k], 0);
                     let held = whole
                         || fb.contains(center, || {
                             points.at(
@@ -320,8 +398,8 @@ impl Reach {
             .map(|brush| {
                 // A cube brush reaches sqrt(3) radii (and its height) from its
                 // centre; a brick sqrt(3) halves from its middle.
-                let reach =
-                    brush.radius.max(brush.height) * 1.7321 + brick_m * 0.8661 + grid.voxel_size();
+                let margin = (1 + grid.brush_margin(0)) as f64 * grid.voxel_size();
+                let reach = brush.radius.max(brush.height) * 1.7321 + brick_m * 0.8661 + margin;
                 (DVec3::from_array(brush.center), reach)
             })
             .collect();
@@ -885,6 +963,28 @@ impl WorldQueries {
         self.read(cell, |brick, index| brick.solid(index, matter))
     }
 
+    /// Whether point `p` (the world's own frame) is in solid `matter`: in a
+    /// solid block, or under a smooth world's surface.
+    pub fn solid_point(&self, p: DVec3, matter: Matter) -> Resident<bool> {
+        let grid = *self.planet().grid();
+        let (cell, at) = grid.locate(p);
+        if !grid.is_smooth() {
+            return self.solid(cell, matter);
+        }
+        let mut corners: Corners = [0; 8];
+        let mut pending = false;
+        for (corner, sample) in corners.iter_mut().zip(smooth::corner_cells(cell)) {
+            match self.read(sample, |brick, index| brick.distance(index, matter)) {
+                Resident::Ready(d) => *corner = d,
+                Resident::Pending => pending = true,
+            }
+        }
+        if pending {
+            return Resident::Pending;
+        }
+        Resident::Ready(smooth::holds(&corners, cell, at))
+    }
+
     /// Base cell `cell`'s material (`Planet::material`: `material::AIR` for
     /// air, the terrain's own where no edit or feature set one).
     pub fn material(&self, cell: Cell) -> Resident<u32> {
@@ -925,24 +1025,39 @@ impl WorldQueries {
         let bricks = self.shared.bricks.read().expect("bricks");
         let tick = self.shared.tick.load(Ordering::Relaxed);
         let mut last: Option<(BrickKey, Arc<Brick>)> = None;
-        let walked = planet.walk_cells(origin, direction, max, |cell| {
+        // The brick a read missed.
+        let mut missing = None;
+        let mut read = |cell: Cell| {
             let key = BrickKey::of(cell);
             if last.as_ref().is_none_or(|(k, _)| *k != key) {
-                let brick = bricks.get(&key)?.clone();
+                let Some(brick) = bricks.get(&key) else {
+                    missing = Some(key);
+                    return None;
+                };
                 brick.used.store(tick, Ordering::Relaxed);
-                last = Some((key, brick));
+                last = Some((key, brick.clone()));
             }
             let (_, brick) = last.as_ref().expect("set above");
-            Some(brick.solid(BrickKey::index(cell), matter))
+            Some(brick.distance(BrickKey::index(cell), matter))
+        };
+        let smooth = planet.grid().is_smooth();
+        let walked = planet.walk_cells(origin, direction, max, |cell| {
+            if !smooth {
+                let solid = read(cell)? > 0;
+                return Some(if solid { Seen::Solid } else { Seen::Clear });
+            }
+            let mut corners = [0; 8];
+            for (corner, sample) in corners.iter_mut().zip(smooth::corner_cells(cell)) {
+                *corner = read(sample)?;
+            }
+            Some(Seen::of(corners))
         });
         drop(bricks);
         match walked {
             Walked::Hit(hit) => Resident::Ready(Some(hit)),
             Walked::Miss => Resident::Ready(None),
-            Walked::Stopped(t) => {
-                // The cell it stopped at: just past `t` along the ray.
-                let at = origin + direction.normalize() * (t + planet.grid().voxel_size() * 0.5);
-                self.want(&[BrickKey::of(planet.grid().locate(at).0)]);
+            Walked::Stopped(_) => {
+                self.want(&[missing.expect("a read missed")]);
                 Resident::Pending
             }
         }
@@ -1186,8 +1301,7 @@ impl VolumeQueries {
         let mut pending = false;
         for v in self.volumes.iter().filter(|v| Self::near(v, p, 0.0)) {
             let local = v.transform.to_local(p);
-            let planet = v.queries.planet();
-            match v.queries.solid(planet.grid().locate(local).0, matter) {
+            match v.queries.solid_point(local, matter) {
                 Resident::Ready(true) => return Resident::Ready(true),
                 Resident::Ready(false) => {}
                 Resident::Pending => pending = true,
@@ -1874,7 +1988,7 @@ mod tests {
                 for (index, cell) in cells.iter().enumerate() {
                     assert_eq!(
                         brick.solid(index, Matter::All),
-                        cell.kind == 1,
+                        cell.kind() == 1,
                         "{key:?} cell {index}, a rise of {rise}"
                     );
                 }
@@ -2141,7 +2255,7 @@ mod tests {
             for (index, cell) in cells.iter().enumerate() {
                 assert_eq!(
                     brick.solid(index, Matter::All),
-                    cell.kind == 1,
+                    cell.kind() == 1,
                     "{key:?} {index}"
                 );
             }
