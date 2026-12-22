@@ -3,7 +3,9 @@
 //! `WorldQueries::edit` call a stamp makes, the longest read another thread
 //! waits for meanwhile, and how long an edit takes to show.
 
-use glam::DVec3;
+mod common;
+
+use common::forest;
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 use helio_voxel_world::layers::TerrainLayers;
 use helio_voxel_world::queries::WorldQueries;
@@ -21,25 +23,6 @@ fn earth() -> Planet {
         ..Default::default()
     })
     .unwrap()
-}
-
-/// A surface point (1.7 m up) under the most feature cells around a few
-/// directions: a forest.
-fn forest(planet: &Planet) -> DVec3 {
-    (0..64)
-        .map(|t| {
-            let a = t as f64 * 0.37;
-            let dir = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
-            let eye = planet.surface_point_of(dir * planet.outer_radius(), 1.7, Matter::Ground);
-            (
-                planet.ground_height_of(eye, Matter::Ground)
-                    - planet.ground_height_of(eye, Matter::All),
-                eye,
-            )
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap()
-        .1
 }
 
 fn stat(v: &mut [f64]) -> String {
