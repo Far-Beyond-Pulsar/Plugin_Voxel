@@ -478,9 +478,8 @@ impl Grid {
     }
     /// Neighbour across one cell face; `axis` 0/1 are the tangential index
     /// axes and 2 is radial. Crossing a cube edge resolves the neighbour's
-    /// own face and indices through its centre point (tests: seams).
-    #[cfg(test)]
-    fn neighbour(&self, cell: Cell, axis: usize, step: i32) -> Cell {
+    /// own face and indices through its centre point.
+    pub(crate) fn neighbour(&self, cell: Cell, axis: usize, step: i32) -> Cell {
         let mut next = cell;
         match axis {
             0 => next.i += step,

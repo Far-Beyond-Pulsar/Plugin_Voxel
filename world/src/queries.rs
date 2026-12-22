@@ -39,9 +39,10 @@
 use crate::edits::{apply_depths, meets, Brush, Cube, FaceBrush, Meets};
 use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
 use crate::planet::{Matter, Planet, RayHit, Seen, Walked};
+use crate::skin::{self, Samples, Skin};
 use crate::smooth::{self, Corners, FAR};
 use crate::terrain::material;
-use glam::DVec3;
+use glam::{DVec3, IVec3};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -1010,6 +1011,54 @@ impl WorldQueries {
         Resident::Pending
     }
 
+    /// The surface of `matter` in brick `key` ([`crate::skin`]), `None` where
+    /// it has none: what a body collides with.
+    pub fn skin(&self, key: BrickKey, matter: Matter) -> Resident<Option<Skin>> {
+        let grid = *self.planet().grid();
+        let first = IVec3::from_array(key.origin());
+        let cell = |at: IVec3| {
+            let [i, j, k] = (first + at).to_array();
+            let cell = Cell::new(key.face, i, j, k);
+            let size = 0..grid.cells();
+            if grid.is_smooth() || size.contains(&i) && size.contains(&j) {
+                return cell;
+            }
+            // A block touches its neighbour on another face, not the cell its
+            // own face would have there.
+            let inside = |v: i32| v.clamp(0, grid.cells() - 1);
+            let from = Cell::new(key.face, inside(i), inside(j), k);
+            let axis = usize::from(from.i == i);
+            grid.neighbour(from, axis, (i - from.i) + (j - from.j))
+        };
+        let mut missing = FxHashSet::default();
+        let samples = {
+            let bricks = self.shared.bricks.read().expect("bricks");
+            let tick = self.shared.tick.load(Ordering::Relaxed);
+            let mut last: Option<(BrickKey, Option<&Arc<Brick>>)> = None;
+            Samples::read(grid.is_smooth(), |at| {
+                let cell = cell(at);
+                let key = BrickKey::of(cell);
+                if last.is_none_or(|(k, _)| k != key) {
+                    let brick = bricks.get(&key);
+                    match brick {
+                        Some(brick) => brick.used.store(tick, Ordering::Relaxed),
+                        None => _ = missing.insert(key),
+                    }
+                    last = Some((key, brick));
+                }
+                let brick = last?.1?;
+                Some(brick.distance(BrickKey::index(cell), matter))
+            })
+        };
+        match samples {
+            Some(samples) => Resident::Ready(skin::skin(&grid, key, &samples)),
+            None => {
+                self.want(&missing.into_iter().collect::<Vec<_>>());
+                Resident::Pending
+            }
+        }
+    }
+
     /// The first solid `matter` cell along a ray, exactly as
     /// `Planet::raycast_of`, over the resident bricks: `Pending` when the
     /// ray reaches one that is not resident before a hit (and it is asked
@@ -1410,7 +1459,7 @@ fn listed(shared: &Shared, id: u64, keys: FxHashSet<BrickKey>) {
 /// The bricks whose cells come within `radius` of `center`: those of a
 /// lattice of points finer than a brick, located on the grid, so faces'
 /// edges are crossed like anywhere else (none above the world).
-fn region(planet: &Planet, center: DVec3, radius: f64) -> FxHashSet<BrickKey> {
+pub fn region(planet: &Planet, center: DVec3, radius: f64) -> FxHashSet<BrickKey> {
     let grid = planet.grid();
     let brick_m = f64::from(QUERY_BRICK) * grid.voxel_size();
     let up = grid.up(center);
