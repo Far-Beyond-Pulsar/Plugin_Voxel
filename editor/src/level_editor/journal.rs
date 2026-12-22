@@ -44,7 +44,9 @@ impl VoxelEditJournal {
             };
             if redo {
                 let before = terrain.edits.len();
-                terrain.edits.extend(entry.edits.iter().copied());
+                terrain
+                    .edits
+                    .extend(voxel_component::author(), entry.edits.iter().copied());
                 entry.keys = terrain.edits.keys_from(before);
             } else if !terrain.edits.remove(&entry.keys) {
                 return false;

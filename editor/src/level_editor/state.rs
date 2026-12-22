@@ -249,7 +249,7 @@ impl VoxelStroke {
             // Its own edits: someone else's may have come in between.
             let (keys, edits): (Vec<_>, Vec<_>) = terrain
                 .edits
-                .own_since(terrain_before.newest)
+                .since_by(terrain_before.newest, voxel_component::author())
                 .into_iter()
                 .unzip();
             if edits.is_empty() {
@@ -359,14 +359,17 @@ mod tests {
             >(&world, owner)[0]
                 .0;
             let mut terrain = world.get_mut::<VoxelTerrainComponent>(entity).unwrap();
-            terrain.edits.push(voxel_component::data::VoxelBrushEdit {
-                center: [x, 0.0, 0.0],
-                radius: 1.0,
-                shape: VoxelBrushShape::Sphere,
-                op: VoxelBrushOp::Remove,
-                material: 0,
-                height: Default::default(),
-            });
+            terrain.edits.push(
+                voxel_component::author(),
+                voxel_component::data::VoxelBrushEdit {
+                    center: [x, 0.0, 0.0],
+                    radius: 1.0,
+                    shape: VoxelBrushShape::Sphere,
+                    op: VoxelBrushOp::Remove,
+                    material: 0,
+                    height: Default::default(),
+                },
+            );
             terrain.source_revision += 1;
         }
         VoxelStroke::end(&mut state);

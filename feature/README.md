@@ -60,7 +60,7 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/stamp.rs` | Stamps: small voxel models of material cells around an anchor, placed by features or as edits (`Stamp::brushes`). |
 | `../world/src/edits.rs` | Brushes (sphere/cube, remove/add/paint), per-face integer resolution (`FaceBrush`), the ordered `EditLog` and its spatial index. |
 | `../world/src/edit_store.rs` | Baked edits: what sealed brushes did to each cell, in sparse 8³ bricks with majority-built coarser levels. |
-| `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `air_clearance`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
+| `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `smooth_normal`, `air_clearance`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
 | `../world/src/fingerprint.rs` | Fingerprints of a recipe and of a grid. A world is saved as its edits: the ordered journal (`helio_voxel_data::VoxelEditJournal`), in a file beside the level that saves only add to (`helio_voxel_data::edit_file`); `Planet::apply_all` bakes a loaded list, each brick once. |
 | `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, the draw (seed raster, trace, sun and sky light, gbuffer publish), picks, timings. |
 | `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Empty, Solid) from its footprint's ranges and the edits over it. |
@@ -199,10 +199,13 @@ Edits apply over them. See [`helio-voxel-world/docs/features.md`](../world/docs/
 `Planet` = recipe + field + edits. It answers the canonical questions:
 `kind(cell)`, `material(cell)`, `solid(cell)`, exact `raycast` (a cell walk
 clipped to the world shell or plane), `surface_point(p, clearance)`,
+`smooth_normal(p)` (the ground's normal at a point, edits included: a smooth
+world's as it is shaded, a block world's of the surface its blocks
+approximate),
 `air_clearance(eye)` (conservative distance to any possible solid cell, used
 for near planes) and `ground_height(eye)` (height above the ground below,
-used for camera speed). Gameplay, physics and the editor use these; they
-never touch the GPU.
+edits and features included, used for camera speed). Gameplay, physics and
+the editor use these; they never touch the GPU.
 
 ## Chunk octree
 

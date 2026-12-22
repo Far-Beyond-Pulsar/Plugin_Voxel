@@ -3,6 +3,7 @@ name = "voxel_editor"
 version = "0.1.0"
 edition = "2024"
 description = "Voxel worlds (pulsar.voxel): the editor crate -- the voxel terrain's inspector editors and the level editor's voxel tools, over the plugin's component crate; the plugin's root crate registers the tools"
+license = "MPL-2.0"
 
 [lib]
 name = "voxel_editor"

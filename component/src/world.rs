@@ -331,7 +331,7 @@ pub fn append_edits(
     let mut component = world
         .get_mut::<VoxelTerrainComponent>(entity)
         .ok_or("the entity has no voxel terrain")?;
-    component.edits.extend(edits);
+    component.edits.extend(crate::author(), edits);
     component.source_revision = component.source_revision.wrapping_add(1);
     Ok(())
 }

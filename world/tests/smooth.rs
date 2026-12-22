@@ -66,6 +66,52 @@ fn rays_end_at_the_terrains_height() {
     assert!(worst < 0.02, "{worst}");
 }
 
+/// A dug ball's wall faces its middle, by the ray that meets it and by the
+/// point, also by a corner of the planet's cube, where cells are skewed by
+/// some 30 degrees; from over the hole the ground is the ball's floor.
+#[test]
+fn a_dug_balls_wall_faces_its_middle() {
+    for dir in [DVec3::new(0.3, 0.9, 0.2), DVec3::new(0.59, 0.58, 0.57)] {
+        let mut p = earth();
+        let g = *p.grid();
+        let dir = dir.normalize();
+        let ground = p.surface_point_of(dir, 0.0, Matter::Ground);
+        // A pit of the ball's lower half. The brush's own centre: the volume
+        // point of the centre's cell.
+        let (cell, _) = g.locate(ground);
+        let middle = g.position(cell.face, [cell.i, cell.j, cell.k].map(f64::from));
+        let radius = 6.0;
+        p.apply(ball(middle, radius, BrushOp::Remove)).unwrap();
+        let (mut met, mut by_hit, mut worst) = (0, 0.0, 1.0f64);
+        for ray in directions(200).filter(|ray| ray.dot(dir) < -0.4) {
+            let hit = p
+                .raycast_of(middle, ray, 20.0, Matter::Ground)
+                .expect("the wall");
+            // Where the ball's wall is the ground (not a cave beside it). The
+            // volume's points stretch by some 3% over a face.
+            if (hit.distance / radius - 1.0).abs() > 0.04 {
+                continue;
+            }
+            let normal = p.smooth_normal_of(middle + ray * hit.distance, Matter::Ground);
+            // A hit's is its cell's own, which turns at the cell's sides.
+            by_hit += hit.normal.dot(-ray);
+            worst = worst.min(normal.dot(-ray));
+            met += 1;
+        }
+        let by_hit = by_hit / f64::from(met);
+        eprintln!("SMOOTH NORMALS {dir}: {met} rays, mean cosine by hit {by_hit:.4}, worst by point {worst:.4}");
+        assert!(met > 40, "{met}");
+        assert!(by_hit > 0.99 && worst > 0.97, "{by_hit} {worst}");
+
+        let eye = g.at_radial(dir, g.radial(ground) + 10.0);
+        let height = p.ground_height_of(eye, Matter::Ground);
+        assert!(
+            (height - 10.0 - radius).abs() < 2.0 * g.voxel_size(),
+            "{height} m over the floor"
+        );
+    }
+}
+
 /// A dug ball's wall is its sphere, seen from inside it, whether the brush
 /// is recent or sealed, and at the levels it is shown at.
 #[test]

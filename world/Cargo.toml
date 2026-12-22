@@ -3,7 +3,7 @@ name = "helio-voxel-world"
 version = "0.1.0"
 edition = "2021"
 description = "Destructible voxel worlds, the data: grid, terrain generators, edits, queries, planet maps and features, mirrored bit for bit by WGSL. No GPU."
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 
 [dependencies]
 glam = { version = "0.33", features = ["bytemuck"] }
