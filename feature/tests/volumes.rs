@@ -1545,7 +1545,11 @@ fn a_volume_added_as_another_goes_takes_nothing_of_it() {
         for n in 0..12 {
             planet
                 .apply(Brush {
-                    center: [f64::from(n % 4) * 7.0 - 9.0, height, f64::from(n / 4) * 8.0 - 9.0],
+                    center: [
+                        f64::from(n % 4) * 7.0 - 9.0,
+                        height,
+                        f64::from(n / 4) * 8.0 - 9.0,
+                    ],
                     radius: 1.1,
                     shape: BrushShape::Sphere,
                     op: BrushOp::Remove,

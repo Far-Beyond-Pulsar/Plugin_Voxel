@@ -2221,7 +2221,10 @@ enum Change {
     },
     Remove(u16),
     /// The settings or the view's pixel angle changed.
-    Config { volume: u16, config: PlanConfig },
+    Config {
+        volume: u16,
+        config: PlanConfig,
+    },
 }
 
 struct Job {

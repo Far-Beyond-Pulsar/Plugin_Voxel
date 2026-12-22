@@ -86,10 +86,7 @@ mod tests {
         assert!(
             pulsar_settings::project::rendering::groups()
                 .iter()
-                .any(|group| std::ptr::eq(
-                    *group,
-                    &helio_pass_voxel_planet::settings::VOXELS
-                ))
+                .any(|group| std::ptr::eq(*group, &helio_pass_voxel_planet::settings::VOXELS))
         );
     }
 

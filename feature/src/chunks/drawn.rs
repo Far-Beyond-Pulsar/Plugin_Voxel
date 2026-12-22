@@ -1063,7 +1063,10 @@ mod tests {
         let step = fade_ticks(1.0 / 60.0);
         let mut now = step;
         set.update(&[], &[], &read_back, now, |k| {
-            chunk(k).map(|c| NodeChunk { z: (10.0, 20.0), ..c })
+            chunk(k).map(|c| NodeChunk {
+                z: (10.0, 20.0),
+                ..c
+            })
         });
         assert_eq!(set.drawn[&finer[3].0].chunk.unwrap().z, (10.0, 20.0));
         while now + step < FADE_TICKS {
@@ -1086,7 +1089,10 @@ mod tests {
         for rate in [30.0, 60.0, 144.0, 240.0] {
             let frames = FADE_TICKS.div_ceil(fade_ticks(1.0 / rate));
             let seconds = frames as f64 / rate;
-            assert!((seconds - FADE_SECONDS).abs() <= 1.5 / rate, "{rate}: {seconds} s");
+            assert!(
+                (seconds - FADE_SECONDS).abs() <= 1.5 / rate,
+                "{rate}: {seconds} s"
+            );
         }
         assert_eq!(FADE_TICKS.div_ceil(fade_ticks(1.0)), 4);
         assert_eq!(fade_ticks(0.0), 1);
@@ -1236,7 +1242,8 @@ mod tests {
     fn table_grows_independently_when_uniform_nodes_pass_half_load() {
         let mut set = DrawnSet::new(64, 64);
         set.set_top_level(0, 6);
-        let drawn: Vec<(NodeKey, Kind)> = (0..40).map(|n| (node(0, n, 0, 0), Kind::Solid)).collect();
+        let drawn: Vec<(NodeKey, Kind)> =
+            (0..40).map(|n| (node(0, n, 0, 0), Kind::Solid)).collect();
         set.update(&drawn, &[], &Default::default(), 1, |_| None);
         assert!(set.take_table_rebuilt());
         assert!(!set.needs_table_growth());

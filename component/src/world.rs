@@ -26,8 +26,8 @@ use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
-    VolumeTransform, grid::Shape, terrain,
+    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
+    grid::Shape, terrain,
 };
 use helio_voxel_data::{
     VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditBase, VoxelEditJournal,
@@ -198,8 +198,8 @@ impl WorldSource {
 /// instance's owner.
 pub fn owner_transform(world: &World, entity: Entity) -> Result<(VolumeTransform, f64), String> {
     let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-    let transform =
-        pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner).unwrap_or_default();
+    let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)
+        .unwrap_or_default();
     if transform.position.iter().any(|v| !v.is_finite())
         || transform.rotation.iter().any(|v| !v.is_finite())
     {
@@ -776,8 +776,10 @@ impl VoxelTerrainComponent {
     fn clip_near(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
         let transform = terrain_transform(world, entity)?;
-        Ok((planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
-            .clamp(0.05, 50_000.0))
+        Ok(
+            (planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
+                .clamp(0.05, 50_000.0),
+        )
     }
 
     /// The farthest a camera at the point may need to see, in metres: the

@@ -1082,7 +1082,11 @@ impl VolumeQueries {
     #[cfg(test)]
     fn worker_count(&self) -> usize {
         self.pool.as_ref().map_or(0, |p| p.workers.len())
-            + self.volumes.iter().map(|v| v.queries.workers.len()).sum::<usize>()
+            + self
+                .volumes
+                .iter()
+                .map(|v| v.queries.workers.len())
+                .sum::<usize>()
     }
 
     /// Volume `id` is `planet` placed by `transform` (published to its
@@ -1101,7 +1105,9 @@ impl VolumeQueries {
                 v.queries.publish(planet);
             }
             None => {
-                let pool = self.pool.get_or_insert_with(|| QueryPool::new(self.threads));
+                let pool = self
+                    .pool
+                    .get_or_insert_with(|| QueryPool::new(self.threads));
                 let queries = WorldQueries::with_pool(planet, pool.shared.wake.clone());
                 pool.shared
                     .volumes
@@ -1631,9 +1637,7 @@ fn execute_job(shared: &Shared, job: Job) {
         Job::List(id, center, radius, planet) => {
             listed(shared, id, region(&planet, center, radius))
         }
-        Job::Brick(key, planet, pending, epoch) => {
-            sample(shared, key, &planet, &pending, epoch)
-        }
+        Job::Brick(key, planet, pending, epoch) => sample(shared, key, &planet, &pending, epoch),
     }
 }
 
@@ -1850,7 +1854,10 @@ mod tests {
         .unwrap();
         let mut steep = 0;
         for n in 0..6000 {
-            let (z, a) = (1.0 - (f64::from(n) + 0.5) / 3000.0, f64::from(n) * 2.399_963);
+            let (z, a) = (
+                1.0 - (f64::from(n) + 0.5) / 3000.0,
+                f64::from(n) * 2.399_963,
+            );
             let s = (1.0 - z * z).sqrt();
             let foot = planet.surface_point(DVec3::new(s * a.cos(), z, s * a.sin()), 0.0);
             let (c, _) = planet.grid().locate(foot);
@@ -2096,7 +2103,10 @@ mod tests {
         // A hundred small digs far off, three here and one large.
         for n in 0..100 {
             planet
-                .apply(dig(ground + DVec3::new(100.0 + f64::from(n) * 0.3, 0.0, 0.0), 0.2))
+                .apply(dig(
+                    ground + DVec3::new(100.0 + f64::from(n) * 0.3, 0.0, 0.0),
+                    0.2,
+                ))
                 .unwrap();
         }
         for n in 0..3 {
@@ -2107,7 +2117,10 @@ mod tests {
         planet.apply(dig(ground - DVec3::Z * 34.0, 17.0)).unwrap();
         for n in 0..100 {
             planet
-                .apply(dig(ground + DVec3::new(140.0 + f64::from(n) * 0.3, 0.0, 0.0), 0.2))
+                .apply(dig(
+                    ground + DVec3::new(140.0 + f64::from(n) * 0.3, 0.0, 0.0),
+                    0.2,
+                ))
                 .unwrap();
         }
         queries.publish(Arc::new(planet.clone()));
@@ -2126,7 +2139,11 @@ mod tests {
         for (key, brick) in &after {
             let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
             for (index, cell) in cells.iter().enumerate() {
-                assert_eq!(brick.solid(index, Matter::All), cell.kind == 1, "{key:?} {index}");
+                assert_eq!(
+                    brick.solid(index, Matter::All),
+                    cell.kind == 1,
+                    "{key:?} {index}"
+                );
             }
         }
     }
@@ -2404,10 +2421,9 @@ mod tests {
         queries.remove_volume(3);
         assert_eq!(queries.worker_count(), 2);
         assert!(queries.volume(3).is_none());
-        let hit = ready(|| {
-            queries.raycast(DVec3::new(150.0, 4.0, 0.0), DVec3::NEG_Y, 10.0, Matter::All)
-        })
-        .expect("remaining slab hit");
+        let hit =
+            ready(|| queries.raycast(DVec3::new(150.0, 4.0, 0.0), DVec3::NEG_Y, 10.0, Matter::All))
+                .expect("remaining slab hit");
         assert_eq!(hit.id, 6);
     }
 }

@@ -10,7 +10,9 @@
 
 use std::sync::Arc;
 
-use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, NodeDescriptor, ParamDesc};
+use helio_feature_api::{
+    pass_node, BuildEnv, Feature, FeatureRegistrar, NodeDescriptor, ParamDesc,
+};
 use helio_frame_api::lighting::indirect_occlusion;
 use helio_frame_api::rays::stream::{RegisterRayTracer, Tracer};
 use helio_frame_api::{FrameNode, Phase, Slot};
@@ -110,7 +112,10 @@ impl Feature for VoxelFeature {
                     if !view.is_primary() {
                         let pass = VoxelCapturePass::new(
                             build.env.device,
-                            [build.env.frame.internal_width, build.env.frame.internal_height],
+                            [
+                                build.env.frame.internal_width,
+                                build.env.frame.internal_height,
+                            ],
                             view,
                         );
                         build.graph.add_pass(Box::new(pass));

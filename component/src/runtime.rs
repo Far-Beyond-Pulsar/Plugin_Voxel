@@ -142,9 +142,8 @@ fn shared_builder() -> Option<mpsc::Sender<SharedBuildJob>> {
                 move |ctx| {
                     while let Ok(job) = ctx.wait(|| inbox.recv()) {
                         ctx.set_phase("Building the world");
-                        let built = guarded(|| {
-                            build(&job.request.target, job.request.base.as_deref())
-                        });
+                        let built =
+                            guarded(|| build(&job.request.target, job.request.base.as_deref()));
                         ctx.set_phase("Waiting for a request");
                         let _ = job.reply.send(Landed {
                             target: job.request.target,
@@ -262,10 +261,7 @@ impl TerrainWorld {
     }
 
     /// Cached parse of `VoxelTerrainComponent::appearance_parameters`.
-    pub(crate) fn parsed_appearance(
-        &self,
-        raw: &str,
-    ) -> Result<Option<TerrainAppearance>, String> {
+    pub(crate) fn parsed_appearance(&self, raw: &str) -> Result<Option<TerrainAppearance>, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -1064,16 +1060,15 @@ mod tests {
         let mut dug = target(1);
         // Big enough that counting them takes a while.
         let radii: Vec<f64> = (0..200).map(|n| 1.6 + f64::from(n % 5) * 0.1).collect();
-        dug.edits.extend(radii.iter().enumerate().map(|(n, &radius)| {
-            VoxelBrushEdit {
+        dug.edits
+            .extend(radii.iter().enumerate().map(|(n, &radius)| VoxelBrushEdit {
                 center: (ground + DVec3::X * n as f64 * 4.0).to_array(),
                 radius,
                 shape: VoxelBrushShape::Sphere,
                 op: VoxelBrushOp::Remove,
                 material: 0,
                 height: 0.0,
-            }
-        }));
+            }));
         world.want(dug.clone());
         land(&world);
         assert!(world.shown().is_some_and(|shown| shown.target == dug));

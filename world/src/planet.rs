@@ -480,7 +480,9 @@ impl<K: std::hash::Hash + Eq, V: Clone> TerrainCache<K, V> {
 /// Sharded, short-locked view of `Planet::placements` for [`FeatureEval`]:
 /// locks are held only for hash-map lookups/inserts, never across terrain or
 /// candidate evaluation.
-struct ShardedPlacements<'a>(&'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>);
+struct ShardedPlacements<'a>(
+    &'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>,
+);
 
 impl PlacementStore for ShardedPlacements<'_> {
     fn get(&mut self, key: &(u32, u8, i32, i32)) -> Option<(Option<Placement>, Option<bool>)> {
@@ -1084,12 +1086,7 @@ impl Planet {
             };
             let mut cache = ShardedPlacements(&self.placements);
             FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
-                .brick(
-                face,
-                origin,
-                n,
-                &mut features,
-            );
+                .brick(face, origin, n, &mut features);
         }
         let edited = self.edited_in(face, origin, n);
         let over = (self.overhang_height() / self.grid.voxel_size()).ceil() as i32;
@@ -2214,7 +2211,10 @@ mod tests {
         let g = *p.grid();
         let (mut steep, mut worst) = (0, 0.0f64);
         for n in 0..4000 {
-            let (z, a) = (1.0 - (f64::from(n) + 0.5) / 2000.0, f64::from(n) * 2.399_963);
+            let (z, a) = (
+                1.0 - (f64::from(n) + 0.5) / 2000.0,
+                f64::from(n) * 2.399_963,
+            );
             let s = (1.0 - z * z).sqrt();
             let up = DVec3::new(s * a.cos(), z, s * a.sin());
             let side = up.any_orthonormal_vector();
@@ -2228,7 +2228,10 @@ mod tests {
             worst = worst.max(p.air_clearance(eye) / eye.distance(beside));
         }
         assert!(steep >= 5, "{steep} steep places");
-        assert!(worst <= 1.2, "clearance {worst} times the distance to the slope");
+        assert!(
+            worst <= 1.2,
+            "clearance {worst} times the distance to the slope"
+        );
     }
 
     /// In a dug pit the camera's altitude is its height above the pit's
