@@ -31,8 +31,53 @@ enum Swing {
 
 pub struct Avatar {
     parts: Vec<Part>,
-    /// The block in hand: a cube per hotbar block, with its textured material.
-    held: Vec<(Block, Entity)>,
+    held: HeldBlock,
+}
+
+/// The block in hand. Its cube is in the scene only while it is held: a
+/// glowing block is a light of the frame for as long as its object exists,
+/// however small it is drawn.
+struct HeldBlock {
+    cube: Entity,
+    /// The hotbar blocks' materials.
+    materials: Vec<(Block, Entity)>,
+    shown: Option<(Block, Entity)>,
+}
+
+impl HeldBlock {
+    /// Holds `block` at `hand` (`None`: nothing is held).
+    fn hold(
+        &mut self,
+        world: &mut SceneWorld,
+        renderer: &mut helio::Renderer,
+        block: Block,
+        hand: Option<Mat4>,
+    ) {
+        if let Some((shown, object)) = self.shown {
+            if hand.is_none() || shown != block {
+                world.despawn(object);
+                self.shown = None;
+            }
+        }
+        let Some(hand) = hand else { return };
+        if let Some((_, object)) = self.shown {
+            let _ = update_object_transform(world, renderer, object, hand);
+            return;
+        }
+        let Some((_, material)) = self.materials.iter().find(|(b, _)| *b == block) else {
+            return;
+        };
+        let object = spawn_object_with_movability(
+            world,
+            self.cube,
+            *material,
+            hand,
+            1.0,
+            Some(helio::Movability::Movable),
+        )
+        .expect("held block");
+        self.shown = Some((block, object));
+    }
 }
 
 /// The figure's pieces: (name, half extents, joint, centre from joint, swing,
@@ -167,8 +212,8 @@ fn design() -> Vec<([f32; 3], Vec3, Vec3, Swing, [f32; 3])> {
 }
 
 impl Avatar {
-    /// Spawns the figure's parts, and a cube for each block that can be held
-    /// (their materials come from `block_material`).
+    /// Spawns the figure's parts. Nothing is in hand until the first
+    /// [`Self::pose`] (a held block's material comes from `block_material`).
     pub fn spawn(world: &mut SceneWorld, block_material: impl Fn(Block) -> Option<Entity>) -> Self {
         let mut parts = Vec::new();
         for (half, joint, centre_from_joint, swing, colour) in design() {
@@ -199,29 +244,21 @@ impl Avatar {
                 swing,
             });
         }
-        let cube = spawn_mesh(world, box_mesh([0.0; 3], [0.5; 3]));
-        let mut held = Vec::new();
-        for block in Block::HOTBAR {
-            if let Some(material) = block_material(block) {
-                let object = spawn_object_with_movability(
-                    world,
-                    cube,
-                    material,
-                    hidden(),
-                    1.0,
-                    Some(helio::Movability::Movable),
-                )
-                .expect("held block");
-                held.push((block, object));
-            }
-        }
+        let held = HeldBlock {
+            cube: spawn_mesh(world, box_mesh([0.0; 3], [0.5; 3])),
+            materials: Block::HOTBAR
+                .into_iter()
+                .filter_map(|block| Some((block, block_material(block)?)))
+                .collect(),
+            shown: None,
+        };
         Self { parts, held }
     }
 
     /// Poses the figure for `player` and puts the held block in hand, with
     /// positions relative to `origin` (the renderer's world origin).
     pub fn pose(
-        &self,
+        &mut self,
         world: &mut SceneWorld,
         renderer: &mut helio::Renderer,
         player: &Player,
@@ -273,7 +310,7 @@ impl Avatar {
         let selected = Block::HOTBAR[player.hotbar];
         let (eye, look) = camera;
         let hand = if let Some(tracked) = tracked_hand {
-            tracked.map_or_else(hidden, |pose| {
+            tracked.map(|pose| {
                 pose * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.12))
                     * Mat4::from_scale(Vec3::splat(0.17))
             })
@@ -281,7 +318,7 @@ impl Avatar {
             let pose = Mat4::from_translation(Vec3::new(0.365, 1.22, 0.0))
                 * Mat4::from_quat(Quat::from_rotation_x(-swing))
                 * Mat4::from_translation(Vec3::new(0.0, -0.58, -0.14));
-            base * pose * Mat4::from_scale(Vec3::splat(0.2))
+            Some(base * pose * Mat4::from_scale(Vec3::splat(0.2)))
         } else {
             let right = look.cross(frame.up).normalize_or_zero();
             let down = (-frame.up - look * (-frame.up).dot(look)).normalize_or_zero();
@@ -293,14 +330,13 @@ impl Avatar {
                 (-look).as_vec3(),
             ));
             let spin = Quat::from_rotation_y(0.6) * Quat::from_rotation_x(-0.25);
-            Mat4::from_rotation_translation(rotation * spin, (at - origin).as_vec3())
-                * Mat4::from_scale(Vec3::splat(0.17))
+            Some(
+                Mat4::from_rotation_translation(rotation * spin, (at - origin).as_vec3())
+                    * Mat4::from_scale(Vec3::splat(0.17)),
+            )
         };
         let _ = time;
-        for (block, entity) in &self.held {
-            let matrix = if *block == selected { hand } else { hidden() };
-            let _ = update_object_transform(world, renderer, *entity, matrix);
-        }
+        self.held.hold(world, renderer, selected, hand);
     }
 }
 
