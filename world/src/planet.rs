@@ -1740,17 +1740,12 @@ impl Planet {
         let (a, b) = (local(span[0])?, local(span[1])?);
         let share = smooth::cross(corners, a, b)?;
         let distance = span[0] + (span[1] - span[0]) * share;
-        // Out of the solid, along the face's axes at the hit.
-        let out = -smooth::gradient(corners, a.lerp(b, share));
-        let up = g.up(origin + d * distance);
-        let [_, across, along] = face_axes(cell.face).map(|axis| axis.reject_from(up).normalize());
+        let normal = self.outward(cell, smooth::gradient(corners, a.lerp(b, share)));
         Some(RayHit {
             cell,
             previous,
             distance,
-            normal: (across * out.x + along * out.y + up * out.z)
-                .try_normalize()
-                .unwrap_or(-d),
+            normal: normal.unwrap_or(-d),
         })
     }
     /// What a ray over solid `matter` finds in `cell`.
@@ -1761,15 +1756,17 @@ impl Planet {
                 _ => Seen::Clear,
             };
         }
-        // The four columns around the last cell are still the next one's
-        // when the ray rises or falls.
+        Seen::of(self.corners(columns, cell, matter))
+    }
+    /// A smooth world's distances at `cell`'s corners. The four columns
+    /// around it are still the next cell's when a walk rises or falls.
+    fn corners(&self, columns: &mut SeenColumns, cell: Cell, matter: Matter) -> Corners {
         let samples = smooth::corner_cells(cell);
-        let corners: Corners = std::array::from_fn(|c| {
+        std::array::from_fn(|c| {
             let Cell { face, i, j, k } = samples[c];
             self.distance_in(&mut columns.0[c & 3], 0, face, i, j, k, matter)
                 .0
-        });
-        Seen::of(corners)
+        })
     }
     /// Cartesian cell walk on a plane grid, clipped to the slab between the
     /// lowest and highest solid layers and to the plane's edges.
@@ -1985,13 +1982,19 @@ impl Planet {
         let top = self.solid_top(cell.face, cell.i, cell.j, matter);
         g.at_radial(p, g.layer_radius(f64::from(top)) + clearance)
     }
-    /// One over the highest solid base cell of column `(i, j)`.
-    fn solid_top(&self, face: u8, i: i32, j: i32, matter: Matter) -> i32 {
-        let g = &self.grid;
-        let mut column = None;
-        // Fills the column's height and brushes.
-        self.kind_in(&mut column, Cell::new(face, i, j, 0), matter);
-        let c = column.as_ref().expect("filled above");
+    /// One over the highest layer of base column `(i, j)` that can be solid:
+    /// its generated `top`, the features over it, an Add brush or a baked
+    /// solid cell.
+    fn solid_ceiling(
+        &self,
+        column: &mut Option<RayColumn>,
+        face: u8,
+        i: i32,
+        j: i32,
+        top: i32,
+        matter: Matter,
+    ) -> i32 {
+        let c = self.ray_column(column, 0, face, i, j);
         let added = c
             .large
             .iter()
@@ -2005,9 +2008,14 @@ impl Planet {
             .baked
             .solid_top(face, 0, i, j)
             .unwrap_or(i32::MIN);
-        let mut k = (self.generated_top(face, i, j, 0) + self.features_above_of(matter))
-            .max(added)
-            .max(baked);
+        (top + self.features_above_of(matter)).max(added).max(baked)
+    }
+    /// One over the highest solid base cell of column `(i, j)`.
+    fn solid_top(&self, face: u8, i: i32, j: i32, matter: Matter) -> i32 {
+        let g = &self.grid;
+        let mut column = None;
+        let top = self.generated_top(face, i, j, 0);
+        let mut k = self.solid_ceiling(&mut column, face, i, j, top, matter);
         let floor = ((self.inner_radius() - g.radius()) / g.voxel_size()).floor() as i32;
         while k > floor && self.kind_in(&mut column, Cell::new(face, i, j, k - 1), matter) != 1 {
             k -= 1;
@@ -2219,29 +2227,10 @@ impl Planet {
         let solid = |column: &mut Option<RayColumn>, k: i32| {
             self.kind_in(column, Cell::new(face, i, j, k), matter) == 1
         };
-        // The highest layer a solid cell can occupy here: the generated
-        // top, the features over it, an Add brush or a baked solid. Above
-        // the generated top only those can be solid, and a dig can leave
-        // air below it.
-        let added = {
-            let c = self.ray_column(&mut column, 0, face, i, j);
-            c.large
-                .iter()
-                .chain(&c.recent)
-                .filter(|b| b.op() == 1)
-                .map(|b| b.k_hi.div_euclid(2) + 1)
-                .max()
-                .unwrap_or(i32::MIN)
-        };
-        let baked = self
-            .edits
-            .baked
-            .solid_top(face, 0, i, j)
-            .unwrap_or(i32::MIN);
-        let ceiling = (top + self.features_above_of(matter)).max(added).max(baked);
         if cell.k >= top {
             // At or over the generated top: features and additions may
             // stand on it, and a dig may have taken the surface away.
+            let ceiling = self.solid_ceiling(&mut column, face, i, j, top, matter);
             let mut k = ceiling.min(cell.k);
             while k > top && !solid(&mut column, k - 1) {
                 k -= 1;
@@ -2273,66 +2262,96 @@ impl Planet {
             &mut column,
         )
     }
-    /// The normal of the smooth surface the solid cells around `point`
-    /// approximate, in the world: minus the gradient of their density, each
-    /// solid cell's centre weighted by a separable quadratic B-spline over
-    /// the 3x3x3 cells around it (the `smooth_normal` shading uses, in
-    /// `chunk_draw.wgsl`). Continuous across cells, the face's own where it
-    /// is flat and rounding edges, steps and corners over about a cell.
-    /// Zero where the density is flat (inside solid rock, or a symmetric
-    /// pinch).
+    /// The normal of the ground's surface at `point`, edits included: out of
+    /// the solid, in the world. Unlike [`Self::material_slope`] (the
+    /// generated heightfield's slope) a dug pit, a built wall, a cave and a
+    /// feature all shape it. Zero where there is no surface near (inside
+    /// solid rock, in open air).
     ///
-    /// Unlike [`Self::material_slope`] (the generated heightfield's slope,
-    /// edits left out) this reads the canonical cells, so a dug pit, a
-    /// built wall, a cave and a feature's leaves all shape it. Features are
-    /// included; [`Self::smooth_normal_of`] can pass them through.
+    /// In a smooth world it is the distance's difference half a cell each
+    /// way, as the ground is shaded. In a block world, whose faces have only
+    /// their own normals ([`RayHit::normal`]), it is that of the surface the
+    /// blocks approximate: the gradient of their density, each solid cell's
+    /// centre weighted by a quadratic B-spline over the 3x3x3 cells around
+    /// `point`. It is the face's own where the ground is flat and rounds
+    /// edges, steps and corners over about a cell.
     pub fn smooth_normal(&self, point: DVec3) -> DVec3 {
         self.smooth_normal_of(point, Matter::All)
     }
     /// [`Self::smooth_normal`] over the solid `matter`.
     pub fn smooth_normal_of(&self, point: DVec3, matter: Matter) -> DVec3 {
-        let g = &self.grid;
-        let (cell, at) = g.locate(point);
-        let axis = |at: f64, base: i32| -> [(f64, f64); 3] {
-            std::array::from_fn(|n| spline_weights(at - (f64::from(base + n as i32 - 1) + 0.5)))
+        let (cell, at) = self.grid.locate(point);
+        let gradient = if self.grid.is_smooth() {
+            self.distance_gradient(cell, at, matter)
+        } else {
+            self.density_gradient(cell, at, matter)
         };
-        let wx = axis(at[0], cell.i);
-        let wy = axis(at[1], cell.j);
-        let wz = axis(at[2], cell.k);
+        self.outward(cell, gradient).unwrap_or(DVec3::ZERO)
+    }
+    /// Gradient, per cell along the axes of `cell`'s face, of a smooth
+    /// world's distance at grid coordinates `at`: its difference half a cell
+    /// each way (one way at the face's edge, where the samples end).
+    fn distance_gradient(&self, cell: Cell, at: [f64; 3], matter: Matter) -> DVec3 {
+        let n = f64::from(self.grid.cells());
+        let mut columns: [SeenColumns; 5] = Default::default();
+        DVec3::from_array(std::array::from_fn(|axis| {
+            let side = |way: f64| {
+                let mut p = at;
+                p[axis] += way;
+                if axis < 2 {
+                    p[axis] = p[axis].clamp(0.0, n);
+                }
+                p
+            };
+            let ends = [side(-0.5), side(0.5)];
+            let values = [0, 1].map(|end| {
+                let p = ends[end];
+                let low = |v: f64, last: f64| v.floor().min(last) as i32;
+                let c = Cell::new(
+                    cell.face,
+                    low(p[0], n - 1.0),
+                    low(p[1], n - 1.0),
+                    low(p[2], f64::MAX),
+                );
+                // Up and down keep to the columns of the point's own cell.
+                let columns = &mut columns[if axis == 2 { 4 } else { axis * 2 + end }];
+                let corners = self.corners(columns, c, matter);
+                let own = DVec3::from_array(p) - DVec3::new(c.i.into(), c.j.into(), c.k.into());
+                smooth::blend(&corners, own)
+            });
+            (values[1] - values[0]) / (ends[1][axis] - ends[0][axis])
+        }))
+    }
+    /// Gradient, per cell along the axes of `cell`'s face, of the density of
+    /// a block world's solid cells at grid coordinates `at` in `cell`.
+    fn density_gradient(&self, cell: Cell, at: [f64; 3], matter: Matter) -> DVec3 {
+        let base = [cell.i, cell.j, cell.k];
+        let [wx, wy, wz] = [0, 1, 2].map(|axis| {
+            [-1, 0, 1].map(|n| spline_weights(at[axis] - (f64::from(base[axis] + n) + 0.5)))
+        });
         let mut gradient = DVec3::ZERO;
-        let mut column = None;
-        for k in 0..3 {
-            for j in 0..3 {
-                for i in 0..3 {
-                    let solid = self.kind_near(
-                        &mut column,
-                        cell.face,
-                        cell.i + i as i32 - 1,
-                        cell.j + j as i32 - 1,
-                        cell.k + k as i32 - 1,
-                        matter,
-                    ) == 1;
-                    if !solid {
-                        continue;
+        for (i, x) in (cell.i - 1..).zip(wx) {
+            for (j, y) in (cell.j - 1..).zip(wy) {
+                let mut column = None;
+                for (k, z) in (cell.k - 1..).zip(wz) {
+                    if self.kind_near(&mut column, cell.face, i, j, k, matter) == 1 {
+                        gradient += DVec3::new(x.1 * y.0 * z.0, x.0 * y.1 * z.0, x.0 * y.0 * z.1);
                     }
-                    gradient += DVec3::new(
-                        wx[i].1 * wy[j].0 * wz[k].0,
-                        wx[i].0 * wy[j].1 * wz[k].0,
-                        wx[i].0 * wy[j].0 * wz[k].1,
-                    );
                 }
             }
         }
-        // Out of the solid: down the density's gradient. A cell-space
-        // covector to the world by the cell frame's inverse transposed.
+        gradient
+    }
+    /// The way out of the solid whose density or distance grows by
+    /// `gradient` per cell along the axes of `cell`: a covector, to the world
+    /// by the cell frame's inverse transposed (a planet's cells are skewed
+    /// towards its cube's corners). `None` where it is flat.
+    fn outward(&self, cell: Cell, gradient: DVec3) -> Option<DVec3> {
         let [i0, i1, i2] = self.cell_frame_rows(cell);
-        let n = -(gradient.x * i0 + gradient.y * i1 + gradient.z * i2);
-        let l = n.length_squared();
-        if l > 1e-12 {
-            n / l.sqrt()
-        } else {
-            DVec3::ZERO
-        }
+        let out = -(gradient.x * i0 + gradient.y * i1 + gradient.z * i2);
+        (gradient.length_squared() > 1e-12)
+            .then(|| out.try_normalize())
+            .flatten()
     }
     /// The rows of the inverse of base cell `cell`'s frame: the mapping from
     /// cell coordinates (i, j, k) to the world (`chunk_draw.wgsl`'s

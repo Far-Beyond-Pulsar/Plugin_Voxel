@@ -199,8 +199,9 @@ Edits apply over them. See [`helio-voxel-world/docs/features.md`](../world/docs/
 `Planet` = recipe + field + edits. It answers the canonical questions:
 `kind(cell)`, `material(cell)`, `solid(cell)`, exact `raycast` (a cell walk
 clipped to the world shell or plane), `surface_point(p, clearance)`,
-`smooth_normal(p)` (the smooth surface's normal at a point, from the
-edit-aware cells around it, as the renderer's `smooth_normal` does),
+`smooth_normal(p)` (the ground's normal at a point, edits included: a smooth
+world's as it is shaded, a block world's of the surface its blocks
+approximate),
 `air_clearance(eye)` (conservative distance to any possible solid cell, used
 for near planes) and `ground_height(eye)` (height above the ground below,
 edits and features included, used for camera speed). Gameplay, physics and
