@@ -1998,23 +1998,18 @@ mod tests {
         assert!(steep >= 20, "{steep} steep places");
     }
 
-    /// A point 1.7 m over the ground under the most feature cover of a few
-    /// directions: a forest.
+    /// A point 1.7 m over the ground under a tree's crown.
     fn forest(planet: &Planet) -> DVec3 {
         (0..64)
-            .map(|t| {
-                let a = t as f64 * 0.37;
+            .find_map(|t| {
+                let a = f64::from(t) * 0.37;
                 let dir = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
                 let eye = planet.surface_point_of(dir * planet.outer_radius(), 1.7, Matter::Ground);
-                (
-                    planet.ground_height_of(eye, Matter::Ground)
-                        - planet.ground_height_of(eye, Matter::All),
-                    eye,
-                )
+                let crown = planet.ground_height_of(eye, Matter::Ground)
+                    - planet.ground_height_of(eye, Matter::All);
+                (crown > 5.0).then_some(eye)
             })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap()
-            .1
+            .expect("a forest")
     }
 
     /// Until every change shows and every brick is resident.
