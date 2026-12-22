@@ -67,6 +67,22 @@ pub enum Shape {
     InfinitePlane,
 }
 
+/// What a world's cells hold, and so how its surface runs through them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    /// Each cell is solid or air: the surface is the solid cells' faces. A
+    /// cell's sample is taken at its middle.
+    #[default]
+    Blocks,
+    /// Each cell corner holds its distance to the surface (`crate::smooth`),
+    /// which runs smoothly between the corners. A cell's sample is its
+    /// lowest corner's (indices of a sample are its cell's), so a level's
+    /// samples are every other sample of the level under it, and cells
+    /// share their corners across chunks, levels and faces.
+    Smooth,
+}
+
 /// The one face of a plane grid (the +Y face basis: `i` along +X, `j`
 /// along -Z, layers along +Y).
 pub const PLANE_FACE: u8 = 2;
@@ -93,6 +109,7 @@ impl Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grid {
     shape: Shape,
+    surface: Surface,
     /// Planet radius (0 for planes).
     radius: f64,
     cells: i32,
@@ -158,6 +175,7 @@ impl Grid {
         }
         Ok(Self {
             shape: Shape::Sphere,
+            surface: Surface::Blocks,
             radius,
             cells: cells as i32,
             levels,
@@ -210,6 +228,7 @@ impl Grid {
         }
         Ok(Self {
             shape,
+            surface: Surface::Blocks,
             radius: 0.0,
             cells: cells as i32,
             levels,
@@ -219,8 +238,44 @@ impl Grid {
             level_offset: ratio.log2().round().max(0.0) as u32,
         })
     }
+    /// This grid with samples placed for `surface`.
+    pub fn with_surface(self, surface: Surface) -> Self {
+        Self { surface, ..self }
+    }
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
+    pub fn is_smooth(&self) -> bool {
+        self.surface == Surface::Smooth
+    }
+    /// How far past its cell's low corner a sample of `level` lies on each
+    /// axis, in half base cells: the cell's middle, or the corner itself.
+    #[inline]
+    pub fn sample_offset(&self, level: u32) -> i32 {
+        if self.is_smooth() {
+            0
+        } else {
+            1 << level
+        }
+    }
+    /// Half-cell coordinate of the sample of level cell index `i`
+    /// (`sample_half` in WGSL).
+    #[inline]
+    pub fn sample_half(&self, i: i32, level: u32) -> i32 {
+        (i << (level + 1)).wrapping_add(self.sample_offset(level))
+    }
+    /// A sample's place in quarter base cells (`crate::volumes`).
+    #[inline]
+    pub fn sample_q2(&self, i: i32, level: u32) -> i64 {
+        2 * i64::from(self.sample_half(i, level))
+    }
+    /// Base column (or layer) whose place a sample of level index `i` takes.
+    #[inline]
+    pub fn sample_base(&self, i: i32, level: u32) -> i32 {
+        (i << level) + (self.sample_offset(level) >> 1)
     }
     pub fn is_plane(&self) -> bool {
         self.shape != Shape::Sphere
@@ -434,7 +489,7 @@ impl Grid {
         );
         self.locate(centre).0
     }
-    /// Integer noise-domain point of a level cell centre, in half reference
+    /// Integer noise-domain point of a level column's sample, in half reference
     /// cells. On a sphere it lies on the sphere of the planet's radius along
     /// the cell's direction ([`sphere_point`]): domain distance is physical
     /// distance everywhere, the surface is smooth across cube edges (the
@@ -552,6 +607,7 @@ impl Grid {
         let (inv, shift, layer_q16) = self.volume_constants();
         VolumePoints {
             plane: self.is_plane(),
+            smooth: self.is_smooth(),
             reference: self.reference_cells,
             scale: self.domain_scale,
             origin: self.origin_index(),
@@ -569,6 +625,7 @@ impl Grid {
 #[derive(Clone, Copy, Debug)]
 pub struct VolumePoints {
     plane: bool,
+    smooth: bool,
     reference: i32,
     scale: u32,
     origin: i32,
@@ -579,14 +636,28 @@ pub struct VolumePoints {
 }
 
 impl VolumePoints {
+    /// [`Grid::sample_offset`].
+    #[inline]
+    fn offset(&self, level: u32) -> i32 {
+        if self.smooth {
+            0
+        } else {
+            1 << level
+        }
+    }
+    /// [`Grid::sample_half`] of each index.
+    #[inline]
+    pub fn sample_half(&self, cell: [i32; 3], level: u32) -> [i32; 3] {
+        cell.map(|v| (v << (level + 1)).wrapping_add(self.offset(level)))
+    }
     /// [`Grid::domain_point`] of level column `(face, i, j)`.
     #[inline]
     pub fn column(&self, face: u8, i: i32, j: i32, level: u32) -> IVec3 {
         if self.plane {
-            return plane_domain_point(self.origin, self.scale, i, j, level);
+            return plane_domain_point(self.origin, self.scale, i, j, level, self.offset(level));
         }
         sphere_point(
-            domain_point(self.reference, self.scale, face, i, j, level),
+            domain_point(self.reference, self.scale, face, i, j, level, self.offset(level)),
             self.sphere,
         )
     }
@@ -596,15 +667,14 @@ impl VolumePoints {
         volume_point(
             column,
             self.plane,
-            k,
-            level,
+            (k << (level + 1)).wrapping_add(self.offset(level)),
             self.inv,
             self.shift,
             self.layer_q16,
         )
     }
     /// The volume points over a [`Self::column`] point as a line in the
-    /// cell's height `h` (half base layers, [`crate::edits::center_half`]):
+    /// sample's height `h` (half base layers, [`Grid::sample_half`]):
     /// `(base, rise, limit)`, every point at `|h| <= limit` within 2 units
     /// per component of `base + rise * h` (its integer truncations: under
     /// one each for the height ratio, scaled by `|p| < 2^30`, and for the
@@ -707,11 +777,19 @@ pub fn mul_q24(a: u32, r: u32) -> u32 {
         .wrapping_add(a0.wrapping_mul(r0) >> 24)
 }
 
-/// Domain point of a level cell centre (see [`Grid::domain_point`]), in half
-/// cells of the reference grid.
-pub fn domain_point(reference: i32, scale: u32, face: u8, i: i32, j: i32, level: u32) -> IVec3 {
+/// Cube point of a level column's sample (see [`Grid::domain_point`]), in
+/// half cells of the reference grid; `offset`: [`Grid::sample_offset`].
+fn domain_point(
+    reference: i32,
+    scale: u32,
+    face: u8,
+    i: i32,
+    j: i32,
+    level: u32,
+    offset: i32,
+) -> IVec3 {
     let [n, a, b] = FACE_BASIS[face as usize].map(IVec3::from_array);
-    let half = 1u32 << level;
+    let half = offset as u32;
     let u = mul_q24(((i as u32) << (level + 1)).wrapping_add(half), scale) as i32 - reference;
     let v = mul_q24(((j as u32) << (level + 1)).wrapping_add(half), scale) as i32 - reference;
     n * reference + a * u + b * v
@@ -782,23 +860,13 @@ fn scale_component(p: i32, ratio: i32) -> i32 {
     }
 }
 
-/// Seamless 3D domain point of a level cell centre (half reference cells).
+/// Seamless 3D domain point (half reference cells) at height `h` (half base
+/// layers) over the column whose domain point is `p`.
 /// On a sphere the column's cube-surface domain point is scaled by
 /// `(R + h) / R`, so points at equal height agree across cube edges; on a
 /// plane the height is the vertical axis. Volumetric terrain (caves,
 /// overhangs) samples 3D noise here. Mirrored by `volume_point` in WGSL.
-#[allow(clippy::too_many_arguments)]
-pub fn volume_point(
-    p: IVec3,
-    plane: bool,
-    k: i32,
-    level: u32,
-    inv: u32,
-    shift: u32,
-    layer_q16: u32,
-) -> IVec3 {
-    // Cell centre height in half base layers.
-    let h = (k << (level + 1)).wrapping_add(1 << level);
+fn volume_point(p: IVec3, plane: bool, h: i32, inv: u32, shift: u32, layer_q16: u32) -> IVec3 {
     if plane {
         let v = mul_shr(h.unsigned_abs(), layer_q16, 16) as i32;
         return IVec3::new(p.x, if h < 0 { -v } else { v }, p.z);
@@ -814,15 +882,21 @@ pub fn volume_point(
     )
 }
 
-/// Domain point of a plane level cell centre, in domain units (1.25 cm)
+/// Domain point of a plane level column's sample, in domain units (1.25 cm)
 /// relative to the world origin: `(u, 0, -v)` in the +Y face basis. The
 /// scaling rounds by magnitude, so it is symmetric about the origin.
-pub fn plane_domain_point(origin: i32, scale: u32, i: i32, j: i32, level: u32) -> IVec3 {
-    let half = 1i32 << level;
+fn plane_domain_point(
+    origin: i32,
+    scale: u32,
+    i: i32,
+    j: i32,
+    level: u32,
+    offset: i32,
+) -> IVec3 {
     let scaled = |x: i32| {
         let x = x
             .wrapping_shl(level + 1)
-            .wrapping_add(half)
+            .wrapping_add(offset)
             .wrapping_sub(origin << 1);
         let m = (mul_q24(x.unsigned_abs(), scale) << 2) as i32;
         if x < 0 {

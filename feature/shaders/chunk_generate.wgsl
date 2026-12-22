@@ -290,7 +290,7 @@ fn tile_slope_heights_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_
     let n = i32(wg.x * 64u + li);
     if n >= lattice.side * lattice.side { return; }
     let c = lattice.first + vec2<i32>(n % lattice.side, n / lattice.side);
-    slope_lattice[wg.y * SLOPE_LATTICE + u32(n)] = div_floor(generation_grid_column(LATTICE_AT + wg.y * TILE_NODES * TILE_NODES, TILE_NODES, lattice.origin, job.face, c.x, c.y, MATERIAL_SLOPE_LEVEL, false).x, world.grid.y);
+    slope_lattice[wg.y * SLOPE_LATTICE + u32(n)] = top_cells(generation_grid_column(LATTICE_AT + wg.y * TILE_NODES * TILE_NODES, TILE_NODES, lattice.origin, job.face, c.x, c.y, MATERIAL_SLOPE_LEVEL, false).x, 0u);
 }
 
 @compute @workgroup_size(64)
@@ -329,8 +329,8 @@ fn gradient_length(di: i32, dj: i32) -> i32 {
 // MATERIAL_SLOPE_LEVEL): `Planet::material_slope` of the base column at
 // its centre, its blocks' slopes interpolated in 32nds.
 fn material_slope(job: TileJob, i: i32, j: i32) -> i32 {
-    let base = (vec2<i32>(i, j) << vec2<u32>(job.level)) + ((1 << job.level) >> 1u);
-    let r = base * 2 + 1 - 16;
+    let base = (vec2<i32>(i, j) << vec2<u32>(job.level)) + (sample_offset(job.level) >> 1u);
+    let r = base * 2 + sample_offset(0u) - sample_offset(MATERIAL_SLOPE_LEVEL);
     let a = r >> vec2<u32>(5u);
     let w = r - (a << vec2<u32>(5u));
     let blocks = slope_blocks(job.level);
@@ -373,7 +373,7 @@ fn tile_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         // (the display field), so they sit where finer levels' terrain sits.
         let field = generation_tile_column(wg.y, job.face, i, j, job.level, job.level >= 1u);
         let p = domain_point(job.face, i, j, job.level);
-        let top = div_floor(field.x, world.grid.y) >> job.level;
+        let top = top_cells(field.x, job.level);
         // The far form over the column (`far_spawn`), once a footprint: its
         // spawn kept over the surface word, the volume's range raised over
         // its canopy.
@@ -487,7 +487,7 @@ fn brush_holds(b: FaceBrush, p: vec3<i32>, cells: vec4<i32>, level: u32, k: i32)
     if cells.w == 0 || k < cells.x - cells.z || k > cells.y + cells.z { return false; }
     if k > cells.x + cells.z && k < cells.y - cells.z { return true; }
     if cells.z == 0 { return true; }
-    let q = volume_point_half(p, center_half(k, level));
+    let q = volume_point_half(p, sample_half(k, level));
     let rr = u32(abs(b.ball.w));
     let dq = vec3<u32>(abs(q - b.ball.xyz));
     if any(dq > vec3<u32>(rr)) { return false; }
@@ -718,7 +718,7 @@ fn tile_volumes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     let column = tile_columns[at];
     if column.x != OUTSIDE {
         let level = job.level;
-        let top = div_floor(column.x, world.grid.y) >> level;
+        let top = top_cells(column.x, level);
         var below = 0;
         var above = 0;
         if volumes_cliffs() && level < CLIFF_LEVELS {
@@ -726,7 +726,7 @@ fn tile_volumes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
             below = cliff.cells;
             above = cliff.cells;
         }
-        let q = (4 * vec2<i32>(i32(x), i32(y)) + 2) << vec2<u32>(level);
+        let q = 2 * vec2<i32>(sample_half(i32(x), level), sample_half(i32(y), level));
         let deepest = cave_max_depth_cells(level);
         for (var c = 0u; c < count; c++) {
             let p = cave_primitive_of(w_prims[c]);
@@ -793,7 +793,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
     }
     workgroupBarrier();
     let height = column.x;
-    let top = div_floor(height, world.grid.y) >> level;
+    let top = top_cells(height, level);
     let k0 = job.cz * 64;
     let p = domain_point(face, i, j, level);
     // Features over the terrain, under the edits (`Planet::sample_kind`):
@@ -821,16 +821,15 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         // caves over the column, within its extent.
         let k_lo = max(top - column.z, k0);
         let k_hi = min(top + column.w, k0 + 64);
-        let half = 1 << level;
         var cliff = Cliff(0, 0, false, false, 0);
         if volumes_cliffs() && level < CLIFF_LEVELS {
             cliff = volume_cliff(p, material_slope(tile, i, j), level);
         }
         for (var k = max(top - cliff.cells, k_lo); k < min(top + cliff.cells, k_hi); k++) {
-            let solid = volume_cliff_solid(cliff, volume_point_half(p, (k << (level + 1u)) + half), height, k, level);
+            let solid = volume_cliff_solid(cliff, volume_point_half(p, sample_half(k, level)), height, k, level);
             mask = set_bits(mask, k - k0, k - k0 + 1, solid);
         }
-        let q = (4 * vec2<i32>(i32(x), i32(y)) + 2) << vec2<u32>(level);
+        let q = 2 * vec2<i32>(sample_half(i32(x), level), sample_half(i32(y), level));
         let origin = footprint_origin(tile);
         for (var c = 0u; c < prim_count; c++) {
             let prim = cave_primitive_of(w_prims[c]);
@@ -848,7 +847,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
             for (var s = top + column.w - 1; s >= k0 + 64; s--) {
                 var solid = s < top;
                 if s >= top - cliff.cells && s < top + cliff.cells {
-                    solid = volume_cliff_solid(cliff, volume_point_half(p, (s << (level + 1u)) + half), height, s, level);
+                    solid = volume_cliff_solid(cliff, volume_point_half(p, sample_half(s, level)), height, s, level);
                 }
                 for (var c = 0u; c < prim_count && solid; c++) {
                     let prim = cave_primitive_of(w_prims[c]);
@@ -863,7 +862,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
     }
     // Edits in their order (`planet::Edits`): the large brushes, the baked
     // cells, the recent brushes.
-    let ch = vec2<i32>(center_half(i, level), center_half(j, level));
+    let ch = vec2<i32>(sample_half(i, level), sample_half(j, level));
     let natural = mask;
     if features[0] > 0u {
         mask = (mask & ~fc.air) | fc.solid;
@@ -896,10 +895,9 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         let depth = select(0, max(top - 1 - k, 0) << level, moved);
         // Each material at its own cell's volume point and with the
         // surface word's byte, as `Planet::material` evaluates it.
-        let cell_half = 1 << level;
         let surface_word = u32(column.y) & 0xffu;
         let rules = ground_rules(surface_word, height, slope);
-        let ground = column_ground_material(rules, volume_point_half(p, (k << (level + 1u)) + cell_half), surface_word, height, depth, slope, k << level);
+        let ground = column_ground_material(rules, volume_point_half(p, sample_half(k, level)), surface_word, height, depth, slope, k << level);
         // A feature's cell takes its stamp's material; the terrain's top
         // under a far form shows it (a forest's colour where its canopy is
         // thinner than half a cell).
@@ -922,9 +920,9 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         var soil = surface;
         var rock = surface;
         if surface == terrain_material {
-            soil = column_ground_material(rules, volume_point_half(p, ((top - 2) << (level + 1u)) + cell_half), surface_word, height, 1 << level, slope, (top - 2) << level) & M_ID;
+            soil = column_ground_material(rules, volume_point_half(p, sample_half(top - 2, level)), surface_word, height, 1 << level, slope, (top - 2) << level) & M_ID;
             let deep = (terrain.header.z >> level) + 1;
-            rock = column_ground_material(rules, volume_point_half(p, ((top - 1 - deep) << (level + 1u)) + cell_half), surface_word, height, deep << level, slope, (top - 1 - deep) << level) & M_ID;
+            rock = column_ground_material(rules, volume_point_half(p, sample_half(top - 1 - deep, level)), surface_word, height, deep << level, slope, (top - 1 - deep) << level) & M_ID;
         }
         let lowest = min(top, min(min(t.x, t.y), min(t.z, t.w)));
         material = (surface & 0x7fu) | speck | ((soil & 0xffu) << 8u) | ((rock & 0xffu) << 16u) | (u32(clamp(lowest - k0 + 128, 0, 255)) << 24u);
@@ -984,7 +982,7 @@ fn column_slope(tile: TileJob, x: u32, y: u32) -> i32 {
 // The top (level cells) of column (x, y) of the footprint in pool slot `slot`.
 fn tile_top(slot: u32, x: i32, y: i32, level: u32) -> i32 {
     let h = tile_columns[slot * TILE_COLUMNS + u32(y) * 64u + u32(x)].x;
-    return div_floor(select(h, 0, h == OUTSIDE), world.grid.y) >> level;
+    return top_cells(select(h, 0, h == OUTSIDE), level);
 }
 
 // A leaf's two material bytes from its columns' materials
@@ -1130,7 +1128,7 @@ fn column_cells(job: ChunkJob, n: u32, tile: TileJob, cx: u32, cy: u32, pairs: u
                     located = true;
                 }
                 let depth = max(natural_top - 1 - k, 0) << level;
-                let q = volume_point_half(p, (k << (level + 1u)) + (1 << level));
+                let q = volume_point_half(p, sample_half(k, level));
                 own = column_ground_material(rules, q, u32(column.y) & 0xffu, column.x, depth, slope, k << level) & M_ID;
             }
             let drawn = !full && ((z == 63u && own == surface && own == sub) || (z < 63u && own == select(sub, surface, under_air)));
@@ -1814,7 +1812,7 @@ fn far_spawn(tile: TileJob, i: i32, j: i32, p: vec3<i32>, top: i32, height: i32,
         if (hash3(i, j, i32((level << 3u) | tile.face), spawn_word(s, 5u) ^ 0xfa7f0e55u) >> 16u) >= spawn_word(s, 18u) { continue; }
         if (spawn_word(s, 6u) | spawn_word(s, 7u)) != 0u {
             if material == NONE {
-                let q = volume_point_half(p, ((top - 1) << (level + 1u)) + (1 << level));
+                let q = volume_point_half(p, sample_half(top - 1, level));
                 material = ground_material(q, surface, height, 0, 0, (top - 1) << level) & M_ID;
             }
             if !spawn_surface(s, material) { continue; }

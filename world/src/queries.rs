@@ -36,7 +36,7 @@
 //!   brushes reads do not show yet shows them first, so it never shows
 //!   part of an edit either.
 
-use crate::edits::{center_half, meets, Brush, Cube, FaceBrush, Meets};
+use crate::edits::{meets, Brush, Cube, FaceBrush, Meets};
 use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
 use crate::planet::{Matter, Planet, RayHit, Walked};
 use crate::terrain::material;
@@ -250,7 +250,7 @@ impl Brick {
             for i in at[0]..at[0] + 8 {
                 let mut column = None;
                 for k in at[2]..at[2] + 8 {
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    let center = points.sample_half([i, j, k], 0);
                     let held = whole
                         || fb.contains(center, || {
                             points.at(

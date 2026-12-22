@@ -21,7 +21,7 @@
 //! publish an edited world) copies shard pointers, and an edit copies only
 //! the shards, columns and bricks it touches. A recorded change keeps the
 //! columns it replaced, which is how sealing is undone.
-use crate::edits::{center_half, meets, BrushOp, Cube, FaceBrush, Meets, SHAPE_BALL};
+use crate::edits::{meets, BrushOp, Cube, FaceBrush, Meets, SHAPE_BALL};
 use crate::grid::{Grid, VolumeMap, VolumePoints, BRICK};
 use glam::{DVec3, IVec3};
 use rustc_hash::FxHashMap;
@@ -846,10 +846,15 @@ fn brush_box(grid: &Grid, fb: &FaceBrush, level: u32) -> ([i64; 3], [i64; 3]) {
     ([i0, j0, k0], [i1, j1, k1])
 }
 
-/// The `level` cells whose centres lie between two heights (half base cells),
+/// The `level` cells whose samples lie between two heights (half base cells),
 /// but for rounding at the ends.
-fn cells_between([lo, hi]: [f64; 2], level: u32) -> std::ops::RangeInclusive<i32> {
-    let cell = |h: f64| h / f64::from(level + 1).exp2() - 0.5;
+fn cells_between(
+    points: &VolumePoints,
+    [lo, hi]: [f64; 2],
+    level: u32,
+) -> std::ops::RangeInclusive<i32> {
+    let [offset, ..] = points.sample_half([0; 3], level).map(f64::from);
+    let cell = |h: f64| (h - offset) / f64::from(level + 1).exp2();
     cell(lo).ceil() as i32..=cell(hi).floor() as i32
 }
 
@@ -1004,7 +1009,7 @@ impl<'a> Footprint<'a> {
                 let bit = 1u64 << (x + 8 * y);
                 // Its cells well inside a ball, without a test each.
                 let inside = match test {
-                    ColumnTest::Ball { inner, .. } => cells_between(inner, level),
+                    ColumnTest::Ball { inner, .. } => cells_between(&self.points, inner, level),
                     _ => 1..=0,
                 };
                 for ((mask, s), _) in masks
@@ -1029,11 +1034,7 @@ impl<'a> Footprint<'a> {
     /// test.
     #[inline]
     fn holds(&self, test: &ColumnTest, face: u8, i: i32, j: i32, k: i32, level: u32) -> bool {
-        let centre = [
-            center_half(i, level),
-            center_half(j, level),
-            center_half(k, level),
-        ];
+        let centre = self.points.sample_half([i, j, k], level);
         match *test {
             ColumnTest::Empty => false,
             ColumnTest::Exact => self
@@ -1238,11 +1239,7 @@ mod tests {
             for j in j0..=j1 {
                 for i in i0..=i1 {
                     let (i, j, k) = (i as i32, j as i32, k as i32);
-                    let centre = [
-                        center_half(i, level),
-                        center_half(j, level),
-                        center_half(k, level),
-                    ];
+                    let centre = [i, j, k].map(|v| grid.sample_half(v, level));
                     if !fb.contains(centre, || grid.volume_point(face, i, j, k, level)) {
                         continue;
                     }
@@ -1304,7 +1301,7 @@ mod tests {
                     for x in 0..BRICK {
                         let (i, j, k) =
                             (key.bi * BRICK + x, key.bj * BRICK + y, key.bk * BRICK + z);
-                        let centre = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                        let centre = [i, j, k].map(|v| grid.sample_half(v, 0));
                         let held = match whole {
                             Meets::Outside => false,
                             Meets::Contains => true,

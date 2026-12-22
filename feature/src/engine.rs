@@ -564,15 +564,12 @@ pub fn validation_sources() -> Vec<(String, String)> {
         .field(&grid, 1)
         .expect("Earth terrain");
     let program = crate::terrain::TerrainField::program(&field);
-    [(false, false), (true, false), (false, true), (true, true)]
+    Form::ALL
         .into_iter()
-        .flat_map(|(plane, wide64)| {
-            let form = format!(
-                "{}{}",
-                if plane { "plane" } else { "sphere" },
-                if wide64 { ", int64" } else { "" }
-            );
-            crate::chunks::shader_sources(plane, &program, wide64, wide64)
+        .flat_map(|world| [(world, false), (world, true)])
+        .flat_map(|(world, wide64)| {
+            let form = format!("{world}{}", if wide64 { ", int64" } else { "" });
+            crate::chunks::shader_sources(world, &program, wide64, wide64)
                 .into_iter()
                 .flat_map(|(label, source)| {
                     // The draw again with the scene materials (and their
@@ -591,6 +588,41 @@ pub fn validation_sources() -> Vec<(String, String)> {
                 .map(move |(label, source)| (format!("{label} ({form})"), source))
         })
         .collect()
+}
+
+/// The worlds whose shaders compile alike: spheres or planes, of blocks or
+/// smooth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub plane: bool,
+    pub smooth: bool,
+}
+
+impl Form {
+    pub const COUNT: usize = 4;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::new(false, false),
+        Self::new(true, false),
+        Self::new(false, true),
+        Self::new(true, true),
+    ];
+    const fn new(plane: bool, smooth: bool) -> Self {
+        Self { plane, smooth }
+    }
+    pub fn of(grid: &crate::grid::Grid) -> Self {
+        Self::new(grid.is_plane(), grid.is_smooth())
+    }
+    /// Its place in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        self.plane as usize + 2 * self.smooth as usize
+    }
+}
+
+impl std::fmt::Display for Form {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.smooth { "smooth " } else { "" })?;
+        f.write_str(if self.plane { "plane" } else { "sphere" })
+    }
 }
 
 /// The noise library with its wide region (`// wide:begin` .. `// wide:end`)
@@ -616,7 +648,7 @@ fn hardware_wide(noise: &str) -> String {
 /// (group 0, bindings 1, 16, 40 and 41); the volume layer reads `volumes`
 /// (binding 18).
 pub(crate) fn terrain_source(
-    plane: bool,
+    form: Form,
     program: &TerrainProgram,
     wide64: bool,
     generation: bool,
@@ -682,8 +714,9 @@ fn terrain_region_word(slot: u32, i: u32) -> u32 {{
 }}
 "
     ));
-    // World shape: 0 sphere, 1 plane.
-    s.push_str(&format!("const SHAPE: u32 = {};\nconst PLANE_FACE: u32 = 2u;\nfn is_plane() -> bool {{ return SHAPE == 1u; }}\n", if plane { "1u" } else { "0u" }));
+    // World shape: 0 sphere, 1 plane; whether its samples are the cells'
+    // corners (`grid::Surface`).
+    s.push_str(&format!("const SHAPE: u32 = {};\nconst PLANE_FACE: u32 = 2u;\nfn is_plane() -> bool {{ return SHAPE == 1u; }}\nconst SMOOTH: bool = {};\n", if form.plane { "1u" } else { "0u" }, form.smooth));
     s
 }
 
@@ -1065,7 +1098,7 @@ fn verify_cells(
         device,
         "terrain verification",
         &verify_source(
-            grid.is_plane(),
+            Form::of(&grid),
             &program,
             device.features().contains(wgpu::Features::SHADER_INT64),
         ),
@@ -1251,7 +1284,7 @@ fn verify_cells(
 /// The terrain verification shader of [`verify_field`]: the terrain half
 /// and a kernel comparing columns, volume cells and the climate and
 /// drainage at them.
-pub(crate) fn verify_source(plane: bool, program: &TerrainProgram, wide64: bool) -> String {
+pub(crate) fn verify_source(form: Form, program: &TerrainProgram, wide64: bool) -> String {
     let kernel = "
 @group(0) @binding(20) var<storage, read> verify_in: array<vec4<i32>>;
 @group(0) @binding(21) var<storage, read> verify_extra: array<vec4<i32>>;
@@ -1269,10 +1302,10 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
     }
     var covering = 0;
     if volumes_caves() && i32(level) <= cave_deepest_level(true) {
-        let half = (1 << level) >> 1u;
+        let half = sample_offset(level) >> 1u;
         let base = vec2<i32>((i << level) + half, (j << level) + half);
         let origin = vec2<i32>(i << level, j << level);
-        let x = 2 << level;
+        let x = 2 * sample_offset(level);
         let reference = u32(volumes.head.z);
         let r = base >> vec2<u32>(volume_region_shift());
         for (var o = 0; o < 3; o++) {
@@ -1319,7 +1352,7 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
             + drains.x * 17 + drains.y * 19 + drains.z * 23 + drains.w * 29);
 }
 ";
-    terrain_source(plane, program, wide64, false) + kernel
+    terrain_source(form, program, wide64, false) + kernel
 }
 
 /// [`verify_field`]'s cell: solid, the primitives over it, the cliff's rise.
@@ -1352,12 +1385,8 @@ fn verify_cell(
     }
     let mut covering = 0;
     if v.caves() && level as i32 <= v.deepest_level(true) {
-        let half = (1 << level) >> 1;
-        let (x, y) = (
-            crate::volumes::q2_center(i, level),
-            crate::volumes::q2_center(j, level),
-        );
-        for (ri, rj) in v.owners((i << level) + half, (j << level) + half) {
+        let (x, y) = (grid.sample_q2(i, level), grid.sample_q2(j, level));
+        for (ri, rj) in v.owners(grid.sample_base(i, level), grid.sample_base(j, level)) {
             for p in planet.cave_network(face, ri, rj).iter() {
                 if v.resolved(p, level) && p.covers(x, y, v.roughness()) {
                     covering += 1;

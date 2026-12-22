@@ -5,7 +5,7 @@
 
 use super::CHUNK;
 use crate::edit_store::EditStore;
-use crate::edits::{center_half, FaceBrush};
+use crate::edits::{FaceBrush};
 use crate::grid::Grid;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -811,11 +811,7 @@ impl EditView {
             fp.cy * CHUNK + CHUNK / 2,
             key.cz * CHUNK + CHUNK / 2,
         );
-        let centre = [
-            center_half(i, fp.level),
-            center_half(j, fp.level),
-            center_half(z, fp.level),
-        ];
+        let centre = [i, j, z].map(|v| self.grid.sample_half(v, fp.level));
         let mut point = None;
         self.shapes_over(fp)
             .collect::<Vec<_>>()
@@ -845,11 +841,7 @@ impl EditView {
             fp.cy * CHUNK + CHUNK / 2,
             cz * CHUNK + CHUNK / 2,
         );
-        let centre = [
-            center_half(i, fp.level),
-            center_half(j, fp.level),
-            center_half(z, fp.level),
-        ];
+        let centre = [i, j, z].map(|v| self.grid.sample_half(v, fp.level));
         let mut point = None;
         let brush = class
             .shapes

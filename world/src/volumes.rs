@@ -391,6 +391,7 @@ pub(crate) fn ramp_q16(x: i32, span: i32) -> i32 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VolumeLayer {
     k: VolumeConstants,
+    grid: Grid,
 }
 
 impl VolumeLayer {
@@ -475,7 +476,10 @@ impl VolumeLayer {
             ],
             cliff_mix: [wn, ws, grid.cells(), 0],
         };
-        Self { k: constants }
+        Self {
+            k: constants,
+            grid: *grid,
+        }
     }
 
     pub fn constants(&self) -> VolumeConstants {
@@ -734,7 +738,7 @@ impl VolumeLayer {
     /// height `height` is carved by `p` (`volume_carves` in WGSL).
     pub fn carves(&self, p: &Primitive, x: i64, y: i64, k: i32, level: u32, height: i32) -> bool {
         let rough = self.roughness();
-        let zc = (4 * k + 2).wrapping_shl(level);
+        let zc = self.grid.sample_half(k, level).wrapping_mul(2);
         let (lo, hi) = p.z_range(rough);
         if !p.covers(x, y, rough) || i64::from(zc) < lo || i64::from(zc) > hi {
             return false;
@@ -881,7 +885,9 @@ impl VolumeLayer {
     /// `height` mm) is solid, its volume point `q`.
     pub fn cliff_solid(&self, c: &Cliff, q: IVec3, height: i32, k: i32, level: u32) -> bool {
         let cell = self.k.bounds[2] << level;
-        let z = k.wrapping_mul(cell).wrapping_add(cell / 2);
+        let z = k
+            .wrapping_mul(cell)
+            .wrapping_add((self.k.bounds[2] * self.grid.sample_offset(level)) / 2);
         let d = height.wrapping_sub(z);
         let mut g = 0;
         if c.noise {
@@ -926,11 +932,6 @@ impl VolumeColumn {
     pub fn is_heightfield(&self) -> bool {
         self.below == 0 && self.above == 0
     }
-}
-
-/// Q2 centre of a level column's index `i`.
-pub fn q2_center(i: i32, level: u32) -> i64 {
-    (4 * i64::from(i) + 2) << level
 }
 
 #[cfg(test)]
@@ -1000,7 +1001,7 @@ mod tests {
         level: u32,
     ) -> bool {
         let half = (1 << level) >> 1;
-        let (x, y) = (q2_center(i, level), q2_center(j, level));
+        let (x, y) = (v.grid.sample_q2(i, level), v.grid.sample_q2(j, level));
         v.owners((i << level) + half, (j << level) + half)
             .into_iter()
             .any(|(ri, rj)| {
@@ -1139,8 +1140,8 @@ mod tests {
                                     q.flags & ENTRANCE != 0
                                         && v.carves(
                                             q,
-                                            q2_center(x, 0),
-                                            q2_center(y, 0),
+                                            v.grid.sample_q2(x, 0),
+                                            v.grid.sample_q2(y, 0),
                                             k,
                                             0,
                                             GROUND[0].0,

@@ -99,18 +99,18 @@ impl FaceBrush {
     pub fn extent_cells(&self) -> i64 {
         i64::from(self.center[3]) / 2 + 1
     }
-    /// Exact containment of a level cell centre: `center_half` in half cells
+    /// Exact containment of a level cell's sample: `sample_half` in half cells
     /// (cubes), `point` its volume point (balls, computed on demand); exact
     /// 64-bit squares (`brush_holds` in chunk_generate.wgsl).
-    pub fn contains(&self, center_half: [i32; 3], point: impl FnOnce() -> IVec3) -> bool {
+    pub fn contains(&self, sample_half: [i32; 3], point: impl FnOnce() -> IVec3) -> bool {
         if self.shape() == SHAPE_CUBE {
             // A box: the radius across, its own range vertically.
             return (0..2).all(|axis| {
-                center_half[axis]
+                sample_half[axis]
                     .wrapping_sub(self.center[axis])
                     .unsigned_abs()
                     <= self.radius_half
-            }) && (self.k_lo..=self.k_hi).contains(&center_half[2]);
+            }) && (self.k_lo..=self.k_hi).contains(&sample_half[2]);
         }
         let q = point();
         let r = self.ball[3].unsigned_abs();
@@ -124,12 +124,6 @@ impl FaceBrush {
         }
         sum <= u64::from(r) * u64::from(r)
     }
-}
-
-/// Half-cell centre coordinate of level cell index `i`.
-#[inline]
-pub fn center_half(i: i32, level: u32) -> i32 {
-    (i << (level + 1)).wrapping_add(1 << level)
 }
 
 impl Brush {
@@ -967,11 +961,7 @@ mod tree {
             let (cell, _) = grid.locate(p);
             let (face, i, j, k) = (cell.face, cell.i >> level, cell.j >> level, cell.k >> level);
             let range = |v: i32| [i64::from(v) << level, ((i64::from(v) + 1) << level) - 1];
-            let center = [
-                center_half(i, level),
-                center_half(j, level),
-                center_half(k, level),
-            ];
+            let center = [i, j, k].map(|v| grid.sample_half(v, level));
             let point = || grid.volume_point(face, i, j, k, level);
             let everything = every(&log, face, level);
             let of_cell = listed(&log, &log.query(face, range(i), range(j), range(k), level));

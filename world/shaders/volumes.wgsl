@@ -188,7 +188,7 @@ fn cave_max_depth_cells(level: u32) -> i32 {
 // base cell `origin`) of a column of field height `height` is carved by
 // `p` (`VolumeLayer::carves`).
 fn volume_carves(p: CavePrimitive, x: i32, y: i32, origin: vec2<i32>, k: i32, level: u32, height: i32) -> bool {
-    let zc = (4 * k + 2) << level;
+    let zc = 2 * sample_half(k, level);
     let range = cave_z_range(p);
     if !cave_covers(p, x, y) || zc < range.x || zc > range.y { return false; }
     let hq = div_floor(height * 4, volumes.bounds.z);
@@ -255,7 +255,7 @@ fn volume_cliff(p: vec3<i32>, slope: i32, level: u32) -> Cliff {
 // point `q` (`VolumeLayer::cliff_solid`).
 fn volume_cliff_solid(c: Cliff, q: vec3<i32>, height: i32, k: i32, level: u32) -> bool {
     let cell = volumes.bounds.z << level;
-    let z = k * cell + cell / 2;
+    let z = k * cell + (volumes.bounds.z * sample_offset(level)) / 2;
     let d = height - z;
     var g = 0;
     if c.noise {

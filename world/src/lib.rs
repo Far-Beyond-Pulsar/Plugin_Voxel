@@ -44,7 +44,7 @@ pub mod volume;
 pub mod volumes;
 
 pub use edits::{Brush, BrushOp, BrushShape};
-pub use grid::{Cell, Grid};
+pub use grid::{Cell, Grid, Surface};
 pub use planet::{BrickCell, Matter, Planet, PlanetRecipe, RayHit, Walked};
 pub use terrain::{GeneratorInfo, TerrainField, TerrainGenerator, TerrainProgram, TerrainSource};
 pub use volume::{VolumeTransform, Volumes, VoxelVolume};

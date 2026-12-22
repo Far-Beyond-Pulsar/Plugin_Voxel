@@ -1,11 +1,11 @@
 //! Canonical editable voxel world (a planet or a plane): recipe, exact cell
 //! queries and ray casts.
 use crate::edit_store::{ColumnKey, EditStore, StoreUndo};
-use crate::edits::{apply, center_half, Brush, EditLog, FaceBrush, ALL_LAYERS};
+use crate::edits::{apply, Brush, EditLog, FaceBrush, ALL_LAYERS};
 use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, Placement, PlacementStore};
-use crate::grid::{face_axes, Cell, Grid, Shape, BRICK};
+use crate::grid::{face_axes, Cell, Grid, Shape, Surface, BRICK};
 use crate::terrain::{self, material, Column, TerrainField, TerrainSource, HEIGHT_ONE};
-use crate::volumes::{q2_center, Primitive, VolumeColumn, VolumeLayer, CLIFF_LEVELS, SITES};
+use crate::volumes::{Primitive, VolumeColumn, VolumeLayer, CLIFF_LEVELS, SITES};
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ pub struct PlanetRecipe {
     pub version: u32,
     /// Sphere (planet), finite plane or infinite plane.
     pub shape: Shape,
+    /// Blocks, or smooth ground.
+    pub surface: Surface,
     /// Planet radius (spheres).
     pub radius_m: f64,
     /// Edge length of a finite plane, centred on the origin.
@@ -38,6 +40,7 @@ impl Default for PlanetRecipe {
         Self {
             version: RECIPE_VERSION,
             shape: Shape::Sphere,
+            surface: Surface::Blocks,
             radius_m: EARTH_RADIUS,
             plane_size_m: 4_096.0,
             voxel_size_m: 0.1,
@@ -61,6 +64,7 @@ impl PlanetRecipe {
         let key = serde_json::json!([
             self.version,
             self.shape,
+            self.surface,
             radius,
             plane,
             self.voxel_size_m,
@@ -83,10 +87,11 @@ impl PlanetRecipe {
     /// The grid of the world this recipe makes, without generating it: what
     /// an edit is resolved against before its world is built.
     pub fn grid(&self) -> Result<Grid, String> {
-        match self.shape {
+        let grid = match self.shape {
             Shape::Sphere => Grid::new(self.radius_m, self.voxel_size_m),
             shape => Grid::plane(shape, self.plane_size_m, self.voxel_size_m),
-        }
+        }?;
+        Ok(grid.with_surface(self.surface))
     }
 }
 
@@ -863,13 +868,15 @@ impl Planet {
         let mut c = VolumeColumn {
             height,
             top,
-            x: q2_center(i, level),
-            y: q2_center(j, level),
+            x: self.grid.sample_q2(i, level),
+            y: self.grid.sample_q2(j, level),
             ..Default::default()
         };
         if let Some(v) = &self.volumes {
-            let half = (1 << level) >> 1;
-            let (bi, bj) = ((i << level) + half, (j << level) + half);
+            let (bi, bj) = (
+                self.grid.sample_base(i, level),
+                self.grid.sample_base(j, level),
+            );
             if v.cliffs() && level < CLIFF_LEVELS {
                 let slope = self.material_slope(face, bi, bj);
                 c.cliff = v.cliff(self.grid.domain_point(face, i, j, level), slope, level);
@@ -1032,11 +1039,7 @@ impl Planet {
             Matter::Ground => None,
         };
         let (kind, material) = features::apply(features, kind, 0);
-        let center = [
-            center_half(i, level),
-            center_half(j, level),
-            center_half(k, level),
-        ];
+        let center = [i, j, k].map(|v| self.grid.sample_half(v, level));
         let point = || self.grid.volume_point(face, i, j, k, level);
         let large = self.large_brushes(face, i, j, Some(k), level);
         let (kind, material) = apply(large.into_iter(), center, point, kind, material);
@@ -1112,7 +1115,7 @@ impl Planet {
                     let generated = self.column_kind(&volume, face, i, j, k, 0);
                     // Base cells have no far cover (`features_at`).
                     let cell_features = features[column + (k - k0) as usize];
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    let center = [i, j, k].map(|v| self.grid.sample_half(v, 0));
                     let point = || self.grid.volume_point(face, i, j, k, 0);
                     let baked = self.edits.baked.cell(face, 0, i, j, k);
                     let edited = |(kind, material): (u32, u32)| {
@@ -1186,11 +1189,7 @@ impl Planet {
             });
         }
         let c = column.as_ref().expect("filled above");
-        let center = [
-            center_half(i, level),
-            center_half(j, level),
-            center_half(k, level),
-        ];
+        let center = [i, j, k].map(|v| self.grid.sample_half(v, level));
         let mut q = None;
         let point = || self.grid.volume_point(face, i, j, k, level);
         let mut decided = |brushes: &[FaceBrush]| {
@@ -1244,7 +1243,8 @@ impl Planet {
                 .min(46_340);
             (((di * di + dj * dj).isqrt() as i32) << (16 - LEVEL)) / 32_768
         };
-        let (ri, rj) = (i * 2 + 1 - 16, j * 2 + 1 - 16);
+        let from = self.grid.sample_offset(0) - self.grid.sample_offset(LEVEL);
+        let (ri, rj) = (i * 2 + from, j * 2 + from);
         let (ai, aj) = (ri >> 5, rj >> 5);
         let (wi, wj) = (ri - (ai << 5), rj - (aj << 5));
         ((32 - wi) * (32 - wj) * block(ai, aj)
@@ -2450,7 +2450,7 @@ mod tests {
             for j in j0..j0 + 40 {
                 for k in top - 24..top + 16 {
                     let kind = p.generated_kind(face, i, j, k, 0);
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    let center = [i, j, k].map(|v| p.grid.sample_half(v, 0));
                     let expected = apply(
                         faces.iter().copied(),
                         center,
@@ -2523,11 +2523,7 @@ mod tests {
         for i in ci - reach..=ci + reach {
             for j in cj - reach..=cj + reach {
                 for k in ck - reach..=ck + reach {
-                    let center = [
-                        center_half(i, level),
-                        center_half(j, level),
-                        center_half(k, level),
-                    ];
+                    let center = [i, j, k].map(|v| p.grid.sample_half(v, level));
                     let point = || g.volume_point(face, i, j, k, level);
                     let natural = unedited.sample_kind(level, face, i, j, k);
                     let want = apply(faces.iter().copied(), center, point, natural.0, natural.1);

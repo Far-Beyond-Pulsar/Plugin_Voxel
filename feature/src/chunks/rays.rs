@@ -62,6 +62,7 @@ use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, Tr
 
 use super::volumes::DrawLayouts;
 use super::{entry, split};
+use crate::engine::Form;
 
 /// A ray stream kernel of a form's draw source (chunk_draw.wgsl 8): each
 /// volume's ray parameters in group 0 (the draw layout), the stream in
@@ -331,7 +332,7 @@ impl FormRayKernels {
 /// parameters (its index is in them).
 #[derive(Clone)]
 pub(super) struct RayVolume {
-    pub plane: bool,
+    pub form: Form,
     pub group: wgpu::BindGroup,
 }
 
@@ -341,8 +342,8 @@ pub(super) struct RayVolume {
 #[derive(Clone)]
 pub struct RayCut {
     pub(super) volumes: Vec<RayVolume>,
-    /// Each form's kernels (spheres, planes).
-    pub(super) pipelines: [FormRayKernels; 2],
+    /// Each form's kernels ([`Form`]).
+    pub(super) pipelines: [FormRayKernels; Form::COUNT],
     /// The stream's layouts: a nearest-hit stream's trace, an occlusion
     /// stream's, the surfaces'.
     pub(super) layouts: [wgpu::BindGroupLayout; 3],
@@ -379,12 +380,12 @@ impl RayCut {
     pub fn ready(&self, kernels: RayKernels) -> bool {
         self.volumes
             .iter()
-            .all(|v| self.pipelines[usize::from(v.plane)].all_ready(kernels))
+            .all(|v| self.pipelines[v.form.index()].all_ready(kernels))
     }
 
-    /// The kernels of form `plane`, if every one of `kernels` is compiled.
-    fn kernels(&self, plane: bool, kernels: RayKernels) -> Option<&FormRayKernels> {
-        let form = &self.pipelines[usize::from(plane)];
+    /// The kernels of `form`, if every one of `kernels` is compiled.
+    fn kernels(&self, form: Form, kernels: RayKernels) -> Option<&FormRayKernels> {
+        let form = &self.pipelines[form.index()];
         form.all_ready(kernels).then_some(form)
     }
 }
@@ -686,7 +687,7 @@ impl StreamTracer {
         pass.set_bind_group(1, &group, &[]);
         let needs = self.kernels();
         for v in &cut.volumes {
-            let Some(kernels) = cut.kernels(v.plane, needs) else {
+            let Some(kernels) = cut.kernels(v.form, needs) else {
                 continue;
             };
             pass.set_bind_group(0, &v.group, &[]);
@@ -732,7 +733,7 @@ impl StreamTracer {
         };
         for v in &cut.volumes {
             // Only volumes the trace walked (every kernel of the stream).
-            let Some(kernels) = cut.kernels(v.plane, self.kernels()) else {
+            let Some(kernels) = cut.kernels(v.form, self.kernels()) else {
                 continue;
             };
             pass.set_bind_group(0, &v.group, &[]);

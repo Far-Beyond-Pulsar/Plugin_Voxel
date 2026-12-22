@@ -1088,13 +1088,13 @@ impl ChunkWorld {
         let queue = self.queue.clone();
         let grid = *planet.grid();
         let program = planet.field().program();
-        let plane = grid.is_plane();
+        let world_form = Form::of(&grid);
         // Drawing's pipelines for its form.
-        let form = usize::from(plane);
+        let form = world_form.index();
         // Compiled off the frame from now (PSO precaching): the world draws
         // and generates once they are ready (`ChunkWorld::pipelines_ready`).
         if self.pipelines[form].is_none() {
-            let source = draw_source(plane, self.counting);
+            let source = draw_source(world_form, self.counting);
             let layouts = self.layouts.clone();
             let scene = self
                 .scene
@@ -1102,15 +1102,11 @@ impl ChunkWorld {
                 .map(|s| (s.layout.clone(), s.capacity, s.shore_params_layout.clone()));
             self.pipelines[form] = Some(helio_core::compile::Compiling::start(
                 &device,
-                if plane {
-                    "voxel draw pipelines (planes)"
-                } else {
-                    "voxel draw pipelines (spheres)"
-                },
+                &format!("voxel draw pipelines ({world_form})"),
                 move |device| DrawPipelines::new(device, &layouts, &source, scene.as_ref()),
             ));
         }
-        let gen_source = generation_source(plane, &program, self.wide64);
+        let gen_source = generation_source(world_form, &program, self.wide64);
         let source_key = crate::fingerprint::fnv64(gen_source.as_bytes());
         let gen = match self
             .gen_cache
@@ -1532,7 +1528,7 @@ mod ray_layout_tests {
 
     #[test]
     fn voxel_ray_kernels_match_hand_written_layouts() {
-        let source = super::draw_source(false, false);
+        let source = super::draw_source(Form::ALL[0], false);
         let draw = DrawLayouts::draw_entries();
         let rays = DrawLayouts::rays_entries();
         let occ = DrawLayouts::ray_occlusion_entries();

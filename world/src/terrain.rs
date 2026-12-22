@@ -644,10 +644,16 @@ pub fn build(source: &TerrainSource, grid: &Grid) -> Result<Arc<dyn TerrainField
     Ok(field)
 }
 
-/// First air layer above a column of `height` at `level` (level cells).
+/// First air layer above a column of `height` at `level` (level cells): the
+/// cells under it whose tops it reaches (blocks), or the samples it lies
+/// over.
 #[inline]
 pub fn top_cells(grid: &Grid, height: i32, level: u32) -> i32 {
-    height.div_euclid(grid.layer_mm() as i32) >> level
+    let layer = grid.layer_mm() as i32;
+    if grid.is_smooth() {
+        return ((height - 1).div_euclid(layer) >> level) + 1;
+    }
+    height.div_euclid(layer) >> level
 }
 
 /// Heightfield terrain kind at a level cell before edits: 0 air, 1 solid.

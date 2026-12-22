@@ -33,7 +33,7 @@ pub mod scene;
 
 use crate::edit_store::{ColumnKey, EditStore};
 use crate::edits::FaceBrush;
-use crate::engine::{terrain_bytes, terrain_source, WorldGpu};
+use crate::engine::{terrain_bytes, Form, terrain_source, WorldGpu};
 use crate::grid::Grid;
 use crate::planet::{Edits, Planet};
 use bytemuck::{Pod, Zeroable};
@@ -1591,18 +1591,18 @@ pub struct ChunkWorld {
     gen_cache:
         FxHashMap<u64, std::sync::Weak<helio_core::compile::Compiling<volumes::GenPipelines>>>,
     layouts: volumes::DrawLayouts,
-    /// Drawing's pipelines for spheres and planes, compiled off the frame
+    /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
     /// from when a volume of that form comes.
-    pipelines: [Option<helio_core::compile::Compiling<volumes::DrawPipelines>>; 2],
+    pipelines: [Option<helio_core::compile::Compiling<volumes::DrawPipelines>>; Form::COUNT],
     /// Each form's passes lighting other volumes' points, compiled once the
     /// world holds more than one volume ([`Self::pipelines_ready`]).
-    cross: [Option<helio_core::compile::Compiling<volumes::CrossPipelines>>; 2],
+    cross: [Option<helio_core::compile::Compiling<volumes::CrossPipelines>>; Form::COUNT],
     /// Each form's ray stream kernels, each compiled once a scheduled
     /// stream needs it ([`Self::want_rays`], in the order the streams need
     /// them: `rays::RayKernel::order`); the eye of the last camera draw
     /// (world, high and low parts) and the cut it left for ray streams
     /// (`rays`).
-    ray_pipelines: [rays::FormRayKernels; 2],
+    ray_pipelines: [rays::FormRayKernels; Form::COUNT],
     rays_wanted: rays::RayKernels,
     ray_eye: wgpu::Buffer,
     ray_cut: Option<std::sync::Arc<rays::RayCut>>,
@@ -2151,7 +2151,7 @@ fn walk_templates(source: &str) -> String {
 }
 
 pub fn shader_sources(
-    plane: bool,
+    form: Form,
     program: &crate::terrain::TerrainProgram,
     wide64: bool,
     counting: bool,
@@ -2159,19 +2159,19 @@ pub fn shader_sources(
     [
         (
             "chunk generation",
-            generation_source(plane, program, wide64),
+            generation_source(form, program, wide64),
         ),
-        ("chunk draw", draw_source(plane, counting)),
+        ("chunk draw", draw_source(form, counting)),
     ]
 }
 
 /// The generation shader of a world form and terrain program.
 fn generation_source(
-    plane: bool,
+    form: Form,
     program: &crate::terrain::TerrainProgram,
     wide64: bool,
 ) -> String {
-    terrain_source(plane, program, wide64, true)
+    terrain_source(form, program, wide64, true)
         + &format!(
             "const HALO_GROUPS: u32 = {}u;
 ",
@@ -2184,7 +2184,7 @@ fn generation_source(
 /// The draw shader of a world form (with diagnostic counters when
 /// `counting`): it reads no terrain program, so every volume of the form
 /// shares it.
-fn draw_source(plane: bool, counting: bool) -> String {
+fn draw_source(form: Form, counting: bool) -> String {
     // Counters only in a counting build: side effects in a fragment shader
     // can turn early depth tests off.
     // Primary rays count in the trace (`COUNT`), in their walks when
@@ -2211,7 +2211,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -2254,7 +2254,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
             },
         )
         .replace("FADE_TICKS", &drawn::FADE_TICKS.to_string())
-        .replace("PLANE_WORLD", if plane { "true" } else { "false" })
+        .replace("PLANE_WORLD", if form.plane { "true" } else { "false" })
         .replace("SCENE_MATERIALS", scene::STUB)
 }
 
@@ -2570,8 +2570,8 @@ impl ChunkWorld {
             gen_pipeline_layout,
             gen_cache: FxHashMap::default(),
             layouts,
-            pipelines: [None, None],
-            cross: [None, None],
+            pipelines: [const { None }; Form::COUNT],
+            cross: [const { None }; Form::COUNT],
             ray_pipelines: Default::default(),
             rays_wanted: rays::RayKernels::NONE,
             ray_eye: buffer(
@@ -5666,9 +5666,9 @@ impl ChunkWorld {
             .expect("the world records with its pipelines ready")
     }
 
-    /// The drawing pipelines of form `plane` (ready while drawable).
-    fn form_pipelines(&self, plane: bool) -> &volumes::DrawPipelines {
-        self.pipelines[usize::from(plane)]
+    /// The drawing pipelines of `form` (ready while drawable).
+    fn form_pipelines(&self, form: Form) -> &volumes::DrawPipelines {
+        self.pipelines[form.index()]
             .as_ref()
             .and_then(helio_core::compile::Compiling::ready)
             .expect("a held volume's form has its pipelines ready")
@@ -5676,20 +5676,16 @@ impl ChunkWorld {
 
     /// The drawing pipelines of volume `index`'s form.
     fn pipelines_of(&self, index: u16) -> &volumes::DrawPipelines {
-        let plane = self.volumes[usize::from(index)]
-            .as_ref()
-            .is_some_and(|v| v.grid.is_plane());
-        self.form_pipelines(plane)
+        let volume = self.volumes[usize::from(index)].as_ref();
+        self.form_pipelines(Form::of(&volume.expect("a held volume").grid))
     }
 
     /// The passes of volume `index`'s form lighting other volumes' points
     /// (ready once the world holds more than one volume: `cross_volumes`
     /// lists none before).
     fn cross_pipelines(&self, index: u16) -> &volumes::CrossPipelines {
-        let plane = self.volumes[usize::from(index)]
-            .as_ref()
-            .is_some_and(|v| v.grid.is_plane());
-        self.cross[usize::from(plane)]
+        let volume = self.volumes[usize::from(index)].as_ref();
+        self.cross[Form::of(&volume.expect("a held volume").grid).index()]
             .as_ref()
             .and_then(helio_core::compile::Compiling::ready)
             .expect("a world of more than one volume has its cross pipelines")
@@ -5697,11 +5693,11 @@ impl ChunkWorld {
 
     /// The forms of the volumes held, and whether the world holds more than
     /// one volume (so lights across them).
-    fn forms_held(&self) -> ([bool; 2], bool) {
-        let mut forms = [false; 2];
+    fn forms_held(&self) -> ([bool; Form::COUNT], bool) {
+        let mut forms = [false; Form::COUNT];
         let mut count = 0;
         for v in self.volumes.iter().flatten() {
-            forms[usize::from(v.grid.is_plane())] = true;
+            forms[Form::of(&v.grid).index()] = true;
             count += 1;
         }
         (forms, count > 1)
@@ -5717,7 +5713,7 @@ impl ChunkWorld {
     pub fn pipelines_ready(&mut self) -> bool {
         let (forms, across) = self.forms_held();
         if across {
-            for form in 0..2 {
+            for form in 0..Form::COUNT {
                 if !forms[form] || self.cross[form].is_some() {
                     continue;
                 }
@@ -5736,7 +5732,7 @@ impl ChunkWorld {
             }
         }
         if !self.rays_wanted.is_empty() {
-            for form in 0..2 {
+            for form in 0..Form::COUNT {
                 if !forms[form] {
                     continue;
                 }
@@ -5769,7 +5765,7 @@ impl ChunkWorld {
                 .iter()
                 .flatten()
                 .all(|v| v.gen.ready().is_some())
-            && (0..2).all(|form| {
+            && (0..Form::COUNT).all(|form| {
                 !forms[form]
                     || (built(&self.pipelines[form]) && (!across || built(&self.cross[form])))
             })
@@ -5810,7 +5806,7 @@ impl ChunkWorld {
     /// consumers hold what they have while the terrain answers short.
     pub fn ray_pipelines_ready(&self) -> bool {
         let (forms, _) = self.forms_held();
-        (0..2).all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
+        (0..Form::COUNT).all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
     }
 
     /// Groups `drawn_set`'s chunk slots by volume into `drawn_slots` and
@@ -6001,7 +5997,7 @@ impl ChunkWorld {
             self.uploads
                 .write(encoder, &vol.views.rays, 0, bytemuck::bytes_of(&params));
             volumes.push(rays::RayVolume {
-                plane: vol.grid.is_plane(),
+                form: Form::of(&vol.grid),
                 group: self.draw_group(
                     &self.gpu_cache,
                     &vol.views.rays,
@@ -6737,7 +6733,7 @@ impl ChunkWorld {
         timing: Option<(&wgpu::QuerySet, u32)>,
         open: Option<&[[u32; 4]]>,
     ) -> wgpu::BindGroup {
-        let pipelines = self.form_pipelines(vol.grid.is_plane());
+        let pipelines = self.form_pipelines(Form::of(&vol.grid));
         let (pass_index, passes) = (params.volume[1], params.volume[2]);
         match params_from {
             Some((from, at)) => encoder.copy_buffer_to_buffer(
@@ -7633,7 +7629,7 @@ impl ChunkWorld {
             return false;
         };
         let vol = self.volumes[usize::from(primary)].as_ref().unwrap();
-        let (grid, transform, plane) = (vol.grid, vol.transform, vol.grid.is_plane());
+        let (grid, transform) = (vol.grid, vol.transform);
         let eye = transform.to_local(eye);
         let queries_in_all = tiles
             .iter()
@@ -7703,7 +7699,7 @@ impl ChunkWorld {
         });
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, &probe_group, &[]);
-        pass.set_pipeline(&self.form_pipelines(plane).ground_probe);
+        pass.set_pipeline(&self.form_pipelines(Form::of(&grid)).ground_probe);
         pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
         // The other volumes near the eye, where they stand on that ground or
         // hold it (`ground_probe_cross`).
@@ -8178,10 +8174,7 @@ impl ChunkWorld {
         pass.set_bind_group(1, &resolve_group, &[]);
         // Each volume's hits by its own draw (its frame, its materials).
         for (index, group, rect) in volumes {
-            let plane = self.volumes[usize::from(*index)]
-                .as_ref()
-                .is_some_and(|v| v.grid.is_plane());
-            let pipelines = self.form_pipelines(plane);
+            let pipelines = self.pipelines_of(*index);
             match (&pipelines.publish_scene, &scene_group) {
                 (Some(textured), Some(_)) => pass.set_pipeline(textured),
                 _ => pass.set_pipeline(&pipelines.publish),
@@ -8311,15 +8304,15 @@ mod tests {
     }
 
     /// Both shaders parse and validate as naga sees them, for spheres and
-    /// planes, plain and counting builds (no GPU needed).
+    /// planes, blocks and smooth, plain and counting builds (no GPU needed).
     #[test]
     fn chunk_shaders_validate() {
         let planet = crate::Planet::new(crate::PlanetRecipe::default()).unwrap();
         let program = planet.field().program();
-        for plane in [false, true] {
+        for form in crate::engine::Form::ALL {
             for counting in [false, true] {
                 let [generate, (label, draw)] =
-                    super::shader_sources(plane, &program, false, counting);
+                    super::shader_sources(form, &program, false, counting);
                 // The draw again with the scene materials spliced in.
                 let textured = (
                     "chunk draw (scene materials)",
@@ -8327,12 +8320,12 @@ mod tests {
                 );
                 let verify = (
                     "terrain verification",
-                    crate::engine::verify_source(plane, &program, false),
+                    crate::engine::verify_source(form, &program, false),
                 );
                 for (label, source) in [generate, (label, draw), textured, verify] {
                     // HELIO_DUMP_SHADERS=<dir>: the sources, for offline tools.
                     if let Some(dir) = std::env::var_os("HELIO_DUMP_SHADERS") {
-                        let name = format!("{label} {plane} {counting}.wgsl").replace(' ', "_");
+                        let name = format!("{label} {form} {counting}.wgsl").replace(' ', "_");
                         std::fs::write(std::path::Path::new(&dir).join(name), &source).unwrap();
                     }
                     let module = naga::front::wgsl::parse_str(&source)
@@ -8344,7 +8337,7 @@ mod tests {
                     .validate(&module)
                     .unwrap_or_else(|e| {
                         panic!(
-                            "{label} (plane {plane}, counting {counting}): {}",
+                            "{label} ({form}, counting {counting}): {}",
                             e.emit_to_string(&source)
                         )
                     });
