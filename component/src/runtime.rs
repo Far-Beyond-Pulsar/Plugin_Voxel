@@ -41,6 +41,7 @@ use helio_pass_voxel_planet::queries::WorldQueries;
 use helio_pass_voxel_planet::terrain::{TerrainAppearance, material};
 use helio_pass_voxel_planet::{Brush, Planet, VoxelVolume};
 use helio_voxel_data::VoxelEditJournal;
+use pulsar_scene_model::shown::is_shown;
 use pulsar_scenedb::{Entity, World};
 
 use crate::sync::VoxelWorldSync;
@@ -824,7 +825,7 @@ impl pulsar_scenedb::Subsystem for VoxelWorlds {
 }
 
 /// The scene's voxel worlds as the voxel pass draws them
-/// ([`helio_pass_voxel_planet::engine::VOXEL_FRAME`]): every enabled, visible terrain with a built world,
+/// ([`helio_pass_voxel_planet::engine::VOXEL_FRAME`]): every enabled, shown terrain with a built world,
 /// its look and its requests, and the direction towards the scene's sun.
 /// `None` when it has none.
 fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<PlanetFrame>> {
@@ -834,10 +835,7 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
             continue;
         }
         let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-        if world
-            .get::<pulsar_scene_model::Visibility>(owner)
-            .is_some_and(|v| !v.visible)
-        {
+        if !is_shown(world, owner) {
             continue;
         }
         let Some(runtime) = VoxelTerrainRuntime::of(world, entity) else {
@@ -885,15 +883,12 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
 /// Direction towards the scene's directional light, which the deferred
 /// lighting multiplies by the terrain's traced visibility: the opposite of
 /// the direction it travels, its owner's rotation of -Y. The light must be
-/// lit the way the scene join lights it: enabled, and its owner visible.
+/// lit the way the scene join lights it: enabled, and its owner shown.
 pub fn scene_sun(world: &World) -> Option<Vec3> {
     // The level's suns by name (`crate::others`): voxel links no light type.
     let owner = crate::others::suns(world).into_iter().find_map(|sun| {
         let owner = pulsar_scene_model::attachments::owner_of(world, sun)?;
-        world
-            .get::<pulsar_scene_model::Visibility>(owner)
-            .is_none_or(|visibility| visibility.visible)
-            .then_some(owner)
+        is_shown(world, owner).then_some(owner)
     })?;
     let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)?;
     let rotation = glam::Quat::from_euler(
