@@ -1,8 +1,7 @@
 //! What each node of the chunk octree holds (`docs/chunk-octree.md`): from
 //! its footprint's measured (or estimated) ranges and the edits over it,
-//! a node is Mixed (generated into a chunk), Buried (the field's volume
-//! under its surface: rock until a ray reaches it), or uniform Empty or
-//! Solid (drawn without data).
+//! a node is Mixed (generated into a chunk) or uniform, Empty or Solid
+//! (drawn without data).
 
 use super::CHUNK;
 use crate::edit_store::EditStore;
@@ -135,49 +134,38 @@ impl NodeKey {
 pub enum Kind {
     /// A surface may cross it: generated into a chunk.
     Mixed,
-    /// The field's volume (caves) under the surface band: drawn as rock
-    /// until a ray hits it, then generated.
-    Buried,
     Empty,
     Solid,
 }
 
-/// Layers (level cells, [lo, hi)) a footprint's field may change: its
-/// volume (caves, overhangs) and the band around its surface.
+/// Layers (level cells, [lo, hi)) a footprint's field may change: from the
+/// lowest cave or ground its level shows to the highest ground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ranges {
-    pub volume: (i32, i32),
-    pub surface: (i32, i32),
-}
+pub struct Ranges(pub i32, pub i32);
 
 impl Ranges {
     /// A child footprint's ranges from its parent's: the same heights in
     /// cells half as tall, widened by a parent cell (a level stays within
     /// its parent's cell of the parent's surface).
     pub fn child(self) -> Self {
-        let half = |(lo, hi): (i32, i32)| (lo.saturating_mul(2) - 2, hi.saturating_mul(2) + 2);
-        Self {
-            volume: half(self.volume),
-            surface: half(self.surface),
-        }
+        Self(self.0.saturating_mul(2) - 2, self.1.saturating_mul(2) + 2)
     }
 
     /// The ranges holding all of `parts` (none if none is).
     pub fn hull(parts: &[Option<Ranges>]) -> Option<Self> {
-        let join = |a: (i32, i32), b: (i32, i32)| (a.0.min(b.0), a.1.max(b.1));
-        parts.iter().flatten().copied().reduce(|a, b| Self {
-            volume: join(a.volume, b.volume),
-            surface: join(a.surface, b.surface),
-        })
+        parts
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(|a, b| Self(a.0.min(b.0), a.1.max(b.1)))
     }
 }
 
 /// A footprint's nodes by layer: Mixed in `mixed` (chunk layers,
-/// inclusive), Buried in `buried`, else uniform ([`EditView::kind`]).
+/// inclusive), else uniform ([`EditView::kind`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Class {
     pub mixed: Vec<(i32, i32)>,
-    pub buried: (i32, i32),
     /// The field's volume floor (level cells): rock under it, unless an
     /// edit says otherwise.
     volume_floor: i32,
@@ -215,11 +203,6 @@ pub struct EditView {
     pub bricks: std::sync::Arc<BrickIndex>,
     /// Bumped whenever the edits change.
     pub version: u64,
-    /// Base layers under the surface where any level's cells may differ
-    /// from the heightfield (`TerrainField::volume_bounds`): caves a coarse
-    /// level cannot show still lie there, so its nodes are Buried, not
-    /// Solid, and refine towards them.
-    pub volume_depth: i32,
 }
 
 /// Where an edit store's bricks are, at every level they show and over
@@ -778,15 +761,15 @@ impl EditView {
             .map(|cz| (cz * CHUNK, cz * CHUNK + CHUNK))
     }
 
-    /// `fp`'s nodes from its `ranges`: the field's surface band and every
-    /// edit's are Mixed (merged where fewer than two chunks apart), the
-    /// rest of the field's volume Buried, the rest uniform. The field's
+    /// `fp`'s nodes from its `ranges`: the field's volume (its surface, and
+    /// the caves its level shows) and every edit's bands are Mixed (merged
+    /// where fewer than two chunks apart), the rest uniform. The field's
     /// band is widened by `DESCENT` cells: a node's descendants keep their
     /// surface within a cell of its own (coarse cells round their tops
     /// down), so a node beside the band may hold their ground.
     pub fn classify(&self, fp: Footprint, ranges: Ranges) -> Class {
         let mut bands: Vec<(i32, i32)> = Vec::new();
-        let field = (ranges.surface.0 - DESCENT, ranges.volume.1 + DESCENT);
+        let field = (ranges.0 - DESCENT, ranges.1 + DESCENT);
         if field.1 > field.0 {
             bands.push(field);
         }
@@ -811,15 +794,9 @@ impl EditView {
                 _ => mixed.push((a, b)),
             }
         }
-        let floor = ranges
-            .volume
-            .0
-            .min(ranges.surface.0 - (self.volume_depth >> fp.level) - DESCENT);
-        let buried = (floor.div_euclid(CHUNK), (field.0 - 1).div_euclid(CHUNK));
         Class {
             mixed,
-            buried,
-            volume_floor: floor,
+            volume_floor: field.0,
             shapes,
         }
     }
@@ -855,11 +832,10 @@ impl EditView {
     }
 
     /// Node `cz` of `fp`, of class `class`. Outside every surface band a
-
     /// node lies wholly inside or outside each brush: at the cell under the
     /// footprint's centre in its middle layer, the last brush that adds or
-    /// removes there decides; else the field's buried volume, rock under
-    /// it and air over it.
+    /// removes there decides; else the field, rock under its volume and air
+    /// over it.
     pub fn kind(&self, fp: Footprint, class: &Class, cz: i32) -> Kind {
         if class.mixed.iter().any(|&(a, b)| (a..=b).contains(&cz)) {
             return Kind::Mixed;
@@ -888,7 +864,6 @@ impl EditView {
         match brush {
             Some(b) if b.op() == 1 => Kind::Solid,
             Some(_) => Kind::Empty,
-            None if (class.buried.0..=class.buried.1).contains(&cz) => Kind::Buried,
             None if z < class.volume_floor => Kind::Solid,
             None => Kind::Empty,
         }

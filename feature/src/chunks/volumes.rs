@@ -142,7 +142,7 @@ pub(super) struct Volume {
     /// Height over the datum below which nothing is seen (caves, digs),
     /// less a margin: where the sun's occlusion views end.
     pub floor: f64,
-    /// What Solid and Buried nodes not added by a brush show where a ray
+    /// What Solid nodes not added by a brush show where a ray
     /// meets them (`Planet::rock_material`).
     pub rock: u8,
     /// The world's height range in base layers (the roots' estimate).
@@ -275,7 +275,6 @@ pub(super) struct DrawLayouts {
     pub filter: wgpu::BindGroupLayout,
     pub resolve_sky: wgpu::BindGroupLayout,
     pub ground: wgpu::BindGroupLayout,
-    pub feedback: wgpu::BindGroupLayout,
     /// The hits the texture demand reads (`scene_demand`), and the buffer it notes
     /// them in (group 3: `scene::demand_layout`).
     pub demand_hits: wgpu::BindGroupLayout,
@@ -305,7 +304,6 @@ impl DrawLayouts {
             storage(10, true, all),
             storage(11, true, all),
             storage(12, true, all),
-            storage(13, false, c),
             storage(14, true, all),
             storage(15, true, all),
             storage(16, true, all),
@@ -543,12 +541,6 @@ impl DrawLayouts {
                 label: Some("voxel ray surfaces"),
                 entries: &Self::ray_surfaces_entries(),
             }),
-            // Ray reports: the hits of a pixel of each 2x2, as the nodes
-            // they want.
-            feedback: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk feedback"),
-                entries: &[hits[0], hits[1], write(24)],
-            }),
             demand_hits: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("chunk texture demand hits"),
                 entries: &[hits[0], hits[1], float(14)],
@@ -664,7 +656,6 @@ pub(super) struct DrawPipelines {
     /// The draw source's module, for the passes lighting across volumes
     /// ([`CrossPipelines`]).
     pub module: wgpu::ShaderModule,
-    pub feedback: wgpu::ComputePipeline,
     pub publish: wgpu::RenderPipeline,
     /// Opens rects of an orthographic view's exits (`trace_view`'s `open`).
     pub exits_open: wgpu::RenderPipeline,
@@ -983,8 +974,6 @@ impl DrawPipelines {
                 false,
             )
         });
-        let feedback =
-            kernels.add(|| tiled("chunk feedback", &layout(&layouts.feedback), "feedback"));
         kernels.compile();
         let (publish_scene, scene_module, scene_demand) = match publish_scene.take() {
             Some((pipeline, module, demand)) => (Some(pipeline), Some(module), Some(demand)),
@@ -1006,7 +995,6 @@ impl DrawPipelines {
             filter: filter.take(),
             resolve_sky: resolve_sky.take(),
             ground_probe: ground_probe.take(),
-            feedback: feedback.take(),
             publish: publish.take(),
             exits_open: exits_open.take(),
             publish_scene,

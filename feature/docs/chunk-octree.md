@@ -150,16 +150,13 @@ A node is one of (`classify::Kind`):
 - **Mixed**: a surface may cross it; generated into a chunk slot.
 - **Empty** or **Solid**: uniform; drawn without data (air to cross, rock
   to hit).
-- **Buried**: within the field's volume (caves may lie there) but under
-  the surface band; drawn as rock until a ray hits it or it holds the eye,
-  then generated like a Mixed node.
 
 `EditView::classify` decides a footprint's nodes from its ranges (the
-field's volume and surface band, measured on the GPU or estimated from the
-parent's quarter of columns over it, widened by a parent cell; the
-parent's whole ranges while it is estimated too) and the edits over it: the field's
-surface band and every edit's are Mixed (merged where fewer than two
-chunks apart), the rest of the field's volume Buried, the rest uniform.
+layers its field crosses, caves its level shows included, measured on the
+GPU or estimated from the measured quarter of columns over it up to three
+levels up, widened by a cell of that) and the edits over it: the field's
+band and every edit's are Mixed (merged where fewer than two chunks
+apart), the rest uniform.
 Outside every band a node lies wholly inside or outside each brush:
 `EditView::kind` takes the last brush that adds or removes at its middle,
 else the field (rock under its volume, air over it).
@@ -171,9 +168,9 @@ cells may not show:
   widened by `DESCENT` (2) cells, and a Mixed node whose chunk comes back
   empty is still refined (drawn as air).
 - **Caves.** A column's volume extent is empty where a level cannot show
-  a cave ([`volumes.md`](volumes.md)); the Buried band reaches
-  `Planet::volume_bounds` under the surface at every level
-  (`EditView::volume_depth`).
+  a cave ([`volumes.md`](volumes.md)). A node uniform at its own level
+  under which a finer level measured a cave is `split`
+  (`residency::Layer`): rock itself, refined with its footprint.
 - **Small edits.** A brush under half a cell is inactive at a level, and
   coarse baked bricks are built by majority (a 4 m shaft vanishes in 6.4 m
   cells). Brushes classify at any size; `BrickIndex` marks every brick's
@@ -185,111 +182,51 @@ cells may not show:
 
 ## Residency
 
-`residency::Planner` runs on a worker thread (`Worker`) and keeps the cut
-between plans ([Incremental residency](#incremental-residency)).
+`residency::Planner` runs on a worker thread (`Worker`).
 `ChunkWorld::update` sends it the eye, velocity, view and what happened
 since (`Event`) and takes the latest plan without waiting: its drawn set as
-differences from the last, and its requests.
+differences from the last, and its requests. A plan walks the whole cut, a
+footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
+25 ms for 90,000: a cruise over an Earth with everything generated).
 
-- **Refinement.** A Mixed node is refined while its cells project larger
-  than `lod_pixels` from the eye or from where it will be in
-  `prefetch_seconds` (3D distance to its band's box), until they fall under
-  `coarsen` of that. Allowances raise the target: `offscreen_pixels` out of
-  view (past the view cone widened by `view_guard`), `unseen_pixels` where
-  no ray met it for `seen_frames`, up to `motion_max` where the eye's
-  motion sweeps the image. On a sphere, nodes below the horizon over the
-  lowest ground are drawn as they are; a plane stops at `max_distance`.
-  Empty, Solid and Buried nodes are never refined.
-- **A band switches as one.** A node's band is its footprint's contiguous
-  Mixed layers, and every test (distance, view, rays, horizon, readiness)
-  is the band's: a coarse cell's ground, rounded, may lie in the node above
-  or below. Separate bands (caves, digs) switch apart.
-- **Rays decide where detail goes.** Ray reports mark the node a hit wants
-  and its ancestors seen (see [Ray reports](#ray-reports)). Rays only keep
-  nodes from refining: coarsening a refined node no ray met oscillated at
-  occlusion edges. Reports are not structural events, so they never keep a
-  plan from settling.
-- **Readiness.** A refined node is drawn as its children once every Mixed
+- **One rule.** A footprint's error is the pixels its cells cover, from the
+  nearest point of its Mixed layers' boxes to the eye or to where the eye
+  will be in `prefetch_seconds`, over `lod_pixels`. It is refined over 1 and
+  coarsens under `COARSEN` (0.8) of that. Out of view (past the view cone
+  widened by `VIEW_GUARD`) cells may be `OUT_OF_VIEW` (2) times as large.
+  On a sphere, a footprint below the horizon over the lowest ground is not
+  refined; a plane stops at `max_distance`. What hides behind a hill is as
+  fine as what shows: rays used to report what they met, and cells no ray
+  had met stayed coarse, so every ridge passed uncovered coarse ground.
+- **One budget.** `Scale` multiplies the pixels a cell may cover, over the
+  whole cut and every volume alike. Each plan counts the chunks wanted by
+  their error and takes the least scale whose chunks fit what the pools
+  hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
+  rises at once and falls 2% a plan. Requests past the budget are not made,
+  so the pools never overflow while the scale moves.
+- **A footprint switches as one.** All its nodes change level together: a
+  coarse cell's ground, rounded, may lie in the node above or below.
+- **Readiness.** A footprint is drawn as its children once every Mixed
   child is generated; until then it is drawn itself, so nothing is ever
-  missing. Children are classified from the parent footprint's ranges; a
-  footprint measured later reclassifies its nodes. Buried nodes never hold
-  a parent back.
-- **Buried nodes** are generated when they hold the eye (`near_cells`) or
-  a ray met them.
-- **Eviction.** Generated nodes out of the cut for `release_frames` (600
-  by default, `HELIO_VOXEL_CHUNKS_RELEASE_FRAMES`) are released,
-  `MAX_RELEASE` a plan, longest out first, so residency follows the cut,
-  not the eye's history. When chunk slots or leaf pages run short (an
-  eighth of the pool, at least two batches' worth), the pool grows; at its
-  most (`Capacity::chunks`), those out of the cut longest go first (never
-  one in it in the last `IDLE_FRAMES`: it may still be fading out). Nodes
-  found empty are remembered as long as chunks (a cut that comes back does
-  not generate them again); bookkeeping of nodes never generated is dropped
-  after `keep_frames`.
+  missing. What an edit makes a surface shows the rock or air it was until
+  its chunk comes, and rock an edit uncovers stays until the surface under
+  it has come.
+- **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
+  `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
+  for `IDLE_FRAMES` (32).
 - **Pools grow on demand.** The slot pool (8192 slots at first: meta, mids,
   keys, statics, leaf page lists, draw lists) and the leaf pool (leaves,
   their materials and normals, each page's detail page, the free stack)
-  double when short, up to `Capacity::chunks` (131072 by default): every
-  buffer is copied into one twice the size in a submit of its own, before
-  the update records anything, so writes queued after land in the new
-  buffers. The chunk table grows with the slots (rebuilt from its CPU
-  mirror and uploaded whole); the leaf stack takes the new pages under the
-  old ones and its count rises on the GPU (`chunk_pool.wgsl`: the count
-  read back lags it, and readbacks from before a growth are ignored). A
-  settled Earth view at 60 m holds a 65536-slot pool: the chunk buffers
-  take 1.5 GB of GPU memory, not the 1.9 GB of the most.
-- **Settled.** A plan counts only for the eye and view it was made for, and
-  only once it saw a sweep of ray reports of the cut as it ended up: after
-  residency last changed and the last fade ended (what a finer node
-  uncovers shows once its fade ends), past the reports in flight then
-  (`REPORT_FRAMES`, 8). Hosts render until then.
-
-### Incremental residency
-
-A plan's cost follows what changed, not the tree: the cut is kept between
-plans, and a plan visits only nodes whose outcome may have changed, coarsest
-first (a node coarsening takes its subtree out of the cut before its nodes
-would be visited; one refining visits its children as they enter).
-
-- **Re-checks.** Each visit bounds how far the eye may move, its
-  velocity change and the view turn before its outcome could change, and
-  queues its next visit on three odometers (metres the eye has travelled,
-  metres a second its velocity has changed, radians the view has turned);
-  a window lets the velocity change by what moves the prefetch eye a
-  quarter of the eye's travel more. The bounds are taken over the whole
-  window, halving it from twice the distance until no threshold can be
-  crossed: distances to a box move `DRIFT` (1.25) times as fast as the eye
-  (the linear frame drifts with it), the motion allowance by the velocity
-  and the offset's turn, cone margins `(1 + |cos|) DRIFT` times (and a
-  box's breadth a radian with the view), the horizon by `e / horizon` a
-  metre of climb; a box measured near the eye switches to its centre where
-  it meets the frame's reach. A band far too coarse keeps its chain of
-  wanted nodes under the eye while each step's nearest child stays the
-  nearest and its error stays on its side of 1. A threshold may be passed
-  by `LATENESS` (1/16 of its measure) before the visit, so a node exactly
-  at one is not visited every plan. Ray reports' expiry (`seen_frames`)
-  and edits' waits queue on frames. Each node keeps the due reading of
-  each queue and is queued again only when that comes earlier (an entry
-  that comes out before its due is queued again at it).
-- **Events** mark the nodes they touch, their footprints' other nodes (a
-  band, rock waiting for its surface) and their parents (readiness); a ray
-  report marks a node only when rays had not met it lately. Nodes that
-  want others generated are visited every plan: their requests'
-  priorities follow the eye. A band whose members stay open and that no
-  event marked keeps its children as they were (its children's own visits
-  want what they need). A view whose shape changes, or the first ray
-  report, visits the whole cut once.
-- **Eviction never looks at the cut.** Nodes leaving the cut, or touched
-  while out of it, queue by idle frame in a heap per kind (chunks, empty,
-  never generated); eviction pops the longest idle, skipping entries of
-  nodes that came back or changed since.
-- **The plan's measures** (`coarse_share`, `worst_px`) are taken over the
-  leaves in view as their last visit measured them: within `LATENESS` of a
-  visit now for the thresholds, and a leaf's cells as they were then.
-- **Exactness.** `incremental_plans_match_full_visits` checks, with no
-  lateness, that every plan of a flight over a plane and an Earth (cruising,
-  climbing, turning, rays reporting then expiring, a request budget) draws
-  and wants exactly what a visit of the whole cut does.
+  double when short, up to `Capacity::chunks`: every buffer is copied into
+  one twice the size in a submit of its own, before the update records
+  anything, so writes queued after land in the new buffers. The chunk table
+  grows with the slots (rebuilt from its CPU mirror and uploaded whole); the
+  leaf stack takes the new pages under the old ones and its count rises on
+  the GPU (`chunk_pool.wgsl`: the count read back lags it, and readbacks
+  from before a growth are ignored).
+- **Settled.** A plan counts only for the eye and view it was made for,
+  with nothing requested, no event unplanned, the scale at rest and the
+  last fade ended. Hosts render until then.
 
 ## Generation
 
@@ -374,7 +311,7 @@ stand-ins:
   while its footprint's new surface is generated (`ADDED_ROCK_WAITS`). So
   an edit never shows a coarse ancestor in its place (it once drew flat
   polygons hundreds of metres across for seconds after a big stroke).
-  Rock a ray meets (Solid and Buried nodes) draws the brush that filled
+  Rock a ray meets (Solid nodes) draws the brush that filled
   it or the volume's rock (`Planet::rock_material`, in the table entry):
   it drew material 0, magenta, where an edit uncovered it.
 - Changed baked columns regenerate the nodes over them within the budget.
@@ -463,9 +400,9 @@ kind, content)`:
 
 - `state`: shown, an ancestor (look finer), or fading with its start frame
   (`drawn::choice`).
-- `kind` (`KIND_*`): mixed, solid, buried, or an ancestor not drawn itself.
+- `kind` (`KIND_*`): mixed, solid, or an ancestor not drawn itself.
 - `content`: the box of its cells anything non-empty may occupy (a Mixed
-  chunk's occupied layers over its footprint, a Solid or Buried node's
+  chunk's occupied layers over its footprint, a Solid node's
   whole box, an ancestor's the union of its children's). Empty nodes have
   no entry: a refined ancestor whose child has none is air there.
 
@@ -509,15 +446,14 @@ not evicted before it is gone.
    child crossed in one step, a full one a hit where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
-   show): a shown chunk; Solid or Buried, a hit where the ray enters
-   (Buried reports itself); Empty, or outside an ancestor's content box,
+   show): a shown chunk; Solid, a hit where the ray enters; Empty, or outside an ancestor's content box,
    air grown to the largest slab of the coarsest ancestor whose content the
    point is outside of, so open air and dug halls cross in a few steps.
    Under the ground (a drawn chunk over the eye's column reaches above
    it: a cave, a dig, an overhang) the first round walks from the eye
    itself (`DrawParams::cut.z`, `point_walk`): in a large chamber the
    chunks around the eye are air (freed) or hold it under their occupied
-   layers, and the rock beside them (Buried nodes) has no box, so a ray
+   layers, and the rock beside them (Solid nodes) has no box, so a ray
    seeded by the boxes started past them.
    Across a cube face's edge the walk continues on the face beyond
    (`across_edge`: equal-angle faces meet cell for cell on the edge). Each
@@ -575,7 +511,7 @@ not evicted before it is gone.
 5. **Sky visibility**: four cosine-weighted rays about the planet's up
    from one hit a 4x4 block, 48 cells long, turned each frame; each hit
    takes its block's or a neighbour's sample.
-6. **Ray reports** (`feedback`), then **publish** (below).
+6. **Publish** (below).
 7. **Denoising** (`temporal`, `filter_first`, `filter_second`,
    `resolve`; `local_gate`, `local_temporal`, `local_filter`; cf.
    NVIDIA's SIGMA). Each term (sun, sky, each local light) accumulates
@@ -623,29 +559,6 @@ not evicted before it is gone.
 Steps near surfaces dominate: a step heatmap (debug mode 32; with
 trace counters, `Capacity::counters`, also counted) is hot on
 silhouettes and ridges, where rays skim pixel-sized cells.
-
-### Ray reports
-
-A pixel of each 2x2 a frame (all four over `REPORT_SWEEP`, 4 frames)
-names the node its hit's level wants there: cells of a pixel, two levels
-of margin, the hit's own node at least. A workgroup appends the distinct
-nodes of its 32x32 pixels to one list, up to a node per 8x8 pixels in all
-(the old readback's size). Rays that met Buried nodes report them too.
-Rays end at meshes, so terrain behind them reports nothing: it is neither
-seen nor reached: residency refines it only to `unseen_pixels`, and
-Buried nodes there are not generated.
-Reports come back without waiting; the planner marks the nodes and their
-ancestors seen and generates the Buried ones.
-
-A view's whole set is thus known a few frames after it shows. One pixel
-of each 8x8 block a frame (a 64-frame sweep, before 2026-10-22) left bands
-that a turn or a finer node's fade uncovered unmet for up to 64 frames, a
-round each, and settling waited a whole sweep after the last change:
-voxel_craft's second pose asked for chunks 30 to 100 frames after the
-turn. The reports cost 0.03 ms at 1080p (every pixel each frame cost
-0.17 ms: two bounds-checked texture loads and the node's arithmetic a
-pixel). A fixed number of nodes per tile dropped the same ones every frame
-where tiles held more (toward the horizon): the list has no per-tile cap.
 
 ### Publish
 
@@ -768,7 +681,7 @@ offers that to its graph (`stream::offer`).
   (`ray_enter_nearest`), as a stream without runs does.
 - **Nearest** (`ray_nearest`): the walk (`walk`, the camera's and GI's)
   up to `scene_hit_reach`, the hit written where nearer. Payload: `a` bits
-  0..17 the walk's hit pair (`ROCK_PAIR` a Solid or Buried node's), 17..19
+  0..17 the walk's hit pair (`ROCK_PAIR` a Solid node's), 17..19
   the face's axis, 19 its side; `b` the chunk's slot (NONE: none); `c` the
   cell (6 bits an axis) and the volume's index (bits 18..30).
 - **Surfaces**, a pass of their own once every tracer traced, only for the
@@ -913,8 +826,7 @@ Terrain behind meshes (2026-10-27, 1080p, RTX 3060): voxel_flight's
 -> 2.46 ms: the seed's depth load and the walk's runtime end). voxel_craft's
 poses with grass, VoxelChunks 0.15 to 0.7 ms less; bare, within noise. A
 wall covering the nearer half of a ground view
-(`terrain_behind_meshes_is_not_traced`): half the walk steps, reports
-5,492 -> 96.
+(`terrain_behind_meshes_is_not_traced`): half the walk steps.
 
 Gates (`tests/chunks.rs`): drawn hits match CPU ray casts (ground, face
 edges, cave networks 600 m deep, lava tubes, cliff shapes, planes, brushes, a 600 m shaft, a 3 km
@@ -927,7 +839,7 @@ edits, features); `uniform_leaves_draw_canonical_materials`,
 `a_loaded_world_restores_its_edited_chunks` restore edited chunks with no
 generation; `terrain_shadows_fall_on_meshes_in_front_of_it`;
 `terrain_behind_meshes_is_not_traced` (hits in front of a mesh plane as
-open, none past it, half the steps and reports). Reports,
+open, none past it, half the steps). Measurements,
 ignored by default: `natural_cells_against_the_leaf_rule` (0 of 906k
 pixels wrong), `edit_cost_against_history`, `feature_generation_cost`.
 
@@ -948,9 +860,6 @@ the same profile: https://forums.developer.nvidia.com/t/382912.
 
 ## Open work
 
-- Occlusion-limited refinement where much is hidden (valley floors,
-  caves, cities): on the editor's open views, refining nothing until rays
-  meet it changed nothing (`unseen_pixels` 2 covers them).
 - A footprint's first computation: progressive (parent-seeded) synthesis.
 - Seed boxes wholly behind meshes still rasterize (each fragment one depth
   load): a HiZ cull of the boxes against the meshes' depth would save that

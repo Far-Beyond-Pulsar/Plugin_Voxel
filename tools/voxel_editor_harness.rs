@@ -384,7 +384,7 @@ impl Harness {
                 entry.1 += 1;
             }
             let mut top: Vec<_> = by_name.into_iter().collect();
-            top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
             let top: Vec<String> = top
                 .iter()
                 .take(10)
@@ -626,7 +626,7 @@ fn main() {
     // `world:` steps: ready-made worlds, as the editor adds them.
     let mut camera = extras.editor_camera;
     for step in steps.iter().filter_map(|s| s.strip_prefix("world:")) {
-        use voxel_component::presets::{VoxelWorldPreset, add_voxel_world};
+        use voxel_component::presets::{add_voxel_world, VoxelWorldPreset};
         let preset = VoxelWorldPreset::ALL
             .into_iter()
             .find(|preset| format!("{preset:?}").eq_ignore_ascii_case(step))
@@ -956,9 +956,9 @@ fn main() {
                 h.look(position, look);
                 h.settle(3000);
                 let mut csv = String::from(
-                    "t,altitude_m,ms,coarse,worst_px,switch_px,generated,budget,waiting,fading,plan_age,plan_ms,worst\n",
+                    "t,altitude_m,ms,coarse,worst_px,scale,generated,budget,waiting,fading,plan_age,plan_ms,worst\n",
                 );
-                let (mut times, mut coarse, mut worst, mut switches) =
+                let (mut times, mut coarse, mut worst, mut scales) =
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 let mut samples = Vec::new();
                 // The render thread's milliseconds by phase, over the flight.
@@ -977,22 +977,17 @@ fn main() {
                     for &(name, phase_ms) in h.renderer.last_frame_phases() {
                         phases.entry(name).or_default().push(f64::from(phase_ms));
                     }
-                    let (c, w, sw) = (
+                    let (c, w, scale) = (
                         h.voxel_stat("coarse"),
                         h.voxel_stat("worst_px"),
-                        h.voxel_stat("switch_px"),
+                        h.voxel_stat("scale"),
                     );
                     let work = [
-                        "generated",
-                        "budget",
-                        "waiting",
-                        "fading",
-                        "plan_age",
-                        "plan_ms",
+                        "chunks", "budget", "waiting", "fading", "plan_age", "plan_ms",
                     ]
                     .map(|k| h.voxel_stat(k));
                     csv += &format!(
-                        "{t:.4},{:.1},{ms:.2},{c:.4},{w:.3},{sw:.3},{},{},{},{},{},{},{}
+                        "{t:.4},{:.1},{ms:.2},{c:.4},{w:.3},{scale:.3},{},{},{},{},{},{},{}
 ",
                         position.length() - ground,
                         work[0],
@@ -1009,9 +1004,7 @@ fn main() {
                     }
                     coarse.push(c);
                     worst.push(w);
-                    if sw > 0.0 {
-                        switches.push(sw);
-                    }
+                    scales.push(scale);
                     captured = t >= samples.len() as f64 * sample;
                     if captured {
                         h.capture(&format!("stress_{n}_{:02}", samples.len()));
@@ -1029,25 +1022,22 @@ fn main() {
                     v.sort_by(f64::total_cmp);
                     v
                 };
-                let (w, sw) = (sorted(&worst), sorted(&switches));
+                let (w, scale) = (sorted(&worst), sorted(&scales));
                 let at = |v: &[f64], q: f64| {
                     v.get(((v.len().max(1) - 1) as f64 * q).round() as usize)
                         .copied()
                         .unwrap_or(f64::NAN)
                 };
                 println!(
-                    "HARNESS stress {mode}: frames over 33 ms {} | coarse mean {:.4} | worst px p50 {:.2} p95 {:.2} max {:.2} | switches {}, px p95 {:.2} max {:.2}, over 1.5 px {}, over 3 px {}",
+                    "HARNESS stress {mode}: frames over 33 ms {} | coarse mean {:.4} | worst px p50 {:.2} p95 {:.2} max {:.2} | scale p95 {:.2} max {:.2}",
                     times.iter().filter(|&&ms| ms > 33.3).count(),
                     coarse.iter().filter(|c| c.is_finite()).sum::<f64>()
                         / coarse.len().max(1) as f64,
                     at(&w, 0.5),
                     at(&w, 0.95),
                     at(&w, 1.0),
-                    sw.len(),
-                    at(&sw, 0.95),
-                    at(&sw, 1.0),
-                    sw.iter().filter(|&&x| x > 1.5).count(),
-                    sw.iter().filter(|&&x| x > 3.0).count()
+                    at(&scale, 0.95),
+                    at(&scale, 1.0)
                 );
                 let mut by_phase: Vec<(&str, f64, f64)> = phases
                     .iter_mut()

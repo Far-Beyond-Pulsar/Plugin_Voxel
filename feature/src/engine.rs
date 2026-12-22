@@ -1061,7 +1061,6 @@ fn verify_cells(
         .iter()
         .map(|v| IVec4::new(v[0], v[1], 0, 0))
         .collect();
-    let samples = inputs.len() as u32;
     let module = helio_core::shader::module(
         device,
         "terrain verification",
@@ -1105,138 +1104,148 @@ fn verify_cells(
         wgpu::BufferUsages::UNIFORM,
     );
     let tables = tables_buffer(device, &program);
-    // Every region the columns read, resident at once: theirs and their
-    // cave networks' reference ground.
-    let keys: Vec<[u32; 2]> = {
-        let probe = RegionPool::new(device, &program, 0);
-        let mut keys = Vec::new();
-        for c in columns {
-            let (face, level) = (c[0] as u8, c[3] as u32);
-            keys.extend(probe.keys(&grid, face, level, [c[1], c[1]], [c[2], c[2]]));
-            let base = |a: i32| [a << level, ((a + 1) << level) - 1];
-            if let Some(v) = planet.volumes() {
-                if let Some((i, j)) = v.ground_columns(level, base(c[1]), base(c[2])) {
-                    keys.extend(probe.keys(&grid, face, v.reference_level(), i, j));
+    // A few places' columns at once: the regions of all of them would pass
+    // a buffer's limit.
+    const BATCH: usize = 2048;
+    let batches = columns.len().div_ceil(BATCH);
+    (0..batches).try_for_each(|batch| {
+        let of = batch * BATCH..columns.len().min((batch + 1) * BATCH);
+        let (columns, inputs) = (&columns[of.clone()], &inputs[of.clone()]);
+        let (extra, volume) = (&extra[of.clone()], &volume[of]);
+        let samples = inputs.len() as u32;
+        // Every region the columns read, resident at once: theirs and their
+        // cave networks' reference ground.
+        let keys: Vec<[u32; 2]> = {
+            let probe = RegionPool::new(device, &program, 0);
+            let mut keys = Vec::new();
+            for c in columns {
+                let (face, level) = (c[0] as u8, c[3] as u32);
+                keys.extend(probe.keys(&grid, face, level, [c[1], c[1]], [c[2], c[2]]));
+                let base = |a: i32| [a << level, ((a + 1) << level) - 1];
+                if let Some(v) = planet.volumes() {
+                    if let Some((i, j)) = v.ground_columns(level, base(c[1]), base(c[2])) {
+                        keys.extend(probe.keys(&grid, face, v.reference_level(), i, j));
+                    }
                 }
             }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        keys
-    };
-    let mut regions = RegionPool::new(device, &program, keys.len());
-    regions.reserve_now(&keys, 0);
-    regions.flush(queue);
-    let ins = init(
-        "verify inputs",
-        bytemuck::cast_slice(&inputs),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let ext = init(
-        "verify extra",
-        bytemuck::cast_slice(&extra),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let vol = init(
-        "verify volume",
-        bytemuck::cast_slice(&volume),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let bytes = u64::from(samples) * 16;
-    let out = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("verify out"),
-        size: bytes.max(8),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("verify readback"),
-        size: bytes.max(8),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    fn binding(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-        wgpu::BindGroupEntry {
-            binding,
-            resource: b.as_entire_binding(),
-        }
-    }
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("terrain verification"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            binding(1, &world),
-            binding(16, &terrain),
-            binding(18, &volumes_uniform),
-            binding(20, &ins),
-            binding(21, &ext),
-            binding(22, &out),
-            binding(23, &vol),
-            binding(40, &tables),
-            binding(41, regions.buffer()),
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(samples.div_ceil(64), 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&out, 0, &read, 0, bytes.max(8));
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    read.slice(..)
-        .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| e.to_string())?;
-    rx.recv()
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let data = read
-        .slice(..)
-        .get_mapped_range()
-        .map_err(|e| e.to_string())?;
-    let gpu: &[[i32; 4]] = bytemuck::cast_slice(&data[..bytes as usize]);
-    let differs = |n: usize| {
-        let (a, e, v, g) = (&inputs[n], &extra[n], &volume[n], &gpu[n]);
-        let level = a.w as u32;
-        let face = a.x as u8;
-        let p = grid.domain_point(face, a.y, a.z, level);
-        let column = crate::terrain::Column {
-            face,
-            i: a.y,
-            j: a.z,
-            level,
+            keys.sort_unstable();
+            keys.dedup();
+            keys
         };
-        let height = field.height(column);
-        let q = grid.volume_point(face, a.y, a.z, v.y, level);
-        let surface = field.surface(column, height) & 0xff;
-        let cell = verify_cell(planet, face, a.y, a.z, level, v.x, v.y, height);
-        let climate = field.climate(q, e.x);
-        let drains = field.drainage(q, level + grid.level_offset());
-        let cpu = [
-            height,
-            field.ground_material(p, surface, e.x, e.y, e.z, e.w) as i32,
-            cell[0] + cell[1] * 2 + cell[2] * 64,
-            (q.x ^ q.y ^ q.z)
-                .wrapping_add(surface as i32 * 7919)
-                .wrapping_add(climate.0.wrapping_mul(524_287))
-                .wrapping_add(climate.1.wrapping_mul(8_191))
-                .wrapping_add(drains[0].wrapping_mul(17))
-                .wrapping_add(drains[1].wrapping_mul(19))
-                .wrapping_add(drains[2].wrapping_mul(23))
-                .wrapping_add(drains[3].wrapping_mul(29)),
-        ];
-        (*g != cpu)
-            .then(|| format!("column {a} with inputs {e}, volume {v}: GPU {g:?}, CPU {cpu:?}"))
-    };
-    use rayon::prelude::*;
-    (0..inputs.len())
-        .into_par_iter()
-        .find_map_first(differs)
-        .map_or(Ok(()), Err)
+        let mut regions = RegionPool::new(device, &program, keys.len());
+        regions.reserve_now(&keys, 0);
+        regions.flush(queue);
+        let ins = init(
+            "verify inputs",
+            bytemuck::cast_slice(inputs),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let ext = init(
+            "verify extra",
+            bytemuck::cast_slice(extra),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let vol = init(
+            "verify volume",
+            bytemuck::cast_slice(volume),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let bytes = u64::from(samples) * 16;
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("verify out"),
+            size: bytes.max(8),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("verify readback"),
+            size: bytes.max(8),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        fn binding(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: b.as_entire_binding(),
+            }
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain verification"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                binding(1, &world),
+                binding(16, &terrain),
+                binding(18, &volumes_uniform),
+                binding(20, &ins),
+                binding(21, &ext),
+                binding(22, &out),
+                binding(23, &vol),
+                binding(40, &tables),
+                binding(41, regions.buffer()),
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(samples.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, bytes.max(8));
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let data = read
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| e.to_string())?;
+        let gpu: &[[i32; 4]] = bytemuck::cast_slice(&data[..bytes as usize]);
+        let differs = |n: usize| {
+            let (a, e, v, g) = (&inputs[n], &extra[n], &volume[n], &gpu[n]);
+            let level = a.w as u32;
+            let face = a.x as u8;
+            let p = grid.domain_point(face, a.y, a.z, level);
+            let column = crate::terrain::Column {
+                face,
+                i: a.y,
+                j: a.z,
+                level,
+            };
+            let height = field.height(column);
+            let q = grid.volume_point(face, a.y, a.z, v.y, level);
+            let surface = field.surface(column, height) & 0xff;
+            let cell = verify_cell(planet, face, a.y, a.z, level, v.x, v.y, height);
+            let climate = field.climate(q, e.x);
+            let drains = field.drainage(q, level + grid.level_offset());
+            let cpu = [
+                height,
+                field.ground_material(p, surface, e.x, e.y, e.z, e.w) as i32,
+                cell[0] + cell[1] * 2 + cell[2] * 64,
+                (q.x ^ q.y ^ q.z)
+                    .wrapping_add(surface as i32 * 7919)
+                    .wrapping_add(climate.0.wrapping_mul(524_287))
+                    .wrapping_add(climate.1.wrapping_mul(8_191))
+                    .wrapping_add(drains[0].wrapping_mul(17))
+                    .wrapping_add(drains[1].wrapping_mul(19))
+                    .wrapping_add(drains[2].wrapping_mul(23))
+                    .wrapping_add(drains[3].wrapping_mul(29)),
+            ];
+            (*g != cpu)
+                .then(|| format!("column {a} with inputs {e}, volume {v}: GPU {g:?}, CPU {cpu:?}"))
+        };
+        use rayon::prelude::*;
+        (0..inputs.len())
+            .into_par_iter()
+            .find_map_first(differs)
+            .map_or(Ok(()), Err)
+    })
 }
 
 /// The terrain verification shader of [`verify_field`]: the terrain half

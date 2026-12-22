@@ -480,7 +480,7 @@ fn a_planet_a_moon_and_a_block_draw_as_one_scene() {
     // draw to its root chunks.)
     let right = forward.cross(up).normalize();
     let ground = earth.surface_point(eye + across * 9.0 + right * 5.0, 0.0);
-    let block_at = ground - up * 1.0;
+    let block_at = ground - up * 2.0;
     let block = VoxelVolume::new(
         5,
         Arc::new(block()),

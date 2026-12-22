@@ -88,7 +88,7 @@ from the field), with **noise only for detail** (walls, ledges).
   function at its cell centres; detail smaller than a level's cell is
   omitted, never replaced by something else.
 - Cheap per column; free where there is nothing (most of the planet).
-- Tight per-column bounds for classification (`Mixed` / `Buried`).
+- Tight per-column bounds for classification.
 - Planet scale: any radius, planes, 2^27-cell faces, 1 cm to 1 m voxels.
 - Generic: Earth, Moon, desert, flat block worlds; settings are data.
 - Reads planet context later (baked drainage and climate maps): karst
@@ -145,8 +145,8 @@ from the field), with **noise only for detail** (walls, ledges).
 - **LOD.** A primitive drawn at a level is the same capsule sampled at
   that level's cell centres. It is resolved while its smaller radius
   is at least a cell, and omitted below that, as finer octaves are.
-  Coarse levels whose cells outgrow every cave keep the Buried band
-  (`max_depth_m`) so eyes and rays still reach them. Cliff shapes stop at
+  Levels whose cells outgrow every cave draw rock; the residency splits
+  that rock where a finer level measures one. Cliff shapes stop at
   `CLIFF_LEVELS` (0.8 m cells at 0.1 m voxels), where the heightfield's
   terraces take over.
 - **Memory.** 1.5 KB per footprint pool slot (3 MB in all) and a small
@@ -299,9 +299,7 @@ height, slope, cliff amplitude, the owners' primitives over it).
   a footprint without a network and without steep ground in a cliff
   region is a pure heightfield and costs nothing extra.
 - `TerrainField::volume_bounds` (depth `max_depth_m`, height the largest
-  cliff rise) still sets the Buried band for coarse levels, where caves
-  are not resolved but rays and eyes must reach them
-  (`EditView::volume_depth`).
+  cliff rise) sets the radii that bound a planet's cells.
 
 ## Edits and destruction
 

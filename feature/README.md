@@ -63,15 +63,15 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `air_clearance`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
 | `../world/src/fingerprint.rs` | Fingerprints of a recipe and of a grid. A world is saved as its edits: the ordered journal (`helio_voxel_data::VoxelEditJournal`), in a file beside the level that saves only add to (`helio_voxel_data::edit_file`); `Planet::apply_all` bakes a loaded list, each brick once. |
 | `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, the draw (seed raster, trace, sun and sky light, gbuffer publish), picks, timings. |
-| `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Buried, Empty, Solid) from its footprint's ranges and the edits over it. |
-| `src/chunks/residency.rs` | The planner (on a worker thread): which nodes are drawn, generated next and released for a moving eye, from distance and what rays met. |
+| `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Empty, Solid) from its footprint's ranges and the edits over it. |
+| `src/chunks/residency.rs` | The planner (on a worker thread): which nodes are drawn, generated next and released for a moving eye: one error rule, one budget. |
 | `src/chunks/drawn.rs` | The drawn cut: drawn nodes, their ancestors' content boxes and level fades, uploaded as the changes of each frame. |
 | `src/chunks/pass.rs` | `ChunkPass`, the render-graph pass hosts add: reads a `PlanetFrame`, writes Helio's gbuffer and `directional_visibility`; `VoxelCapturePass` (secondary views); `VoxelFeedbackPass` (the terrain's texture demand, [Texture feedback](#texture-feedback)). |
 | `src/chunks/rays.rs` | The terrain as a tracer of Helio's ray streams (`helio_frame_api::rays::stream`): the cut each draw leaves for them, the passes a consumer's node gets, their kernels ([Ray streams](docs/chunk-octree.md#ray-streams)). |
 | `src/chunks/scene.rs`, `shaders/scene_materials.wgsl` | Voxel materials drawn with the host's scene materials (Helio material rows and textures for each material's top, side and bottom faces), on devices with texture binding arrays. The same file notes which mip of each of those textures the terrain on screen reads (`voxel_scene_demand`, run by `scene_demand` in `chunk_draw.wgsl`, [Texture feedback](#texture-feedback)). |
 | `src/engine.rs` | What hosts share with the pass (`PlanetFrame`, picks, appearance) and the terrain half of the shaders (`terrain_source`), checked by `verify_field`. |
 | `shaders/chunk_generate.wgsl` | Footprint columns (two-rate nodes, material slopes, cave primitives, volume extents, feature placements), chunk columns (field, cliff shapes and caves, features, edits, materials), 64-tree build, eviction. |
-| `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, sun and local light shadows, sky visibility, appearance, gbuffer publish, ray reports, and ray streams' traces and surfaces. |
+| `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, sun and local light shadows, sky visibility, appearance, gbuffer publish, and ray streams' traces and surfaces. |
 | `shaders/chunk_table.wgsl` | Scatters a frame's chunk-table changes. |
 | `tests/chunks.rs` | GPU correctness against the CPU planet (see [Tests](#tests)). |
 | `tests/wide_products.rs`, `../world/tests/bake_cost.rs` | Hardware and limb wide products agree; what baking a brush costs as the history grows (a report). |
@@ -212,14 +212,12 @@ frame of `ChunkPass`:
 1. **Residency** (`ChunkWorld::update`). The planner thread visits the
    octree from the roots (every coarsest node from the planet's centre to
    its highest ground and edits). Each node is Mixed (generated into a
-   chunk), Buried (the field's volume under its surface: rock until a ray
-   reaches it), Empty or Solid (drawn without data), from its footprint's
-   measured ranges and the edits over it. A Mixed node is refined while
+   chunk), Empty or Solid (drawn without data), from its footprint's
+   measured ranges and the edits over it. A footprint is refined while
    its cells would project larger than `lod_pixels` from the eye (or from
-   where it will be in `prefetch_seconds`), by its band's 3D distance (a
-   footprint's contiguous Mixed layers switch levels together); where
-   no ray met it lately (`unseen_pixels`) or out of view
-   (`offscreen_pixels`), a level coarser. The render thread generates the
+   where it will be in `prefetch_seconds`), by the 3D distance to its
+   Mixed layers, which switch levels together; a level coarser out of
+   view; and coarser everywhere alike when the memory is short. The render thread generates the
    wanted nodes within a GPU budget (`generate_ms`, against the measured
    cost of a footprint's columns and of a chunk), a footprint's nodes
    together: footprint columns (field height, surface word, volume
@@ -227,9 +225,8 @@ frame of `ChunkPass`:
    chunk's columns as 64-bit masks (cliff shapes, caves, features, large
    brushes, baked cells, recent brushes, materials), then the chunk's
    64-tree into leaf pages. Results come back a frame later: empty chunks
-   are freed, measured footprints reclassify their nodes. Nodes no plan
-   visited for `release_frames` (600) are released, and when slots or leaf
-   pages run short the least recently visited go.
+   are freed, measured footprints reclassify their nodes. Chunks out of
+   the cut for 300 frames are released, sooner when memory is short.
 2. **The drawn cut** (`drawn.rs`). The chunk table holds every drawn node
    and every ancestor of one, with its kind and the box its content may
    occupy (an ancestor's: the union of its children's); Empty nodes have
@@ -239,12 +236,8 @@ frame of `ChunkPass`:
    pixel's ray enters only the boxes it hits and walks the cut (`walk()`):
    inside a chunk the 64-tree, between chunks the drawn node over each
    point (`place_at`): a chunk, rock, or air grown to the largest empty
-   slab of its ancestors' boxes; across faces the neighbour's frame. Rays
-   that meet a Buried node report it, and it is generated.
-4. **Rays decide detail** (`feedback`). Each 8x8 block of pixels samples
-   one hit a frame and reports the node its level wants there; the planner
-   marks it and its ancestors met.
-5. **Light.** Sun shadows are walks toward the sun from quarter-resolution
+   slab of its ancestors' boxes; across faces the neighbour's frame.
+4. **Light.** Sun shadows are walks toward the sun from quarter-resolution
    samples with a compacted fallback for hits no sample serves; local
    lights' shadows are walks to each light of a pixel's light tile, shared
    the same way; sky visibility is four short rays per 4x4 block. All use
@@ -253,10 +246,10 @@ frame of `ChunkPass`:
    samples, restarted where it lags) and filters it by its variance
    within a surface: `directional_visibility`, the gbuffer's sky and
    `local_visibility` (a value a tracked light).
-6. **Publish.** Material colour (patches, pigment, edge darkening), corner
+5. **Publish.** Material colour (patches, pigment, edge darkening), corner
    AO and the shading normal go to Helio's gbuffer; Helio's deferred
    lighting, atmosphere and TSR do the rest.
-7. **Ray streams.** Any consumer's rays (Helio's ray streams) walk the cut
+6. **Ray streams.** Any consumer's rays (Helio's ray streams) walk the cut
    the last draw left from wherever they start, in every volume: nearest
    hits and their surfaces, or occlusion
    ([Ray streams](docs/chunk-octree.md#ray-streams)). Their cost is rays x
@@ -280,9 +273,9 @@ frame of `ChunkPass`:
   the eye started. A sphere's nodes below the eye's horizon over its
   lowest ground are drawn as they are (from orbit the whole visible disc
   is drawn; a plane stops at `max_distance`).
-- **Nodes, not columns.** A node refines by its own distance, so a cliff,
-  a cave or a dug shaft refines where the eye is, and an eye in a cave
-  does not refine the ground over its head. Edits classify nodes: a
+- **Footprints switch, nodes are drawn.** A footprint refines by the
+  nearest of its Mixed layers, so a cliff, a cave or a dug shaft refines
+  where the eye is, and all its layers with it. Edits classify nodes: a
   brush's surface makes the nodes it crosses Mixed, and nodes wholly
   inside it Empty or Solid.
 - **Brushes are exact.** A ball's crossing of a column is solved in f32
@@ -290,9 +283,8 @@ frame of `ChunkPass`:
   tested with exact 64-bit squares (`FaceBrush::contains`).
 - **Settled means settled for this eye.** A plan counts only for the eye
   and view it was made for, so hosts that render until settled keep
-  rendering after the camera moves; and only once it has seen a full
-  cycle of ray reports (64 frames: every pixel sampled) since residency
-  last changed.
+  rendering after the camera moves; and only with nothing left to
+  generate and the detail scale at rest.
 - **A frame costs what changed.** Plans are diffs from the worker; the
   chunk table is patched on the GPU; edits regenerate the nodes they touch.
 - **Volumes are placed, not thresholded** ([`helio-voxel-world/docs/volumes.md`](../world/docs/volumes.md)).
@@ -344,7 +336,7 @@ cargo run -p helio-voxel-examples --release --bin voxel_flight -- OUT [W H [nati
 | `HELIO_VOXEL_CHUNKS_PROBE=x,y;...`, `HELIO_VOXEL_PICKS=x,y;...` | Pixels' drawn hits (or picks) against CPU ray casts. |
 | `HELIO_VOXEL_CHUNKS_COUNT=1` (with `HELIO_VOXEL_CHUNKS_HEAT=1`, `HELIO_VOXEL_CHUNKS_PNG=<path>`) | A counting build: steps, boxes and hits per pixel (`CHUNKCOUNT`); with `HEAT` the colour target shows each pixel's primary steps (red to 64, yellow to 128, white to 192). |
 | `HELIO_VOXEL_FLIGHT_STRESS=cruise\|descent\|glide\|...` | Real-time flights through the renderer; after the flight each sample is settled and compared: `CHUNKGATE` is the share of 8x8 blocks the flown frame differs in from the settled one past two settled captures' noise (the refinement gate; `HELIO_VOXEL_FLIGHT_GATE=<mode>:<n>` reruns it over saved captures). |
-| `HELIO_VOXEL_CHUNKS_BUDGET`, `HELIO_VOXEL_CHUNKS_GENERATE_MS`, `HELIO_VOXEL_LOD_PIXELS`, `HELIO_VOXEL_UNSEEN_PIXELS`, `HELIO_VOXEL_CHUNKS_SLOTS` | Footprints a frame, GPU generation a frame, cells per pixel of the cut, how much coarser nodes no ray met may be, chunk slots. |
+| `HELIO_VOXEL_CHUNKS_BUDGET`, `HELIO_VOXEL_CHUNKS_GENERATE_MS`, `HELIO_VOXEL_LOD_PIXELS`, `HELIO_VOXEL_CHUNKS_SLOTS` | Footprints a frame, GPU generation a frame, cells per pixel of the cut, chunk slots. |
 
 Measuring pitfalls: the GPU's clock drops whenever it idles (synchronous
 readbacks, frames waited for one by one), so compare interleaved A/B runs and
@@ -593,7 +585,7 @@ evaluation.
 - A residency planner thread that is gone is said once (stderr) and started
   again, three times at most, every volume handed to the new one as new;
   past that `ChunkWorld::planner_stopped` answers true and the world keeps
-  no events for it (it kept a frame's ray reports each frame).
+  no events for it.
 - A thread that panics holding one of a world's caches does not take the
   world's queries with it.
 - An edit file's record whose checksum does not hold is passed over; a file

@@ -195,13 +195,6 @@ fn slot_material(m: u32) -> GpuMaterial {
 @group(0) @binding(11) var<storage, read> chunk_keys: array<vec4<i32>>;
 // This frame's boxes: chunk slots, those holding the eye first.
 @group(0) @binding(12) var<storage, read> draw_list: array<u32>;
-// Buried nodes primary rays met: how many times, then the first ones'
-// keys, for them to be generated.
-struct Buried {
-    count: atomic<u32>,
-    keys: array<vec4<i32>>,
-}
-@group(0) @binding(13) var<storage, read_write> buried: Buried;
 
 // Chunk `slot`'s frame relative to the eye.
 fn chunk_frame(slot: u32) -> ChunkDraw {
@@ -638,7 +631,7 @@ fn leaf_detail(index: u32, c: vec3<i32>) -> u32 {
 // lookups in the chunk over (`solid_over`) inside the walk's loop cost the
 // loop registers (+45% on a mountain's primary rays).
 fn shown_material(pair: u32, slot: u32, c: vec3<i32>, from_above: bool) -> u32 {
-    // A Solid or Buried node's rock: its material alone.
+    // A Solid node's rock: its material alone.
     if (pair & ROCK_PAIR) != 0u { return pair & 0xffu; }
     let own = cell_detail(slot, c);
     if own != 0u { return own; }
@@ -661,7 +654,7 @@ fn solid_in(e: u32, c: vec3<i32>) -> bool {
     if e == NONE { return false; }
     let v = chunk_table[e * 2u + 1u];
     let kind = entry_kind(v);
-    if kind == KIND_SOLID || kind == KIND_BURIED { return true; }
+    if kind == KIND_SOLID { return true; }
     return v.x >= 0 && solid_at(bitcast<u32>(v.x), c);
 }
 
@@ -1077,8 +1070,8 @@ fn cell_at(cell: vec3<i32>, frac: vec3<f32>, diff: i32) -> vec3<i32> {
 
 // What a ray meets at a cell: a drawn chunk (`slot`), or air to cross,
 // cells [lo, hi) of `level` (LOST: off the drawn cut; ROCK: a Solid node,
-// a hit where the ray enters; BURIED: a Buried node, the same, its key in
-// lo and hi.x; both with their material in hi.y), in the frame of chunk
+// a hit where the ray enters, its key in lo and hi.x, its material in
+// hi.y), in the frame of chunk
 // `frame` when it is finer than the ray's (else NONE).
 struct Place {
     slot: u32,
@@ -1089,14 +1082,13 @@ struct Place {
 }
 
 const LOST: i32 = 99;
-const BURIED: i32 = 98;
 const ROCK: i32 = 97;
-// A walk's hit pair (`WalkEnd::material`) of a Solid or Buried node: its
+// A walk's hit pair (`WalkEnd::material`) of a Solid node: its
 // material in the low byte, no cell of a chunk to look up. (Chunk hits'
 // pairs are masked to 16 bits: a leaf's word holds its neighbour's too.)
 const ROCK_PAIR: u32 = 0x10000u;
 
-// The hit pair of uniform node `place` (ROCK or BURIED).
+// The hit pair of uniform node `place` (ROCK).
 fn rock_pair(place: Place) -> u32 {
     return ROCK_PAIR | (u32(place.hi.y) & 0xffu);
 }
@@ -1105,7 +1097,6 @@ fn rock_pair(place: Place) -> u32 {
 // node's cells; nothing when lo > hi).
 const KIND_MIXED: i32 = 0;
 const KIND_SOLID: i32 = 1;
-const KIND_BURIED: i32 = 2;
 // A bit of the kind word: a strict ancestor of the node is drawn
 // (`drawn::UNDER_DRAWN`).
 const UNDER_DRAWN: i32 = 16;
@@ -1297,7 +1288,6 @@ fn place_at(face: i32, level: i32, cell: vec3<i32>, frac: vec3<f32>, r: i32, cro
         let kind = entry_kind(v);
         let rock = (v.w >> 24u) & 0xff;
         if kind == KIND_SOLID { return Place(NONE, ROCK, key.yzw, vec3<i32>(key.x, rock, 0), NONE); }
-        if kind == KIND_BURIED { return Place(NONE, BURIED, key.yzw, vec3<i32>(key.x, rock, 0), NONE); }
         if v.x >= 0 { return Place(bitcast<u32>(v.x), at, vec3<i32>(0), vec3<i32>(0), NONE); }
     }
     // Air: the node's box, grown through its ancestors' empty slabs.
@@ -1660,14 +1650,9 @@ fn walk(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r
                 LOST_PIXEL
                 break;
             }
-            if next.level == BURIED || next.level == ROCK {
-                // Rock, or the field's volume not generated yet (a Buried
-                // node, reported so it is): a hit where the ray enters.
+            if next.level == ROCK {
+                // Rock: a hit where the ray enters.
                 ROCK_END
-                if next.level == BURIED && counted {
-                    let n = atomicAdd(&buried.count, 1u);
-                    if n < arrayLength(&buried.keys) { buried.keys[n] = vec4<i32>(next.hi.x, next.lo); }
-                }
                 return WalkEnd(true, t_prev, slot, vec3<i32>(vec3<u32>(last, last >> 6u, last >> 12u) & vec3<u32>(63u)), (last >> 18u) & 3u, (last >> 20u) & 1u, rock_pair(next));
             }
             real = false;
@@ -1819,7 +1804,7 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
         if next.slot != NONE {
             frame = chunk_frame(next.slot);
             key = chunk_keys[next.slot];
-        } else if next.level == LOST || next.level == BURIED || next.level == ROCK {
+        } else if next.level == LOST || next.level == ROCK {
             textureStore(out_exits, p, vec4<f32>(t_prev + 1e-4));
             return;
         } else {
@@ -2823,14 +2808,9 @@ fn walk_fine(start: Walk, org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f
                 LOST_PIXEL
                 break;
             }
-            if next.level == BURIED || next.level == ROCK {
-                // Rock, or the field's volume not generated yet (a Buried
-                // node, reported so it is): a hit where the ray enters.
+            if next.level == ROCK {
+                // Rock: a hit where the ray enters.
                 ROCK_END
-                if next.level == BURIED && counted {
-                    let n = atomicAdd(&buried.count, 1u);
-                    if n < arrayLength(&buried.keys) { buried.keys[n] = vec4<i32>(next.hi.x, next.lo); }
-                }
                 return WalkEnd(true, t_prev, slot, clamp(local, vec3<i32>(0), vec3<i32>(63)), axis, select(1u, 0u, d[axis] > 0.0), rock_pair(next));
             }
             // Air, crossed in this frame or the finer one given.
@@ -2984,7 +2964,7 @@ fn frame_chunk(v: vec2<u32>) -> u32 {
 // `placed` (one near it, of this volume) to its cells' precision; without
 // one finer than the exact levels, the exact level's node over it
 // (planet-centred: to half a metre on an Earth). `kind`: 0 a walk, 1 in
-// rock or a Buried node (its hit pair in `rock`, `rock_pair`), 2 off the cut
+// rock (its hit pair in `rock`, `rock_pair`), 2 off the cut
 // (past a corner, or a plane's edge).
 struct PointStart {
     walk: Walk,
@@ -3018,7 +2998,7 @@ fn point_start(org: vec3<f32>, placed: u32, r: i32) -> PointStart {
         out.kind = 0u;
         if at.slot != NONE {
             out.walk = Walk(at.slot, chunk_keys[at.slot], vec3<i32>(0), vec3<i32>(64), true);
-        } else if at.level == ROCK || at.level == BURIED {
+        } else if at.level == ROCK {
             out.kind = 1u;
             out.rock = rock_pair(at);
         } else if at.level == LOST {
@@ -3051,9 +3031,8 @@ fn point_start(org: vec3<f32>, placed: u32, r: i32) -> PointStart {
 
 // What the point `org` (eye-relative) at pixel `q` meets along `dir` within
 // `range`: a walk from where it is (`point_start`, placed by pixel `v`'s
-// chunk: `frame_chunk`). In rock or a Buried node, a hit at once with no
-// chunk (slot NONE). `counted`: a primary ray's walk, which reports the
-// Buried nodes it meets.
+// chunk: `frame_chunk`). In rock, a hit at once with no
+// chunk (slot NONE). `counted`: a primary ray's walk, for the counters.
 fn point_walk(q: vec2<u32>, org: vec3<f32>, v: vec2<u32>, dir: vec3<f32>, range: f32, counted: bool) -> WalkEnd {
     let rock = WalkEnd(true, 0.0, NONE, vec3<i32>(0), 0u, 0u, 0u);
     var none = rock;
@@ -3087,7 +3066,7 @@ fn point_walk(q: vec2<u32>, org: vec3<f32>, v: vec2<u32>, dir: vec3<f32>, range:
 struct Entry {
     walk: Walk,
     t: f32,
-    // 0: a walk from t; 1: in rock or a Buried node at t (its hit pair in
+    // 0: a walk from t; 1: in rock at t (its hit pair in
     // `rock`); 2: the ray misses the volume (or nothing is drawn where it
     // enters).
     kind: u32,
@@ -3130,7 +3109,7 @@ fn placing_chunk(p: vec3<f32>, r: i32) -> u32 {
     // lost places): every level of the column from the exact one down.
     var node_level = level;
     if at.level == LOST {
-    } else if at.level == ROCK || at.level == BURIED {
+    } else if at.level == ROCK {
         node_level = key_level(at.hi.x);
     } else {
         if at.frame != NONE { return at.frame; }
@@ -3694,104 +3673,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
     }
 }
 
-// ---- 5. Ray reports ----
-// Where rays decide detail goes (`docs/chunk-octree.md`): a pixel of each
-// 2x2 a frame (all four over `REPORT_SWEEP` frames, in `chunks/mod.rs`)
-// names the node its hit's level wants there: cells of a pixel, two levels
-// of margin for the prefetch eye and the coarsening hysteresis, the hit's
-// own node at least. A workgroup appends the distinct nodes of its 32x32
-// pixels to `reports`, up to a node per 8x8 pixels in all; the planner
-// marks them and their ancestors seen. A view's whole set is known a few
-// frames after it shows.
-
-struct Reports {
-    count: atomic<u32>,
-    keys: array<vec4<i32>>,
-}
-@group(1) @binding(24) var<storage, read_write> reports: Reports;
-var<workgroup> w_keys: array<vec4<i32>, 256>;
-// Distinct nodes so far, by hash: a lane's index + 1 (0: free).
-var<workgroup> w_table: array<atomic<u32>, 512>;
-var<workgroup> w_count: atomic<u32>;
-var<workgroup> w_base: u32;
-
-// The node a hit (`v`: slot and packed cell; distance `t`) at pixel `p`
-// wants.
-fn wanted_node(v: vec2<u32>, t: f32, p: vec2<u32>, size: vec2<u32>) -> vec4<i32> {
-    let key = chunk_keys[v.x];
-    let level = key_level(key.x);
-    let cell = vec3<i32>(vec3<u32>(v.y, v.y >> 6u, v.y >> 12u) & vec3<u32>(63u));
-    var size_m = length(statics[v.x].m0.xyz);
-    if exact_level(level) { size_m = length(cell_frame(v.x, cell).m0.xyz); }
-    let n = clamp(i32(ceil(log2(max(size_m / max(pixel_width(p, size, t), 1e-6), 1e-3)))) + 2, 0, level);
-    // Up to six levels finer, the node's 64 cells hold the hit's whole cell.
-    if n <= 6 {
-        return vec4<i32>(key_x(key.x & 7, level - n), (key.yzw * 64 + cell) >> vec3<u32>(u32(6 - n)));
-    }
-    let c = cell_frame(v.x, cell);
-    let position = pixel_ray(p, size) * t;
-    let local = vec3<f32>(c.i0.w, c.i1.w, c.i2.w) + vec3<f32>(dot(c.i0.xyz, position), dot(c.i1.xyz, position), dot(c.i2.xyz, position));
-    let frac = clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(0.999));
-    let fine = ((key.yzw * 64 + cell) << vec3<u32>(u32(n))) + vec3<i32>(floor(frac * f32(1 << u32(n))));
-    return vec4<i32>(key_x(key.x & 7, level - n), fine >> vec3<u32>(6u));
-}
-
-@compute @workgroup_size(16, 16)
-fn feedback(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let id = rect_id(gid, 2u);
-    let size = textureDimensions(hit_distance);
-    if li == 0u { atomicStore(&w_count, 0u); }
-    atomicStore(&w_table[li], 0u);
-    atomicStore(&w_table[li + 256u], 0u);
-    let phase = params.table.w & 3u;
-    let p = id.xy * 2u + vec2<u32>(phase & 1u, phase >> 1u);
-    var key = vec4<i32>(-1, 0, 0, 0);
-    if all(p < size) {
-        let v = textureLoad(hit_visibility, vec2<i32>(p), 0).xy;
-        let t = textureLoad(hit_distance, vec2<i32>(p), 0).r;
-        if v.x != NONE && t > 0.0 && ours(v.x) { key = wanted_node(v, t, p, size); }
-    }
-    w_keys[li] = key;
-    workgroupBarrier();
-    // Each node once: the lane that claims its hash slot (open addressing;
-    // another node there sends it on). Lanes whose left or upper neighbour
-    // holds it too skip that (the first lane holding a node never does):
-    // most do.
-    var first = key.x >= 0;
-    if first && lid.x > 0u && all(w_keys[li - 1u] == key) { first = false; }
-    if first && lid.y > 0u && all(w_keys[li - 16u] == key) { first = false; }
-    var rank = 0u;
-    if first {
-        let h = vec4<u32>(key) * vec4<u32>(0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du, 0x27d4eb2fu);
-        var at = h.x ^ h.y ^ h.z ^ h.w;
-        at = (at ^ (at >> 15u)) & 511u;
-        first = false;
-        for (var probe = 0u; probe < 1024u; probe++) {
-            let r = atomicCompareExchangeWeak(&w_table[at], 0u, li + 1u);
-            if r.exchanged {
-                first = true;
-                rank = atomicAdd(&w_count, 1u);
-                break;
-            }
-            // A weak exchange may fail spuriously: the same slot again.
-            if r.old_value == 0u { continue; }
-            if all(w_keys[r.old_value - 1u] == key) { break; }
-            at = (at + 1u) & 511u;
-        }
-    }
-    workgroupBarrier();
-    if li == 0u {
-        let n = atomicLoad(&w_count);
-        w_base = select(0u, atomicAdd(&reports.count, n), n > 0u);
-    }
-    workgroupBarrier();
-    // Up to a node per 8x8 pixels (the readback's size).
-    let room = ((size.x + 7u) / 8u) * ((size.y + 7u) / 8u);
-    let at = w_base + rank;
-    if first && at < room { reports.keys[at] = key; }
-}
-
-// ---- 6. Walks from a located base cell ----
+// ---- 5. Walks from a located base cell ----
 // The sun's occlusion pages the shadow kernels read (`sun_occlusion`).
 @group(1) @binding(62) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
 @group(1) @binding(63) var sun_occlusion_maps: texture_2d<f32>;
@@ -3820,7 +3702,7 @@ fn probe_start(c: vec4<i32>, org: vec3<f32>, r: i32) -> ProbeStart {
         out.ok = !out.rock;
         return out;
     }
-    if at.level == ROCK || at.level == BURIED {
+    if at.level == ROCK {
         out.rock = true;
         return out;
     }
@@ -3842,7 +3724,7 @@ fn probe_start(c: vec4<i32>, org: vec3<f32>, r: i32) -> ProbeStart {
     return out;
 }
 
-// ---- 7. Foliage ground probes ----
+// ---- 6. Foliage ground probes ----
 // The terrain as the ground foliage grows on (`chunks::ground`): each query
 // is a segment down a foliage tile's up, from a point its tile's
 // `probe_tiles` entry places in a base cell (located on the CPU in f64);
@@ -3982,7 +3864,7 @@ fn ground_probe_cross(@builtin(global_invocation_id) id: vec3<u32>) {
     ground_hits[id.x] = hit;
 }
 
-// ---- 8. Ray streams ----
+// ---- 7. Ray streams ----
 // The terrain as a tracer of the frame's ray streams
 // (`helio_frame_api::rays::stream`, `//!use frame_ray_stream`): any
 // consumer's rays, from anywhere, any length, against each volume (a
@@ -4041,7 +3923,7 @@ fn stream_origin(ray: SceneRay) -> vec3<f32> {
 }
 
 // A terrain hit (`scene_nearest`): in the payload of `a` the walk's hit pair
-// (bits 0..17, `ROCK_PAIR` a Solid or Buried node's), the face's axis
+// (bits 0..17, `ROCK_PAIR` a Solid node's), the face's axis
 // (17..19) and side (19: 1 the positive); `b` the chunk's slot (NONE: none,
 // a ray that starts in rock); `c` the cell in it (6 bits an axis) and the
 // volume's index (18..30). What `ray_surface` finds the face again by.
@@ -4106,7 +3988,7 @@ struct SolidFace {
 // Check whether `org` lies on a solid face of the neighbour node `nb` found
 // across a chunk or air-box boundary (along `fallback_axis`, `org` on side
 // `fallback_sign` of the neighbour; `dist_m` the boundary distance in metres
-// for uniform ROCK/BURIED nodes).
+// for uniform ROCK nodes).
 fn probe_solid_face(
     nb: Place,
     org: vec3<f32>,
@@ -4182,7 +4064,7 @@ fn probe_solid_face(
         }
         return out;
     }
-    if nb.level == ROCK || nb.level == BURIED {
+    if nb.level == ROCK {
         let limit_m = select(bare, within, within > 0.0);
         if dist_m < limit_m {
             out.pair = rock_pair(nb);
@@ -4232,7 +4114,7 @@ fn probe_boundary_at(
 }
 
 // Whether neighbour cell `n` of chunk `slot` (key `key`) is solid in the
-// drawn cut, resolving cross-level chunk boundaries and uniform ROCK/BURIED
+// drawn cut, resolving cross-level chunk boundaries and uniform ROCK
 // nodes via `place_at` at the caller's sub-cell fraction `frac`.
 fn solid_across(slot: u32, key: vec4<i32>, n: vec3<i32>, frac: vec3<f32>, r: i32) -> bool {
     if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) {
@@ -4259,7 +4141,7 @@ fn solid_across(slot: u32, key: vec4<i32>, n: vec3<i32>, frac: vec3<f32>, r: i32
         let nb_c = cell_at(pc, pfr, shift) - nb_key.yzw * 64;
         return all(nb_c >= vec3<i32>(0)) && all(nb_c <= vec3<i32>(63)) && solid_at(nb.slot, nb_c);
     }
-    return nb.level == ROCK || nb.level == BURIED;
+    return nb.level == ROCK;
 }
 
 // Closest exposed wall of air box `[box_lo, box_hi)` (in level `level` cells
@@ -4326,7 +4208,7 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
             if at.slot != NONE {
                 out.slot = at.slot;
                 out.key = chunk_keys[at.slot];
-            } else if at.level == ROCK || at.level == BURIED {
+            } else if at.level == ROCK {
                 return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), rock_pair(at), true, 3u, 0u);
             } else if at.level != LOST {
                 let o_rel = exact_cell_df(org, face, at.level, at.lo);
@@ -4591,7 +4473,7 @@ fn on_solid_face(start: Walk, org: vec3<f32>, r: i32, within: f32, bare: f32) ->
 
 // Cell `c` of chunk `slot` (key `key`; past its sides, the drawn chunk's
 // beside it at its level) in the chunk holding it: x that chunk's slot (-1:
-// none drawn there, a Solid or Buried node), yzw the cell in it.
+// none drawn there, a Solid node), yzw the cell in it.
 fn cell_owner(slot: u32, key: vec4<i32>, c: vec3<i32>) -> vec4<i32> {
     if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) { return vec4<i32>(i32(slot), c); }
     let world = key.yzw * 64 + c;
@@ -4599,7 +4481,7 @@ fn cell_owner(slot: u32, key: vec4<i32>, c: vec3<i32>) -> vec4<i32> {
     if e == NONE { return vec4<i32>(-1, c); }
     let v = chunk_table[e * 2u + 1u];
     let kind = entry_kind(v);
-    if kind == KIND_SOLID || kind == KIND_BURIED || v.x < 0 { return vec4<i32>(-1, c); }
+    if kind == KIND_SOLID || v.x < 0 { return vec4<i32>(-1, c); }
     return vec4<i32>(v.x, world & vec3<i32>(63));
 }
 
@@ -4841,7 +4723,7 @@ const THROUGH: u32 = 2u;
 // passes the steps it stands among (`steps_start`).
 const STEPS: u32 = 4u;
 // Set on `RayStart::at.w` when a surface ray sits on a terrain face whose cell
-// has no owning chunk slot (uniform ROCK/BURIED or unowned boundary), so
+// has no owning chunk slot (uniform ROCK or unowned boundary), so
 // `ray_occlusion` does not misclassify it as a foreign mesh pixel.
 const ON_TERRAIN: u32 = 8u;
 
@@ -4895,7 +4777,7 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
             } else if within > 0.0 && face.axis < 3u {
                 // Off the terrain's own face: walked from the origin, the
                 // face kept for the steps it stands among (`steps_start`;
-                // none known in a Solid or Buried node beside). If rounding or
+                // none known in a Solid node beside). If rounding or
                 // a tilted shading normal landed `org` slightly inside a solid
                 // cell on its exposed face and the ray leaves that face, nudge
                 // `start` past the face plane into the adjacent air cell.

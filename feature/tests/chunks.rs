@@ -444,8 +444,14 @@ fn terrain_programs_are_bit_identical_to_cpu() {
             ..Default::default()
         })
         .unwrap();
+        let started = std::time::Instant::now();
         helio_pass_voxel_planet::engine::verify_field(&gpu.device, &gpu.queue, &planet, 20_000)
             .unwrap_or_else(|e| panic!("{} on {shape:?} at {size} m: {e}", terrain.generator));
+        eprintln!(
+            "{} on {shape:?} at {size} m: {:.1} s",
+            terrain.generator,
+            started.elapsed().as_secs_f64()
+        );
     }
 }
 
@@ -1727,7 +1733,7 @@ fn dug_site() -> (Planet, DVec3, [DVec3; 3]) {
 }
 
 /// Without slot pressure, chunks the cut left are released once unvisited
-/// for `release_frames`: the dug site left for a far view goes, residency
+/// for `RELEASE_FRAMES`: the dug site left for a far view goes, residency
 /// falls to the far view's own, and the site seen again is generated again,
 /// every pixel as before.
 #[test]
@@ -1736,9 +1742,8 @@ fn edited_chunks_released_by_age_come_back_the_same() {
     let (planet, dir, _) = dug_site();
     let here = ground_view(&planet, dir, [320, 180]);
     let far = ground_view(&planet, land(&planet, 4, 0.3, 0.7), [320, 180]);
-    let release = 300;
-    let mut config = here.config();
-    config.plan.release_frames = release;
+    let release = residency::RELEASE_FRAMES;
+    let config = here.config();
     let mut world = World::new(&gpu, &planet);
     let settle = |world: &mut World,
                   view: &View,
@@ -2558,9 +2563,8 @@ fn publish_shows_hits_only_in_front_of_meshes() {
 
 /// Terrain behind meshes is not traced: with a mesh plane across a ground
 /// view (the scene's depth one view depth everywhere), the hits in front of
-/// it are the open view's, there are none past it, the trace takes a
-/// fraction of the open view's steps, and the ray reports (the nodes hits
-/// want) come only from the terrain in front.
+/// it are the open view's, there are none past it, and the trace takes a
+/// fraction of the open view's steps.
 #[test]
 fn terrain_behind_meshes_is_not_traced() {
     let Some(gpu) = gpu() else { return };
@@ -2610,16 +2614,15 @@ fn terrain_behind_meshes_is_not_traced() {
     covered.scene_depth = Some(depth_view);
     let open_hits = open.settle(gpu, &planet, &view);
     let covered_hits = covered.settle(gpu, &planet, &view);
-    // Settled frames' steps and ray reports.
-    let measure = |world: &mut World| {
+    // Settled frames' steps.
+    let steps = |world: &mut World| {
         world.chunks.take_counts();
-        let seen: usize = (0..16)
-            .map(|_| world.frame(gpu, &planet, &view, None).seen)
-            .sum();
-        (world.chunks.take_counts().steps, seen)
+        for _ in 0..16 {
+            world.frame(gpu, &planet, &view, None);
+        }
+        world.chunks.take_counts().steps
     };
-    let (open_steps, open_seen) = measure(&mut open);
-    let (covered_steps, covered_seen) = measure(&mut covered);
+    let (open_steps, covered_steps) = (steps(&mut open), steps(&mut covered));
 
     let view_proj = view.view_proj(&planet);
     let (mut front, mut past, mut wrong) = (0, 0, 0);
@@ -2649,21 +2652,17 @@ fn terrain_behind_meshes_is_not_traced() {
         }
     }
     eprintln!(
-        "{front} hits in front of the plane, {past} past it, {wrong} wrong; steps {open_steps} open, {covered_steps} covered; reports {open_seen} open, {covered_seen} covered"
+        "{front} hits in front of the plane, {past} past it, {wrong} wrong; steps {open_steps} open, {covered_steps} covered"
     );
     assert!(
         front > 2000 && past > 10000,
         "{front} in front, {past} past"
     );
     assert!(wrong * 1000 <= front + past, "{wrong} wrong");
-    // Measured 2026-10-27: 48% of the steps, 2% of the reports.
+    // Measured 2026-10-27: 48% of the steps.
     assert!(
         covered_steps * 3 < open_steps * 2,
         "{covered_steps} steps covered, {open_steps} open"
-    );
-    assert!(
-        covered_seen * 10 < open_seen,
-        "{covered_seen} reports covered, {open_seen} open"
     );
 }
 
@@ -4374,8 +4373,8 @@ fn ground_probes_meet_the_drawn_surface() {
 /// or fallen between two boxes' tops to the Moon's far side, once crossed
 /// the ground untraced and ended on Solid nodes; rays nearly parallel to
 /// any side two chunks share went on under the ground between their
-/// frames. Once residency settles, no primary ray ends on a Solid or
-/// Buried node, and every drawn hit is a solid cell entered from air as
+/// frames. Once residency settles, no primary ray ends on a Solid
+/// node, and every drawn hit is a solid cell entered from air as
 /// the cut draws it (at the level of the chunk the ray came from), but
 /// along an edge with air, where frames meet to a 64th of a cell.
 #[test]
@@ -4430,15 +4429,15 @@ fn moon_pole_rays_end_on_chunks() {
             "residency did not settle: {stats:?}"
         );
     }
-    let mut ends = [0u32; 2];
+    let mut ends = 0;
     for _ in 0..30 {
         world.frame_with(&gpu, &planet, &view, &config);
         let counts = world.chunks.take_counts();
-        ends = [0, 1].map(|b| ends[b] + counts.rock_ends[b]);
-        if counts.rock_ends != [0, 0] {
+        ends += counts.rock_ends;
+        if counts.rock_ends != 0 {
             eprintln!(
-                "rock/buried ends {:?} at pixels {:?}, nodes {:?}",
-                counts.rock_ends, counts.rock_pixels, counts.rock_nodes
+                "{} rays end on rock, one at pixel {:?}, node {:?}",
+                counts.rock_ends, counts.rock_pixel, counts.rock_node
             );
         }
     }
@@ -4538,12 +4537,12 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     eprintln!(
-        "settled in {} frames; rock/buried ends over 30 frames {ends:?}; {} of {} hits wrong",
+        "settled in {} frames; {ends} rays ended on rock over 30 frames; {} of {} hits wrong",
         world.frame - started - 30,
         wrong.len(),
         (w / 2) * (h / 2)
     );
-    assert_eq!(ends, [0, 0], "rays ended on rock and buried boxes");
+    assert_eq!(ends, 0, "rays ended on rock");
     assert!(
         wrong.is_empty(),
         "{} hits on cells the CPU has as air, or entered from cells the cut draws as rock",
