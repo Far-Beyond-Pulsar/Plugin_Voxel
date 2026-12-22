@@ -12,6 +12,7 @@
 pub mod chunks;
 pub mod engine;
 mod feature;
+mod region_makers;
 mod water_shore;
 pub use water_shore::VoxelShoreTerrain;
 pub mod meadow;
@@ -20,8 +21,8 @@ pub mod settings;
 pub use feature::{tracer, VoxelFeature, VoxelSettings};
 
 pub use helio_voxel_world::{
-    edit_store, edit_yield, edits, feature_recipe, features, flora, grid, landform, layers, noise,
-    planet, planet_maps, queries, record, snapshot, stamp, streams, terrain, volume, volumes,
+    edit_store, edit_yield, edits, feature_recipe, features, fingerprint, flora, grid, landform,
+    layers, noise, planet, planet_maps, queries, relief, stamp, terrain, volume, volumes,
 };
 pub use helio_voxel_world::{
     BrickCell, Brush, BrushOp, BrushShape, Cell, GeneratorInfo, Grid, Matter, Planet, PlanetRecipe,

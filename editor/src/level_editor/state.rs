@@ -164,8 +164,8 @@ pub struct VoxelStroke {
 struct VoxelStrokeTerrain {
     id: ui_level_editor::scene_edit::ObjectId,
     instance: engine_backend::scene::attachments::ComponentInstanceId,
-    before_len: usize,
-    before_revision: u64,
+    /// The newest edit when the stroke began.
+    newest: Option<voxel_component::data::EditKey>,
 }
 
 /// Grace period after release before a stroke becomes an undo step.
@@ -183,8 +183,7 @@ fn terrains(world: &pulsar_scenedb::World) -> (Vec<VoxelStrokeTerrain>, u64) {
             ids.push(VoxelStrokeTerrain {
                 id: id.to_string(),
                 instance: meta.id,
-                before_len: terrain.edits.len(),
-                before_revision: terrain.source_revision,
+                newest: terrain.edits.last_key(),
             });
             revision = revision.wrapping_add(terrain.source_revision);
         }
@@ -247,21 +246,20 @@ impl VoxelStroke {
             else {
                 continue;
             };
-            // A save folded the stroke's start into the base: not undoable.
-            if terrain.edits.base_len() > terrain_before.before_len {
+            // Its own edits: someone else's may have come in between.
+            let (keys, edits): (Vec<_>, Vec<_>) = terrain
+                .edits
+                .since_by(terrain_before.newest, voxel_component::author())
+                .into_iter()
+                .unzip();
+            if edits.is_empty() {
                 continue;
             }
             entries.push(super::journal::VoxelEditJournalEntry {
                 id: terrain_before.id,
                 instance: terrain_before.instance,
-                before_len: terrain_before.before_len,
-                before_revision: terrain_before.before_revision,
-                edits: terrain
-                    .edits
-                    .iter_from(terrain_before.before_len)
-                    .copied()
-                    .collect(),
-                after_revision: terrain.source_revision,
+                edits,
+                keys,
             });
         }
         drop(world);
@@ -361,14 +359,17 @@ mod tests {
             >(&world, owner)[0]
                 .0;
             let mut terrain = world.get_mut::<VoxelTerrainComponent>(entity).unwrap();
-            terrain.edits.push(voxel_component::data::VoxelBrushEdit {
-                center: [x, 0.0, 0.0],
-                radius: 1.0,
-                shape: VoxelBrushShape::Sphere,
-                op: VoxelBrushOp::Remove,
-                material: 0,
-                height: Default::default(),
-            });
+            terrain.edits.push(
+                voxel_component::author(),
+                voxel_component::data::VoxelBrushEdit {
+                    center: [x, 0.0, 0.0],
+                    radius: 1.0,
+                    shape: VoxelBrushShape::Sphere,
+                    op: VoxelBrushOp::Remove,
+                    material: 0,
+                    height: Default::default(),
+                },
+            );
             terrain.source_revision += 1;
         }
         VoxelStroke::end(&mut state);

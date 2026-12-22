@@ -44,11 +44,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         finish: level_editor::finish_stroke,
     });
 
-    // A level save first folds old edits into the journals' bases and keeps
-    // the renderer's chunks of the edits.
+    // A level save first writes the new edits into the files beside it.
     p.add(SaveHook {
         origin: p.origin(),
-        id: "voxel.journals",
+        id: "voxel.edits",
         before_save: level_editor::before_save,
     });
 

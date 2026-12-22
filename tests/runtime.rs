@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use glam::DVec3;
 use helio_pass_voxel_planet::Planet;
+use helio_pass_voxel_planet::engine::PickHit;
 use helio_pass_voxel_planet::engine::PickResult;
-use helio_pass_voxel_planet::engine::{PickHit, VolumeAnswer};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{PlanetRecipe, TerrainSource};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
@@ -231,7 +231,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
     let requests = runtime.volume_requests();
     let pick = requests.picks[0];
     let inbox = requests.answers.expect("the runtime's inbox");
-    inbox.push(VolumeAnswer::Pick(PickResult {
+    inbox.push(PickResult {
         id: pick.id,
         hit: Some(PickHit {
             volume: entity.bits(),
@@ -241,7 +241,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
             entered: Some(4),
             material: 0,
         }),
-    }));
+    });
     VoxelWorlds::default().step(&mut world);
     let edits = world
         .get::<VoxelTerrainComponent>(entity)
@@ -269,7 +269,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
         .edits
         .clone();
     assert!(next.len() > first, "stamped at once");
-    let [a, b] = [first - 1, next.len() - 1].map(|n| next.listed().nth(n).unwrap().center);
+    let [a, b] = [first - 1, next.len() - 1].map(|n| next.get(n).unwrap().center);
     assert!(
         DVec3::from_array(a).distance(eye) + 0.05 < DVec3::from_array(b).distance(eye),
         "deeper"

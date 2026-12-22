@@ -10,10 +10,10 @@
 //! ancestor is drawn (`UNDER_DRAWN`) and its content: the
 //! box of its cells anything non-empty may occupy, `x | y << 7 | z << 14`
 //! for its low and high corners ([lo, hi); lo > hi: nothing), and a Solid
-//! or Buried node's material in bits 24..32 of the high corner's word
+//! node's material in bits 24..32 of the high corner's word
 //! (what its rock shows: `DrawnSet::set_rock`). A drawn
 //! Mixed chunk's content is its occupied layers over its footprint, a
-//! Solid or Buried node's its whole box, an ancestor's the union of its
+//! Solid node's its whole box, an ancestor's the union of its
 //! children's (rounded out to its cells). Empty nodes have no entry: a
 //! refined ancestor whose child has none is air there.
 //!
@@ -57,7 +57,6 @@ const EMPTY: [i32; 4] = [-1, 0, 0, 0];
 /// `KIND_*`: a table entry's kind (`chunk_draw.wgsl`).
 pub const KIND_MIXED: i32 = 0;
 pub const KIND_SOLID: i32 = 1;
-pub const KIND_BURIED: i32 = 2;
 pub const KIND_ANCESTOR: i32 = 3;
 /// A bit of an entry's kind word: a strict ancestor of the node is drawn
 /// (during a switch, a coarse node fading over its finer side). Only then
@@ -139,7 +138,7 @@ impl Content {
 struct Drawn {
     kind: Kind,
     chunk: Option<NodeChunk>,
-    /// A Solid or Buried node's material.
+    /// A Solid node's material.
     rock: u8,
 }
 
@@ -151,7 +150,7 @@ impl Drawn {
                 hi: [64, 64, c.z.1.ceil() as i32],
             },
             (Kind::Mixed, None) | (Kind::Empty, _) => Content::NOTHING,
-            (Kind::Solid | Kind::Buried, _) => Content::FULL,
+            (Kind::Solid, _) => Content::FULL,
         }
     }
 
@@ -159,7 +158,6 @@ impl Drawn {
         match self.kind {
             Kind::Mixed | Kind::Empty => KIND_MIXED,
             Kind::Solid => KIND_SOLID,
-            Kind::Buried => KIND_BURIED,
         }
     }
 }
@@ -289,7 +287,7 @@ impl DrawnSet {
         std::mem::take(&mut self.rebuilt)
     }
 
-    /// What Solid or Buried node `key`, added by the next update, shows
+    /// What Solid node `key`, added by the next update, shows
     /// where a ray hits it (a ray meets such rock where an edit uncovers
     /// it before its chunk is generated).
     pub fn set_rock(&mut self, key: NodeKey, material: u8) {
@@ -580,19 +578,6 @@ impl DrawnSet {
             .collect()
     }
 
-    /// Drawn Solid and Buried nodes.
-    pub fn uniform_nodes(&self) -> impl Iterator<Item = NodeKey> + '_ {
-        self.drawn
-            .iter()
-            .filter(|(_, d)| d.kind != Kind::Mixed)
-            .map(|(k, _)| *k)
-    }
-
-    /// What `node` is drawn as.
-    pub fn kind(&self, node: NodeKey) -> Option<Kind> {
-        self.drawn.get(&node).map(|d| d.kind)
-    }
-
     /// `node`'s drawn state (diagnostics): drawn, its entry's state (1
     /// drawn, 0 an ancestor, else fading) and its fade (start, incoming,
     /// coarse side).
@@ -604,11 +589,6 @@ impl DrawnSet {
                 .get(&node)
                 .map(|f| (f.start, f.incoming, f.coarse)),
         )
-    }
-
-    /// Whether `node` is fading in or out (its chunk is on screen).
-    pub fn is_fading(&self, node: NodeKey) -> bool {
-        self.fades.contains_key(&node)
     }
 
     /// Nodes drawn.

@@ -8,8 +8,8 @@
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
-//! - File formats: the edit journal and kept chunks (in the component),
-//!   ready-made worlds ([`presets`]).
+//! - File formats: the edit journal (in the component) and its file beside
+//!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
 //!   `helio_pass_voxel_planet::VoxelFeature`) and its settings
 //!   ([`configure_renderer`], `VOXELS`), and the terrain's
@@ -23,6 +23,7 @@
 
 pub mod component;
 mod component_runtime;
+pub mod edit_files;
 pub mod features;
 pub mod others;
 pub mod presets;
@@ -33,10 +34,19 @@ pub mod world;
 
 pub use component::*;
 pub use features::*;
-/// The terrain's data formats: the edit journal, brushes, kept chunks.
+/// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 
 use helio_pass_voxel_planet::terrain::material;
+
+/// Who makes edits here, by which a journal tells them from others' made at
+/// once ([`data::EditKey`]): drawn once a process, which nobody shares.
+pub fn author() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    static AUTHOR: std::sync::LazyLock<u32> =
+        std::sync::LazyLock::new(|| RandomState::new().hash_one(0) as u32);
+    *AUTHOR
+}
 
 /// The voxel feature: the chunk terrain at the G-buffer, its sun, its ray
 /// stream tracer, foliage ground and water terrain.

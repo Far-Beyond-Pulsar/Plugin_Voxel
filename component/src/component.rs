@@ -146,6 +146,26 @@ pub enum VoxelWorldShape {
     InfinitePlane,
 }
 
+/// What a voxel world's ground looks and collides like.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    pulsar_reflection::Reflectable,
+)]
+pub enum VoxelSurface {
+    /// Blocks: each voxel is solid or air.
+    #[default]
+    Blocks,
+    /// Smooth ground: each voxel corner keeps its distance to the surface.
+    Smooth,
+}
+
 /// The air of a voxel world (`VoxelTerrainComponent::air`): the sky the
 /// level shows, its light on the ground and the haze in the distance.
 #[derive(
@@ -282,6 +302,11 @@ pub struct VoxelTerrainComponent {
         label = "Voxel size (m)"
     )]
     pub voxel_size: f64,
+    /// Blocks or smooth ground. The same terrain and edits, drawn, dug and
+    /// collided with as either.
+    #[serde(default)]
+    #[property(category = "World")]
+    pub surface: VoxelSurface,
     /// The registered terrain generator that fills the world. Its settings
     /// live in its settings component on the same entity.
     #[serde(flatten)]
@@ -338,21 +363,6 @@ pub struct VoxelTerrainComponent {
     #[serde(default)]
     #[property(category = "Appearance", label = "Terrain appearance (JSON)")]
     pub appearance_parameters: String,
-    /// How smooth the world's surfaces are lit, 0 to 1: at 0 voxel faces
-    /// show as blocks (natural slopes excepted); at 1 every hit takes the
-    /// normal of the smooth surface its voxels approximate, so sculpted
-    /// terrain, edits, caves and asteroids read as rounded rock instead of
-    /// steps. Only the shading changes: voxels, collision, ray casts and
-    /// edits stay exact.
-    #[serde(default)]
-    #[property(
-        min = 0.0,
-        max = 1.0,
-        step = 0.05,
-        category = "Appearance",
-        label = "Surface smoothing"
-    )]
-    pub smoothness: f32,
 
     /// Whether it can be dug and built (the sculpt tool, block methods).
     #[property(category = "Editing")]
@@ -378,6 +388,7 @@ impl Default for VoxelTerrainComponent {
             planet_radius: default_planet_radius(),
             plane_size: default_plane_size(),
             voxel_size: 0.1,
+            surface: VoxelSurface::default(),
             generator: VoxelGeneratorRef::default(),
             seed: 0,
             generator_parameters: String::new(),
@@ -387,7 +398,6 @@ impl Default for VoxelTerrainComponent {
             air_tint: default_air_tint(),
             air_haze: default_air_scale(),
             appearance_parameters: String::new(),
-            smoothness: 0.0,
             editable: true,
             source_revision: 0,
             edits: VoxelEditJournal::default(),
@@ -441,6 +451,7 @@ impl Clone for VoxelTerrainComponent {
             planet_radius: self.planet_radius,
             plane_size: self.plane_size,
             voxel_size: self.voxel_size,
+            surface: self.surface,
             generator: self.generator.clone(),
             seed: self.seed,
             generator_parameters: self.generator_parameters.clone(),
@@ -450,7 +461,6 @@ impl Clone for VoxelTerrainComponent {
             air_tint: self.air_tint,
             air_haze: self.air_haze,
             appearance_parameters: self.appearance_parameters.clone(),
-            smoothness: self.smoothness,
             editable: self.editable,
             source_revision: self.source_revision,
             edits: self.edits.clone(),
@@ -530,14 +540,11 @@ pub enum VoxelLayerKind {
     /// before it step into terraces Height tall, joined by cliffs over the
     /// last Ratio of each step.
     Cliffs,
-    /// Rivers and lakes from the planet's drainage: valleys cut into the
-    /// layers before it, from sources draining Region size squared of wet
-    /// land to the sea. At a source the valley sinks Height, its
-    /// floodplain is Scale wide with a channel Ratio 2 of it, Base deep;
-    /// walls slope Ratio, shoulders rounded over Ratio 3 metres. Coverage
-    /// is how much the drainage has worn the planet (ranges lowered,
-    /// basins filled with sediment); Octaves refines it into streams that
-    /// many levels (at most three: creeks).
+    /// Rain wears the layers before it: they rise as rock, and streams cut
+    /// them into ranges, valleys and plains whose rivers reach the sea.
+    /// Coverage is how hard the water cuts (1: Earth's). A stream's channel
+    /// shows from Region size squared of wet land drained; channels are
+    /// Ratio times as wide as Earth's and at most Base deep.
     Rivers,
 }
 
@@ -1068,8 +1075,7 @@ impl VoxelCaves {
 #[derive(pulsar_reflection::Reflectable)]
 #[serde(default)]
 pub struct VoxelClimate {
-    /// Bake planet maps: climate over the whole planet, and the drainage a
-    /// Rivers layer carves.
+    /// Bake planet maps: climate over the whole planet.
     #[property(category = "Climate", label = "Maps")]
     pub maps: bool,
     /// The planet's axis (world direction): latitudes run around it.
@@ -1420,9 +1426,9 @@ impl VoxelTerrainStack {
         }
     }
 
-    /// Continents and oceans, ridged mountains with branching erosion,
-    /// hills, river valleys and lakes, and roughness; karst caves, ledged
-    /// cliffs; Earth's climate over meadows, dry lands, rock and snow.
+    /// Continents and oceans, mountains and hills worn into valleys by their
+    /// rivers, gullies and roughness; karst caves, ledged cliffs; Earth's
+    /// climate over meadows, dry grassland, deserts, rock and snow.
     pub fn earth() -> Self {
         use VoxelLayerKind::*;
         Self {
@@ -1433,9 +1439,18 @@ impl VoxelTerrainStack {
                     mask: VoxelLayerMask::Land,
                     ..VoxelTerrainLayer::new(Mountains)
                 },
-                VoxelTerrainLayer::new(Erosion),
                 Self::earth_hills(),
+                // Everything the water does not show finer than fifty metres
+                // comes after it.
                 VoxelTerrainLayer::new(Rivers),
+                VoxelTerrainLayer {
+                    mask: VoxelLayerMask::AboveDeepSea,
+                    height_m: 9.0,
+                    scale_km: 0.2,
+                    octaves: 4,
+                    ratio: 0.6,
+                    ..VoxelTerrainLayer::new(Erosion)
+                },
                 VoxelTerrainLayer {
                     mask: VoxelLayerMask::AboveDeepSea,
                     ..VoxelTerrainLayer::new(Roughness)
@@ -1471,16 +1486,12 @@ impl VoxelTerrainStack {
         earth
             .layers
             .retain(|l| l.kind != VoxelLayerKind::Continents && l.kind != VoxelLayerKind::Rivers);
-        // The desert's hills stay gentle under its dunes.
-        for l in earth
-            .layers
-            .iter_mut()
-            .filter(|l| l.kind == VoxelLayerKind::Hills)
-        {
-            *l = VoxelTerrainLayer {
-                mask: l.mask,
-                ..VoxelTerrainLayer::new(VoxelLayerKind::Hills)
-            };
+        // The desert's hills stay gentle under its dunes, and no rivers have
+        // cut its larger gullies.
+        for l in &mut earth.layers {
+            if matches!(l.kind, VoxelLayerKind::Hills | VoxelLayerKind::Erosion) {
+                *l = VoxelTerrainLayer::new(l.kind);
+            }
         }
         for l in &mut earth.layers {
             l.mask = VoxelLayerMask::Everywhere;

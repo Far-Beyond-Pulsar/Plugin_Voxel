@@ -125,9 +125,16 @@ mod tests {
         (i64::from(a) * i64::from(b) / i64::from(FINE_ONE)) as i32
     }
 
-    /// Earth constants with its mountain layer changed by `f`.
-    fn earth(grid: &Grid, seed: u32, f: impl Fn(&mut Layer)) -> LandformConstants {
+    /// Earth without rivers, whose mountains are ridges and not worn relief.
+    fn ridged() -> TerrainLayers {
         let mut stack = TerrainLayers::earth();
+        stack.layers.retain(|l| l.kind != LayerKind::Rivers);
+        stack
+    }
+
+    /// Its constants with its mountain layer changed by `f`.
+    fn earth(grid: &Grid, seed: u32, f: impl Fn(&mut Layer)) -> LandformConstants {
+        let mut stack = ridged();
         stack
             .layers
             .iter_mut()
@@ -289,9 +296,9 @@ mod tests {
             let canonical = k.bound_margins(&grid);
             assert_eq!(canonical, k.bound_margins(&grid));
         }
-        // Constants (2608: the planet maps' header and rules' climate rows
+        // Constants (2592: the planet maps' header and rules' climate rows
         // included) and the ridge suffix (1056).
-        assert_eq!(std::mem::size_of::<LandformConstants>() + 66 * 16, 3664);
+        assert_eq!(std::mem::size_of::<LandformConstants>() + 66 * 16, 3648);
     }
 
     #[test]
@@ -328,7 +335,7 @@ mod tests {
         use crate::terrain::TerrainField;
         use std::{hint::black_box, time::Instant};
         let grid = Grid::new(6_371_000.0, 0.1).unwrap();
-        let stack = TerrainLayers::earth();
+        let stack = ridged();
         let k = stack.compile(&grid, 7).unwrap().0;
         let mut bake = Vec::new();
         let mut constructor = Vec::new();

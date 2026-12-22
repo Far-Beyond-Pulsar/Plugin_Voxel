@@ -69,16 +69,14 @@
 //! the temperature (1/128 °C) and moisture (Q16, 0 dry to 65535 wet) at
 //! domain point `p` and height `height` (mm), as [`TerrainField::climate`]:
 //! features grow by it (a spawn's climate ranges). Without it the climate is
-//! 15 °C and half wet everywhere. A program with a drainage and erosion
-//! (rivers, worn ranges, sediment: what caves near water or materials of
-//! wet ground read) defines
+//! 15 °C and half wet everywhere. A program with a drainage
+//! (rivers: what caves near water or materials of wet ground read) defines
 //!
 //! ```wgsl
-//! fn terrain_erosion(p: vec3<i32>) -> vec2<i32> // (cut, fill level), mm
-//! fn terrain_drainage(p: vec3<i32>) -> vec4<i32> // (log2 discharge, flags, river distance, bed)
+//! fn terrain_drainage(p: vec3<i32>, level: u32) -> vec4<i32> // (water, flags, stream distance, bed)
 //! ```
 //!
-//! as [`TerrainField::erosion`] and [`TerrainField::drainage`].
+//! as [`TerrainField::drainage`].
 //! Heights are integer [`HEIGHT_ONE`] units (millimetres) above the datum;
 //! `p` is the column centre in domain units ([`crate::grid::DOMAIN_UNIT`],
 //! 1.25 cm) on the sphere of the planet's radius (a plane: its horizontal
@@ -131,9 +129,11 @@ pub mod material {
     pub const BOULDER: u32 = 19;
     pub const BASALT: u32 = 20;
     pub const ANORTHOSITE: u32 = 21;
+    /// The turf of dry lands: steppe, savanna, prairie.
+    pub const DRY_GRASS: u32 = 22;
     /// Ids in use, air included (every terrain program shares them, so a
     /// painted material means the same on any world).
-    pub const COUNT: u32 = 22;
+    pub const COUNT: u32 = 23;
     /// Flag on a ground material: a single-voxel fleck of a surface (mud
     /// in a meadow) that blends into grass once its cell is about a pixel
     /// wide instead of tinting the distant ground.
@@ -164,6 +164,7 @@ pub mod material {
         "Boulder",
         "Basalt",
         "Anorthosite",
+        "DryGrass",
     ];
 
     /// The material id of a name in [`NAMES`] (ignoring case and `_`).
@@ -202,7 +203,7 @@ pub struct TerrainProgram {
 }
 
 /// Data a terrain program reads by region, too large to bake whole (a
-/// planet's streams, [`crate::streams`]): fixed-size word blocks keyed by
+/// planet's worn ground, [`crate::relief`]): fixed-size word blocks keyed by
 /// two words, which the field makes on the CPU and the engine keeps
 /// resident on the GPU wherever it evaluates the program
 /// (`terrain_regions`, binding 41).
@@ -304,18 +305,14 @@ pub trait TerrainField: Send + Sync + 'static {
     fn climate(&self, _p: IVec3, _height: i32) -> (i32, i32) {
         (DEFAULT_CLIMATE[0], DEFAULT_CLIMATE[1])
     }
-    /// The worn terrain at domain point `p` (mm): how far erosion cut it
-    /// down and the level its sediment fills up to (`terrain_erosion` in
-    /// WGSL; `(0, i32::MIN)` without: nothing worn, no sediment).
-    fn erosion(&self, _p: IVec3) -> (i32, i32) {
-        (0, i32::MIN)
-    }
-    /// The drainage at domain point `p` (`terrain_drainage` in WGSL;
-    /// [`crate::planet_maps::drainage`]): the wet area draining through it
-    /// (`log2(1 + km²)` in 1/2048), its flags (lake, ocean, river, dry
-    /// sink), the nearest river's distance (domain units, `i32::MAX`:
-    /// none) and its bed (mm).
-    fn drainage(&self, _p: IVec3) -> [i32; 4] {
+    /// The drainage at domain point `p` for a column of reference level
+    /// `level` (`terrain_drainage` in WGSL;
+    /// [`crate::relief::Relief::drainage`]): the water draining through it
+    /// (half powers of two of a river source's, 0: less), its flags
+    /// ([`crate::relief::DRAINS_OCEAN`], [`crate::relief::DRAINS_RIVER`]),
+    /// the nearest stream's distance (domain units, `i32::MAX`: none
+    /// near) and its bed (mm).
+    fn drainage(&self, _p: IVec3, _level: u32) -> [i32; 4] {
         [0, 0, i32::MAX, 0]
     }
     /// Lowest and highest height any column can have at any level.
@@ -405,17 +402,6 @@ pub struct TerrainAppearance {
     /// Patch contrast, voxel pigment contrast, edge darkening, step
     /// softness (share of the slope's normal in natural voxel steps' light).
     pub detail: [f32; 4],
-    /// How smooth surfaces are lit, 0 to 1: at 0 voxel faces are lit by
-    /// their own planes (natural steps by the slope they stand for), at 1
-    /// every hit is lit by the normal of the smooth surface the voxels
-    /// approximate (a quadratic B-spline density over the cells around it,
-    /// continuous across cells), edits, caves, overhangs and features
-    /// included, with the voxels' edge darkening and pigment mosaic faded.
-    /// The voxels themselves (collision, ray casts, edits) are unchanged.
-    /// A host's per-world setting (the voxel component's `smoothness`), not
-    /// part of an appearance file.
-    #[serde(skip)]
-    pub smoothing: f32,
 }
 
 impl Default for TerrainAppearance {
@@ -446,10 +432,11 @@ impl Default for TerrainAppearance {
             [112, 110, 106],
             [58, 59, 63],
             [168, 166, 158],
+            [158, 143, 90],
         ];
         let roughness = [
             0.9, 0.94, 0.96, 0.84, 0.93, 0.78, 0.35, 0.9, 0.88, 0.82, 0.97, 0.94, 0.92, 0.86, 0.86,
-            0.85, 0.95, 0.95, 0.93, 0.85, 0.8, 0.85,
+            0.85, 0.95, 0.95, 0.93, 0.85, 0.8, 0.85, 0.94,
         ];
         let unit = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
         let mut materials: [MaterialAppearance; MATERIALS] =
@@ -470,6 +457,13 @@ impl Default for TerrainAppearance {
             unit([62, 98, 56]),
         ]);
         turf.lip = Some(DIRT as u8);
+        let dry = &mut materials[DRY_GRASS as usize];
+        dry.patches = Some([
+            unit([184, 166, 112]),
+            unit([158, 143, 90]),
+            unit([118, 122, 70]),
+        ]);
+        dry.lip = Some(DIRT as u8);
         for speck in [DIRT, SAND] {
             materials[speck as usize].speck_host = Some(GRASS as u8);
         }
@@ -482,8 +476,7 @@ impl Default for TerrainAppearance {
             unit([133, 139, 142]),
             unit([98, 104, 110]),
         ]);
-        // Dark stone alternates with stone in 4.5 m strata on cliffs: a shade
-        // darker, not a band of another colour (zebra stripes on outcrops).
+        // Dark stone lies in patches among stone: a shade darker.
         materials[DARK_STONE as usize].patches = Some([
             unit([140, 138, 131]),
             unit([110, 115, 119]),
@@ -515,7 +508,6 @@ impl Default for TerrainAppearance {
         Self {
             materials,
             detail: [0.3, 0.4, 0.08, 0.75],
-            smoothing: 0.0,
         }
     }
 }
@@ -640,10 +632,16 @@ pub fn build(source: &TerrainSource, grid: &Grid) -> Result<Arc<dyn TerrainField
     Ok(field)
 }
 
-/// First air layer above a column of `height` at `level` (level cells).
+/// First air layer above a column of `height` at `level` (level cells): the
+/// cells under it whose tops it reaches (blocks), or the samples it lies
+/// over.
 #[inline]
 pub fn top_cells(grid: &Grid, height: i32, level: u32) -> i32 {
-    height.div_euclid(grid.layer_mm() as i32) >> level
+    let layer = grid.layer_mm() as i32;
+    if grid.is_smooth() {
+        return ((height - 1).div_euclid(layer) >> level) + 1;
+    }
+    height.div_euclid(layer) >> level
 }
 
 /// Heightfield terrain kind at a level cell before edits: 0 air, 1 solid.
@@ -652,50 +650,123 @@ pub fn terrain_kind(top: i32, k: i32) -> u32 {
     u32::from(k < top)
 }
 
+/// Random finest columns around a few random places. Ground computed in tiles
+/// costs a column its tiles, so a check of a whole planet asks for many
+/// columns at each place instead of one, and leaves a place before it goes to
+/// the next. Every fourth place lies on an edge of its face.
+pub struct Spots {
+    rng: u64,
+    cells: i32,
+    reach: f64,
+    places: Vec<(u8, i32, i32)>,
+    /// Columns given, and how many each place gives.
+    given: usize,
+    each: usize,
+}
+
+/// How far (m) a column of [`Spots`] lies from its place at most.
+const SPOT_M: f64 = 1_500.0;
+
+impl Spots {
+    /// `columns` columns around `places` places.
+    pub fn new(grid: &Grid, places: usize, columns: usize, seed: u64) -> Self {
+        let mut s = Self {
+            rng: seed | 1,
+            cells: grid.cells(),
+            reach: SPOT_M * 1000.0 / f64::from(grid.layer_mm() as i32),
+            places: Vec::new(),
+            given: 0,
+            each: columns.div_ceil(places.max(1)).max(1),
+        };
+        s.places = (0..places)
+            .map(|n| {
+                let face = if grid.is_plane() {
+                    PLANE_FACE
+                } else {
+                    (s.next() % 6) as u8
+                };
+                let (i, j) = (s.below(s.cells), s.below(s.cells));
+                match n % 8 {
+                    3 => (face, 0, j),
+                    7 => (face, i, s.cells - 1),
+                    _ => (face, i, j),
+                }
+            })
+            .collect();
+        s
+    }
+
+    /// A random number.
+    pub fn next(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+
+    /// A random number in `0..n`.
+    pub fn below(&mut self, n: i32) -> i32 {
+        (self.next() % n.max(1) as u64) as i32
+    }
+
+    /// `(face, i, j)` of a random finest column, near and far of its place
+    /// alike.
+    pub fn column(&mut self) -> (u8, i32, i32) {
+        let n = (self.given / self.each) % self.places.len();
+        self.given += 1;
+        let (face, i, j) = self.places[n];
+        let most = self.cells - 1;
+        let mut off = |c: i32| {
+            let u = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+            let far = self.reach.powf(2.0 * (u - 0.5).abs());
+            (f64::from(c) + far.copysign(u - 0.5)).clamp(0.0, f64::from(most)) as i32
+        };
+        (face, off(i), off(j))
+    }
+}
+
 /// Check a world's field against its declared bounds at `samples` random
-/// columns: every height inside [`TerrainField::height_range`], and every
-/// finer column top within [`TerrainField::bound_margins`] of the coarser
-/// column containing it. Returns the worst margin use per level.
+/// columns around `samples / 250` places: every height inside
+/// [`TerrainField::height_range`], and every finer column top within
+/// [`TerrainField::bound_margins`] of the coarser column containing it.
+/// Returns the worst margin use per level.
 pub fn check_field(planet: &Planet, samples: u32) -> Result<Vec<i32>, String> {
     let grid = *planet.grid();
     let field = planet.field();
     let margins = field.bound_margins();
     let (lo, hi) = field.height_range();
-    let mut rng = 0x2545_F491_4F6C_DD1Du64;
-    let mut next = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
-    };
+    let mut spots = Spots::new(
+        &grid,
+        (samples as usize / 250).max(4),
+        samples as usize,
+        0x2545_F491_4F6C_DD1D,
+    );
     let mut worst = vec![i32::MIN; grid.levels() as usize];
     for _ in 0..samples {
-        let level = 1 + (next() % u64::from(grid.levels() - 1)) as u32;
-        let cells = (grid.cells() >> level).max(1) as u64;
-        let face = if grid.is_plane() {
-            PLANE_FACE
-        } else {
-            (next() % 6) as u8
-        };
-        let (i, j) = ((next() % cells) as i32, (next() % cells) as i32);
-        let height = planet.column_height(face, i, j, level);
+        let level = 1 + spots.below(grid.levels() as i32 - 1) as u32;
+        let (face, i, j) = spots.column();
+        let (ci, cj) = (i >> level, j >> level);
+        let height = planet.column_height(face, ci, cj, level);
         if height < lo || height > hi {
             return Err(format!(
-                "level {level} column ({face}, {i}, {j}): height {height} outside {lo}..={hi}"
+                "level {level} column ({face}, {ci}, {cj}): height {height} outside {lo}..={hi}"
             ));
         }
         let top = top_cells(&grid, height, level);
         for _ in 0..6 {
-            let finer = (next() % u64::from(level)) as u32;
+            let finer = spots.below(level as i32) as u32;
+            // Another column of the coarse one, not further than a spot
+            // reaches.
+            let near = 1i32 << level.min(12);
+            let fi = ((i & !(near - 1)) + spots.below(near)) >> finer;
+            let fj = ((j & !(near - 1)) + spots.below(near)) >> finer;
             let shift = level - finer;
-            let fi = (i << shift) + (next() % (1u64 << shift)) as i32;
-            let fj = (j << shift) + (next() % (1u64 << shift)) as i32;
             let fine = planet.column_top(face, fi, fj, finer);
             let excess = (((fine - 1) >> shift) + 1) - top;
             worst[level as usize] = worst[level as usize].max(excess);
             if excess > margins[level as usize] {
                 return Err(format!(
-                    "level {level} column ({face}, {i}, {j}): a level {finer} top rises {excess} cells, margin {}",
+                    "level {level} column ({face}, {ci}, {cj}): a level {finer} top rises {excess} cells, margin {}",
                     margins[level as usize]
                 ));
             }

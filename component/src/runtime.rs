@@ -6,9 +6,10 @@
 //! the renderer). The world is built on the runtime's own worker thread,
 //! never on the game or render thread: a journal that only grew extends a
 //! copy of the world shown (its new edits counted for block events), one
-//! whose latest edits were undone undoes them in a copy, anything else (a
-//! new recipe, a loaded level) rebuilds it, restoring the chunks a save kept
-//! of its edits. Until a build lands, readers see the last world built; a
+//! that parts from the one shown undoes back to where they part and goes on
+//! from there, anything else (a new recipe, a loaded level) rebuilds it. A
+//! loaded level's edits are read from their file first
+//! ([`crate::edit_files`]). Until a build lands, readers see the last world built; a
 //! source that does not build keeps it, and says why.
 //!
 //! [`VoxelWorlds`] is the scene subsystem that drives them: it keeps
@@ -23,7 +24,7 @@
 //! ([`helio_pass_voxel_planet::engine::VOXEL_FRAME`], [`publish_payload`],
 //! which the plugin's root crate registers),
 //! each with its look and what its runtime asks of the drawn world (picks
-//! along rays, a save's kept chunks). The pass answers into the runtime's
+//! along rays). The pass answers into the runtime's
 //! inbox.
 
 use std::collections::VecDeque;
@@ -31,13 +32,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, Vec3};
-use helio_pass_voxel_planet::chunks::KeptChunks;
 use helio_pass_voxel_planet::edit_yield::EditYield;
 use helio_pass_voxel_planet::engine::{
-    PickHit, PickRequest, PlanetFrame, VolumeAnswer, VolumeAnswers, VolumeFrame, VolumeRequests,
+    PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
+use helio_pass_voxel_planet::fingerprint::grid_fingerprint;
 use helio_pass_voxel_planet::queries::WorldQueries;
-use helio_pass_voxel_planet::snapshot::grid_fingerprint;
 use helio_pass_voxel_planet::terrain::{TerrainAppearance, material};
 use helio_pass_voxel_planet::{Brush, Planet, VoxelVolume};
 use helio_voxel_data::VoxelEditJournal;
@@ -60,13 +60,11 @@ pub struct WorldTarget {
     pub edits: VoxelEditJournal,
 }
 
-/// A built world: the target it was built for, the world, and the chunks a
-/// save kept of its edits (restored by copy when it is drawn).
+/// A built world: the target it was built for (its edits read) and the world.
 #[derive(Clone)]
 pub struct BuiltWorld {
     pub target: WorldTarget,
     pub planet: Arc<Planet>,
-    pub kept: Option<Arc<KeptChunks>>,
 }
 
 struct Request {
@@ -76,7 +74,28 @@ struct Request {
 
 /// A build's outcome: the world and the edits it applied to its base, or
 /// why it has none.
-type Built = Result<(BuiltWorld, Applied), String>;
+type Built = Result<(BuiltWorld, Applied), Failed>;
+
+/// Why a target has no world.
+#[derive(Debug)]
+struct Failed {
+    reason: String,
+    /// Whether building it again later may do: its edits' file was not there
+    /// or not whole (a shared project's, still on its way).
+    again: bool,
+}
+
+impl From<String> for Failed {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            again: false,
+        }
+    }
+}
+
+/// How long a build that may do later waits.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// The edits a build applied, in order, and the world they were applied to:
 /// what they changed is counted from it once the world is shown
@@ -97,6 +116,8 @@ struct State {
     /// failed to build (not built again), or `None` when the terrain's
     /// description itself is invalid.
     rejected: Option<(Option<WorldTarget>, String)>,
+    /// When the target that failed is worth building again.
+    again: Option<Instant>,
 }
 
 /// What the runtime asks of the drawn world, and the answers in hand.
@@ -107,11 +128,6 @@ struct Asked {
     /// Answered picks not yet taken, by id.
     answered: Vec<(u64, Option<PickHit>)>,
     next_pick: u64,
-    /// A save's request for the kept chunks, and the answer: the world
-    /// they are valid for and the chunks.
-    keep: Option<u64>,
-    next_keep: u64,
-    kept: Option<(u64, Arc<Planet>, KeptChunks)>,
 }
 
 /// Job queued onto the shared [`Voxel world builder`] service.
@@ -339,19 +355,10 @@ impl TerrainWorld {
             return;
         }
         let mut asked = lock(&self.asked);
-        for answer in answers {
-            match answer {
-                VolumeAnswer::Pick(result) => {
-                    if asked.picks.iter().any(|p| p.id == result.id) {
-                        asked.picks.retain(|p| p.id != result.id);
-                        asked.answered.push((result.id, result.hit));
-                    }
-                }
-                VolumeAnswer::Kept { id, planet, chunks } => {
-                    if asked.keep == Some(id) {
-                        asked.kept = Some((id, planet, chunks));
-                    }
-                }
+        for result in answers {
+            if asked.picks.iter().any(|p| p.id == result.id) {
+                asked.picks.retain(|p| p.id != result.id);
+                asked.answered.push((result.id, result.hit));
             }
         }
     }
@@ -363,54 +370,7 @@ impl TerrainWorld {
         let asked = lock(&self.asked);
         VolumeRequests {
             picks: asked.picks.clone(),
-            keep: asked.keep,
             answers: Some(self.answers.clone()),
-        }
-    }
-
-    /// The drawn world's resident edited chunks for a save, with the
-    /// journal they are valid for, waiting up to `timeout` for the renderer
-    /// to pack them (`None`: nothing draws the terrain, or no answer in
-    /// time). Call it off the render thread, holding no scene lock: frames
-    /// must keep coming to answer.
-    pub fn kept_chunks(&self, timeout: Duration) -> Option<(VoxelEditJournal, KeptChunks)> {
-        let deadline = Instant::now() + timeout;
-        let ask = |asked: &mut Asked| {
-            asked.next_keep += 1;
-            asked.keep = Some(asked.next_keep);
-            asked.kept = None;
-        };
-        ask(&mut lock(&self.asked));
-        loop {
-            self.take_answers();
-            let answer = {
-                let mut asked = lock(&self.asked);
-                match asked.kept.take() {
-                    Some((_, planet, chunks)) => {
-                        // For the world shown; another world since: ask again.
-                        let built = self.shown().filter(|b| Arc::ptr_eq(&b.planet, &planet));
-                        match built {
-                            Some(built) => {
-                                asked.keep = None;
-                                Some((built.target.edits.clone(), chunks))
-                            }
-                            None => {
-                                ask(&mut asked);
-                                None
-                            }
-                        }
-                    }
-                    None => None,
-                }
-            };
-            if answer.is_some() {
-                return answer;
-            }
-            if Instant::now() >= deadline {
-                lock(&self.asked).keep = None;
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -446,10 +406,7 @@ impl TerrainWorld {
     /// Whether anything is still on its way: a world building, its edits
     /// counted, sculpt samples or requests waiting on the renderer.
     pub fn settling(&self) -> bool {
-        let asked = {
-            let asked = lock(&self.asked);
-            asked.keep.is_some() || !asked.picks.is_empty()
-        };
+        let asked = !lock(&self.asked).picks.is_empty();
         asked || self.building() || self.counting() || self.strokes().waiting()
     }
 
@@ -525,6 +482,7 @@ impl TerrainWorld {
         }
         for result in landed {
             state.building = None;
+            state.again = None;
             match result.built {
                 Ok((world, applied)) => {
                     state.rejected = None;
@@ -541,10 +499,25 @@ impl TerrainWorld {
                         self.count(base, brushes);
                     }
                 }
-                Err(error) => state.rejected = Some((Some(result.target), error)),
+                Err(failed) => {
+                    state.again = failed.again.then(|| Instant::now() + AGAIN);
+                    state.rejected = Some((Some(result.target), failed.reason));
+                }
             }
         }
         true
+    }
+
+    /// Whether the target that failed is due to be asked for again (it may be
+    /// from here on).
+    fn again(&self) -> bool {
+        let mut state = lock(&self.state);
+        let due = state.again.is_some_and(|at| at <= Instant::now());
+        if due {
+            state.again = None;
+            state.rejected = None;
+        }
+        due
     }
 
     /// Count what `brushes` change, applied to `base` in order, off this
@@ -591,7 +564,7 @@ const BUILDER_STOPPED: &str = "the voxel world builder stopped";
 /// world shown stays). Nothing a build left half done is read again: it
 /// works on its own copy of the world, and the caches copies share hold
 /// whole entries only.
-fn guarded<T>(build: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn guarded<T>(build: impl FnOnce() -> Result<T, Failed>) -> Result<T, Failed> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).unwrap_or_else(|panic| {
         let reason = panic
             .downcast_ref::<&str>()
@@ -599,54 +572,53 @@ fn guarded<T>(build: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".into());
         tracing::error!("Voxel world builder panicked: {reason}");
-        Err(format!("the voxel world could not be built: {reason}"))
+        Err(format!("the voxel world could not be built: {reason}").into())
     })
 }
 
-/// The world `target` describes: `base` extended by the edits appended to
-/// its journal, or with its latest edits undone, or built anew.
+/// The world `target` describes: `base` with its edits undone back to where
+/// the two part and the target's applied from there, or built anew.
 fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
     let started = Instant::now();
-    let base = base.filter(|b| b.target.source == target.source);
+    let mut target = target.clone();
+    if !base.is_some_and(|base| target.edits.read_from(&base.target.edits)) {
+        crate::edit_files::read(&mut target.edits).map_err(|reason| Failed {
+            reason,
+            again: true,
+        })?;
+    }
     let edits = &target.edits;
-    let (planet, how, kept, applied) = match base {
-        Some(base) if edits.starts_with(&base.target.edits) => {
+    let shared = base
+        .filter(|base| base.target.source == target.source)
+        .and_then(|base| {
+            let alike = edits.common(&base.target.edits)?;
+            let undone = base.target.edits.len() - alike;
+            (undone <= base.planet.edits().undoable()).then_some((base, alike, undone))
+        });
+    let (planet, how, applied) = match shared {
+        Some((base, alike, undone)) => {
             let mut planet = (*base.planet).clone();
-            let brushes: Vec<Brush> = edits
-                .iter_from(base.target.edits.len())
-                .map(planet_brush)
-                .collect();
-            for brush in &brushes {
-                planet.apply(*brush)?;
+            for _ in 0..undone {
+                planet.undo().ok_or_else(|| {
+                    "the voxel world's latest edits could not be undone".to_owned()
+                })?;
             }
-            let applied = Some((base.planet.clone(), brushes));
-            (planet, "extended", base.kept.clone(), applied)
+            let brushes: Vec<Brush> = edits.iter_from(alike).map(planet_brush).collect();
+            planet.apply_all(&brushes)?;
+            // What new edits change is counted; edits that others' came
+            // before were counted when they were new.
+            let new = undone == 0;
+            (
+                planet,
+                "changed",
+                new.then(|| (base.planet.clone(), brushes)),
+            )
         }
-        // An undo removes the latest edits: undone in the world while it
-        // still can (`Edits::undoable`), not rebuilt from every edit.
-        Some(base)
-            if base.target.edits.starts_with(edits)
-                && base.target.edits.len() - edits.len() <= base.planet.edits().undoable() =>
-        {
-            let mut planet = (*base.planet).clone();
-            for _ in edits.len()..base.target.edits.len() {
-                planet
-                    .undo()
-                    .ok_or("the voxel world's latest edits could not be undone")?;
-            }
-            (planet, "undone", base.kept.clone(), None)
-        }
-        // A new world: the chunks a save kept of these edits restore by
-        // copy (the drawn world follows extended and undone ones).
-        _ => {
-            let kept = edits.kept_chunks().and_then(|kept| {
-                KeptChunks::from_bytes(&kept.bytes)
-                    .map_err(|e| tracing::warn!("Voxel kept chunks not loaded: {e}"))
-                    .ok()
-            });
-            let planet = journal_planet(target.source.grown(), edits)?;
-            (planet, "rebuilt", kept.map(Arc::new), None)
-        }
+        None => (
+            journal_planet(target.source.grown(), edits)?,
+            "rebuilt",
+            None,
+        ),
     };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     if ms >= 20.0 {
@@ -654,9 +626,8 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
     }
     Ok((
         BuiltWorld {
-            target: target.clone(),
+            target,
             planet: Arc::new(planet),
-            kept,
         },
         applied,
     ))
@@ -767,7 +738,7 @@ impl VoxelWorlds {
             .collect();
         let mut landed = false;
         for (entity, runtime) in &runtimes {
-            landed |= runtime.receive();
+            landed |= runtime.receive() | runtime.again();
             queue_events(world, *entity, runtime.counted());
         }
         if landed || self.revision != Some(world.revision()) {
@@ -886,9 +857,7 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
         volumes.push(VolumeFrame {
             volume: VoxelVolume::new(entity.bits(), built.planet.clone(), transform)
                 .in_space(pulsar_scene_model::frames::space_of(world, owner)),
-            kept: built.kept.clone(),
             appearance,
-            smoothing: terrain.smoothness,
             requests: runtime.volume_requests(),
         });
     }
@@ -1006,7 +975,7 @@ mod tests {
             counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match target.source.recipe.terrain.seed {
                 1 => panic!("the ground gave way"),
-                seed => Err(format!("seed {seed} refused")),
+                seed => Err(format!("seed {seed} refused").into()),
             }
         });
         world.want(target(1));
@@ -1060,15 +1029,17 @@ mod tests {
         let mut dug = target(1);
         // Big enough that counting them takes a while.
         let radii: Vec<f64> = (0..200).map(|n| 1.6 + f64::from(n % 5) * 0.1).collect();
-        dug.edits
-            .extend(radii.iter().enumerate().map(|(n, &radius)| VoxelBrushEdit {
+        dug.edits.extend(
+            0,
+            radii.iter().enumerate().map(|(n, &radius)| VoxelBrushEdit {
                 center: (ground + DVec3::X * n as f64 * 4.0).to_array(),
                 radius,
                 shape: VoxelBrushShape::Sphere,
                 op: VoxelBrushOp::Remove,
                 material: 0,
                 height: 0.0,
-            }));
+            }),
+        );
         world.want(dug.clone());
         land(&world);
         assert!(world.shown().is_some_and(|shown| shown.target == dug));
@@ -1083,7 +1054,7 @@ mod tests {
         let mut replay = (*first).clone();
         let expected: Vec<EditYield> = dug
             .edits
-            .listed()
+            .iter_from(0)
             .map(|edit| replay.apply_counted(planet_brush(edit)).unwrap().1)
             .collect();
         assert_eq!(counted, expected);

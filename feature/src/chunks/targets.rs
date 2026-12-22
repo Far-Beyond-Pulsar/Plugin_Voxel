@@ -1,7 +1,4 @@
-use super::{
-    sun_pages, DrawParams, ReachSlot, ReachState, BURIED_BYTES, CHUNKS_START, CULL_BYTES,
-    MAX_VOLUMES,
-};
+use super::{sun_pages, CopySlot, CopyState, DrawParams, CHUNKS_START, CULL_BYTES, MAX_VOLUMES};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use rustc_hash::FxHashMap;
 
@@ -18,7 +15,7 @@ pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 
 /// A frame's self-describing page request buffer on its way back.
 pub(super) struct RequestSlot {
-    pub(super) slot: ReachSlot,
+    pub(super) slot: CopySlot,
 }
 
 /// The sun's occlusion by the terrain (`ChunkWorld::draw_sun_occlusion`,
@@ -35,7 +32,6 @@ pub(super) struct SunOcclusion {
     pub(super) cull_bins: wgpu::Buffer,
     pub(super) draw_list: wgpu::Buffer,
     pub(super) seed_args: wgpu::Buffer,
-    pub(super) buried: wgpu::Buffer,
     pub(super) counters: wgpu::Buffer,
     pub(super) targets: OrthoTargets,
     pub(super) atlas: wgpu::Texture,
@@ -95,7 +91,6 @@ impl SunOcclusion {
             cull_bins: buffer("chunk sun cull bins", max_chunks * 4, s),
             draw_list: buffer("chunk sun draw list", max_chunks * 4, s),
             seed_args: buffer("chunk sun seed draws", 32, s | wgpu::BufferUsages::INDIRECT),
-            buried: buffer("chunk sun buried hits", BURIED_BYTES, s),
             counters: buffer("chunk sun counters", 1024, s),
             targets: OrthoTargets::new(device, [OCCLUSION_VIEW; 2]),
             atlas_view: view(&atlas),
@@ -128,14 +123,13 @@ impl SunOcclusion {
             },
             request_slots: (0..3)
                 .map(|_| RequestSlot {
-                    slot: ReachSlot {
+                    slot: CopySlot {
                         buffer: buffer(
                             "chunk sun occlusion requests read",
                             so::SUN_OCCLUSION_REQUEST_BYTES,
                             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                         ),
-                        state: ReachState::Free,
-                        bytes: so::SUN_OCCLUSION_REQUEST_BYTES,
+                        state: CopyState::Free,
                     },
                 })
                 .collect(),
@@ -247,8 +241,7 @@ pub(super) struct TraceTextures<'a> {
 }
 
 /// What one view's trace binds of its own (`ChunkWorld::trace_view`): its
-/// parameters, cull state, bins and draw list, seed draws, the Buried nodes
-/// its rays met and its counters.
+/// parameters, cull state, bins and draw list, seed draws and counters.
 #[derive(Clone, Copy)]
 pub(super) struct ViewBuffers<'a> {
     pub(super) params: &'a wgpu::Buffer,
@@ -256,7 +249,6 @@ pub(super) struct ViewBuffers<'a> {
     pub(super) cull_bins: &'a wgpu::Buffer,
     pub(super) draw_list: &'a wgpu::Buffer,
     pub(super) seed_args: &'a wgpu::Buffer,
-    pub(super) buried: &'a wgpu::Buffer,
     pub(super) counters: &'a wgpu::Buffer,
     pub(super) motions: &'a wgpu::Buffer,
 }
@@ -447,7 +439,6 @@ pub struct CaptureState {
     pub(super) cull_bins: wgpu::Buffer,
     pub(super) draw_list: wgpu::Buffer,
     pub(super) seed_args: wgpu::Buffer,
-    pub(super) buried: wgpu::Buffer,
     pub(super) motions: wgpu::Buffer,
     pub(super) slot_capacity: usize,
     pub(super) pool_version: (usize, u32, u64, u64),
@@ -485,7 +476,6 @@ impl CaptureState {
                 32,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             ),
-            buried: buffer("voxel capture buried", 32, s),
             motions: buffer("voxel capture motions", MAX_VOLUMES as u64 * 64, s),
             slot_capacity,
             pool_version: (0, 0, 0, 0),

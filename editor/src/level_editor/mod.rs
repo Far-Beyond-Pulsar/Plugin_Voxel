@@ -6,8 +6,8 @@
 //!   interaction the editor polls and finishes before undo);
 //! - the **Terrain** tool mode ([`terrain`]): a ready-made world in one
 //!   click ([`add_world`], one undoable command) and the level's terrains;
-//! - what a level save does first ([`save`]): fold old edits into the
-//!   journals' bases, keep the renderer's chunks of the edits;
+//! - what a level save does first ([`save`]): the new edits go to the
+//!   terrains' files beside the level;
 //! - choosing a terrain's generator attaches its settings
 //!   (`voxel_component::world::ensure_generator_settings`, the component's
 //!   method);
@@ -51,11 +51,10 @@ pub fn finish_stroke(state: &mut LevelEditorState, force: bool) {
     state::VoxelStroke::finish(state, force);
 }
 
-/// What a level save does first: fold old edits into the journals' bases
-/// and keep the renderer's chunks of the edits ([`save`]).
-pub fn before_save(scene: &engine_backend::scene::SharedScene) {
-    save::compact_voxel_journals(scene);
-    save::keep_voxel_chunks(scene);
+/// What a level save does first: the new edits go to the terrains' files
+/// beside the level ([`save`]).
+pub fn before_save(scene: &engine_backend::scene::SharedScene, level: &std::path::Path) {
+    save::write_edits(scene, level);
 }
 
 /// The terrain's class, whose `generator` property [`generator_changed`]
