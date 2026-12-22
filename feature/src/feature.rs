@@ -121,6 +121,15 @@ impl Feature for VoxelFeature {
                         build.graph.add_pass(Box::new(pass));
                         return Ok(());
                     }
+                    // The terrain's occlusion of the sun is the world's, not
+                    // this view's: captures read it from this graph.
+                    for name in [
+                        helio_light_api::SUN_OCCLUSION_MAPS,
+                        helio_light_api::SUN_OCCLUSION_PAGES,
+                        helio_light_api::SUN_OCCLUSION_FRAME,
+                    ] {
+                        build.graph.declare_frame_resource(name);
+                    }
                     let mut pass = ChunkPass::new(settings.residency)
                         .with_capacity(settings.capacity)
                         .with_lighting(settings.lighting);
