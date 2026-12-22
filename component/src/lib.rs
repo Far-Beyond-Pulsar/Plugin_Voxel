@@ -39,6 +39,15 @@ pub use helio_voxel_data as data;
 
 use helio_pass_voxel_planet::terrain::material;
 
+/// Who makes edits here, by which a journal tells them from others' made at
+/// once ([`data::EditKey`]): drawn once a process, which nobody shares.
+pub fn author() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    static AUTHOR: std::sync::LazyLock<u32> =
+        std::sync::LazyLock::new(|| RandomState::new().hash_one(0) as u32);
+    *AUTHOR
+}
+
 /// The voxel feature: the chunk terrain at the G-buffer, its sun, its ray
 /// stream tracer, foliage ground and water terrain.
 pub fn render_features() -> helio_feature_api::FeatureSet {

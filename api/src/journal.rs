@@ -7,7 +7,7 @@
 //! at the same time both arrive, and every copy orders them the same.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,28 +17,19 @@ use crate::edit_file::{self, Filed};
 /// Edits per shared chunk of a [`VoxelEditJournal`].
 const JOURNAL_CHUNK: usize = 1024;
 
-/// An edit's name in its journal: its order, then who made it, so edits
-/// made at once by two people have two names and one order.
+/// An edit's name in its journal: its order, then who made it (0: not
+/// known), so edits made at once by two people have two names and one order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EditKey {
     order: u32,
     author: u32,
 }
 
-/// Who makes edits here: drawn once a process, which nobody shares.
-fn author() -> u32 {
-    static AUTHOR: OnceLock<u32> = OnceLock::new();
-    *AUTHOR.get_or_init(|| {
-        use std::hash::{BuildHasher, Hasher};
-        std::hash::RandomState::new().build_hasher().finish() as u32
-    })
-}
-
 impl EditKey {
-    fn after(last: Option<Self>, unread: usize) -> Self {
+    fn after(last: Option<Self>, unread: usize, author: u32) -> Self {
         Self {
             order: last.map_or(unread as u32, |k| k.order.saturating_add(1)),
-            author: author(),
+            author,
         }
     }
     fn parse(text: &str) -> Option<Self> {
@@ -170,13 +161,12 @@ impl VoxelEditJournal {
     pub fn last_key(&self) -> Option<EditKey> {
         self.chunks.last()?.last().map(|e| e.key)
     }
-    /// The edits made here (by this process) after the one named `since`,
-    /// with their names.
-    pub fn own_since(&self, since: Option<EditKey>) -> Vec<(EditKey, VoxelBrushEdit)> {
+    /// The edits `author` made after the one named `since`, with their names.
+    pub fn since_by(&self, since: Option<EditKey>, author: u32) -> Vec<(EditKey, VoxelBrushEdit)> {
         let newest = self.chunks.iter().rev().flat_map(|c| c.iter().rev());
         let mut own: Vec<_> = newest
             .take_while(|e| Some(e.key) > since)
-            .filter(|e| e.key.author == author())
+            .filter(|e| e.key.author == author)
             .map(|e| (e.key, e.edit))
             .collect();
         own.reverse();
@@ -210,10 +200,15 @@ impl VoxelEditJournal {
         chunk.push(Entry { key, edit, hash });
         self.len += 1;
     }
-    pub fn push(&mut self, edit: VoxelBrushEdit) {
+    /// Add `author`'s edit after all others.
+    pub fn push(&mut self, author: u32, edit: VoxelBrushEdit) {
         let last = self.len.checked_sub(1).and_then(|i| self.entry(i));
-        let key = EditKey::after(last.map(|e| e.key), self.unread);
+        let key = EditKey::after(last.map(|e| e.key), self.unread, author);
         self.put(key, edit);
+    }
+    /// Add `author`'s edits after all others.
+    pub fn extend(&mut self, author: u32, edits: impl IntoIterator<Item = VoxelBrushEdit>) {
+        edits.into_iter().for_each(|edit| self.push(author, edit));
     }
     /// Remove the newest edit (never an unread one).
     pub fn pop(&mut self) -> Option<VoxelBrushEdit> {
@@ -444,14 +439,8 @@ impl std::fmt::Debug for VoxelEditJournal {
 impl FromIterator<VoxelBrushEdit> for VoxelEditJournal {
     fn from_iter<I: IntoIterator<Item = VoxelBrushEdit>>(edits: I) -> Self {
         let mut journal = Self::default();
-        journal.extend(edits);
+        journal.extend(0, edits);
         journal
-    }
-}
-
-impl Extend<VoxelBrushEdit> for VoxelEditJournal {
-    fn extend<I: IntoIterator<Item = VoxelBrushEdit>>(&mut self, edits: I) {
-        edits.into_iter().for_each(|edit| self.push(edit));
     }
 }
 
@@ -516,7 +505,7 @@ impl<'de> Deserialize<'de> for VoxelEditJournal {
             ..Self::default()
         };
         match saved.edits {
-            Listed::Plain(edits) => journal.extend(edits),
+            Listed::Plain(edits) => journal.extend(0, edits),
             Listed::Keyed(edits) => {
                 for (key, record) in edits {
                     let key = EditKey::parse(&key)
@@ -567,13 +556,13 @@ mod tests {
     fn journals_compare_by_prefix_and_keep_each_grids_edits() {
         let a: VoxelEditJournal = (0..3000).map(|k| edit(k as f64)).collect();
         let mut b = a.clone();
-        b.push(edit(-1.0));
+        b.push(0, edit(-1.0));
         assert!(b.starts_with(&a) && !a.starts_with(&b) && a != b);
         assert_eq!((a.common(&b), b.common(&a)), (Some(3000), Some(3000)));
         assert_eq!(b.pop(), Some(edit(-1.0)));
         assert_eq!(a, b);
         b.pop();
-        b.push(edit(12345.0));
+        b.push(0, edit(12345.0));
         assert!(!b.starts_with(&a), "a changed edit is no longer a prefix");
         assert_eq!(b.common(&a), Some(2999));
         assert_eq!(a.get(2999), Some(&edit(2999.0)));
@@ -584,7 +573,7 @@ mod tests {
         let on_six = a.clone();
         assert!(a.on_grid(7), "edits of another grid are set aside");
         assert_eq!((a.grid(), a.len(), a.set_aside()), (7, 0, 3000));
-        a.extend((0..3).map(|k| edit(k as f64)));
+        a.extend(0, (0..3).map(|k| edit(k as f64)));
         assert!(!a.on_grid(7));
         assert_eq!(saved(&a), a);
         let mut other = saved(&a);
@@ -607,7 +596,7 @@ mod tests {
         let mut file = None;
         write(&mut j, &mut file);
         assert_eq!((j.unfiled(), j.unread()), (0, 0));
-        j.push(edit(-1.0));
+        j.push(0, edit(-1.0));
         let json = serde_json::to_value(&j).unwrap();
         assert_eq!(json["edits"].as_object().unwrap().len(), 1);
 
@@ -617,7 +606,7 @@ mod tests {
         assert_eq!(loaded, j);
         assert!(loaded.get(2499).is_none() && loaded.get(2500).is_some());
         assert_eq!(loaded.common(&j), Some(2501));
-        loaded.push(edit(-2.0));
+        loaded.push(0, edit(-2.0));
         assert!(loaded.starts_with(&j));
         assert_eq!(
             (loaded.pop(), loaded.pop()),
@@ -649,7 +638,7 @@ mod tests {
         }
         assert_eq!((j.filed().unwrap().edits, j.unfiled()), (60, 0));
         let undone = saved(&j);
-        j.extend((500..510).map(|k| edit(k as f64)));
+        j.extend(0, (500..510).map(|k| edit(k as f64)));
         assert_eq!(j.unfiled(), 10);
         let before = file.clone().unwrap();
         write(&mut j, &mut file);
@@ -701,13 +690,14 @@ mod tests {
         let xs: Vec<_> = j.iter_from(10).copied().collect();
         assert_eq!(xs[..2], [edit(100.0), edit(200.0)]);
         // The first person's stroke is undone, the other's stays.
-        let first: Vec<EditKey> = j.keys_from(10).into_iter().step_by(2).collect();
+        let (first, _): (Vec<EditKey>, Vec<_>) = j.since_by(base.last_key(), 1).into_iter().unzip();
+        assert!(j.keys_from(10).into_iter().step_by(2).eq(first.clone()));
         assert!(j.remove(&first));
         assert!(j.iter_from(10).eq(&[edit(200.0), edit(201.0), edit(202.0)]));
         assert!(!j.remove(&first), "already undone");
         assert_eq!(j.len(), 13);
         // A new edit comes after everyone's.
-        j.push(edit(1.0));
+        j.push(0, edit(1.0));
         assert_eq!(saved(&j).get(13), Some(&edit(1.0)));
     }
 
