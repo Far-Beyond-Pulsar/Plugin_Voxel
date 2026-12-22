@@ -443,7 +443,12 @@ fn foliage_grows_on_the_voxel_ground() {
         sorted(again) == sorted(blades.clone()),
         "blades changed under a still camera"
     );
-    // Placed again against the same ground: the same tufts (in any order).
+    // Placed again against the same ground: the same tufts (in any order),
+    // each blade within a step of its packed height. That is a 16-bit float
+    // about its tile's middle, so up to 2 mm where a tile rises 4 m, and a
+    // hit's last bits (its walk may start elsewhere, or cross the ground at
+    // another level) can fall on either side of a step.
+    const HEIGHT_STEP: f64 = 0.002;
     {
         let link = h
             .renderer
@@ -454,27 +459,49 @@ fn foliage_grows_on_the_voxel_ground() {
     }
     h.run(&shared, eye, forward, 12);
     let (replaced, _) = h.blades(eye);
-    let (replaced, before) = (sorted(replaced), sorted(blades.clone()));
-    let moved = replaced.iter().zip(&before).filter(|(a, b)| a != b).count();
-    eprintln!(
-        "placed again: {} blades against {}, {moved} differ",
-        replaced.len(),
-        before.len()
-    );
-    for (a, b) in replaced.iter().zip(&before).filter(|(a, b)| a != b).take(8) {
-        let d = a.root - b.root;
-        eprintln!(
-            "  type {} for {}, {:.1} m from the eye: {:.4} m up, {:.4} m beside",
-            a.kind,
-            b.kind,
-            (b.root - eye).length(),
-            d.dot(up),
-            (d - up * d.dot(up)).length()
-        );
+    assert_eq!(replaced.len(), blades.len(), "blades came or went");
+    let key = |b: &Blade| (b.kind, b.root.to_array().map(f64::to_bits));
+    // What is not there to the bit, before and after.
+    let mut counts = std::collections::HashMap::<_, i32>::new();
+    for b in &replaced {
+        *counts.entry(key(b)).or_default() += 1;
     }
+    let mut gone = Vec::new();
+    for b in &blades {
+        let n = counts.entry(key(b)).or_default();
+        *n -= 1;
+        if *n < 0 {
+            gone.push(*b);
+        }
+    }
+    let mut came = Vec::new();
+    for b in &replaced {
+        let n = counts.get_mut(&key(b)).unwrap();
+        if *n > 0 {
+            *n -= 1;
+            came.push(*b);
+        }
+    }
+    let mut furthest = 0.0f64;
+    for b in &gone {
+        let (n, d) = came
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == b.kind)
+            .map(|(n, a)| (n, (a.root - b.root).length()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a blade for each that went");
+        came.swap_remove(n);
+        furthest = furthest.max(d);
+    }
+    eprintln!(
+        "placed again: {} blades, {} not to the bit, the furthest {furthest:.6} m off",
+        replaced.len(),
+        gone.len()
+    );
     assert!(
-        replaced == before,
-        "placing the same ground again changed {moved} blades"
+        furthest <= HEIGHT_STEP,
+        "placing the same ground again moved a blade {furthest} m"
     );
 
     // A dig 3 m in front: the blades over it go within a few frames of its chunks.
