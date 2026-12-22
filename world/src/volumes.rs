@@ -11,6 +11,7 @@
 use crate::grid::{Grid, DOMAIN_UNIT};
 use crate::landform::noise_quantile;
 use crate::noise::{hash3, noise, scale, ONE};
+use crate::smooth::{CELL, FAR};
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
 use serde::{Deserialize, Serialize};
@@ -323,19 +324,20 @@ impl Primitive {
             self.rv + ((self.rv * roughness * 3) >> 9) + (self.rv >> 5) + 2,
         )
     }
-    /// Whether its horizontal box (reach included) holds `(x, y)`.
-    pub fn covers(&self, x: i64, y: i64, roughness: i32) -> bool {
+    /// Whether its horizontal box (reach and `margin` included) holds
+    /// `(x, y)`.
+    pub fn covers(&self, x: i64, y: i64, roughness: i32, margin: i32) -> bool {
         let (h, _) = self.reach(roughness);
-        let h = i64::from(h);
+        let h = i64::from(h + margin);
         x >= self.a[0].min(self.b[0]) - h
             && x <= self.a[0].max(self.b[0]) + h
             && y >= self.a[1].min(self.b[1]) - h
             && y <= self.a[1].max(self.b[1]) + h
     }
-    /// Lowest and highest Q2 layer it may carve.
-    pub fn z_range(&self, roughness: i32) -> (i64, i64) {
+    /// Lowest and highest Q2 layer it may carve, `margin` past it.
+    pub fn z_range(&self, roughness: i32, margin: i32) -> (i64, i64) {
         let (_, v) = self.reach(roughness);
-        let v = i64::from(v);
+        let v = i64::from(v + margin);
         (self.a[2].min(self.b[2]) - v, self.a[2].max(self.b[2]) + v)
     }
     /// The GPU's words (`tile_caves`), relative to Q2 horizontal origin
@@ -352,6 +354,21 @@ impl Primitive {
             self.inv_v() | (self.floor << 16) | ((self.flags as i32) << 28),
         ]
     }
+}
+
+/// A sample in a capsule's frame ([`VolumeLayer::within`]).
+struct Within {
+    /// The radius the depth leaves, and its roughness; no wall reaches
+    /// `outer` (Q2).
+    r: i32,
+    rough: i32,
+    outer: i32,
+    /// Height over the floor (`i32::MAX`: none).
+    over_floor: i32,
+    /// From the axis, the vertical stretched to the horizontal radius.
+    q: [i32; 3],
+    /// The sample, where the walls' noise reads it.
+    at: IVec3,
 }
 
 /// Where a region's network reads the ground.
@@ -734,20 +751,39 @@ impl VolumeLayer {
         out
     }
 
-    /// Whether level cell `k` (centre `(x, y)`, Q2) of a column of field
-    /// height `height` is carved by `p` (`volume_carves` in WGSL).
-    pub fn carves(&self, p: &Primitive, x: i64, y: i64, k: i32, level: u32, height: i32) -> bool {
+    /// How far (Q2) past a cave's walls its samples read it: two level
+    /// cells in a smooth world, whose samples keep distances to them.
+    pub fn margin(&self, level: u32) -> i32 {
+        if self.grid.is_smooth() {
+            8 << level.min(24)
+        } else {
+            0
+        }
+    }
+
+    /// Level cell `k`'s sample (at `(x, y)`, Q2) of a column of field height
+    /// `height` in `p`'s frame; `None` where `p` cannot reach it.
+    fn within(
+        &self,
+        p: &Primitive,
+        x: i64,
+        y: i64,
+        k: i32,
+        level: u32,
+        height: i32,
+    ) -> Option<Within> {
         let rough = self.roughness();
+        let margin = self.margin(level);
         let zc = self.grid.sample_half(k, level).wrapping_mul(2);
-        let (lo, hi) = p.z_range(rough);
-        if !p.covers(x, y, rough) || i64::from(zc) < lo || i64::from(zc) > hi {
-            return false;
+        let (lo, hi) = p.z_range(rough, margin);
+        if !p.covers(x, y, rough, margin) || i64::from(zc) < lo || i64::from(zc) > hi {
+            return None;
         }
         let hq = height.wrapping_mul(4).div_euclid(self.k.bounds[2]);
         let depth = hq.wrapping_sub(zc);
         let (cover, max_depth) = (self.k.bounds[0], self.k.bounds[1]);
         if depth > max_depth {
-            return false;
+            return None;
         }
         // The radius narrows (Q8) under the cover, except along entrances,
         // and over the deepest cells.
@@ -758,9 +794,9 @@ impl VolumeLayer {
         }
         let taper = (max_depth / 16).max(4);
         s = s.min(((max_depth - depth).min(taper) << 8) / taper);
-        let r_eff = (p.r * s) >> 8;
-        if r_eff <= 0 {
-            return false;
+        let r = (p.r * s) >> 8;
+        if r <= 0 {
+            return None;
         }
         let e = [
             (x - p.a[0]) as i32,
@@ -780,36 +816,91 @@ impl VolumeLayer {
             t12 = (((t >> sh) << 12) / (len2 >> sh).max(1)).min(4096);
         }
         let axis = [(d[0] * t12) >> 12, (d[1] * t12) >> 12, (d[2] * t12) >> 12];
-        // The floor: cells under the axis by `floor` of the vertical
-        // radius stay solid.
-        if p.floor < 256 && e[2] < axis[2] - ((p.rv * p.floor) >> 8) {
-            return false;
-        }
+        let over_floor = if p.floor < 256 {
+            e[2] - axis[2] + ((p.rv * p.floor) >> 8)
+        } else {
+            i32::MAX
+        };
         let q = [
             e[0] - axis[0],
             e[1] - axis[1],
             ((e[2] - axis[2]) * p.inv_v()) >> 8,
         ];
-        let ra = (r_eff * self.k.shapes[2]) >> 8;
-        let outer = r_eff + ((ra * 3) >> 1) + 1;
-        if q.iter().any(|c| c.abs() >= outer) {
-            return false;
-        }
-        let dist2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-        let inner = r_eff - ra;
-        if inner > 0 && dist2 < inner * inner {
-            return true;
-        }
-        if dist2 >= outer * outer {
-            return false;
-        }
+        let rough = (r * self.k.shapes[2]) >> 8;
+        Some(Within {
+            r,
+            rough,
+            outer: r + ((rough * 3) >> 1) + 1,
+            over_floor,
+            q,
+            at: IVec3::new(x as i32, y as i32, zc),
+        })
+    }
+
+    /// The wall's radius (Q2) where a sample is, its roughness included.
+    fn wall(&self, w: &Within) -> i32 {
         let n = noise(
-            IVec3::new(x as i32, y as i32, zc),
+            w.at,
             self.k.shapes[3] as u32,
             (self.k.head[3] as u32) ^ SEED_ROUGH,
         );
-        let r2 = r_eff + ((ra * (n >> 4)) >> 11);
-        r2 > 0 && dist2 < r2 * r2
+        w.r + ((w.rough * (n >> 4)) >> 11)
+    }
+
+    /// Whether level cell `k` (centre `(x, y)`, Q2) of a column of field
+    /// height `height` is carved by `p` (`volume_carves` in WGSL).
+    pub fn carves(&self, p: &Primitive, x: i64, y: i64, k: i32, level: u32, height: i32) -> bool {
+        let Some(w) = self.within(p, x, y, k, level, height) else {
+            return false;
+        };
+        // Cells under the axis by `floor` of the vertical radius stay solid.
+        if w.over_floor < 0 || w.q.iter().any(|c| c.abs() >= w.outer) {
+            return false;
+        }
+        let dist2 = w.q[0] * w.q[0] + w.q[1] * w.q[1] + w.q[2] * w.q[2];
+        let inner = w.r - w.rough;
+        if inner > 0 && dist2 < inner * inner {
+            return true;
+        }
+        if dist2 >= w.outer * w.outer {
+            return false;
+        }
+        let r = self.wall(&w);
+        r > 0 && dist2 < r * r
+    }
+
+    /// How deep the sample of level cell `k` lies in `p`, in units of the
+    /// level's cell ([`crate::smooth::CELL`]): negative outside it
+    /// (`volume_carve_depth` in WGSL). A smooth world's [`Self::carves`].
+    pub fn carve_depth(
+        &self,
+        p: &Primitive,
+        x: i64,
+        y: i64,
+        k: i32,
+        level: u32,
+        height: i32,
+    ) -> f32 {
+        const OUTSIDE: f32 = -(FAR as f32);
+        let Some(w) = self.within(p, x, y, k, level, height) else {
+            return OUTSIDE;
+        };
+        let margin = self.margin(level);
+        if w.over_floor < -margin || w.q.iter().any(|c| (c.abs() - w.outer) >> 2 >= margin) {
+            return OUTSIDE;
+        }
+        let q = w.q.map(|c| c as f32);
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+        // The squashed space's distance over its gradient's length.
+        let up = q[2] * (p.inv_v() as f32 / 256.0);
+        let stretch = if len > 0.0 {
+            (q[0] * q[0] + q[1] * q[1] + up * up).sqrt() / len
+        } else {
+            1.0
+        };
+        let wall = (self.wall(&w) as f32 - len) / stretch;
+        // Half a quarter over the last solid sample of the block test.
+        wall.min(w.over_floor as f32) * (CELL as f32 / (4 << level) as f32)
     }
 
     /// The regions whose networks may reach base column `(x, y)`: its own,
@@ -881,9 +972,10 @@ impl VolumeLayer {
         }
     }
 
-    /// Whether level cell `k` of a column with cliff `c` (field height
-    /// `height` mm) is solid, its volume point `q`.
-    pub fn cliff_solid(&self, c: &Cliff, q: IVec3, height: i32, k: i32, level: u32) -> bool {
+    /// How far (mm) level cell `k` of a column with cliff `c` (field height
+    /// `height` mm) lies under its displaced ground: solid over 0. `q` is
+    /// its volume point.
+    pub fn cliff_over(&self, c: &Cliff, q: IVec3, height: i32, k: i32, level: u32) -> i32 {
         let cell = self.k.bounds[2] << level;
         let z = k
             .wrapping_mul(cell)
@@ -905,7 +997,7 @@ impl VolumeLayer {
             g += (tri >> 4) * self.k.cliff_mix[1];
         }
         let g = (g >> 4).clamp(-ONE, ONE);
-        d.wrapping_add((c.rise * (g >> 4)) >> 12) > 0
+        d.wrapping_add((c.rise * (g >> 4)) >> 12)
     }
 }
 
@@ -919,6 +1011,9 @@ pub struct VolumeColumn {
     pub cliff: Cliff,
     /// The primitives resolved at the level over the column.
     pub primitives: Vec<Primitive>,
+    /// A smooth world's distance units per mm of height
+    /// ([`crate::smooth::height_scale`]); 0 in a block world.
+    pub scale: f32,
     /// Q2 centre.
     pub x: i64,
     pub y: i64,
@@ -1202,7 +1297,7 @@ mod tests {
                             return k < top;
                         }
                         let q = points.point(face, i, j, k, 0);
-                        let s = v.cliff_solid(&c, q, height, k, 0);
+                        let s = v.cliff_over(&c, q, height, k, 0) > 0;
                         displaced += u32::from(s != (k < top));
                         s
                     })

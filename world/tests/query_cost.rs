@@ -178,18 +178,18 @@ fn bricks_are_their_cells() {
                     let c = Cell::new(cell.face, origin[0] + di, origin[1] + dj, origin[2] + dk);
                     let cell = brick[index];
                     assert_eq!(
-                        (cell.kind, cell.material),
+                        (cell.kind(), cell.material),
                         planet.sample_kind(0, c.face, c.i, c.j, c.k),
                         "{c:?}"
                     );
                     assert_eq!(
-                        cell.ground,
+                        cell.ground > 0,
                         planet.solid_of(c, Matter::Ground),
                         "{c:?} ground"
                     );
-                    assert_eq!(bare[index].kind == 1, cell.ground, "{c:?} without features");
-                    solid += cell.kind;
-                    features += u32::from((cell.kind == 1) != cell.ground);
+                    assert_eq!(bare[index].all, cell.ground, "{c:?} without features");
+                    solid += cell.kind();
+                    features += u32::from(cell.all != cell.ground);
                 }
             }
         }

@@ -38,8 +38,8 @@ struct HeldVolume {
     id: u64,
     volume: VolumeId,
     recipe: u64,
-    /// The appearance and smoothing shown.
-    look: (Option<TerrainAppearance>, f32),
+    /// The appearance shown (none: the generator's own).
+    look: Option<TerrainAppearance>,
     /// The newest pick request taken (answered here or not this camera's).
     picked: u64,
 }
@@ -47,19 +47,6 @@ struct HeldVolume {
 /// Frames to keep drawing after a volume's look changed, so temporal
 /// history settles on it before an on-demand host goes idle.
 const LOOK_SETTLE_FRAMES: u32 = 32;
-
-/// The appearance a volume shows: the host's, else `generator`'s own, lit
-/// `smoothing` smooth.
-fn shown_appearance(
-    host: Option<TerrainAppearance>,
-    smoothing: f32,
-    generator: impl FnOnce() -> TerrainAppearance,
-) -> TerrainAppearance {
-    TerrainAppearance {
-        smoothing,
-        ..host.unwrap_or_else(generator)
-    }
-}
 
 pub struct ChunkPass {
     config: ResidencyConfig,
@@ -542,13 +529,10 @@ impl ChunkPass {
                 let mut h = self.held.swap_remove(at.unwrap());
                 world.set_transform(h.volume, v.volume.transform);
                 world.set_space(h.volume, v.volume.space);
-                let look = (v.appearance, clean_smoothing(v.smoothing));
-                if h.look != look {
-                    world.set_appearance(
-                        h.volume,
-                        &shown_appearance(look.0, look.1, || planet.field().appearance()),
-                    );
-                    h.look = look;
+                if h.look != v.appearance {
+                    let own = || planet.field().appearance();
+                    world.set_appearance(h.volume, &v.appearance.unwrap_or_else(own));
+                    h.look = v.appearance;
                     self.settling = LOOK_SETTLE_FRAMES;
                 }
                 held.push(h);
@@ -559,19 +543,15 @@ impl ChunkPass {
             }
             let volume = world.add_volume(v.volume.id, planet, v.volume.transform);
             world.set_space(volume, v.volume.space);
-            let look = (v.appearance, clean_smoothing(v.smoothing));
-            if look.0.is_some() || look.1 != 0.0 {
-                world.set_appearance(
-                    volume,
-                    &shown_appearance(look.0, look.1, || planet.field().appearance()),
-                );
+            if let Some(appearance) = &v.appearance {
+                world.set_appearance(volume, appearance);
             }
             self.last_eye = [None; 2];
             held.push(HeldVolume {
                 id: v.volume.id,
                 volume,
                 recipe,
-                look,
+                look: v.appearance,
                 picked: 0,
             });
         }
@@ -1061,15 +1041,6 @@ impl RenderPass for VoxelFeedbackPass {
             helio_mats::feedback::note_drawn_at(ctx.registry, self.layout.divisor);
         }
         Ok(())
-    }
-}
-
-/// Surface smoothing within 0 to 1.
-fn clean_smoothing(smoothing: f32) -> f32 {
-    if smoothing.is_finite() {
-        smoothing.clamp(0.0, 1.0)
-    } else {
-        0.0
     }
 }
 

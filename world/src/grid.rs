@@ -277,6 +277,21 @@ impl Grid {
     pub fn sample_base(&self, i: i32, level: u32) -> i32 {
         (i << level) + (self.sample_offset(level) >> 1)
     }
+    /// Base cells past a brush's own that `level`'s samples read it from:
+    /// two level cells in a smooth world, whose samples keep distances.
+    pub fn brush_margin(&self, level: u32) -> i64 {
+        if self.is_smooth() {
+            2 << level
+        } else {
+            0
+        }
+    }
+    /// Distance units ([`crate::smooth`]) of `level` per volume unit
+    /// ([`Self::volume_point`], [`DOMAIN_UNIT`] long).
+    pub fn units_to_cells(&self, level: u32) -> f32 {
+        // 1.25 cm is 12.5 mm.
+        12.5 * crate::smooth::CELL as f32 / (self.layer_mm() << level) as f32
+    }
     pub fn is_plane(&self) -> bool {
         self.shape != Shape::Sphere
     }
@@ -657,7 +672,15 @@ impl VolumePoints {
             return plane_domain_point(self.origin, self.scale, i, j, level, self.offset(level));
         }
         sphere_point(
-            domain_point(self.reference, self.scale, face, i, j, level, self.offset(level)),
+            domain_point(
+                self.reference,
+                self.scale,
+                face,
+                i,
+                j,
+                level,
+                self.offset(level),
+            ),
             self.sphere,
         )
     }
@@ -885,14 +908,7 @@ fn volume_point(p: IVec3, plane: bool, h: i32, inv: u32, shift: u32, layer_q16: 
 /// Domain point of a plane level column's sample, in domain units (1.25 cm)
 /// relative to the world origin: `(u, 0, -v)` in the +Y face basis. The
 /// scaling rounds by magnitude, so it is symmetric about the origin.
-fn plane_domain_point(
-    origin: i32,
-    scale: u32,
-    i: i32,
-    j: i32,
-    level: u32,
-    offset: i32,
-) -> IVec3 {
+fn plane_domain_point(origin: i32, scale: u32, i: i32, j: i32, level: u32, offset: i32) -> IVec3 {
     let scaled = |x: i32| {
         let x = x
             .wrapping_shl(level + 1)

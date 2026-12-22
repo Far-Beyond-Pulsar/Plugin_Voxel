@@ -1,7 +1,7 @@
 //! The CPU voxel world of a terrain entity, and its scripting surface.
 //!
 //! A terrain component names a registered generator, its seed and settings,
-//! and an ordered edit journal. [`world_recipe`] turns that into the world
+//! and an ordered edit journal. [`entity_source`] turns that into the world
 //! both the renderer and gameplay code use, so a block script, the sculpt
 //! tool and the renderer always agree on every cell. Positions are world
 //! metres; the terrain entity sits at the origin.
@@ -10,7 +10,7 @@
 //! [`VoxelTerrainComponent`]: blocks (`get_block`, `set_block`,
 //! `fill_sphere`, `fill_cube`, `raycast_distance`), and every setting of
 //! the world, read and written: `world_shape`, `planet_radius`,
-//! `plane_size`, `voxel_size`, `seed`, `air`, `air_density`, `air_tint_*`,
+//! `plane_size`, `voxel_size`, `is_smooth`, `seed`, `air`, `air_density`, `air_tint_*`,
 //! `air_haze`, `is_editable` and their `set_*`; its features by preset
 //! (`use_feature_preset`). Material ids are the
 //! engine terrain materials (`helio_pass_voxel_planet::terrain::material`);
@@ -27,7 +27,8 @@ use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
 pub use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
-    grid::Shape, terrain,
+    grid::{Shape, Surface},
+    terrain,
 };
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
 use pulsar_scenedb::{Entity, World};
@@ -35,7 +36,7 @@ use pulsar_scenedb::{Entity, World};
 use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
 
 use crate::{
-    VoxelAir, VoxelLayerKind, VoxelTerrainComponent, VoxelTerrainLayer,
+    VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
     VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
 };
 
@@ -50,39 +51,27 @@ pub fn material_colour(id: u32) -> [f32; 3] {
     [colour[0], colour[1], colour[2]]
 }
 
-/// The world of a terrain form, generator and features (grown with the
-/// generator's seed in cells of the voxel size).
-pub fn world_recipe(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
-    features: &FeatureRecipe,
-) -> PlanetRecipe {
-    let mut recipe = ground_recipe(shape, planet_radius, plane_size, voxel_size, source);
-    recipe.features = features.grow(voxel_size, recipe.terrain.seed);
-    recipe
-}
-
-/// The world without its features.
+/// The world `component` describes at its owner's `scale`, filled by
+/// `terrain`, without its features.
 fn ground_recipe(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
+    component: &VoxelTerrainComponent,
+    scale: f64,
+    terrain: TerrainSource,
 ) -> PlanetRecipe {
     PlanetRecipe {
-        shape: match shape {
+        shape: match component.shape {
             VoxelWorldShape::Sphere => Shape::Sphere,
             VoxelWorldShape::Plane => Shape::Plane,
             VoxelWorldShape::InfinitePlane => Shape::InfinitePlane,
         },
-        radius_m: planet_radius,
-        plane_size_m: plane_size,
-        voxel_size_m: voxel_size,
-        terrain: source,
+        surface: match component.surface {
+            VoxelSurface::Blocks => Surface::Blocks,
+            VoxelSurface::Smooth => Surface::Smooth,
+        },
+        radius_m: component.planet_radius * scale,
+        plane_size_m: component.plane_size * scale,
+        voxel_size_m: component.voxel_size * scale,
+        terrain,
         ..PlanetRecipe::default()
     }
 }
@@ -242,13 +231,7 @@ pub fn entity_source(
         settings: generator_settings(world, entity, component),
     };
     Ok(WorldSource {
-        recipe: ground_recipe(
-            component.shape,
-            component.planet_radius * scale,
-            component.plane_size * scale,
-            component.voxel_size * scale,
-            source,
-        ),
+        recipe: ground_recipe(component, scale, source),
         features: feature_recipe(&component.features),
     })
 }
@@ -261,14 +244,7 @@ pub fn entity_grid(
     component: &VoxelTerrainComponent,
 ) -> Result<Grid, String> {
     let (_, scale) = owner_transform(world, entity)?;
-    ground_recipe(
-        component.shape,
-        component.planet_radius * scale,
-        component.plane_size * scale,
-        component.voxel_size * scale,
-        TerrainSource::default(),
-    )
-    .grid()
+    ground_recipe(component, scale, TerrainSource::default()).grid()
 }
 
 /// The world of a terrain instance entity: its generated terrain with its
@@ -692,8 +668,7 @@ impl VoxelTerrainComponent {
         if grid.radial(p) > planet.outer_radius() {
             return Ok(0.0);
         }
-        let (cell, _) = grid.locate(p);
-        if !planet.solid_of(cell, Matter::Ground) {
+        if !planet.solid_point(p, Matter::Ground) {
             return Ok(0.0);
         }
         let lifted = planet.surface_point_of(p, 0.5, Matter::Ground);
@@ -815,6 +790,22 @@ impl VoxelTerrainComponent {
             }
         };
         terrain_mut(world, entity)?.shape = shape;
+        Ok(())
+    }
+
+    /// Whether the ground is smooth (else blocks).
+    #[world_method(pure, category = "Voxel|World")]
+    fn is_smooth(world: &World, entity: Entity) -> Result<bool, String> {
+        Ok(terrain(world, entity)?.surface == VoxelSurface::Smooth)
+    }
+
+    #[world_method(category = "Voxel|World")]
+    fn set_smooth(world: &mut World, entity: Entity, smooth: bool) -> Result<(), String> {
+        terrain_mut(world, entity)?.surface = if smooth {
+            VoxelSurface::Smooth
+        } else {
+            VoxelSurface::Blocks
+        };
         Ok(())
     }
 
@@ -951,22 +942,6 @@ impl VoxelTerrainComponent {
     #[world_method(category = "Voxel|Environment")]
     fn set_air_haze(world: &mut World, entity: Entity, haze: f64) -> Result<(), String> {
         terrain_mut(world, entity)?.air_haze = non_negative(haze, "haze")?;
-        Ok(())
-    }
-
-    /// How smooth the world's surfaces are lit (0: blocks, 1: the smooth
-    /// surface its voxels approximate).
-    #[world_method(pure, category = "Voxel|Appearance")]
-    fn smoothness(world: &World, entity: Entity) -> Result<f64, String> {
-        Ok(f64::from(terrain(world, entity)?.smoothness))
-    }
-
-    #[world_method(category = "Voxel|Appearance")]
-    fn set_smoothness(world: &mut World, entity: Entity, smoothness: f64) -> Result<(), String> {
-        if !smoothness.is_finite() {
-            return Err("smoothness must be finite".into());
-        }
-        terrain_mut(world, entity)?.smoothness = smoothness.clamp(0.0, 1.0) as f32;
         Ok(())
     }
 

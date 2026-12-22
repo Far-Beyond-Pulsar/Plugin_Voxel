@@ -146,6 +146,26 @@ pub enum VoxelWorldShape {
     InfinitePlane,
 }
 
+/// What a voxel world's ground looks and collides like.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    pulsar_reflection::Reflectable,
+)]
+pub enum VoxelSurface {
+    /// Blocks: each voxel is solid or air.
+    #[default]
+    Blocks,
+    /// Smooth ground: each voxel corner keeps its distance to the surface.
+    Smooth,
+}
+
 /// The air of a voxel world (`VoxelTerrainComponent::air`): the sky the
 /// level shows, its light on the ground and the haze in the distance.
 #[derive(
@@ -282,6 +302,11 @@ pub struct VoxelTerrainComponent {
         label = "Voxel size (m)"
     )]
     pub voxel_size: f64,
+    /// Blocks or smooth ground. The same terrain and edits, drawn, dug and
+    /// collided with as either.
+    #[serde(default)]
+    #[property(category = "World")]
+    pub surface: VoxelSurface,
     /// The registered terrain generator that fills the world. Its settings
     /// live in its settings component on the same entity.
     #[serde(flatten)]
@@ -338,21 +363,6 @@ pub struct VoxelTerrainComponent {
     #[serde(default)]
     #[property(category = "Appearance", label = "Terrain appearance (JSON)")]
     pub appearance_parameters: String,
-    /// How smooth the world's surfaces are lit, 0 to 1: at 0 voxel faces
-    /// show as blocks (natural slopes excepted); at 1 every hit takes the
-    /// normal of the smooth surface its voxels approximate, so sculpted
-    /// terrain, edits, caves and asteroids read as rounded rock instead of
-    /// steps. Only the shading changes: voxels, collision, ray casts and
-    /// edits stay exact.
-    #[serde(default)]
-    #[property(
-        min = 0.0,
-        max = 1.0,
-        step = 0.05,
-        category = "Appearance",
-        label = "Surface smoothing"
-    )]
-    pub smoothness: f32,
 
     /// Whether it can be dug and built (the sculpt tool, block methods).
     #[property(category = "Editing")]
@@ -378,6 +388,7 @@ impl Default for VoxelTerrainComponent {
             planet_radius: default_planet_radius(),
             plane_size: default_plane_size(),
             voxel_size: 0.1,
+            surface: VoxelSurface::default(),
             generator: VoxelGeneratorRef::default(),
             seed: 0,
             generator_parameters: String::new(),
@@ -387,7 +398,6 @@ impl Default for VoxelTerrainComponent {
             air_tint: default_air_tint(),
             air_haze: default_air_scale(),
             appearance_parameters: String::new(),
-            smoothness: 0.0,
             editable: true,
             source_revision: 0,
             edits: VoxelEditJournal::default(),
@@ -441,6 +451,7 @@ impl Clone for VoxelTerrainComponent {
             planet_radius: self.planet_radius,
             plane_size: self.plane_size,
             voxel_size: self.voxel_size,
+            surface: self.surface,
             generator: self.generator.clone(),
             seed: self.seed,
             generator_parameters: self.generator_parameters.clone(),
@@ -450,7 +461,6 @@ impl Clone for VoxelTerrainComponent {
             air_tint: self.air_tint,
             air_haze: self.air_haze,
             appearance_parameters: self.appearance_parameters.clone(),
-            smoothness: self.smoothness,
             editable: self.editable,
             source_revision: self.source_revision,
             edits: self.edits.clone(),

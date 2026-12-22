@@ -32,7 +32,8 @@ pub(super) struct GenPipelines {
     pub feature_block_candidates: wgpu::ComputePipeline,
     pub tile_features: wgpu::ComputePipeline,
     pub chunk_columns: wgpu::ComputePipeline,
-    pub chunk_cells: wgpu::ComputePipeline,
+    /// (None in a smooth world.)
+    pub chunk_cells: Option<wgpu::ComputePipeline>,
     pub chunk_build: wgpu::ComputePipeline,
     pub evict: wgpu::ComputePipeline,
 }
@@ -41,6 +42,7 @@ impl GenPipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         source: &str,
+        smooth: bool,
         gen_layout: &wgpu::PipelineLayout,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -73,8 +75,14 @@ impl GenPipelines {
         let feature_block_grounds = kernels.add(|| compute("feature_block_grounds_main"));
         let feature_block_candidates = kernels.add(|| compute("feature_block_candidates_main"));
         let tile_features = kernels.add(|| compute("tile_features_main"));
-        let chunk_columns = kernels.add(|| compute("chunk_columns_main"));
-        let chunk_cells = kernels.add(|| compute("chunk_cells_main"));
+        let chunk_columns = kernels.add(|| {
+            compute(if smooth {
+                "smooth_columns_main"
+            } else {
+                "chunk_columns_main"
+            })
+        });
+        let chunk_cells = (!smooth).then(|| kernels.add(|| compute("chunk_cells_main")));
         let chunk_build = kernels.add(|| compute("chunk_build_main"));
         let evict = kernels.add(|| compute("evict"));
         kernels.compile();
@@ -92,7 +100,7 @@ impl GenPipelines {
             feature_block_candidates: feature_block_candidates.take(),
             tile_features: tile_features.take(),
             chunk_columns: chunk_columns.take(),
-            chunk_cells: chunk_cells.take(),
+            chunk_cells: chunk_cells.map(|k| k.take()),
             chunk_build: chunk_build.take(),
             evict: evict.take(),
         }
@@ -556,6 +564,11 @@ impl DrawLayouts {
 }
 
 impl Volume {
+    /// Bytes of a footprint's columns (`tile_data`).
+    fn tile_bytes(&self) -> u64 {
+        Form::of(&self.grid).tile_columns() * 16
+    }
+
     /// Its footprint pool doubled (up to its most): columns, caves, slopes
     /// and placements copied into buffers twice the size (submitted at
     /// once, before the update records anything), the new slots free.
@@ -569,7 +582,7 @@ impl Volume {
             e,
             &self.tile_data,
             "chunk footprint columns",
-            n * TILE_COLUMNS * 16,
+            n * self.tile_bytes(),
         );
         self.tile_cave_data = regrown(
             device,
@@ -615,7 +628,7 @@ impl Volume {
                 mapped_at_creation: false,
             })
         };
-        self.tile_data = buffer("chunk footprint columns", n * TILE_COLUMNS * 16);
+        self.tile_data = buffer("chunk footprint columns", n * self.tile_bytes());
         self.tile_cave_data = buffer("chunk footprint caves", n * CAVE_SLOT_BYTES);
         self.tile_slope_data = buffer("chunk footprint slopes", n * SLOPE_STRIDE * 4);
         self.tile_placements = buffer(
@@ -1119,7 +1132,9 @@ impl ChunkWorld {
                 let gen = std::sync::Arc::new(helio_core::compile::Compiling::start(
                     &device,
                     "voxel generation pipelines",
-                    move |device| GenPipelines::new(device, &source, &gen_layout),
+                    move |device| {
+                        GenPipelines::new(device, &source, world_form.smooth, &gen_layout)
+                    },
                 ));
                 self.gen_cache
                     .insert(source_key, std::sync::Arc::downgrade(&gen));
@@ -1143,7 +1158,7 @@ impl ChunkWorld {
         // A lazy pool starting small and doubling up to the capacity's limit,
         // no more than the world has.
         let pool_max = (self.capacity.footprints as u64)
-            .min(binding / (TILE_COLUMNS * 16))
+            .min(binding / (world_form.tile_columns() * 16))
             .min(binding / placement_stride.max(1))
             .min(footprints_of(&grid).max(1))
             .max(1) as usize;
@@ -1161,8 +1176,7 @@ impl ChunkWorld {
             .0,
         );
         let (brushes, brush_capacity) = brush_buffer(&device, &queue, &view.faces);
-        let (rows, variation, detail, shape) =
-            crate::engine::material_table(&planet.field().appearance());
+        let (rows, variation, detail) = crate::engine::material_table(&planet.field().appearance());
         let params = |label: &str| {
             buffer(
                 label,
@@ -1194,6 +1208,14 @@ impl ChunkWorld {
             + 8)
             * u64::from(crate::engine::node_words(&program))
             * 4;
+        let job_bytes = super::DETAIL_JOBS as u64 * world_form.job_words() * 4;
+        if job_bytes > self.cell_materials.size() {
+            self.cell_materials = buffer(
+                "chunk cell materials",
+                job_bytes,
+                wgpu::BufferUsages::STORAGE,
+            );
+        }
         if node_bytes > self.tile_node_data.size() {
             self.tile_node_data =
                 buffer("chunk tile nodes", node_bytes, wgpu::BufferUsages::STORAGE);
@@ -1252,7 +1274,6 @@ impl ChunkWorld {
                     rows,
                     variation,
                     detail,
-                    shape,
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
@@ -1264,7 +1285,7 @@ impl ChunkWorld {
             },
             tile_data: buffer(
                 "chunk footprint columns",
-                pool_size as u64 * TILE_COLUMNS * 16,
+                pool_size as u64 * world_form.tile_columns() * 16,
                 g,
             ),
             tile_cave_data: buffer(

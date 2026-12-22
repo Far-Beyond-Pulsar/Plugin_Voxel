@@ -10,6 +10,7 @@
 //! a brush whose radius is below half a level cell is omitted (it is smaller
 //! than the point sample).
 use crate::grid::{face_axes, Grid, VolumeMap, VOLUME_MAP_ERROR};
+use crate::smooth;
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,47 @@ impl FaceBrush {
             sum += u64::from(d) * u64::from(d);
         }
         sum <= u64::from(r) * u64::from(r)
+    }
+    /// How deep a smooth world's sample lies in the brush, in units of
+    /// `level`'s cell ([`crate::smooth`]): over 0 exactly where
+    /// [`Self::contains`] holds it (`brush_depth` in chunk_generate.wgsl).
+    pub fn depth(
+        &self,
+        sample_half: [i32; 3],
+        point: impl FnOnce() -> IVec3,
+        level: u32,
+        grid: &Grid,
+    ) -> i32 {
+        if self.shape() == SHAPE_CUBE {
+            let across = |axis: usize| {
+                self.radius_half as i32
+                    - sample_half[axis]
+                        .wrapping_sub(self.center[axis])
+                        .saturating_abs()
+            };
+            let inside = across(0)
+                .min(across(1))
+                .min(self.k_hi.wrapping_sub(sample_half[2]))
+                .min(sample_half[2].wrapping_sub(self.k_lo));
+            // Half base cells.
+            let cells = inside as f32 / (2u32 << level) as f32;
+            return smooth::signed(cells * smooth::CELL as f32, inside >= 0, smooth::EDIT_FAR);
+        }
+        let q = point();
+        let d = [q.x, q.y, q.z]
+            .into_iter()
+            .zip(self.ball)
+            .map(|(v, c)| u64::from(v.wrapping_sub(c).unsigned_abs()));
+        let r = u64::from(self.ball[3].unsigned_abs());
+        // The difference of the squares is exact, the roots only scale it.
+        let sum = d.map(|d| d * d).sum::<u64>();
+        let over = (r * r) as i64 - sum as i64;
+        let units = over as f32 / (r as f32 + (sum as f32).sqrt()).max(1.0);
+        smooth::signed(
+            units * grid.units_to_cells(level),
+            over >= 0,
+            smooth::EDIT_FAR,
+        )
     }
 }
 
@@ -570,7 +612,9 @@ fn insert(slot: &mut Option<Arc<Node>>, cube: Cube, id: u32, index: u8, ctx: &Tr
     let item = Item {
         id,
         index,
-        contains: how == Meets::Contains,
+        // In a smooth world a sample keeps how deep each brush holds it, so
+        // one holding the whole box does not replace those before it.
+        contains: how == Meets::Contains && !ctx.grid.is_smooth(),
     };
     let Some(node) = slot.as_mut() else {
         *slot = Some(Arc::new(Node::Leaf(vec![item])));
@@ -829,6 +873,33 @@ impl EditLog {
 
 /// Every layer of a column, for [`EditLog::query`].
 pub const ALL_LAYERS: [i64; 2] = [i32::MIN as i64, i32::MAX as i64];
+
+/// [`apply`] in a smooth world: `distance` is the sample's ([`smooth`]).
+pub fn apply_depths(
+    brushes: impl Iterator<Item = FaceBrush>,
+    sample: [i32; 3],
+    point: impl Fn() -> IVec3,
+    level: u32,
+    grid: &Grid,
+    mut distance: i32,
+    mut material: u32,
+) -> (i32, u32) {
+    let mut q = None;
+    for b in brushes {
+        let depth = b.depth(sample, || *q.get_or_insert_with(&point), level, grid);
+        match b.op() {
+            0 => distance = distance.min(-depth),
+            1 => distance = distance.max(depth),
+            _ => {}
+        }
+        if distance < 0 {
+            material = 0;
+        } else if depth > 0 {
+            material = b.material();
+        }
+    }
+    (distance, material)
+}
 
 /// Apply ordered brushes to a canonical terrain `(kind, material)` at a level
 /// cell centre. Kind: 0 air, 1 solid.

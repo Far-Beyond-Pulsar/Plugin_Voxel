@@ -23,7 +23,14 @@
 // 4. `evict`: evicted chunks' pages (and their detail pages) back on their
 //    free stacks.
 
-const TILE_COLUMNS: u32 = 4096u;
+// Sizes by the world's form (`engine::Form::generation_constants`):
+// `BRICKS` brick columns of 8x8 a side hold a chunk's `SAMPLES` columns, a
+// block world's 64 cells or the 65 corners of a smooth world's; a footprint
+// keeps `TILE_SIDE` columns a side from `-APRON`, a smooth world's one more
+// each way for its slopes; `CELL_WORDS` a column of a detail job's scratch.
+
+// Columns of a chunk's scratch.
+const CHUNK_COLUMNS: u32 = 4096u;
 // Height of a tile column past the face's edge.
 const OUTSIDE: i32 = -2147483647 - 1;
 
@@ -126,7 +133,8 @@ const RANGE_WORDS: u32 = 16u;
 // each exposed cell without one its natural material (`Planet::material`)
 // and clears the cells their leaf's pair draws as they are;
 // `chunk_build_main` gives every leaf page holding a leaf with cells left
-// a detail page (`detail_pages`, by leaf page; NONE: none) of
+// a detail page (`detail_pages`, the first of two by leaf page; NONE: none;
+// a smooth world's leaf pages take both, chunk_smooth.wgsl) of
 // `DETAIL_WORDS` words: 16 a leaf, by the leaf's place in its page, word
 // x + 4 y its column's four cells (byte z). Other leaves read zero there.
 // Pages come off the stack `detail_free` of pages given back, else past
@@ -160,7 +168,6 @@ fn slope_origin(job: TileJob) -> vec2<i32> {
     return vec2<i32>((4 * job.cx) << job.level, (4 * job.cy) << job.level) - 1;
 }
 const DETAIL_WORDS: u32 = 1024u;
-const CELL_WORDS: u32 = 18u;
 
 // A detail page off the free stack, else a page never taken below the
 // capacity (NONE: none free; the overflow flag is set).
@@ -211,10 +218,12 @@ fn evict(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var p = 0u; p < n; p++) {
         let page = leaf_pages[slot * LEAF_PAGES + p];
         free_pages[at + p] = page;
-        let detail = detail_pages[page];
-        if detail != NONE {
-            detail_free[u32(atomicAdd(&detail_alloc[0], 1))] = detail;
-            detail_pages[page] = NONE;
+        for (var h = 0u; h < 2u; h++) {
+            let detail = detail_pages[page * 2u + h];
+            if detail != NONE {
+                detail_free[u32(atomicAdd(&detail_alloc[0], 1))] = detail;
+                detail_pages[page * 2u + h] = NONE;
+            }
         }
     }
     chunk_meta[slot].pages = 0u;
@@ -351,14 +360,40 @@ fn tile_nodes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
     generation_tile_nodes(wg.x, job.face, job.cx, job.cy, job.level, li);
 }
 
-// One workgroup per 8x8 columns of a tile: dispatch (64, tiles).
+// Column (x, y) of the footprint in pool slot `slot` in `tile_columns`.
+fn tile_at(slot: u32, x: i32, y: i32) -> u32 {
+    return slot * TILE_COLUMNS + u32((y + APRON) * TILE_SIDE + x + APRON);
+}
+
+// The volume's (`surface` false) or both of footprint `tile`'s measured
+// ranges raised over `lo`, `hi` of brick column `b`, in each quarter
+// (`tile_ranges`) its columns are in: a smooth world's quarters share the
+// samples between them.
+fn raise_ranges(tile: u32, b: vec2<u32>, range: vec4<i32>, surface: bool) {
+    let first = vec2<i32>(b * 8u) - APRON;
+    for (var q = 0u; q < 4u; q++) {
+        let lo = vec2<i32>(i32(q & 1u), i32(q >> 1u)) * 32;
+        if any(first > lo + 31 + SAMPLES - 64) || any(first + 7 < lo) { continue; }
+        let at = tile * RANGE_WORDS + q * 4u;
+        atomicMin(&tile_ranges[at], range.x);
+        atomicMax(&tile_ranges[at + 1u], range.y);
+        if surface {
+            atomicMin(&tile_ranges[at + 2u], range.z);
+            atomicMax(&tile_ranges[at + 3u], range.w);
+        }
+    }
+}
+
+// One workgroup per 8x8 columns of a tile: dispatch (BRICKS^2, tiles).
 @compute @workgroup_size(64)
 fn tile_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let job = tile_jobs[wg.y];
-    let x = (wg.x & 7u) * 8u + (li & 7u);
-    let y = (wg.x >> 3u) * 8u + (li >> 3u);
-    let i = job.cx * 64 + i32(x);
-    let j = job.cy * 64 + i32(y);
+    let b = vec2<u32>(wg.x % BRICKS, wg.x / BRICKS);
+    let x = i32(b.x * 8u + (li & 7u)) - APRON;
+    let y = i32(b.y * 8u + (li >> 3u)) - APRON;
+    let i = job.cx * 64 + x;
+    let j = job.cy * 64 + y;
+    let kept = max(x, y) < TILE_SIDE - APRON;
     if li == 0u {
         atomicStore(&w_range[0], 0x7fffffff);
         atomicStore(&w_range[1], -0x7fffffff);
@@ -366,9 +401,12 @@ fn tile_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         atomicStore(&w_range[3], -0x7fffffff);
     }
     workgroupBarrier();
-    // Tiles at a face's edge reach past it: those columns are empty.
-    let cells = world.grid.z >> job.level;
-    if i < cells && j < cells {
+    // Tiles at a face's edge reach past it: those columns are empty (a
+    // smooth world has samples on the edge itself).
+    let cells = (world.grid.z >> job.level) + SAMPLES - 64;
+    if !kept {
+        // (A lane past the footprint.)
+    } else if (min(x, y) >= 0 || min(i, j) >= 0) && i < cells && j < cells {
         // Coarse levels keep the mean of the ridges they cannot resolve
         // (the display field), so they sit where finer levels' terrain sits.
         let field = generation_tile_column(wg.y, job.face, i, j, job.level, job.level >= 1u);
@@ -386,7 +424,7 @@ fn tile_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
             }
         }
         // The volume's extent comes later (`tile_volumes_main`).
-        tile_columns[job.slot * TILE_COLUMNS + y * 64u + x] = vec4<i32>(field.x, field.y | i32(far << 8u), 0, 0);
+        tile_columns[tile_at(job.slot, x, y)] = vec4<i32>(field.x, field.y | i32(far << 8u), 0, 0);
         // The cell under the top holds the surface. Ranges: the volume's
         // (`tile_volumes_main` widens it), the surface's.
         atomicMin(&w_range[0], top - 1);
@@ -394,16 +432,11 @@ fn tile_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         atomicMin(&w_range[2], top - 1);
         atomicMax(&w_range[3], top);
     } else {
-        tile_columns[job.slot * TILE_COLUMNS + y * 64u + x] = vec4<i32>(OUTSIDE, 0, 0, 0);
+        tile_columns[tile_at(job.slot, x, y)] = vec4<i32>(OUTSIDE, 0, 0, 0);
     }
     workgroupBarrier();
-    // The quarter its 8x8 columns lie in.
-    let at = wg.y * RANGE_WORDS + (((wg.x & 7u) >> 2u) | ((wg.x >> 5u) << 1u)) * 4u;
     if li == 0u {
-        atomicMin(&tile_ranges[at], atomicLoad(&w_range[0]));
-        atomicMax(&tile_ranges[at + 1u], atomicLoad(&w_range[1]));
-        atomicMin(&tile_ranges[at + 2u], atomicLoad(&w_range[2]));
-        atomicMax(&tile_ranges[at + 3u], atomicLoad(&w_range[3]));
+        raise_ranges(wg.y, b, vec4<i32>(atomicLoad(&w_range[0]), atomicLoad(&w_range[1]), atomicLoad(&w_range[2]), atomicLoad(&w_range[3])), true);
     }
 }
 
@@ -525,28 +558,28 @@ fn apply_brushes(mask: vec2<u32>, job: ChunkJob, first: u32, end: u32, p: vec3<i
 }
 
 // The baked edit of cell `z` of the job's column `li` in brick column
-// `column` (`edit_store::CellEdit`: state in bits 0..2, 1 air, 2 solid,
-// 3 paint; material in 8..16).
-// A brick's table entry: NONE (none), UNIFORM_BRICK | the edit of all its
-// cells, or its cells' first word / 256 in `baked_cells`.
-const UNIFORM_BRICK: u32 = 0x40000000u;
-
+// `column` (`edit_store::CellEdit`: the least and the most distance it
+// leaves the sample, and its material where bit 22 is set; 0: unchanged). A
+// brick's table entry is its place in `baked_cells`, or NONE.
 fn baked_edit(job: ChunkJob, column: u32, li: u32, z: u32) -> u32 {
-    let b = baked_refs[job.baked + column * 8u + (z >> 3u)];
+    let b = baked_refs[job.baked + column * BRICKS + (z >> 3u)];
     if b == NONE { return 0u; }
-    if (b & UNIFORM_BRICK) != 0u { return b & 0xffffu; }
-    let n = (li & 7u) + 8u * ((li >> 3u) + 8u * (z & 7u));
-    return (baked_cells[b * 256u + (n >> 1u)] >> ((n & 1u) * 16u)) & 0xffffu;
+    return baked_cells[b * 512u + li + 64u * (z & 7u)];
 }
+
+fn edit_least(edit: u32) -> i32 { return i32(edit & 0x7ffu) - SMOOTH_EDIT_FAR; }
+fn edit_most(edit: u32) -> i32 { return SMOOTH_EDIT_FAR - i32((edit >> 11u) & 0x7ffu); }
+fn edit_material(edit: u32) -> u32 { return select(0u, edit >> 24u, (edit & 0x400000u) != 0u); }
 
 fn apply_baked(mask: vec2<u32>, job: ChunkJob, column: u32, li: u32) -> vec2<u32> {
     if job.baked == NONE { return mask; }
     var m = mask;
     for (var bz = 0u; bz < 8u; bz++) {
-        if baked_refs[job.baked + column * 8u + bz] == NONE { continue; }
+        if baked_refs[job.baked + column * BRICKS + bz] == NONE { continue; }
         for (var z = bz * 8u; z < bz * 8u + 8u; z++) {
-            let state = baked_edit(job, column, li, z) & 3u;
-            if state == 1u || state == 2u { m = set_bits(m, i32(z), i32(z) + 1, state == 2u); }
+            let edit = baked_edit(job, column, li, z);
+            let solid = edit_least(edit) > 0;
+            if solid || edit_most(edit) < 0 { m = set_bits(m, i32(z), i32(z) + 1, solid); }
         }
     }
     return m;
@@ -559,8 +592,8 @@ fn edited_material(material: u32, job: ChunkJob, column: u32, li: u32, p: vec3<i
     var m = material;
     for (var e = 0u; e <= job.brush_count; e++) {
         if e == job.large && job.baked != NONE {
-            let edit = baked_edit(job, column, li, u32(k - k0));
-            if (edit & 3u) >= 2u && (edit >> 8u) != 0u { m = edit >> 8u; }
+            let own = edit_material(baked_edit(job, column, li, u32(k - k0)));
+            if own != 0u { m = own; }
         }
         if e == job.brush_count { break; }
         let b = brushes[brush_refs[job.brushes + e]];
@@ -593,7 +626,7 @@ fn footprint_origin(job: TileJob) -> vec2<i32> {
 fn cave_owner(job: TileJob, o: u32) -> vec3<i32> {
     let origin = footprint_origin(job);
     let r0 = origin >> vec2<u32>(volume_region_shift());
-    let r1 = (origin + (64 << job.level) - 1) >> vec2<u32>(volume_region_shift());
+    let r1 = (origin + (SAMPLES << job.level) - 1) >> vec2<u32>(volume_region_shift());
     let n = r1 - r0 + 1;
     let row = u32(n.x + 1);
     if o < row * u32(n.y) { return vec3<i32>(r0.x - 1 + i32(o % row), r0.y + i32(o / row), 1); }
@@ -639,10 +672,10 @@ fn tile_caves_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
             var ground: array<vec2<i32>, 6>;
             for (var s = 0u; s < VOLUME_SITES; s++) { ground[s] = w_cave_ground[li * 6u + s]; }
             let net = volume_network(job.face, owner.x, owner.y, ground, footprint_origin(job));
-            let side = 4 * (64 << job.level);
+            let side = 4 * (SAMPLES << job.level);
             for (var n = 0u; n < net.count; n++) {
                 let p = net.prims[n];
-                let h = cave_reach(p).x;
+                let h = cave_reach(p).x + cave_margin(job.level);
                 if !cave_resolved(p, job.level) || max(p.a.x, p.b.x) + h < 0 || min(p.a.x, p.b.x) - h >= side
                     || max(p.a.y, p.b.y) + h < 0 || min(p.a.y, p.b.y) - h >= side { continue; }
                 let at = atomicAdd(&w_cave_count, 1u);
@@ -676,11 +709,11 @@ fn cull_caves(slot: u32, first: vec2<i32>, level: u32, z_lo: i32, li: u32, enabl
             var w: array<i32, 8>;
             for (var k = 0u; k < 8u; k++) { w[k] = tile_caves[slot * CAVE_SLOT_WORDS + 8u + li * 8u + k]; }
             let p = cave_primitive_of(w);
-            let lo = (4 * first + 2) << vec2<u32>(level);
-            let hi = (4 * (first + 7) + 2) << vec2<u32>(level);
-            let h = cave_reach(p).x;
+            let lo = 2 * vec2<i32>(sample_half(first.x, level), sample_half(first.y, level));
+            let hi = lo + ((4 * 7) << level);
+            let h = cave_reach(p).x + cave_margin(level);
             if max(p.a.x, p.b.x) + h >= lo.x && min(p.a.x, p.b.x) - h <= hi.x
-                && max(p.a.y, p.b.y) + h >= lo.y && min(p.a.y, p.b.y) - h <= hi.y && cave_z_range(p).y >= z_lo {
+                && max(p.a.y, p.b.y) + h >= lo.y && min(p.a.y, p.b.y) - h <= hi.y && cave_z_range(p, level).y >= z_lo {
                 w_prims[atomicAdd(&w_prim_count, 1u)] = w;
             }
         }
@@ -699,23 +732,26 @@ fn mask_bit(m: vec2<u32>, b: i32) -> bool {
 // Each column's volume extent (`Planet::volume_column`): the cells below
 // and above its top its cliff band and the cave primitives over it may
 // change, into `tile_columns.zw`, and the footprint's measured volume
-// range. One workgroup per 8x8 columns: dispatch (64, tiles).
+// range. One workgroup per 8x8 columns: dispatch
+// (BRICKS^2, tiles).
 @compute @workgroup_size(64)
 fn tile_volumes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let job = tile_jobs[wg.y];
-    let x = (wg.x & 7u) * 8u + (li & 7u);
-    let y = (wg.x >> 3u) * 8u + (li >> 3u);
-    let i = job.cx * 64 + i32(x);
-    let j = job.cy * 64 + i32(y);
+    let b = vec2<u32>(wg.x % BRICKS, wg.x / BRICKS);
+    let first = vec2<i32>(b * 8u) - APRON;
+    let x = first.x + i32(li & 7u);
+    let y = first.y + i32(li >> 3u);
+    let i = job.cx * 64 + x;
+    let j = job.cy * 64 + y;
     if li == 0u {
         atomicStore(&w_range[0], 0x7fffffff);
         atomicStore(&w_range[1], -0x7fffffff);
     }
-    let first = vec2<i32>(i32((wg.x & 7u) * 8u), i32((wg.x >> 3u) * 8u));
     let caves = volumes_caves() && i32(job.level) <= cave_deepest_level(true);
     let count = cull_caves(job.slot, first, job.level, -0x7fffffff, li, caves);
-    let at = job.slot * TILE_COLUMNS + y * 64u + x;
-    let column = tile_columns[at];
+    let at = tile_at(job.slot, x, y);
+    var column = vec4<i32>(OUTSIDE, 0, 0, 0);
+    if min(x, y) >= 0 && max(x, y) < SAMPLES { column = tile_columns[at]; }
     if column.x != OUTSIDE {
         let level = job.level;
         let top = top_cells(column.x, level);
@@ -726,12 +762,12 @@ fn tile_volumes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
             below = cliff.cells;
             above = cliff.cells;
         }
-        let q = 2 * vec2<i32>(sample_half(i32(x), level), sample_half(i32(y), level));
+        let q = 2 * vec2<i32>(sample_half(x, level), sample_half(y, level));
         let deepest = cave_max_depth_cells(level);
         for (var c = 0u; c < count; c++) {
             let p = cave_primitive_of(w_prims[c]);
-            if cave_covers(p, q.x, q.y) {
-                below = max(below, clamp(top - div_floor(cave_z_range(p).x, 4 << level), 0, deepest));
+            if cave_covers(p, q.x, q.y, level) {
+                below = max(below, clamp(top - div_floor(cave_z_range(p, level).x, 4 << level), 0, deepest));
             }
         }
         if below > 0 || above > 0 {
@@ -741,12 +777,7 @@ fn tile_volumes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         }
     }
     workgroupBarrier();
-    // The quarter its 8x8 columns lie in (`tile_columns_main`).
-    let quarter = wg.y * RANGE_WORDS + (((wg.x & 7u) >> 2u) | ((wg.x >> 5u) << 1u)) * 4u;
-    if li == 0u {
-        atomicMin(&tile_ranges[quarter], atomicLoad(&w_range[0]));
-        atomicMax(&tile_ranges[quarter + 1u], atomicLoad(&w_range[1]));
-    }
+    if li == 0u { raise_ranges(wg.y, b, vec4<i32>(atomicLoad(&w_range[0]), atomicLoad(&w_range[1]), 0, 0), false); }
 }
 
 // One thread per column, one workgroup per 8x8 columns (a brick column):
@@ -761,8 +792,8 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
     let y = (wg.x >> 3u) * 8u + (li >> 3u);
     let i = tile.cx * 64 + i32(x);
     let j = tile.cy * 64 + i32(y);
-    let column = tile_columns[tile.slot * TILE_COLUMNS + y * 64u + x];
-    let at = wg.y * TILE_COLUMNS + y * 64u + x;
+    let column = tile_columns[tile_at(tile.slot, i32(x), i32(y))];
+    let at = wg.y * CHUNK_COLUMNS + y * 64u + x;
     // A chunk over the volume its footprint measured in this batch
     // (`tile_ranges`: the field's, its features' and far canopies' cells),
     // under no edits, holds no cell: air throughout, as past the face's
@@ -777,7 +808,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         column_masks[at] = vec2<u32>(0u);
         column_materials[at] = M_AIR;
         if job.detail != NONE {
-            for (var w = 0u; w < 16u; w++) { cell_materials[(job.detail * TILE_COLUMNS + y * 64u + x) * CELL_WORDS + w] = 0u; }
+            for (var w = 0u; w < 16u; w++) { cell_materials[(job.detail * CHUNK_COLUMNS + y * 64u + x) * CELL_WORDS + w] = 0u; }
         }
         return;
     }
@@ -808,7 +839,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         column_masks[at] = vec2<u32>(0u);
         column_materials[at] = M_AIR;
         if job.detail != NONE {
-            for (var w = 0u; w < 16u; w++) { cell_materials[(job.detail * TILE_COLUMNS + y * 64u + x) * CELL_WORDS + w] = 0u; }
+            for (var w = 0u; w < 16u; w++) { cell_materials[(job.detail * CHUNK_COLUMNS + y * 64u + x) * CELL_WORDS + w] = 0u; }
         }
         return;
     }
@@ -826,15 +857,15 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
             cliff = volume_cliff(p, material_slope(tile, i, j), level);
         }
         for (var k = max(top - cliff.cells, k_lo); k < min(top + cliff.cells, k_hi); k++) {
-            let solid = volume_cliff_solid(cliff, volume_point_half(p, sample_half(k, level)), height, k, level);
+            let solid = volume_cliff_over(cliff, volume_point_half(p, sample_half(k, level)), height, k, level) > 0;
             mask = set_bits(mask, k - k0, k - k0 + 1, solid);
         }
         let q = 2 * vec2<i32>(sample_half(i32(x), level), sample_half(i32(y), level));
         let origin = footprint_origin(tile);
         for (var c = 0u; c < prim_count; c++) {
             let prim = cave_primitive_of(w_prims[c]);
-            if !cave_covers(prim, q.x, q.y) { continue; }
-            let range = cave_z_range(prim);
+            if !cave_covers(prim, q.x, q.y, level) { continue; }
+            let range = cave_z_range(prim, level);
             let lo = max(div_floor(range.x, 4 << level), k_lo);
             let hi = min(div_floor(range.y, 4 << level) + 1, k_hi);
             for (var k = lo; k < hi; k++) {
@@ -847,7 +878,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
             for (var s = top + column.w - 1; s >= k0 + 64; s--) {
                 var solid = s < top;
                 if s >= top - cliff.cells && s < top + cliff.cells {
-                    solid = volume_cliff_solid(cliff, volume_point_half(p, sample_half(s, level)), height, s, level);
+                    solid = volume_cliff_over(cliff, volume_point_half(p, sample_half(s, level)), height, s, level) > 0;
                 }
                 for (var c = 0u; c < prim_count && solid; c++) {
                     let prim = cave_primitive_of(w_prims[c]);
@@ -933,7 +964,7 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
     // the chunk, else its highest natural cell's in it, else the
     // heightfield's.
     if job.detail != NONE {
-        let cells = (job.detail * TILE_COLUMNS + y * 64u + x) * CELL_WORDS;
+        let cells = (job.detail * CHUNK_COLUMNS + y * 64u + x) * CELL_WORDS;
         // A natural column's cells set none (`column_cells` starts its
         // words from zero); a feature's take its stamp's material.
         let featured_column = (featured.x | featured.y) != 0u;
@@ -970,9 +1001,9 @@ fn column_slope(tile: TileJob, x: u32, y: u32) -> i32 {
     }
     let level = tile.level;
     let n = max(32 >> level, 1);
-    let xa = min(i32(x) + n, 63);
+    let xa = min(i32(x) + n, SAMPLES - 1);
     let xb = max(i32(x) - n, 0);
-    let ya = min(i32(y) + n, 63);
+    let ya = min(i32(y) + n, SAMPLES - 1);
     let yb = max(i32(y) - n, 0);
     let gx = f32(tile_top(tile.slot, xa, i32(y), level) - tile_top(tile.slot, xb, i32(y), level)) / f32(max(xa - xb, 1));
     let gy = f32(tile_top(tile.slot, i32(x), ya, level) - tile_top(tile.slot, i32(x), yb, level)) / f32(max(ya - yb, 1));
@@ -981,7 +1012,7 @@ fn column_slope(tile: TileJob, x: u32, y: u32) -> i32 {
 
 // The top (level cells) of column (x, y) of the footprint in pool slot `slot`.
 fn tile_top(slot: u32, x: i32, y: i32, level: u32) -> i32 {
-    let h = tile_columns[slot * TILE_COLUMNS + u32(y) * 64u + u32(x)].x;
+    let h = tile_columns[tile_at(slot, x, y)].x;
     return top_cells(select(h, 0, h == OUTSIDE), level);
 }
 
@@ -1057,15 +1088,15 @@ fn column_cells(job: ChunkJob, n: u32, tile: TileJob, cx: u32, cy: u32, pairs: u
     let natural_job = job.brush_count == 0u && job.baked == NONE;
     // A column features changed stores its cells as an edited one.
     let natural = natural_job && !column_featured(n, cx, cy);
-    let m = column_masks[n * TILE_COLUMNS + cy * 64u + cx];
-    let cells = (job.detail * TILE_COLUMNS + cy * 64u + cx) * CELL_WORDS;
+    let m = column_masks[n * CHUNK_COLUMNS + cy * 64u + cx];
+    let cells = (job.detail * CHUNK_COLUMNS + cy * 64u + cx) * CELL_WORDS;
     if m.x == 0u && m.y == 0u {
         return 0u;
     }
     let natural_top = bitcast<i32>(cell_materials[cells + 16u]);
     let high = select(firstLeadingBit(m.x), 32u + firstLeadingBit(m.y), m.y != 0u);
-    let top_material = column_materials[n * TILE_COLUMNS + cy * 64u + cx] & 0x7fu;
-    let column = tile_columns[tile.slot * TILE_COLUMNS + cy * 64u + cx];
+    let top_material = column_materials[n * CHUNK_COLUMNS + cy * 64u + cx] & 0x7fu;
+    let column = tile_columns[tile_at(tile.slot, i32(cx), i32(cy))];
     let exact = natural && column.z == 0 && column.w == 0;
     // The columns beside it (past the chunk's sides: air, or for an
     // exact column one like it).
@@ -1074,10 +1105,10 @@ fn column_cells(job: ChunkJob, n: u32, tile: TileJob, cx: u32, cy: u32, pairs: u
     var east = outside;
     var south = outside;
     var north = outside;
-    if cx > 0u { west = column_masks[n * TILE_COLUMNS + cy * 64u + cx - 1u]; }
-    if cx < 63u { east = column_masks[n * TILE_COLUMNS + cy * 64u + cx + 1u]; }
-    if cy > 0u { south = column_masks[n * TILE_COLUMNS + (cy - 1u) * 64u + cx]; }
-    if cy < 63u { north = column_masks[n * TILE_COLUMNS + (cy + 1u) * 64u + cx]; }
+    if cx > 0u { west = column_masks[n * CHUNK_COLUMNS + cy * 64u + cx - 1u]; }
+    if cx < 63u { east = column_masks[n * CHUNK_COLUMNS + cy * 64u + cx + 1u]; }
+    if cy > 0u { south = column_masks[n * CHUNK_COLUMNS + (cy - 1u) * 64u + cx]; }
+    if cy < 63u { north = column_masks[n * CHUNK_COLUMNS + (cy + 1u) * 64u + cx]; }
     // Its exposed cells: air over, under or beside them (the chunk's
     // top and bottom faces as above).
     let top_open = !exact || job.cz * 64 + 63 == natural_top - 1;
@@ -1164,9 +1195,9 @@ fn chunk_cells_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     let tile = tile_jobs[job.tile];
     let x = (wg.x & 7u) * 8u + (li & 7u);
     let y = (wg.x >> 3u) * 8u + (li >> 3u);
-    let m = column_masks[wg.y * TILE_COLUMNS + y * 64u + x];
+    let m = column_masks[wg.y * CHUNK_COLUMNS + y * 64u + x];
     w_cells_mask[li] = m;
-    w_cells_material[li] = column_materials[wg.y * TILE_COLUMNS + y * 64u + x];
+    w_cells_material[li] = column_materials[wg.y * CHUNK_COLUMNS + y * 64u + x];
     if li < 4u { atomicStore(&w_cells_leaves[li], 0u); }
     workgroupBarrier();
     // Leaf lz of leaf column lc: its columns in `chunk_build_main`'s order.
@@ -1201,7 +1232,7 @@ fn chunk_cells_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     let own = ((y & 7u) >> 2u) * 2u + ((x & 7u) >> 2u);
     let leaves = atomicLoad(&w_cells_leaves[own]);
     let left = column_cells(job, wg.y, tile, x, y, own * 16u, leaves & 0xffffu, leaves >> 16u);
-    cell_materials[(job.detail * TILE_COLUMNS + y * 64u + x) * CELL_WORDS + 17u] = left;
+    cell_materials[(job.detail * CHUNK_COLUMNS + y * 64u + x) * CELL_WORDS + 17u] = left;
 }
 
 var<workgroup> w_occ: array<atomic<u32>, 128>;
@@ -1215,7 +1246,7 @@ var<workgroup> w_page_count: u32;
 var<workgroup> w_mid_material: array<atomic<u32>, 64>;
 // Leaf pages holding a leaf with edited materials, and their detail pages.
 var<workgroup> w_detail_need: array<atomic<u32>, 64>;
-var<workgroup> w_detail: array<u32, 64>;
+var<workgroup> w_detail: array<u32, 128>;
 var<workgroup> w_detail_overflow: atomic<u32>;
 // The column tops' least-squares sums (n, x, y, z, xx, xy, yy, xz, yz),
 // the fitted slope, and the plane's height over it (1/256 cells).
@@ -1257,6 +1288,9 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     let ly = t >> 4u;
     // 16 leaves along z, built from this leaf column's 4x4 cell columns.
     var leaf: array<vec2<u32>, 16>;
+    if SMOOTH { smooth_load(job, lx, ly); }
+    // Leaves (bit lz) solid throughout.
+    var solid_leaves = 0xffffu;
     // Each leaf's materials: its column of cells in it the most exposed's
     // (`exposed_column`), and for its surface the top material of the
     // columns whose top cell is in it (`vote_top`; `topped` where there are
@@ -1275,9 +1309,22 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     for (var c = 0u; c < 16u; c++) {
         let cx = lx * 4u + (c & 3u);
         let cy = ly * 4u + (c >> 2u);
-        let m = column_masks[wg.x * TILE_COLUMNS + cy * 64u + cx];
+        var m: vec2<u32>;
+        var solid: vec2<u32>;
+        var column_material = 0u;
+        if SMOOTH {
+            let cells = smooth_cells(c & 3u, c >> 2u);
+            m = cells.xy;
+            solid = cells.zw;
+        } else {
+            m = column_masks[wg.x * CHUNK_COLUMNS + cy * 64u + cx];
+            solid = m;
+        }
+        for (var lz = 0u; lz < 16u; lz++) {
+            if ((select(solid.x, solid.y, lz >= 8u) >> ((lz & 7u) * 4u)) & 15u) != 15u { solid_leaves &= ~(1u << lz); }
+        }
         if m.x == 0u && m.y == 0u { continue; }
-        let column_material = column_materials[wg.x * TILE_COLUMNS + cy * 64u + cx];
+        if !SMOOTH { column_material = column_materials[wg.x * CHUNK_COLUMNS + cy * 64u + cx]; }
         z_lo = min(z_lo, select(i32(firstTrailingBit(m.x)), 32 + i32(firstTrailingBit(m.y)), m.x == 0u));
         let high = select(i32(firstLeadingBit(m.x)), 32 + i32(firstLeadingBit(m.y)), m.y != 0u);
         z_hi = max(z_hi, 1 + high);
@@ -1315,9 +1362,10 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     // edge), where every column's top here is the heightfield's.
     let cell_mm = f32(world.grid.y << tile.level);
     let base = job.cz * 64;
-    var natural = true;
-    for (var c = 0u; c < 16u; c++) {
-        let height = tile_columns[tile.slot * TILE_COLUMNS + (ly * 4u + (c >> 2u)) * 64u + lx * 4u + (c & 3u)].x;
+    // (A smooth world's cells have their own normals.)
+    var natural = !SMOOTH;
+    for (var c = 0u; c < 16u && natural; c++) {
+        let height = tile_columns[tile_at(tile.slot, i32(lx * 4u + (c & 3u)), i32(ly * 4u + (c >> 2u)))].x;
         if height == OUTSIDE { natural = false; break; }
         let hf = clamp((div_floor(height, world.grid.y) >> tile.level) - base, 0, 64);
         if tops[c] != hf && !(hf == 64 && tops[c] == 64) { natural = false; }
@@ -1333,10 +1381,10 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
         for (var r = 0u; r < 4u; r++) {
             let row = i32(ly * 4u + r);
             let col = i32(lx * 4u + r);
-            let hx0 = tile_columns[tile.slot * TILE_COLUMNS + u32(row) * 64u + u32(x0)].x;
-            let hx1 = tile_columns[tile.slot * TILE_COLUMNS + u32(row) * 64u + u32(x1)].x;
-            let hy0 = tile_columns[tile.slot * TILE_COLUMNS + u32(y0) * 64u + u32(col)].x;
-            let hy1 = tile_columns[tile.slot * TILE_COLUMNS + u32(y1) * 64u + u32(col)].x;
+            let hx0 = tile_columns[tile_at(tile.slot, x0, row)].x;
+            let hx1 = tile_columns[tile_at(tile.slot, x1, row)].x;
+            let hy0 = tile_columns[tile_at(tile.slot, col, y0)].x;
+            let hy1 = tile_columns[tile_at(tile.slot, col, y1)].x;
             if hx0 == OUTSIDE || hx1 == OUTSIDE || hy0 == OUTSIDE || hy1 == OUTSIDE { valid = false; }
             g += vec2<f32>(f32(hx1 - hx0) / f32(x1 - x0), f32(hy1 - hy0) / f32(y1 - y0));
         }
@@ -1346,24 +1394,30 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
         }
     }
     var occupied = 0u;
-    var full = 0u;
+    // (A block's surface leaf keeps its materials: not implicit.)
+    let full = solid_leaves & select(~topped, 0xffffu, SMOOTH);
     for (var lz = 0u; lz < 16u; lz++) {
         let m = (lx >> 2u) + (ly >> 2u) * 4u + (lz >> 2u) * 16u;
         let l = (lx & 3u) + (ly & 3u) * 4u + (lz & 3u) * 16u;
         if leaf[lz].x != 0u || leaf[lz].y != 0u {
-            let pair = leaf_materials_of(leaf_material[lz], leaf_top[lz], (topped >> lz) & 1u, lz, tile.level);
+            var pair = 0u;
+            if SMOOTH {
+                pair = smooth_leaf_material(job, lx, ly, lz) * 0x101u;
+                leaf_material[lz] = pair;
+            } else {
+                pair = leaf_materials_of(leaf_material[lz], leaf_top[lz], (topped >> lz) & 1u, lz, tile.level);
+            }
             occupied |= 1u << lz;
             atomicOr(&w_occ[m * 2u + (l >> 5u)], 1u << (l & 31u));
             atomicMax(&w_mid_material[m], pair);
         }
-        if leaf[lz].x == 0xffffffffu && leaf[lz].y == 0xffffffffu && ((topped >> lz) & 1u) == 0u { full |= 1u << lz; }
     }
     // Leaves (bit lz) holding cells their pair would draw wrong
     // (`chunk_cells_main`, at `DETAIL_LEVELS`).
     var edited = 0u;
-    if job.detail != NONE {
+    if job.detail != NONE && !SMOOTH {
         for (var c = 0u; c < 16u; c++) {
-            edited |= cell_materials[(job.detail * TILE_COLUMNS + (ly * 4u + (c >> 2u)) * 64u + lx * 4u + (c & 3u)) * CELL_WORDS + 17u];
+            edited |= cell_materials[(job.detail * CHUNK_COLUMNS + (ly * 4u + (c >> 2u)) * 64u + lx * 4u + (c & 3u)) * CELL_WORDS + 17u];
         }
     }
     // A full leaf is implicit (its mid's material) unless a column tops in
@@ -1470,7 +1524,7 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     let pages = w_page_count;
     // Detail pages: one for each leaf page holding a leaf with edited
     // materials; NONE for the chunk's other pages (they may have been
-    // another chunk's).
+    // another chunk's). A smooth world's leaf pages take two each.
     if job.detail != NONE {
         for (var lz = 0u; lz < 16u; lz++) {
             if ((edited >> lz) & 1u) == 0u { continue; }
@@ -1482,24 +1536,26 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     }
     workgroupBarrier();
     if t < pages {
-        var detail = NONE;
-        if atomicLoad(&w_detail_need[t]) != 0u {
-            detail = take_detail();
-            if detail == NONE { atomicStore(&w_detail_overflow, 1u); }
+        for (var h = 0u; h < 2u; h++) {
+            var detail = NONE;
+            if SMOOTH || h == 0u && atomicLoad(&w_detail_need[t]) != 0u {
+                detail = take_detail();
+                if detail == NONE { atomicStore(&w_detail_overflow, 1u); }
+            }
+            w_detail[t * 2u + h] = detail;
+            detail_pages[w_pages[t] * 2u + h] = detail;
         }
-        w_detail[t] = detail;
-        detail_pages[w_pages[t]] = detail;
     }
     workgroupBarrier();
     if t == 0u {
         if atomicLoad(&w_detail_overflow) != 0u { job_results[wg.x].w |= 16; }
         var any = 0u;
-        for (var p = 0u; p < pages; p++) { any |= u32(w_detail[p] != NONE); }
+        for (var p = 0u; p < pages * 2u; p++) { any |= u32(w_detail[p] != NONE); }
         slot_details[job.slot] = any;
     }
     // The detail pages cleared (leaves without edited cells read zero).
-    for (var w = t; w < pages * DETAIL_WORDS; w += 256u) {
-        let detail = w_detail[w / DETAIL_WORDS];
+    for (var w = t; w < pages * DETAIL_WORDS && !SMOOTH; w += 256u) {
+        let detail = w_detail[w / DETAIL_WORDS * 2u];
         if detail != NONE { detail_cells[detail * DETAIL_WORDS + (w % DETAIL_WORDS)] = 0u; }
     }
     // The pages' material bytes from earlier owners, cleared (32 words a
@@ -1519,17 +1575,24 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
             let order = w_base[m] + rank64(mixed, l);
             let index = (w_pages[order >> 6u] << 6u) | (order & 63u);
             leaves[index] = leaf[lz];
-            atomicOr(&leaf_materials[index >> 1u], leaf_materials_of(leaf_material[lz], leaf_top[lz], (topped >> lz) & 1u, lz, tile_jobs[job.tile].level) << ((index & 1u) * 16u));
+            var pair = leaf_material[lz];
+            if !SMOOTH { pair = leaf_materials_of(leaf_material[lz], leaf_top[lz], (topped >> lz) & 1u, lz, tile_jobs[job.tile].level); }
+            atomicOr(&leaf_materials[index >> 1u], pair << ((index & 1u) * 16u));
+            if SMOOTH {
+                let page = w_detail[(order >> 6u) * 2u + ((order >> 5u) & 1u)];
+                if page != NONE { smooth_leaf(job, lx, ly, lz, page * DETAIL_WORDS + (order & 31u) * SMOOTH_LEAF_WORDS); }
+                continue;
+            }
             if ((topped >> lz) & 1u) != 0u {
                 atomicOr(&leaf_normals[index >> 1u], ground << ((index & 1u) * 16u));
             }
             // Its cells' edited materials, column by column.
-            let detail = w_detail[order >> 6u];
+            let detail = w_detail[(order >> 6u) * 2u];
             if ((edited >> lz) & 1u) != 0u && detail != NONE {
                 // A column's word is nonzero where it has cells left (a
                 // natural column stored only those).
                 for (var c = 0u; c < 16u; c++) {
-                    let at = (job.detail * TILE_COLUMNS + (lx * 4u + (c & 3u)) + (ly * 4u + (c >> 2u)) * 64u) * CELL_WORDS;
+                    let at = (job.detail * CHUNK_COLUMNS + (lx * 4u + (c & 3u)) + (ly * 4u + (c >> 2u)) * 64u) * CELL_WORDS;
                     var cells = 0u;
                     if ((cell_materials[at + 17u] >> lz) & 1u) != 0u { cells = cell_materials[at + lz]; }
                     detail_cells[detail * DETAIL_WORDS + (order & 63u) * 16u + c] = cells;
@@ -1856,9 +1919,16 @@ struct FeatureColumn {
     air: vec2<u32>,
     materials: array<u32, 16>,
     far: u32,
+    // The sample over them, in a smooth world's chunk (`feature_set`'s `v`;
+    // 0: nothing).
+    over: u32,
 }
 
 fn feature_set(c: ptr<function, FeatureColumn>, z: i32, v: u32) {
+    if z == 64 {
+        (*c).over = v;
+        return;
+    }
     let solid = v >= 2u;
     (*c).solid = set_bits((*c).solid, z, z + 1, solid);
     (*c).air = set_bits((*c).air, z, z + 1, !solid);
@@ -1875,7 +1945,7 @@ fn feature_part(c: ptr<function, FeatureColumn>, q: Part, pl: Placed, clo: vec3<
     let code = part_code(q);
     let span = 1 << level;
     var first = max((pl.anchor.y + q.lo.y) >> level, k0);
-    var last = min(((pl.anchor.y + q.hi.y) >> level) + 1, k0 + 64);
+    var last = min(((pl.anchor.y + q.hi.y) >> level) + 1, k0 + SAMPLES);
     if q.capsule && !q.flat && all(q.a == q.b) {
         // A ball (a leaf mass): the cells it may hold over the column lie
         // within its radius of its centre (`part_holds`' points: the
@@ -1968,7 +2038,7 @@ fn feature_column(tile: TileJob, brick: vec2<i32>, li: u32, inside: bool, i: i32
         let cover = column_far(column);
         c.far = u32(cover.x);
         if cover.x != 0 {
-            for (var k = max(cover.y >> level, k0); k < min(((cover.z - 1) >> level) + 1, k0 + 64); k++) {
+            for (var k = max(cover.y >> level, k0); k < min(((cover.z - 1) >> level) + 1, k0 + SAMPLES); k++) {
                 if far_cell(level, k, cover) { feature_set(&c, k - k0, 2u + u32(cover.x)); }
             }
         }
@@ -2018,7 +2088,7 @@ fn feature_column(tile: TileJob, brick: vec2<i32>, li: u32, inside: bool, i: i32
                 // layers.
                 let below = pl.anchor.y + bitcast<i32>(stamp_word(pl.stamp, 1u));
                 let above = ((below + i32(stamp_word(pl.stamp, 5u)) - 1) >> level) + 1;
-                meets = (below >> level) < k0 + 64 && above > k0;
+                meets = (below >> level) < k0 + SAMPLES && above > k0;
             }
             if meets {
                 parts = stamp_word(pl.stamp, 7u);
@@ -2055,7 +2125,7 @@ fn feature_column(tile: TileJob, brick: vec2<i32>, li: u32, inside: bool, i: i32
                 let plo = vec3<i32>(bitcast<i32>(features[at + 1u]), bitcast<i32>(features[at + 2u]), bitcast<i32>(features[at + 3u]));
                 let phi = vec3<i32>(bitcast<i32>(features[at + 4u]), bitcast<i32>(features[at + 5u]), bitcast<i32>(features[at + 6u]));
                 let first = max((pl.anchor.y + plo.y) >> level, k0);
-                let last = min(((pl.anchor.y + phi.y) >> level) + 1, k0 + 64);
+                let last = min(((pl.anchor.y + phi.y) >> level) + 1, k0 + SAMPLES);
                 held = first < last && !(plo.x > bhi.x || phi.x < blo.x || plo.z > bhi.z || phi.z < blo.z);
                 w_feature_part[li] = b | (index << 6u);
             }
@@ -2376,7 +2446,7 @@ fn tile_features_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
     let g = vec2<i32>(div_floor(first.x - grid.z, sp), div_floor(first.y - grid.z, sp)) + vec2<i32>(local % grid.y, local / grid.y);
     var word = tile_block_word(t, s, g);
     let p = placed_of(s, g, word);
-    let last = first + (64 << job.level) - 1;
+    let last = first + (SAMPLES << job.level) - 1;
     if placed_meets(p, first, last) {
         let flo = p.anchor.xz - p.reach;
         let fhi = p.anchor.xz + p.reach;
@@ -2397,7 +2467,7 @@ fn tile_features_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
             // Each quarter it reaches.
             for (var q = 0u; q < 4u; q++) {
                 let quarter = first + (vec2<i32>(i32(q & 1u), i32(q >> 1u)) << vec2<u32>(job.level + 5u));
-                if !placed_meets(p, quarter, quarter + (32 << job.level) - 1) { continue; }
+                if !placed_meets(p, quarter, quarter + ((SAMPLES - 32) << job.level) - 1) { continue; }
                 atomicMin(&tile_ranges[t * RANGE_WORDS + q * 4u], lo >> job.level);
                 atomicMax(&tile_ranges[t * RANGE_WORDS + q * 4u + 1u], hi);
                 atomicMin(&tile_ranges[t * RANGE_WORDS + q * 4u + 2u], lo >> job.level);

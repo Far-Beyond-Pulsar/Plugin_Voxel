@@ -1397,8 +1397,8 @@ fn parts(
     // Compose the layers in stack order.
     let c = k.continents().map_or(FINE_ONE, |l| s.value[l]);
     let (mut land, mut wet) = land_masks(c);
-    // Valley floors and river beds are smooth ground (Q8).
-    let mut calm = 256;
+    // Valley floors and river beds are smooth ground (Q16).
+    let mut calm = 65_536;
     let mut h = 0i32;
     let mut basin = 0i32;
     let mut river_bed = false;
@@ -1412,9 +1412,9 @@ fn parts(
                 if let Some(g) = &ground {
                     h = g.height;
                     (land, wet) = relief_masks(h);
-                    calm = 256 - (g.floor * 7 >> 3);
+                    calm = 65_536 - (g.floor * 7 >> 3);
                     river_bed = g.channel;
-                    alluvium = g.floor >= 128;
+                    alluvium = g.floor >= 32_768;
                 }
                 continue;
             }
@@ -1434,7 +1434,7 @@ fn parts(
                 continue;
             }
             StackLayer::PLATEAU => layer.a,
-            StackLayer::ROUGHNESS | StackLayer::EROSION => mul_shr_signed(s.value[l], calm, 8),
+            StackLayer::ROUGHNESS | StackLayer::EROSION => mul_shr_signed(s.value[l], calm, 16),
             StackLayer::HILLS | StackLayer::CRATERS => s.value[l],
             _ if layer.base_kind() == StackLayer::CLIFFS => {
                 // Escarpments: inside their regions, terraces of what lies
@@ -2119,6 +2119,10 @@ mod tests {
     /// Low-frequency weights multiply kilometres of relief, so with 16-bit
     /// noise their quantization cut straight terraces up to a metre high
     /// across the land (1791 of these samples).
+    ///
+    /// Smooth ground shows less: a valley floor share of 8 bits moved the
+    /// ground 40 mm at a time along its contours, rows of dents a block
+    /// world hid. One sample in a hundred may turn by 20 mm (196 do).
     #[test]
     fn the_field_has_no_steps_between_neighbouring_columns() {
         let grid = Grid::new(6_371_000.0, 0.1).unwrap();
@@ -2127,6 +2131,7 @@ mod tests {
         let mut spots = Spots::new(&grid, 40, 20_000, 0x9E37_79B9_7F4A_7C15);
         let offset = grid.level_offset();
         let (mut worst, mut steps) = ((0, (0, 0, 0)), 0);
+        let mut dents = 0;
         for _ in 0..20_000 {
             let (face, i, j) = spots.column();
             let (i, j) = (i.min(grid.cells() - 3), j.min(grid.cells() - 3));
@@ -2143,11 +2148,13 @@ mod tests {
                 let second = (h(0) - 2 * h(1) + h(2)).abs();
                 worst = worst.max((second, (face, i, j)));
                 steps += usize::from(second >= 150);
+                dents += usize::from(second >= 20);
             }
         }
         assert!(
             steps <= 4 && worst.0 < 400,
             "{steps} steps, worst second difference and where: {worst:?}"
         );
+        assert!(dents <= 400, "{dents} of 40000 samples dent smooth ground");
     }
 }

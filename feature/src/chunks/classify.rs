@@ -5,13 +5,39 @@
 
 use super::CHUNK;
 use crate::edit_store::EditStore;
-use crate::edits::{FaceBrush};
+use crate::edits::FaceBrush;
 use crate::grid::Grid;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Cells of its level a node's descendants' surface may lie past its
 /// footprint's band (`EditView::classify`).
 const DESCENT: i32 = 2;
+
+/// Chunk `c` of `level` along an axis: its half-cell bounds there
+/// (inclusive), as far past them as `grid`'s samples read a brush from
+/// (`Grid::brush_margin`).
+pub fn span_half(grid: &Grid, level: u32, c: i32) -> (i64, i64) {
+    let shift = level + 1;
+    let margin = 2 * grid.brush_margin(level);
+    (
+        (i64::from(c * CHUNK) << shift) - margin,
+        (i64::from(c * CHUNK + CHUNK) << shift) - 1 + margin,
+    )
+}
+
+/// The nodes (footprint column, footprint row, layer) whose chunk reads baked
+/// brick `(bi, bj, bk)`: its own (a chunk is eight bricks across) and, in a
+/// smooth world, those before it along each axis whose last samples are the
+/// brick's first.
+pub fn brick_nodes(grid: &Grid, brick: [i32; 3]) -> impl Iterator<Item = [i32; 3]> {
+    let before = brick.map(|b| i32::from(grid.is_smooth() && b & 7 == 0));
+    (0..8).filter_map(move |n| {
+        let step = [n & 1, (n >> 1) & 1, n >> 2];
+        (0..3)
+            .all(|a| step[a] <= before[a])
+            .then(|| std::array::from_fn(|a| (brick[a] >> 3) - step[a]))
+    })
+}
 
 /// The 64x64 columns of one level over a stack of nodes: the unit of
 /// column generation and of classification, in volume `volume` (a world's
@@ -37,16 +63,13 @@ impl Footprint {
         }
     }
 
-    /// Its columns' half-cell bounds along i and j (inclusive).
-    pub fn span_half(self) -> ((i64, i64), (i64, i64)) {
-        let shift = self.level + 1;
-        let span = |c: i32| {
-            (
-                i64::from(c * CHUNK) << shift,
-                (i64::from(c * CHUNK + CHUNK) << shift) - 1,
-            )
-        };
-        (span(self.cx), span(self.cy))
+    /// Its columns' half-cell bounds along i and j (inclusive), as far past
+    /// them as `grid`'s samples read a brush from.
+    pub fn span_half(self, grid: &Grid) -> ((i64, i64), (i64, i64)) {
+        (
+            span_half(grid, self.level, self.cx),
+            span_half(grid, self.level, self.cy),
+        )
     }
 }
 
@@ -302,40 +325,36 @@ impl BrickIndex {
         };
         for k in keys {
             let level = u32::from(k.level);
-            run.footprints.insert(Footprint {
-                volume: self.volume,
-                face: k.face,
-                level,
-                cx: k.bi >> 3,
-                cy: k.bj >> 3,
-            });
             let (lo, hi) = ((k.bk * 8) << level, (k.bk * 8 + 8) << level);
             self.layers = Some(
                 self.layers
                     .map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))),
             );
-            // A node marked is marked with its ancestors.
-            let mut node = NodeKey {
-                volume: self.volume,
-                face: k.face,
-                level,
-                cx: k.bi >> 3,
-                cy: k.bj >> 3,
-                cz: k.bk >> 3,
-            };
-            loop {
-                if self.holds_node(&node) {
-                    break;
+            for [cx, cy, cz] in brick_nodes(grid, [k.bi, k.bj, k.bk]) {
+                // A node marked is marked with its ancestors.
+                let mut node = NodeKey {
+                    volume: self.volume,
+                    face: k.face,
+                    level,
+                    cx,
+                    cy,
+                    cz,
+                };
+                run.footprints.insert(node.footprint());
+                loop {
+                    if self.holds_node(&node) {
+                        break;
+                    }
+                    let layers = run.nodes.entry(node.footprint()).or_default();
+                    if layers.contains(&node.cz) {
+                        break;
+                    }
+                    layers.push(node.cz);
+                    if node.level >= top {
+                        break;
+                    }
+                    node = node.parent();
                 }
-                let layers = run.nodes.entry(node.footprint()).or_default();
-                if layers.contains(&node.cz) {
-                    break;
-                }
-                layers.push(node.cz);
-                if node.level >= top {
-                    break;
-                }
-                node = node.parent();
             }
         }
         self.runs.push(std::sync::Arc::new(run));
@@ -655,7 +674,7 @@ impl EditView {
     /// indices: at any size (one too small to change a cell of this level
     /// still makes the nodes it crosses Mixed, so the cut refines to it).
     fn shapes_over(&self, fp: Footprint) -> impl Iterator<Item = (usize, &FaceBrush)> {
-        let (i, j) = fp.span_half();
+        let (i, j) = fp.span_half(&self.grid);
         self.brushes_near(fp.face, i, j, 0)
             .into_iter()
             .map(|n| (n as usize, &self.faces[n as usize]))
@@ -702,7 +721,8 @@ impl EditView {
         );
         // The footprint's directions in the brushes' (domain) space: its
         // middle, and the angle to its farthest corner cell (its edges are
-        // great circles) and two base cells more.
+        // great circles) and two base cells more (as far as its samples read
+        // the brush from).
         let size = CHUNK << fp.level;
         let (i0, j0) = (fp.cx * size, fp.cy * size);
         let towards = |i: i32, j: i32| grid.domain_point(fp.face, i, j, 0).as_dvec3().normalize();
@@ -712,7 +732,7 @@ impl EditView {
             .map(|&(a, b)| middle.angle_between(towards(i0 + a * (size - 1), j0 + b * (size - 1))))
             .fold(0.0, f64::max)
             * 1.01
-            + 2.0 * grid.voxel_size() / grid.radius();
+            + (2 + grid.brush_margin(fp.level)) as f64 * grid.voxel_size() / grid.radius();
         let t = if d > 0.0 {
             middle.angle_between(centre / d)
         } else {

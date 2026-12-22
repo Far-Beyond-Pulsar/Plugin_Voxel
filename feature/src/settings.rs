@@ -21,7 +21,7 @@ pub static VOXELS: Group = Group {
             "Detail",
             (0.25, 16.0, 0.25),
             1.0,
-            "Pixels a voxel may cover on screen before a finer level is wanted",
+            "Pixels a voxel may cover on screen before a finer level is wanted (twice as many in a smooth world)",
         ),
         number(
             "view_distance_km",

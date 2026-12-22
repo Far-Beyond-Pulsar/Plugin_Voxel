@@ -8,7 +8,7 @@ use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId};
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
-use helio_pass_voxel_planet::grid::Shape;
+use helio_pass_voxel_planet::grid::{Shape, Surface};
 use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
@@ -97,6 +97,12 @@ const TEST_CAPACITY: Capacity = Capacity {
     counters: false,
 };
 
+/// A smooth test world's: every leaf page holds samples (two detail pages).
+const SMOOTH_CAPACITY: Capacity = Capacity {
+    detail_pages: 65536,
+    ..TEST_CAPACITY
+};
+
 /// A tool's picks waiting to be copied (request id, view point 0..1 from
 /// the top left) and the inbox they are answered into.
 #[derive(Default)]
@@ -130,7 +136,12 @@ struct World {
 
 impl World {
     fn new(gpu: &Gpu, planet: &Planet) -> Self {
-        Self::with_capacity(gpu, planet, TEST_CAPACITY)
+        let capacity = if planet.grid().is_smooth() {
+            SMOOTH_CAPACITY
+        } else {
+            TEST_CAPACITY
+        };
+        Self::with_capacity(gpu, planet, capacity)
     }
 
     fn with_capacity(gpu: &Gpu, planet: &Planet, capacity: Capacity) -> Self {
@@ -293,11 +304,18 @@ impl World {
 /// along) and distance. A chunk is drawn in an affine frame, off the curved
 /// grid by up to 512 voxel^2 / radius (a millionth of a millimetre on Earth,
 /// 2 mm on a 3 km world): within that a ray grazing a step's corner may meet
-/// its neighbour. (compared, mismatched).
+/// its neighbour. In a smooth world the hit lies on the CPU's surface to a
+/// sixteenth of a cell (a drawn sample's distance keeps every other unit of
+/// 64 a cell). (compared, mismatched).
 fn compare(gpu: &Gpu, world: &mut World, planet: &Planet, view: &View) -> (usize, usize) {
     let hits = world.settle(gpu, planet, view);
     let view_proj = view.view_proj(planet);
-    let near = 0.7 * planet.grid().voxel_size() / view.pixel_angle();
+    let pixels = if planet.grid().is_smooth() {
+        residency::SMOOTH_PIXELS
+    } else {
+        1.0
+    };
+    let near = 0.7 * planet.grid().voxel_size() / view.pixel_angle() / pixels;
     let voxel = planet.grid().voxel_size();
     let frame = if planet.grid().is_plane() {
         0.0
@@ -326,9 +344,15 @@ fn compare(gpu: &Gpu, world: &mut World, planet: &Planet, view: &View) -> (usize
                     && planet.solid(c)
             };
             let exact = drawn.is_some_and(|h| {
+                let off = (h.distance - cpu.distance).abs();
+                if planet.grid().is_smooth() {
+                    let facing = cpu.normal.dot(view.pixel_dir(view_proj, x, y)).abs();
+                    return h.level == 0
+                        && off * facing <= voxel / 16.0 + cpu.distance * 1e-5 + frame;
+                }
                 h.level == 0
                     && (h.cell == cpu.cell || tie(h.cell))
-                    && (h.distance - cpu.distance).abs() <= 2e-3 + cpu.distance * 1e-5 + frame
+                    && off <= 2e-3 + cpu.distance * 1e-5 + frame
             });
             if !exact {
                 mismatched += 1;
@@ -457,11 +481,13 @@ fn terrain_programs_are_bit_identical_to_cpu() {
 
 /// The ground rivers wear (the relief's tiles, their streams and wide beds)
 /// on the GPU is the CPU's: columns of every level around spots inland, on
-/// face edges and at a cube corner, on spheres and an infinite plane.
+/// face edges and at a cube corner, on spheres, an infinite plane and at the edge
+/// of a finite one.
 #[test]
 fn relief_is_bit_identical_to_cpu() {
     let Some(gpu) = gpu() else { return };
     for (shape, size) in [
+        (Shape::Plane, 0.1),
         (Shape::Sphere, 0.1),
         (Shape::Sphere, 1.0),
         (Shape::InfinitePlane, 0.1),
@@ -469,12 +495,15 @@ fn relief_is_bit_identical_to_cpu() {
         let planet = Planet::new(PlanetRecipe {
             shape,
             voxel_size_m: size,
+            plane_size_m: 5_000.0,
             ..Default::default()
         })
         .unwrap();
         let grid = *planet.grid();
         let mut next = xorshift(0x57_7ea_3);
-        let spots: Vec<DVec3> = if grid.is_plane() {
+        let spots: Vec<DVec3> = if shape == Shape::Plane {
+            vec![DVec3::ZERO, DVec3::new(-2_499.0, 0.0, -585.0)]
+        } else if grid.is_plane() {
             vec![DVec3::ZERO, DVec3::new(9_000.0, 0.0, -31_000.0)]
         } else {
             [
@@ -509,6 +538,98 @@ fn relief_is_bit_identical_to_cpu() {
         eprintln!("{shape:?} {size} m: {} columns", columns.len());
         helio_pass_voxel_planet::engine::verify_columns(&gpu.device, &gpu.queue, &planet, &columns)
             .unwrap_or_else(|e| panic!("relief on {shape:?} at {size} m: {e}"));
+    }
+}
+
+/// A smooth world's ground, a hole dug and a ball built in it are where the
+/// CPU's rays meet them.
+#[test]
+fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe {
+        surface: Surface::Smooth,
+        ..Default::default()
+    })
+    .unwrap();
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
+    let ahead = planet
+        .raycast(view.eye, view.forward.as_dvec3(), 200.0)
+        .expect("ground ahead");
+    let at = view.eye + view.forward.as_dvec3() * ahead.distance;
+    let side = view.forward.as_dvec3().cross(view.eye).normalize();
+    for (centre, op) in [
+        (at - side * 1.2, BrushOp::Remove),
+        (at + side * 1.2, BrushOp::Add),
+    ] {
+        planet
+            .apply(Brush {
+                center: centre.to_array(),
+                radius: 0.9,
+                shape: BrushShape::Sphere,
+                op,
+                material: 3,
+                height: 0.0,
+            })
+            .unwrap();
+    }
+    matches(&gpu, &planet, view);
+}
+
+/// Pictures of block and smooth ground from the same eyes (a report:
+/// `SURFACES=<dir>`, `--ignored`).
+#[test]
+#[ignore]
+fn surfaces_side_by_side() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::var("SURFACES").expect("SURFACES");
+    let views = std::env::var("VIEWS").unwrap_or("14.702,131.972,240,3,-0.15".into());
+    for surface in [Surface::Smooth, Surface::Blocks] {
+        for (n, v) in views.split_whitespace().enumerate() {
+            let v: Vec<f64> = v.split(',').map(|x| x.parse().unwrap()).collect();
+            let mut planet = Planet::new(PlanetRecipe {
+                surface,
+                ..Default::default()
+            })
+            .unwrap();
+            let (lat, lon) = (v[0].to_radians(), v[1].to_radians());
+            let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let eye = planet.surface_point(up, v[3]);
+            let east = DVec3::Y.cross(up).normalize();
+            let north = up.cross(east);
+            let yaw = v[2].to_radians();
+            let forward = (north * yaw.cos() + east * yaw.sin() + up * v[4]).normalize();
+            if v.len() > 5 {
+                if let Some(hit) = planet.raycast(eye, forward, 200.0) {
+                    let at = eye + forward * hit.distance;
+                    let side = forward.cross(up).normalize();
+                    for (o, op) in [(-1.3 * v[5], BrushOp::Remove), (1.3 * v[5], BrushOp::Add)] {
+                        planet
+                            .apply(Brush {
+                                center: (at + side * o).to_array(),
+                                radius: v[5],
+                                shape: BrushShape::Sphere,
+                                op,
+                                material: 3,
+                                height: 0.0,
+                            })
+                            .unwrap();
+                    }
+                }
+            }
+            let view = View::new(eye, forward.as_vec3(), [960, 540]);
+            let mut world = World::new(&gpu, &planet);
+            world.sun = (up * 0.6 + east * 0.7 + north * 0.3).normalize().as_vec3();
+            world.settle(&gpu, &planet, &view);
+            let pixels = read_rgba8(gpu, &world.chunks.targets().unwrap().colour);
+            let rgb = pixels
+                .into_iter()
+                .flat_map(|p| [p[0], p[1], p[2]].map(|c| c.saturating_mul(3)))
+                .collect();
+            image::RgbImage::from_raw(view.size[0], view.size[1], rgb)
+                .unwrap()
+                .save(std::path::Path::new(&dir).join(format!("{surface:?}-{n}.png")))
+                .unwrap();
+        }
     }
 }
 
@@ -4798,74 +4919,6 @@ fn sun_rays_from_walls_on_chunk_sides_match_cpu_rays() {
     ];
     let failed = sun_rays_against_cpu(gpu, &planet, &view, &suns);
     assert!(failed.is_empty(), "sun rays off the CPU's: {failed:?}");
-}
-
-/// Smoothing changes how a hit is shaded, not where it is: a dug bowl in the
-/// ground (edited cells, no natural steps) drawn blocky and then smooth hits
-/// the same cells at the same distances, its shading normals stay unit-length
-/// and change somewhere, and its `RayClass::Occlusion` sun visibility is
-/// unchanged.
-#[test]
-fn smooth_surfaces_are_lit_not_moved() {
-    let Some(gpu) = gpu() else { return };
-    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
-    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
-    let bowl = view.eye + view.forward.as_dvec3() * 8.0;
-    planet
-        .apply(Brush {
-            center: bowl.to_array(),
-            radius: 3.0,
-            shape: BrushShape::Sphere,
-            op: BrushOp::Remove,
-            material: 0,
-            height: 0.0,
-        })
-        .unwrap();
-    let mut world = World::new(gpu, &planet);
-    let read_normals = |world: &World| {
-        let t = &world.chunks.targets().expect("drawn").normal;
-        let (nx, ny, nz) = (
-            read_rgba16(gpu, t, 0),
-            read_rgba16(gpu, t, 1),
-            read_rgba16(gpu, t, 2),
-        );
-        (0..nx.len())
-            .map(|i| Vec3::new(nx[i], ny[i], nz[i]))
-            .collect::<Vec<_>>()
-    };
-    let blocky = world.settle(gpu, &planet, &view);
-    let blocky_n = read_normals(&world);
-
-    let smooth_look = helio_pass_voxel_planet::engine::TerrainAppearance {
-        smoothing: 1.0,
-        ..Default::default()
-    };
-    world.chunks.set_appearance(VolumeId(0), &smooth_look);
-    for _ in 0..4 {
-        world.frame(gpu, &planet, &view, None);
-    }
-    let smooth = world.settle(gpu, &planet, &view);
-    let smooth_n = read_normals(&world);
-
-    assert_eq!(blocky.len(), smooth.len());
-    let moved = blocky.iter().zip(&smooth).filter(|(a, b)| a != b).count();
-    assert_eq!(moved, 0, "smoothing moved {moved} hits");
-    let mut tilted = 0usize;
-    for (k, hit) in smooth.iter().enumerate() {
-        if hit.is_none() {
-            continue;
-        }
-        let n = smooth_n[k];
-        assert!(
-            n.is_finite() && (n.length() - 1.0).abs() < 0.05,
-            "smooth shading normal at {k} is not unit-length: {n:?}"
-        );
-        if blocky_n[k].distance(n) > 0.05 {
-            tilted += 1;
-        }
-    }
-    eprintln!("smoothing tilted {tilted} of {} pixels", smooth_n.len());
-    assert!(tilted > 0, "smoothing changed no pixel's shading normal");
 }
 
 // ---- Ray streams (`chunks::rays`) ----

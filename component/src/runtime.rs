@@ -858,7 +858,6 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
             volume: VoxelVolume::new(entity.bits(), built.planet.clone(), transform)
                 .in_space(pulsar_scene_model::frames::space_of(world, owner)),
             appearance,
-            smoothing: terrain.smoothness,
             requests: runtime.volume_requests(),
         });
     }

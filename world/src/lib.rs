@@ -38,6 +38,7 @@ pub mod planet_maps;
 pub mod queries;
 pub mod relief;
 mod ridge_envelope;
+pub mod smooth;
 pub mod stamp;
 pub mod terrain;
 pub mod volume;
@@ -45,7 +46,7 @@ pub mod volumes;
 
 pub use edits::{Brush, BrushOp, BrushShape};
 pub use grid::{Cell, Grid, Surface};
-pub use planet::{BrickCell, Matter, Planet, PlanetRecipe, RayHit, Walked};
+pub use planet::{BrickCell, Matter, Planet, PlanetRecipe, RayHit, Seen, Walked};
 pub use terrain::{GeneratorInfo, TerrainField, TerrainGenerator, TerrainProgram, TerrainSource};
 pub use volume::{VolumeTransform, Volumes, VoxelVolume};
 
@@ -60,6 +61,8 @@ pub mod wgsl {
     pub const NOISE_PATH: &str = "shaders/noise.wgsl";
     /// The grid mapping ([`crate::grid`]): `World`.
     pub const WORLD: &str = include_str!("../shaders/world.wgsl");
+    /// Smooth ground's distances and ray hits ([`crate::smooth`]).
+    pub const SMOOTH: &str = include_str!("../shaders/smooth.wgsl");
     /// The volume layer ([`crate::volumes`], docs/volumes.md).
     pub const VOLUMES: &str = include_str!("../shaders/volumes.wgsl");
 }

@@ -52,9 +52,6 @@ pub struct VolumeFrame {
     pub volume: VoxelVolume,
     /// The owner's art settings (none: the terrain generator's own).
     pub appearance: Option<TerrainAppearance>,
-    /// How smooth its surfaces are lit, 0 to 1, over whichever appearance
-    /// is shown (`TerrainAppearance::smoothing`).
-    pub smoothing: f32,
     /// What the owner asks of the drawn world, and where the answers go.
     pub requests: VolumeRequests,
 }
@@ -64,7 +61,6 @@ impl VolumeFrame {
         Self {
             volume,
             appearance: None,
-            smoothing: 0.0,
             requests: VolumeRequests::default(),
         }
     }
@@ -154,14 +150,12 @@ pub(crate) struct VariationGpu {
 /// material row (the materials' [`helio_mats::MaterialRow`]: linear base
 /// colour, roughness, emission as the colour times its strength, and two-
 /// sided foliage for a material that lets light through), the voxel's own
-/// variation of it (patch tints), its detail weights and its shape weights
-/// (x: smoothing). sRGB is public, so colours convert once, not per pixel.
+/// variation of it (patch tints) and its detail weights. sRGB is public, so colours convert once, not per pixel.
 pub(crate) fn material_table(
     appearance: &TerrainAppearance,
 ) -> (
     [helio_mats::MaterialRow; MATERIALS],
     [VariationGpu; MATERIALS],
-    [f32; 4],
     [f32; 4],
 ) {
     let clean = |v: f32| {
@@ -222,12 +216,7 @@ pub(crate) fn material_table(
         }
         VariationGpu { tints }
     });
-    (
-        rows,
-        variation,
-        appearance.detail.map(clean),
-        [clean(appearance.smoothing), 0.0, 0.0, 0.0],
-    )
+    (rows, variation, appearance.detail.map(clean))
 }
 
 /// `World` of world.wgsl: the grid mapping.
@@ -612,6 +601,57 @@ impl Form {
     pub fn of(grid: &crate::grid::Grid) -> Self {
         Self::new(grid.is_plane(), grid.is_smooth())
     }
+    /// Columns (and layers) of samples a chunk of 64 cells has a side: a
+    /// smooth world's cells have a sample on every corner.
+    pub const fn samples(self) -> u64 {
+        if self.smooth {
+            65
+        } else {
+            64
+        }
+    }
+    /// Brick columns of 8x8 columns that hold them, a side.
+    pub const fn bricks(self) -> u32 {
+        self.samples().div_ceil(8) as u32
+    }
+    /// Columns a footprint keeps: its chunks', and in a smooth world one more
+    /// each way, for their slopes.
+    pub const fn tile_columns(self) -> u64 {
+        let side = self.tile_side();
+        side * side
+    }
+    const fn tile_side(self) -> u64 {
+        self.samples() + 2 * self.apron()
+    }
+    const fn apron(self) -> u64 {
+        self.smooth as u64
+    }
+    /// Words of a detail job's scratch (`cell_materials`): a block world's
+    /// cell materials, column tops and leaves with cells left, or a smooth
+    /// world's samples (chunk_smooth.wgsl).
+    pub const fn job_words(self) -> u64 {
+        let columns = if self.smooth { 65 * 65 } else { 64 * 64 };
+        columns * self.cell_words()
+    }
+    const fn cell_words(self) -> u64 {
+        if self.smooth {
+            3 + 17 + 17
+        } else {
+            16 + 2
+        }
+    }
+    /// The WGSL constants of these sizes (chunk_generate.wgsl).
+    pub(crate) fn generation_constants(self) -> String {
+        format!(
+            "const SAMPLES: i32 = {};\nconst BRICKS: u32 = {}u;\nconst APRON: i32 = {};\nconst TILE_SIDE: i32 = {};\nconst TILE_COLUMNS: u32 = {}u;\nconst CELL_WORDS: u32 = {}u;\n",
+            self.samples(),
+            self.bricks(),
+            self.apron(),
+            self.tile_side(),
+            self.tile_columns(),
+            self.cell_words(),
+        )
+    }
     /// Its place in [`Self::ALL`].
     pub const fn index(self) -> usize {
         self.plane as usize + 2 * self.smooth as usize
@@ -680,6 +720,7 @@ pub(crate) fn terrain_source(
         s.push_str("fn terrain_cave_gate(surface: u32, height: i32) -> i32 { return 256; }\n");
     }
     // The volume layer (`docs/volumes.md`), reading the `volumes` uniform.
+    s.push_str(helio_voxel_world::wgsl::SMOOTH);
     s.push_str(helio_voxel_world::wgsl::VOLUMES);
     s.push_str(&column_source(program, generation));
     s.push_str(
@@ -1298,7 +1339,7 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
     let cliff = volume_cliff(p, slope, level);
     var solid = k < top;
     if cliff.rise > 0 && k >= top - cliff.cells && k < top + cliff.cells {
-        solid = volume_cliff_solid(cliff, volume_point(face, i, j, k, level), height, k, level);
+        solid = volume_cliff_over(cliff, volume_point(face, i, j, k, level), height, k, level) > 0;
     }
     var covering = 0;
     if volumes_caves() && i32(level) <= cave_deepest_level(true) {
@@ -1321,7 +1362,7 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
             let net = volume_network(face, region.x, region.y, ground, origin);
             for (var n = 0u; n < net.count; n++) {
                 let c = net.prims[n];
-                if cave_resolved(c, level) && cave_covers(c, x, x) {
+                if cave_resolved(c, level) && cave_covers(c, x, x, level) {
                     covering += 1;
                     if solid && volume_carves(c, x, x, origin, k, level, height) { solid = false; }
                 }
@@ -1375,20 +1416,15 @@ fn verify_cell(
     let cliff = v.cliff(grid.domain_point(face, i, j, level), slope, level);
     let mut solid = k < top;
     if cliff.rise > 0 && k >= top - cliff.cells && k < top + cliff.cells {
-        solid = v.cliff_solid(
-            &cliff,
-            grid.volume_point(face, i, j, k, level),
-            height,
-            k,
-            level,
-        );
+        let q = grid.volume_point(face, i, j, k, level);
+        solid = v.cliff_over(&cliff, q, height, k, level) > 0;
     }
     let mut covering = 0;
     if v.caves() && level as i32 <= v.deepest_level(true) {
         let (x, y) = (grid.sample_q2(i, level), grid.sample_q2(j, level));
         for (ri, rj) in v.owners(grid.sample_base(i, level), grid.sample_base(j, level)) {
             for p in planet.cave_network(face, ri, rj).iter() {
-                if v.resolved(p, level) && p.covers(x, y, v.roughness()) {
+                if v.resolved(p, level) && p.covers(x, y, v.roughness(), v.margin(level)) {
                     covering += 1;
                     if solid && v.carves(p, x, y, k, level, height) {
                         solid = false;
@@ -1425,7 +1461,7 @@ mod wide_tests {
         appearance.materials[1].metallic = 0.75;
         appearance.materials[2].metallic = 2.5;
         appearance.materials[3].metallic = f32::NAN;
-        let (rows, _, _, _) = super::material_table(&appearance);
+        let (rows, _, _) = super::material_table(&appearance);
         assert_eq!(rows[0].roughness_metallic[1], 0.0);
         assert_eq!(rows[1].roughness_metallic[1], 0.75);
         assert_eq!(rows[2].roughness_metallic[1], 1.0);

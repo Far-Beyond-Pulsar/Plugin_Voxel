@@ -33,11 +33,11 @@ pub mod scene;
 
 use crate::edit_store::{ColumnKey, EditStore};
 use crate::edits::FaceBrush;
-use crate::engine::{terrain_bytes, Form, terrain_source, WorldGpu};
+use crate::engine::{terrain_bytes, terrain_source, Form, WorldGpu};
 use crate::grid::Grid;
 use crate::planet::{Edits, Planet};
 use bytemuck::{Pod, Zeroable};
-use classify::{brush_meets, EditView, Ranges};
+use classify::{brick_nodes, brush_meets, span_half, EditView, Ranges};
 pub use classify::{Footprint, Kind, NodeKey};
 use glam::{DMat3, DVec3, Mat4, Vec2, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -46,7 +46,8 @@ use wgpu::util::DeviceExt;
 
 /// Cells along a chunk edge (and columns along a tile edge).
 pub const CHUNK: i32 = 64;
-const TILE_COLUMNS: u64 = 4096;
+/// Columns of a chunk's scratch (`CHUNK_COLUMNS` of chunk_generate.wgsl).
+const CHUNK_COLUMNS: u64 = 4096;
 /// Tiles generated per dispatch (their columns are scratch until their
 /// chunks are built).
 pub(crate) const TILE_BATCH: usize = 512;
@@ -74,8 +75,8 @@ const SLOT_BYTES: u64 = 7 << 10;
 /// `ChunkWorld::grow_leaves`), up to the capacity, so a world holds what its
 /// views have needed (a settled Earth view some 30k chunks), not the most.
 const CHUNKS_START: usize = 8192;
-/// Chunk jobs of `DETAIL_LEVELS` a batch (`cell_materials` slots:
-/// `CELL_WORDS` words a column, 288 KiB each).
+/// Detail jobs a batch (`cell_materials` slots, `Form::job_words` each): the
+/// chunk jobs of `DETAIL_LEVELS`, and all of a smooth world's.
 const DETAIL_JOBS: usize = 128;
 /// Drawn nodes in view an edit changed, generated in the frame it is made
 /// whatever the budget (a small edit's all).
@@ -88,10 +89,6 @@ const DETAIL_LEVELS: u32 = 2;
 /// Words a chunk job's column bits take (`FEATURE_JOB_WORDS` of
 /// chunk_generate.wgsl).
 const FEATURE_JOB_WORDS: u64 = 128;
-/// Words a column of a `cell_materials` slot (`CELL_WORDS` of
-/// chunk_generate.wgsl): 16 of cell bytes, the column's natural top, its
-/// leaves with cells left.
-const CELL_WORDS: u64 = 18;
 /// Detail pages a world starts with (fewer if its capacity is less):
 /// 4 KiB each, one for each leaf page (of `DETAIL_LEVELS`) holding a leaf
 /// whose cells its pair would draw wrong. The pool doubles when a build
@@ -102,6 +99,9 @@ const CELL_WORDS: u64 = 18;
 const DETAIL_PAGES_START: u64 = 8192;
 /// Words a detail page (`DETAIL_WORDS` of chunk_generate.wgsl).
 const DETAIL_WORDS: u64 = 1024;
+/// Detail pages a leaf page may have (`detail_pages`): a block world's one,
+/// a smooth world's two, its leaves' samples.
+const LEAF_DETAILS: u64 = 2;
 
 /// `Cull` of chunk_draw.wgsl: two counts, then 65 bins' counts and cursors.
 const CULL_BYTES: u64 = 4 * (2 + 2 * 65);
@@ -160,7 +160,7 @@ const SLOPE_LATTICE: u64 = 1444;
 /// chunk slots (`SLOT_BYTES` each), detail pages (4 KiB each), each volume's
 /// footprints (75 KB each and the features' placements,
 /// `CompiledFeatures::stride` squares of 8 bytes; at least two batches') and
-/// its cached baked bricks (1 KiB each, before the least recently used are
+/// its cached baked bricks (2 KiB each, before the least recently used are
 /// reused). A host gives one number, [`Capacity::of_memory`]. `counters`
 /// builds the draw with trace counters (`take_counts`, `pixel_trace`,
 /// `lost_where`: diagnostics, and a fragment shader with side effects,
@@ -170,7 +170,7 @@ pub struct Capacity {
     pub chunks: usize,
     pub detail_pages: usize,
     pub footprints: usize,
-    /// Baked bricks kept on the GPU (1 KiB each; `BrickCache`).
+    /// Baked bricks kept on the GPU (2 KiB each; `BrickCache`).
     pub bricks: usize,
     pub counters: bool,
 }
@@ -644,7 +644,6 @@ struct ChunkMaterials {
     rows: [helio_mats::MaterialRow; crate::engine::MATERIALS],
     variation: [crate::engine::VariationGpu; crate::engine::MATERIALS],
     detail: [f32; 4],
-    shape: [f32; 4],
 }
 
 /// A chunk's affine frame: world = origin + m * cell coordinates.
@@ -889,16 +888,31 @@ fn loaded(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_
     })
 }
 
-/// The footprint of volume `volume` a baked column lies in (a chunk is
-/// eight bricks across).
-fn column_footprint(volume: u16, column: ColumnKey) -> Footprint {
-    Footprint {
-        volume,
-        face: column.face,
-        level: u32::from(column.level),
-        cx: column.ci >> 3,
-        cy: column.cj >> 3,
+/// The footprints of volume `volume` whose chunks read bricks `bricks`
+/// (lowest and highest) of a baked column, and their nodes' layers.
+fn column_footprints(
+    grid: &Grid,
+    volume: u16,
+    column: ColumnKey,
+    bricks: [i32; 2],
+) -> impl Iterator<Item = (Footprint, [i32; 2])> {
+    let level = u32::from(column.level);
+    let lo = brick_nodes(grid, [column.ci, column.cj, bricks[0]]);
+    let mut spans: Vec<(Footprint, [i32; 2])> = Vec::new();
+    for [cx, cy, cz] in lo {
+        let fp = Footprint {
+            volume,
+            face: column.face,
+            level,
+            cx,
+            cy,
+        };
+        match spans.iter_mut().find(|(f, _)| *f == fp) {
+            Some((_, span)) => span[0] = span[0].min(cz),
+            None => spans.push((fp, [cz, bricks[1] >> 3])),
+        }
     }
+    spans.into_iter()
 }
 
 /// The analytic brushes of `edits` resolved per face: the large log's,
@@ -933,7 +947,7 @@ struct GenBatch {
     cached: Vec<TileJob>,
     chunk_jobs: Vec<ChunkJob>,
     refs: Vec<u32>,
-    /// Baked brick tables (512 a job: `BrickCache` slots).
+    /// Baked brick tables (`BrickCache` slots, `Form::bricks` cubed a job).
     baked_refs: Vec<u32>,
     /// `cell_materials` slots taken.
     details: u32,
@@ -1012,11 +1026,12 @@ impl GenBatch {
         store: &EditStore,
         tile: Footprint,
         cz: i32,
+        bricks: i32,
     ) -> u32 {
-        let mut table = [u32::MAX; 512];
+        let mut table = vec![u32::MAX; bricks.pow(3) as usize];
         let mut any = false;
-        for by in 0..8 {
-            for bx in 0..8 {
+        for by in 0..bricks {
+            for bx in 0..bricks {
                 let key = ColumnKey {
                     face: tile.face,
                     level: tile.level as u8,
@@ -1028,10 +1043,10 @@ impl GenBatch {
                 };
                 for (bk, brick) in column.iter() {
                     let bz = bk - cz * 8;
-                    if !(0..8).contains(&bz) {
+                    if !(0..bricks).contains(&bz) {
                         continue;
                     }
-                    table[((by * 8 + bx) * 8 + bz) as usize] = cache.entry(brick, frame);
+                    table[((by * bricks + bx) * bricks + bz) as usize] = cache.entry(brick, frame);
                     any = true;
                 }
             }
@@ -2157,20 +2172,13 @@ pub fn shader_sources(
     counting: bool,
 ) -> [(&'static str, String); 2] {
     [
-        (
-            "chunk generation",
-            generation_source(form, program, wide64),
-        ),
+        ("chunk generation", generation_source(form, program, wide64)),
         ("chunk draw", draw_source(form, counting)),
     ]
 }
 
 /// The generation shader of a world form and terrain program.
-fn generation_source(
-    form: Form,
-    program: &crate::terrain::TerrainProgram,
-    wide64: bool,
-) -> String {
+fn generation_source(form: Form, program: &crate::terrain::TerrainProgram, wide64: bool) -> String {
     terrain_source(form, program, wide64, true)
         + &format!(
             "const HALO_GROUPS: u32 = {}u;
@@ -2178,7 +2186,9 @@ fn generation_source(
             crate::engine::HALO_GROUPS
         )
         + &candidates::wgsl_constants()
+        + &form.generation_constants()
         + include_str!("../../shaders/chunk_generate.wgsl")
+        + include_str!("../../shaders/chunk_smooth.wgsl")
 }
 
 /// The draw shader of a world form (with diagnostic counters when
@@ -2211,7 +2221,7 @@ fn draw_source(form: Form, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -2627,7 +2637,7 @@ impl ChunkWorld {
             chunk_jobs: buffer("chunk jobs", (CHUNK_BATCH * 32) as u64, s),
             column_masks: buffer(
                 "chunk column masks",
-                CHUNK_BATCH as u64 * TILE_COLUMNS * 8,
+                CHUNK_BATCH as u64 * CHUNK_COLUMNS * 8,
                 wgpu::BufferUsages::STORAGE,
             ),
             chunk_meta: buffer("chunk meta", (slots * 48) as u64, g),
@@ -2642,7 +2652,7 @@ impl ChunkWorld {
             }),
             column_materials: buffer(
                 "chunk column materials",
-                CHUNK_BATCH as u64 * TILE_COLUMNS * 4,
+                CHUNK_BATCH as u64 * CHUNK_COLUMNS * 4,
                 wgpu::BufferUsages::STORAGE,
             ),
             leaf_materials: buffer("chunk leaf materials", leaf_capacity * 2, g),
@@ -2719,17 +2729,15 @@ impl ChunkWorld {
             leaf_max: max_chunks as u64 * LEAVES_PER_SLOT,
             leaf_growths: 0,
             pool_layout,
-            cell_materials: buffer(
-                "chunk cell materials",
-                DETAIL_JOBS as u64 * TILE_COLUMNS * CELL_WORDS * 4,
-                wgpu::BufferUsages::STORAGE,
-            ),
+            // Made for the volumes' forms as they come.
+            cell_materials: buffer("chunk cell materials", 16, wgpu::BufferUsages::STORAGE),
             // No leaf page has a detail page yet.
             detail_pages: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk detail pages"),
                 contents: bytemuck::cast_slice(&vec![
                     u32::MAX;
-                    (leaf_capacity / LEAF_PAGE) as usize
+                    (leaf_capacity / LEAF_PAGE * LEAF_DETAILS)
+                        as usize
                 ]),
                 usage: g,
             }),
@@ -2918,12 +2926,12 @@ impl ChunkWorld {
             e,
             &self.detail_pages,
             "chunk detail pages",
-            pages * 4,
+            pages * LEAF_DETAILS * 4,
         );
         self.queue.write_buffer(
             &self.detail_pages,
-            old_pages * 4,
-            bytemuck::cast_slice(&vec![u32::MAX; added as usize]),
+            old_pages * LEAF_DETAILS * 4,
+            bytemuck::cast_slice(&vec![u32::MAX; (added * LEAF_DETAILS) as usize]),
         );
         // The stack: the new pages, then the old stack (its count's worth
         // valid) over them.
@@ -3151,14 +3159,7 @@ impl ChunkWorld {
             return 0;
         }
         let grid = vol.grid;
-        let (i, j) = fp.span_half();
-        let shift = fp.level + 1;
-        let span = |c: i32| {
-            (
-                i64::from(c * CHUNK) << shift,
-                (i64::from(c * CHUNK + CHUNK) << shift) - 1,
-            )
-        };
+        let (i, j) = fp.span_half(&grid);
         let edits = vol.edits.clone();
         let baked = edits.bricks.holds(&fp);
         // Each chunk's brushes (from those over the footprint:
@@ -3176,12 +3177,12 @@ impl ChunkWorld {
                 .copied()
                 .filter(|&b| {
                     let fb = &edits.faces[b as usize];
-                    brush_meets(fb, fp.face, fp.level, i, j, span(cz))
+                    brush_meets(fb, fp.face, fp.level, i, j, span_half(&grid, fp.level, cz))
                         && ((b as usize) >= edits.large_faces
                             || fp.level < crate::planet::bake_level(fb))
                 })
                 .collect();
-            let detailed = fp.level < DETAIL_LEVELS;
+            let detailed = grid.is_smooth() || fp.level < DETAIL_LEVELS;
             if detailed && details >= DETAIL_JOBS {
                 break;
             }
@@ -3270,7 +3271,15 @@ impl ChunkWorld {
                 .count() as u32;
             batch.refs.extend_from_slice(&refs);
             let baked = if baked {
-                batch.baked_table(&mut vol.brick_cache, self.frame_now, &edits.baked, fp, cz)
+                let bricks = Form::of(&grid).bricks() as i32;
+                batch.baked_table(
+                    &mut vol.brick_cache,
+                    self.frame_now,
+                    &edits.baked,
+                    fp,
+                    cz,
+                    bricks,
+                )
             } else {
                 u32::MAX
             };
@@ -3409,8 +3418,11 @@ impl ChunkWorld {
         // Changes of the world (a batch sealed at once, features) are marked
         // as brushes are.
         self.mark_columns(vol, &changes.world);
-        for column in changes.restated.iter().map(|c| c.key) {
-            let fp = column_footprint(vol.index, column);
+        let restated = changes
+            .restated
+            .iter()
+            .flat_map(|c| column_footprints(&vol.grid, vol.index, c.key, c.bricks));
+        for (fp, _) in restated {
             for cz in self.footprint_nodes.get(&fp).cloned().unwrap_or_default() {
                 let key = fp.node(cz);
                 if !vol.urgent.contains(&key) {
@@ -3493,15 +3505,21 @@ impl ChunkWorld {
             i64::from(fb.center[1]),
             i64::from(fb.center[3]),
         );
-        // Half base cells to footprints and node layers of a level.
+        // Half base cells to footprints and node layers of a level, those
+        // whose samples read the brush.
         let to = |half: i64, level: u32| {
             (half.div_euclid(2) >> level).div_euclid(i64::from(CHUNK)) as i32
         };
+        let grid = vol.grid;
+        let across = |lo: i64, hi: i64, level: u32| {
+            let margin = 2 * grid.brush_margin(level);
+            to(lo - margin, level)..=to(hi + margin, level)
+        };
         let span = |level: u32| {
             (
-                to(ci - w, level)..=to(ci + w, level),
-                to(cj - w, level)..=to(cj + w, level),
-                to(i64::from(fb.k_lo), level)..=to(i64::from(fb.k_hi), level),
+                across(ci - w, ci + w, level),
+                across(cj - w, cj + w, level),
+                across(i64::from(fb.k_lo), i64::from(fb.k_hi), level),
             )
         };
         let levels = (0..vol.grid.levels()).take_while(|&l| fb.active(l)).count() as u32;
@@ -3578,11 +3596,10 @@ impl ChunkWorld {
         // layer is eight bricks).
         let mut spans: FxHashMap<Footprint, [i32; 2]> = FxHashMap::default();
         for c in columns {
-            let [lo, hi] = [c.bricks[0] >> 3, c.bricks[1] >> 3];
-            let span = spans
-                .entry(column_footprint(vol.index, c.key))
-                .or_insert([lo, hi]);
-            *span = [span[0].min(lo), span[1].max(hi)];
+            for (fp, [lo, hi]) in column_footprints(&vol.grid, vol.index, c.key, c.bricks) {
+                let span = spans.entry(fp).or_insert([lo, hi]);
+                *span = [span[0].min(lo), span[1].max(hi)];
+            }
         }
         // Nodes generated empty there are the planner's to generate again.
         let mut faces: FxHashMap<u8, Vec<residency::NodeBox>> = FxHashMap::default();
@@ -3818,9 +3835,13 @@ impl ChunkWorld {
                         continue;
                     };
                     self.changed_nodes.insert(key);
-                    if w[3] & 8 != 0 {
-                        // Not stored: wanted again once leaves free up.
-                        stats.out_of_leaves = true;
+                    if w[3] & 16 != 0 {
+                        stats.out_of_details = true;
+                    }
+                    // A smooth chunk is nothing without its leaves' samples.
+                    if w[3] & 8 != 0 || vol.grid.is_smooth() && w[3] & 16 != 0 {
+                        // Not stored: wanted again once pages free up.
+                        stats.out_of_leaves |= w[3] & 8 != 0;
                         evictions.push(self.remove_resident(key).unwrap().slot);
                         vol.events.push(residency::Event::Stale(key));
                     } else if w[3] & 2 != 0 {
@@ -3835,7 +3856,6 @@ impl ChunkWorld {
                         // Out of detail pages: its leaves' pairs show until
                         // the pool grows and it is built again.
                         if w[3] & 16 != 0 {
-                            stats.out_of_details = true;
                             self.detail_starved.insert(key);
                         }
                         let c = self.nodes.get_mut(&key).unwrap();
@@ -3983,6 +4003,12 @@ impl ChunkWorld {
         let mut budget = self.max_chunks - 2 * CHUNK_BATCH.min(self.max_chunks / 4);
         let most = (self.leaf_max / LEAF_PAGE) as f64 * 0.9;
         budget = budget.min((most / self.chunk_pages) as usize);
+        // A smooth world's leaf pages each hold their samples' detail pages.
+        let smooth = self.volumes.iter().flatten().any(|v| v.grid.is_smooth());
+        if smooth {
+            let most = self.detail_max as f64 * 0.9 / LEAF_DETAILS as f64;
+            budget = budget.min((most / self.chunk_pages) as usize);
+        }
         // The eye in each volume's frame, its view and its motion relative
         // to it.
         let now = std::time::Instant::now();
@@ -4045,6 +4071,14 @@ impl ChunkWorld {
         // doubles (up to its most); once it has grown since, the chunks
         // built short of pages are built again; full at its most, they
         // keep their leaves' pairs.
+        // A smooth world's chunks all need theirs: it grows before it is full.
+        if smooth
+            && self.detail_overflow_seen.is_none()
+            && self.detail_used_seen * 4 > self.detail_capacity * 3
+            && self.detail_capacity < self.detail_max
+        {
+            self.detail_overflow_seen = Some(self.detail_capacity);
+        }
         if let Some(full_at) = self.detail_overflow_seen.take() {
             helio_core::cpu_scope!("VoxelChunks: grow details");
             if full_at == self.detail_capacity && self.detail_capacity < self.detail_max {
@@ -4399,6 +4433,7 @@ impl ChunkWorld {
                 );
             }
         }
+        let brick_columns = Form::of(&vol.grid).bricks().pow(2);
         // A pass per kernel, each timed (`QUERIES`).
         let stamp = |begin: Option<u32>, end: u32| {
             self.queries
@@ -4442,7 +4477,7 @@ impl ChunkWorld {
             pass.set_bind_group(0, &group, &[]);
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_columns);
-                pass.dispatch_workgroups(64, computed_count as u32, 1);
+                pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
                 pass.set_pipeline(&gen.tile_slope_heights);
                 pass.dispatch_workgroups(
                     (SLOPE_LATTICE as u32).div_ceil(64),
@@ -4473,7 +4508,7 @@ impl ChunkWorld {
                     1,
                 );
                 pass.set_pipeline(&gen.tile_volumes);
-                pass.dispatch_workgroups(64, computed_count as u32, 1);
+                pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
             }
         }
         {
@@ -4513,7 +4548,7 @@ impl ChunkWorld {
             pass.set_bind_group(0, &group, &[]);
             if !chunk_jobs.is_empty() {
                 pass.set_pipeline(&gen.chunk_columns);
-                pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
+                pass.dispatch_workgroups(brick_columns, chunk_jobs.len() as u32, 1);
             }
         }
         {
@@ -4523,8 +4558,12 @@ impl ChunkWorld {
             });
             pass.set_bind_group(0, &group, &[]);
             // Detail jobs' leaf cells first (`chunk_cells_main`).
-            if chunk_jobs.iter().any(|j| j.detail != u32::MAX) {
-                pass.set_pipeline(&gen.chunk_cells);
+            if let Some(cells) = gen
+                .chunk_cells
+                .as_ref()
+                .filter(|_| chunk_jobs.iter().any(|j| j.detail != u32::MAX))
+            {
+                pass.set_pipeline(cells);
                 pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
             }
             if !chunk_jobs.is_empty() {
@@ -5806,7 +5845,8 @@ impl ChunkWorld {
     /// consumers hold what they have while the terrain answers short.
     pub fn ray_pipelines_ready(&self) -> bool {
         let (forms, _) = self.forms_held();
-        (0..Form::COUNT).all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
+        (0..Form::COUNT)
+            .all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
     }
 
     /// Groups `drawn_set`'s chunk slots by volume into `drawn_slots` and
@@ -7733,7 +7773,7 @@ impl ChunkWorld {
     /// detail).
     pub fn set_appearance(&mut self, id: VolumeId, appearance: &crate::engine::TerrainAppearance) {
         let Some(vol) = self.volume(id) else { return };
-        let (rows, variation, detail, shape) = crate::engine::material_table(appearance);
+        let (rows, variation, detail) = crate::engine::material_table(appearance);
         self.queue.write_buffer(
             &vol.materials,
             0,
@@ -7741,7 +7781,6 @@ impl ChunkWorld {
                 rows,
                 variation,
                 detail,
-                shape,
             }),
         );
     }

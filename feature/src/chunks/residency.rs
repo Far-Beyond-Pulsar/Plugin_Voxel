@@ -32,7 +32,8 @@ use std::sync::Arc;
 pub struct PlanConfig {
     /// Radians a pixel spans.
     pub pixel_angle: f64,
-    /// Refine while a cell would cover more pixels than this.
+    /// Refine while a cell would cover more pixels than this
+    /// ([`SMOOTH_PIXELS`] times it in a smooth world).
     pub lod_pixels: f64,
     /// Planes: footprints farther than this are not refined (spheres
     /// refine up to the horizon).
@@ -40,6 +41,10 @@ pub struct PlanConfig {
     /// Also refine for where the eye will be this far ahead.
     pub prefetch_seconds: f64,
 }
+
+/// A smooth world's cells may cover this many times the pixels: its surface
+/// is straight across a cell at most, where a block's faces show at one.
+pub const SMOOTH_PIXELS: f64 = 2.0;
 
 /// A refined footprint coarsens under this share of the pixels it was
 /// refined at.
@@ -603,7 +608,13 @@ impl Planner {
             return None;
         }
         let cell = v.grid.level_size(b.fp.level) / self.config.pixel_angle;
-        let error = cell / near[0].min(near[1]).max(1e-3) / self.config.lod_pixels;
+        let pixels = self.config.lod_pixels
+            * if v.grid.is_smooth() {
+                SMOOTH_PIXELS
+            } else {
+                1.0
+            };
+        let error = cell / near[0].min(near[1]).max(1e-3) / pixels;
         Some(Seen {
             error: if in_view { error } else { error / OUT_OF_VIEW },
             pixels: cell / near[0].max(1e-3),

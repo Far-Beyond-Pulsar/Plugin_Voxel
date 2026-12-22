@@ -157,14 +157,20 @@ fn cave_reach(p: CavePrimitive) -> vec2<i32> {
     return vec2<i32>(p.r + ((p.r * rough * 3) >> 9u) + 2, p.rv + ((p.rv * rough * 3) >> 9u) + (p.rv >> 5u) + 2);
 }
 
-fn cave_covers(p: CavePrimitive, x: i32, y: i32) -> bool {
-    let h = cave_reach(p).x;
+// How far (Q2) past a cave's walls its samples read it
+// (`VolumeLayer::margin`).
+fn cave_margin(level: u32) -> i32 {
+    return select(0, 8 << min(level, 24u), SMOOTH);
+}
+
+fn cave_covers(p: CavePrimitive, x: i32, y: i32, level: u32) -> bool {
+    let h = cave_reach(p).x + cave_margin(level);
     return x >= min(p.a.x, p.b.x) - h && x <= max(p.a.x, p.b.x) + h
         && y >= min(p.a.y, p.b.y) - h && y <= max(p.a.y, p.b.y) + h;
 }
 
-fn cave_z_range(p: CavePrimitive) -> vec2<i32> {
-    let v = cave_reach(p).y;
+fn cave_z_range(p: CavePrimitive, level: u32) -> vec2<i32> {
+    let v = cave_reach(p).y + cave_margin(level);
     return vec2<i32>(min(p.a.z, p.b.z) - v, max(p.a.z, p.b.z) + v);
 }
 
@@ -184,18 +190,33 @@ fn cave_max_depth_cells(level: u32) -> i32 {
     return (volumes.bounds.y >> level) / 4 + 2;
 }
 
-// Whether level cell `k` (centre `(x, y)`, Q2 from the footprint's first
-// base cell `origin`) of a column of field height `height` is carved by
-// `p` (`VolumeLayer::carves`).
-fn volume_carves(p: CavePrimitive, x: i32, y: i32, origin: vec2<i32>, k: i32, level: u32, height: i32) -> bool {
-    let zc = 2 * sample_half(k, level);
-    let range = cave_z_range(p);
-    if !cave_covers(p, x, y) || zc < range.x || zc > range.y { return false; }
+// A sample in a capsule's frame (`volumes::Within`): `r` 0 where the
+// capsule cannot reach it.
+struct CaveWithin {
+    q: vec3<i32>,
+    // The radius the depth leaves, and its roughness; no wall reaches
+    // `outer` (Q2).
+    r: i32,
+    rough: i32,
+    outer: i32,
+    // Height over the floor (0x7fffffff: none).
+    over_floor: i32,
+    // The sample's Q2 layer.
+    z: i32,
+}
+
+// Level cell `k`'s sample (at `(x, y)`, Q2 from the footprint's first base
+// cell) of a column of field height `height` in `p`'s frame
+// (`VolumeLayer::within`).
+fn cave_within(p: CavePrimitive, x: i32, y: i32, k: i32, level: u32, height: i32) -> CaveWithin {
+    var w = CaveWithin(vec3<i32>(0), 0, 0, 0, 0x7fffffff, 2 * sample_half(k, level));
+    let range = cave_z_range(p, level);
+    if !cave_covers(p, x, y, level) || w.z < range.x || w.z > range.y { return w; }
     let hq = div_floor(height * 4, volumes.bounds.z);
-    let depth = hq - zc;
+    let depth = hq - w.z;
     let cover = volumes.bounds.x;
     let max_depth = volumes.bounds.y;
-    if depth > max_depth { return false; }
+    if depth > max_depth { return w; }
     var s = 256;
     if (p.flags & VOLUME_ENTRANCE) == 0u && cover > 0 {
         let half = max(cover / 2, 1);
@@ -204,8 +225,8 @@ fn volume_carves(p: CavePrimitive, x: i32, y: i32, origin: vec2<i32>, k: i32, le
     let taper = max(max_depth / 16, 4);
     s = min(s, (min(max_depth - depth, taper) << 8u) / taper);
     let r_eff = (p.r * s) >> 8u;
-    if r_eff <= 0 { return false; }
-    let e = vec3<i32>(x - p.a.x, y - p.a.y, zc - p.a.z);
+    if r_eff <= 0 { return w; }
+    let e = vec3<i32>(x - p.a.x, y - p.a.y, w.z - p.a.z);
     let d = p.b - p.a;
     let len2 = d.x * d.x + d.y * d.y + d.z * d.z;
     var t12 = 0;
@@ -215,18 +236,49 @@ fn volume_carves(p: CavePrimitive, x: i32, y: i32, origin: vec2<i32>, k: i32, le
         t12 = min(((t >> sh) << 12u) / max(len2 >> sh, 1), 4096);
     }
     let axis = (d * t12) >> vec3<u32>(12u);
-    if p.floor < 256 && e.z < axis.z - ((p.rv * p.floor) >> 8u) { return false; }
-    let q = vec3<i32>(e.x - axis.x, e.y - axis.y, ((e.z - axis.z) * p.inv_v) >> 8u);
-    let ra = (r_eff * volumes.shapes.z) >> 8u;
-    let outer = r_eff + ((ra * 3) >> 1u) + 1;
-    if any(abs(q) >= vec3<i32>(outer)) { return false; }
-    let dist2 = q.x * q.x + q.y * q.y + q.z * q.z;
-    let inner = r_eff - ra;
+    if p.floor < 256 { w.over_floor = e.z - axis.z + ((p.rv * p.floor) >> 8u); }
+    w.q = vec3<i32>(e.x - axis.x, e.y - axis.y, ((e.z - axis.z) * p.inv_v) >> 8u);
+    w.r = r_eff;
+    w.rough = (r_eff * volumes.shapes.z) >> 8u;
+    w.outer = r_eff + ((w.rough * 3) >> 1u) + 1;
+    return w;
+}
+
+// The wall's radius (Q2) at sample `at`, its roughness included
+// (`VolumeLayer::wall`).
+fn cave_wall(w: CaveWithin, at: vec3<i32>) -> i32 {
+    let n = noise(at, u32(volumes.shapes.w), volume_seed() ^ SEED_ROUGH);
+    return w.r + ((w.rough * (n >> 4u)) >> 11u);
+}
+
+// Whether level cell `k` (centre `(x, y)`, Q2 from the footprint's first
+// base cell `origin`) of a column of field height `height` is carved by
+// `p` (`VolumeLayer::carves`).
+fn volume_carves(p: CavePrimitive, x: i32, y: i32, origin: vec2<i32>, k: i32, level: u32, height: i32) -> bool {
+    let w = cave_within(p, x, y, k, level, height);
+    if w.r <= 0 || w.over_floor < 0 || any(abs(w.q) >= vec3<i32>(w.outer)) { return false; }
+    let dist2 = w.q.x * w.q.x + w.q.y * w.q.y + w.q.z * w.q.z;
+    let inner = w.r - w.rough;
     if inner > 0 && dist2 < inner * inner { return true; }
-    if dist2 >= outer * outer { return false; }
-    let n = noise(vec3<i32>(x + 4 * origin.x, y + 4 * origin.y, zc), u32(volumes.shapes.w), volume_seed() ^ SEED_ROUGH);
-    let r2 = r_eff + ((ra * (n >> 4u)) >> 11u);
-    return r2 > 0 && dist2 < r2 * r2;
+    if dist2 >= w.outer * w.outer { return false; }
+    let r = cave_wall(w, vec3<i32>(x + 4 * origin.x, y + 4 * origin.y, w.z));
+    return r > 0 && dist2 < r * r;
+}
+
+// How deep the sample of level cell `k` lies in `p`, in units of the level's
+// cell: negative outside it (`VolumeLayer::carve_depth`).
+fn volume_carve_depth(p: CavePrimitive, x: i32, y: i32, origin: vec2<i32>, k: i32, level: u32, height: i32) -> f32 {
+    let outside = -f32(SMOOTH_FAR);
+    let w = cave_within(p, x, y, k, level, height);
+    let margin = cave_margin(level);
+    if w.r <= 0 || w.over_floor < -margin || any(((abs(w.q) - w.outer) >> vec3<u32>(2u)) >= vec3<i32>(margin)) { return outside; }
+    let q = vec3<f32>(w.q);
+    let len = length(q);
+    // The squashed space's distance over its gradient's length.
+    var stretch = 1.0;
+    if len > 0.0 { stretch = length(vec3<f32>(q.xy, q.z * (f32(p.inv_v) / 256.0))) / len; }
+    let wall = (f32(cave_wall(w, vec3<i32>(x + 4 * origin.x, y + 4 * origin.y, w.z))) - len) / stretch;
+    return min(wall, f32(w.over_floor)) * (f32(SMOOTH_CELL) / f32(4 << level));
 }
 
 // The cliff shape of a column (`VolumeLayer::cliff`).
@@ -251,9 +303,10 @@ fn volume_cliff(p: vec3<i32>, slope: i32, level: u32) -> Cliff {
         volumes.cliff_mix.y > 0 && k.z >= 2 * cell, scale_q16(noise(p, u32(k.w), seed ^ SEED_STRATA), k.z));
 }
 
-// Whether level cell `k` of a column with cliff `c` is solid, its volume
-// point `q` (`VolumeLayer::cliff_solid`).
-fn volume_cliff_solid(c: Cliff, q: vec3<i32>, height: i32, k: i32, level: u32) -> bool {
+// How far (mm) level cell `k` of a column with cliff `c` lies under its
+// displaced ground, solid over 0, its volume point `q`
+// (`VolumeLayer::cliff_over`).
+fn volume_cliff_over(c: Cliff, q: vec3<i32>, height: i32, k: i32, level: u32) -> i32 {
     let cell = volumes.bounds.z << level;
     let z = k * cell + (volumes.bounds.z * sample_offset(level)) / 2;
     let d = height - z;
@@ -269,7 +322,7 @@ fn volume_cliff_solid(c: Cliff, q: vec3<i32>, height: i32, k: i32, level: u32) -
         g += (tri >> 4u) * volumes.cliff_mix.y;
     }
     let gc = clamp(g >> 4u, -NOISE_ONE, NOISE_ONE);
-    return d + ((c.rise * (gc >> 4u)) >> 12u) > 0;
+    return d + ((c.rise * (gc >> 4u)) >> 12u);
 }
 
 // A region's network (`VolumeLayer::network`): at most 13 primitives.

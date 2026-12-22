@@ -400,7 +400,7 @@ const CURVE: [[i32; 3]; 5] = [[0, 0, 0], [10, 9, 3], [32, 8, 8], [54, 3, 9], [64
 pub struct Ground {
     /// Height (mm).
     pub height: i32,
-    /// Valley floor share (0..=256).
+    /// Valley floor share (Q16: a coarser one steps the ground it calms).
     pub floor: i32,
     /// Whether the point lies in a river's channel.
     pub channel: bool,
@@ -1312,11 +1312,15 @@ struct Patch {
     slope: [i32; 2],
 }
 
+/// A share easing in and out (Q12; `relief_smooth` in WGSL).
+fn smooth_q12(x: i32) -> i32 {
+    (((x * x) >> 12) * (12_288 - 2 * x)) >> 12
+}
+
 /// How far a stream shapes the ground around it (`relief_ease` in WGSL):
-/// 256 to `from`, easing to none at `to`.
+/// wholly (Q12) to `from`, easing to none at `to`.
 fn ease(d: i32, from: i32, to: i32) -> i32 {
-    let x = ((to - d).clamp(0, to - from) << 8) / (to - from).max(1);
-    (x * x * (768 - 2 * x)) >> 16
+    smooth_q12(((to - d).clamp(0, to - from) << 12) / (to - from).max(1))
 }
 
 /// Half a stream's width (1/4096 finest texels) by its flow class: the
@@ -1375,16 +1379,16 @@ impl Relief {
             z += mul_shr_signed(row, wy[j], 20);
             zx += mul_shr_signed(slope, wy[j], 20);
             zy += mul_shr_signed(row, dy[j], 20);
-            floor += (f >> 10) * (wy[j] >> 8);
-            bed += (b >> 10) * (wy[j] >> 8);
+            floor += mul_shr_signed(f, wy[j], 12);
+            bed += mul_shr_signed(b, wy[j], 12);
         }
         // `z` is in 1/(36 * 4096) of 2^rough / 16 m.
         let mm = |z: i32| mul_shr_signed(z, 910_222, 31 - rough);
         Patch {
             height: (((base - HEIGHT_BIAS) * 125) >> 1) + mm(z),
-            // 7 * 36 * 2^14 to 256; 36 * 2^14 to 256.
-            floor: (floor / 16_128).min(256),
-            bed: (bed / 2_304).min(256),
+            // 7 * 36 * 2^20 to 2^16; 36 * 2^20 to 2^16.
+            floor: (floor / 4_032).clamp(0, 65_536),
+            bed: (bed / 576).clamp(0, 65_536),
             slope: [zx, zy].map(|z| mul_shr_signed(mm(z), (1 << 30) / texel, 12 + rough)),
         }
     }
@@ -1452,10 +1456,9 @@ impl Relief {
         };
         let depth = header[1][3];
         // Rivers wider than a texel: their beds are the tiles'.
-        if g.bed > 96 {
-            let s = ((g.bed - 96).min(64) << 2).min(256);
-            out.height -= (depth * ((s * s * (768 - 2 * s)) >> 16)) >> 8;
-            out.channel = g.bed >= 128;
+        if g.bed > 24_576 {
+            out.height -= (depth * smooth_q12((g.bed - 24_576).min(16_384) >> 2)) >> 12;
+            out.channel = g.bed >= 32_768;
         }
         if rough == 0 && words.iter().any(|w| (w >> FLOW_SHIFT) & 63 != 0) {
             let nodes = self.sixteen(own, tile_level, 1).0;
@@ -1643,15 +1646,19 @@ fn streams(
             );
             let ee = ((e[0] * e[0] + e[1] * e[1]) >> 10).max(1);
             let s = (d[0] * e[0] + d[1] * e[1]).clamp(0, ee << 10) / ee;
-            let off = [d[0] - ((e[0] * s) >> 10), d[1] - ((e[1] * s) >> 10)];
-            let far = off[0] * off[0] + off[1] * off[1];
+            // In 1/65536 texels: steps of a whole 1/4096 would show on banks.
+            let off = [
+                (d[0] << 4) + (fx & 15) as i32 - ((e[0] * s) >> 6),
+                (d[1] << 4) + (fy & 15) as i32 - ((e[1] * s) >> 6),
+            ];
+            let far = (off[0] >> 4) * (off[0] >> 4) + (off[1] >> 4) * (off[1] >> 4);
             if far < near {
                 (near, t, q) = (far, (((n as i32) << 10) + s) >> 2, off);
             }
             from = to;
         }
         let q = IVec3::new(q[0], q[1], 0);
-        if q.abs().max_element() >= STREAM_REACH {
+        if q.abs().max_element() >= STREAM_REACH << 4 {
             continue;
         }
         let unit = unit_q30(q);
@@ -1668,27 +1675,29 @@ fn streams(
             out.stream = dist;
             out.bed = z;
         }
-        let shown = ((((half << 8) / cell.max(1)) - 256).clamp(0, 256)).min(256);
+        let shown = ((half << 12) / cell.max(1) - 4096).clamp(0, 4096);
         let depth = header[1][3].min((half * texel) >> 11).max(200);
         let mut bed = z;
-        if dist < half {
+        if dist < half << 4 {
             let r = (dist << 8) / half.max(1);
-            bed -= (((depth * ((65_536 - r * r) >> 4)) >> 12) * shown) >> 8;
+            bed -= (((depth * (4096 - ((r * r) >> 12))) >> 12) * shown) >> 12;
             out.channel |= shown > 0;
         } else {
-            bed += ((dist - half) * texel) >> 12;
+            bed += ((dist - (half << 4)) * texel) >> 16;
         }
-        let ease = ease(dist, half, STREAM_REACH);
+        let ease = ease(dist, half << 4, STREAM_REACH << 4);
         most = most.max(ease);
-        let share = (ease * ease) >> 8;
+        let share = (ease * ease) >> 12;
         sum += share;
-        lift += ((bed - out.height).clamp(-60_000, 60_000) * share) >> 4;
+        lift += ((bed - out.height).clamp(-60_000, 60_000) * share) >> 2;
     }
     if out.stream != i32::MAX {
-        out.stream = mul_shr_signed(out.stream, texel, 12);
+        out.stream = mul_shr_signed(out.stream, texel, 16);
     }
     if sum > 0 {
-        out.height += ((lift / sum) * most) >> 4;
+        // (`lift` is in 4 mm of its whole.)
+        let by = (lift / sum) * 4 + (lift % sum) * 4 / sum;
+        out.height += (by * most) >> 12;
     }
 }
 

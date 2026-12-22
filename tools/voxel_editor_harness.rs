@@ -384,7 +384,7 @@ impl Harness {
                 entry.1 += 1;
             }
             let mut top: Vec<_> = by_name.into_iter().collect();
-            top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
             let top: Vec<String> = top
                 .iter()
                 .take(10)
@@ -626,7 +626,7 @@ fn main() {
     // `world:` steps: ready-made worlds, as the editor adds them.
     let mut camera = extras.editor_camera;
     for step in steps.iter().filter_map(|s| s.strip_prefix("world:")) {
-        use voxel_component::presets::{add_voxel_world, VoxelWorldPreset};
+        use voxel_component::presets::{VoxelWorldPreset, add_voxel_world};
         let preset = VoxelWorldPreset::ALL
             .into_iter()
             .find(|preset| format!("{preset:?}").eq_ignore_ascii_case(step))

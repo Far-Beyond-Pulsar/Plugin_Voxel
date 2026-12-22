@@ -23,7 +23,7 @@ const RELIEF_CURVE = array<vec3<i32>, 4>(vec3<i32>(10, 9, 3), vec3<i32>(32, 8, 8
 // What the relief gives a column (`relief::Ground`).
 struct ReliefGround {
     height: i32,
-    ground: i32, // valley floor share (0..=256)
+    ground: i32, // valley floor share (Q16)
     channel: bool,
     slope: vec3<i32>,
     stream: i32,
@@ -139,15 +139,15 @@ fn relief_patch(w: ptr<function, array<u32, 16>>, past: vec2<i32>, rough: u32) -
         let d = clamp((vec4<i32>(t & vec4<u32>(RELIEF_HEIGHT_MASK)) - vec4<i32>(base)) >> vec4<u32>(rough), vec4<i32>(-RELIEF_STEP_MAX), vec4<i32>(RELIEF_STEP_MAX));
         let row = dot(d, wx);
         z += vec3<i32>(mul_shr_signed(row, wy[j], 20u), mul_shr_signed(dot(d, dx), wy[j], 20u), mul_shr_signed(row, dy[j], 20u));
-        ground += (dot(vec4<i32>((t >> vec4<u32>(RELIEF_FLOOR_SHIFT)) & vec4<u32>(7u)), wx) >> 10u) * (wy[j] >> 8u);
-        bed += (dot(vec4<i32>(t >> vec4<u32>(RELIEF_BED_SHIFT)), wx) >> 10u) * (wy[j] >> 8u);
+        ground += mul_shr_signed(dot(vec4<i32>((t >> vec4<u32>(RELIEF_FLOOR_SHIFT)) & vec4<u32>(7u)), wx), wy[j], 12u);
+        bed += mul_shr_signed(dot(vec4<i32>(t >> vec4<u32>(RELIEF_BED_SHIFT)), wx), wy[j], 12u);
     }
     let s = 31u - rough;
     let span = (1 << 30u) / terrain.maps[0].w;
     var out: ReliefPatch;
     out.height = (((base - RELIEF_HEIGHT_BIAS) * 125) >> 1u) + mul_shr_signed(z.x, 910222, s);
-    out.ground = min(ground / 16128, 256);
-    out.bed = min(bed / 2304, 256);
+    out.ground = clamp(ground / 4032, 0, 65536);
+    out.bed = clamp(bed / 576, 0, 65536);
     out.slope = vec2<i32>(mul_shr_signed(mul_shr_signed(z.y, 910222, s), span, 12u + rough), mul_shr_signed(mul_shr_signed(z.z, 910222, s), span, 12u + rough));
     return out;
 }
@@ -218,10 +218,9 @@ fn relief_ground(p: vec3<i32>, level: u32) -> ReliefGround {
     let here = 5 + (at.z >> 15u) + 4 * (at.w >> 15u);
     out.flow = i32((words[here] >> RELIEF_FLOW_SHIFT) & 63u);
     // Rivers wider than a texel: their beds are the tiles'.
-    if g.bed > 96 {
-        let s = min(min(g.bed - 96, 64) << 2u, 256);
-        out.height -= (terrain.maps[1].w * ((s * s * (768 - 2 * s)) >> 16u)) >> 8u;
-        out.channel = g.bed >= 128;
+    if g.bed > 24576 {
+        out.height -= (terrain.maps[1].w * relief_smooth(min(g.bed - 24576, 16384) >> 2u)) >> 12u;
+        out.channel = g.bed >= 32768;
     }
     if rough == 0u {
         var flows = 0u;
@@ -235,10 +234,14 @@ fn relief_ground(p: vec3<i32>, level: u32) -> ReliefGround {
     return out;
 }
 
+// A share easing in and out (`smooth_q12`).
+fn relief_smooth(x: i32) -> i32 {
+    return (((x * x) >> 12u) * (12288 - 2 * x)) >> 12u;
+}
+
 // A stream's pull on the ground around it (`ease`).
 fn relief_ease(d: i32, start: i32, end: i32) -> i32 {
-    let x = (clamp(end - d, 0, end - start) << 8u) / max(end - start, 1);
-    return (x * x * (768 - 2 * x)) >> 16u;
+    return relief_smooth((clamp(end - d, 0, end - start) << 12u) / max(end - start, 1));
 }
 
 // Half a stream's width by its flow class (`stream_width`).
@@ -306,8 +309,8 @@ fn relief_streams(w: ptr<function, array<u32, 16>>, nodes: ptr<function, array<u
             let d = at - start;
             let ee = max((e.x * e.x + e.y * e.y) >> 10u, 1);
             let s = clamp(d.x * e.x + d.y * e.y, 0, ee << 10u) / ee;
-            let off = d - ((e * s) >> vec2<u32>(10u));
-            let away = off.x * off.x + off.y * off.y;
+            let off = (d << vec2<u32>(4u)) + (past & vec2<i32>(15)) - ((e * s) >> vec2<u32>(6u));
+            let away = (off.x >> 4u) * (off.x >> 4u) + (off.y >> 4u) * (off.y >> 4u);
             if away < near {
                 near = away;
                 t = ((n << 10u) + s) >> 2u;
@@ -315,7 +318,7 @@ fn relief_streams(w: ptr<function, array<u32, 16>>, nodes: ptr<function, array<u
             }
             start = end;
         }
-        if max(abs(q.x), abs(q.y)) >= RELIEF_STREAM_REACH { continue; }
+        if max(abs(q.x), abs(q.y)) >= (RELIEF_STREAM_REACH << 4u) { continue; }
         let unit = unit_q30(vec3<i32>(q, 0));
         let dist = mul_shr_signed(q.x, unit.x, 30u) + mul_shr_signed(q.y, unit.y, 30u);
         // The channel widens toward the larger stream it joins.
@@ -328,31 +331,34 @@ fn relief_streams(w: ptr<function, array<u32, 16>>, nodes: ptr<function, array<u
             (*out).stream = dist;
             (*out).bed = z;
         }
-        let shown = clamp((half << 8u) / max(cell, 1) - 256, 0, 256);
+        let shown = clamp((half << 12u) / max(cell, 1) - 4096, 0, 4096);
         let depth = max(min(terrain.maps[1].w, (half * texel) >> 11u), 200);
         var bed = z;
-        if dist < half {
+        if dist < (half << 4u) {
             let r = (dist << 8u) / max(half, 1);
-            bed -= (((depth * ((65536 - r * r) >> 4u)) >> 12u) * shown) >> 8u;
+            bed -= (((depth * (4096 - ((r * r) >> 12u))) >> 12u) * shown) >> 12u;
             (*out).channel = (*out).channel || shown > 0;
         } else {
-            bed += ((dist - half) * texel) >> 12u;
+            bed += ((dist - (half << 4u)) * texel) >> 16u;
         }
-        let ease = relief_ease(dist, half, RELIEF_STREAM_REACH);
+        let ease = relief_ease(dist, half << 4u, RELIEF_STREAM_REACH << 4u);
         most = max(most, ease);
-        let share = (ease * ease) >> 8u;
+        let share = (ease * ease) >> 12u;
         sum += share;
-        lift += (clamp(bed - (*out).height, -60000, 60000) * share) >> 4u;
+        lift += (clamp(bed - (*out).height, -60000, 60000) * share) >> 2u;
     }
-    if (*out).stream != 0x7fffffff { (*out).stream = mul_shr_signed((*out).stream, texel, 12u); }
-    if sum > 0 { (*out).height += ((lift / sum) * most) >> 4u; }
+    if (*out).stream != 0x7fffffff { (*out).stream = mul_shr_signed((*out).stream, texel, 16u); }
+    if sum > 0 {
+        let by = (lift / sum) * 4 + (lift % sum) * 4 / sum;
+        (*out).height += (by * most) >> 12u;
+    }
 }
 
 // The drainage at domain point `p` for a column of reference level `level`
 // (`Relief::drainage`): the water carried, flags, the nearest stream's
 // distance (domain units) and bed (mm).
 fn terrain_drainage(p: vec3<i32>, level: u32) -> vec4<i32> {
-    if terrain.maps[1].y == 0 { return vec4<i32>(0, 0, 0x7fffffff, 0); }
+    if terrain.maps[1].z == 0 { return vec4<i32>(0, 0, 0x7fffffff, 0); }
     let g = relief_ground(p, level);
     return vec4<i32>(g.flow, select(0, 1, g.height < 0) | select(0, 2, g.channel), g.stream, g.bed);
 }

@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// | row | x | y | z | w |
 /// |---|---|---|---|---|
 /// | 0 | flags | texels a side `n` | relief: reference levels its finest tiles serve | its finest texel (domain units) |
-/// | 1 | relief: coarsest level | finest level | half a river's width at its source (1/4096 texels) | deepest channel (mm) |
+/// | 1 | relief: coarsest level | finest level | half a river's width at its source (1/4096 texels; at least 1, 0 without a relief) | deepest channel (mm) |
 /// | 2 | plane half width (domain units; 0 on spheres) | unmapped temperature | unmapped moisture | lapse rate |
 /// | 3 | snow temperature | snowline mm per temperature unit | | seed |
 ///

@@ -558,7 +558,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         }
     }
     // The ground a Rivers layer wears, and its slope: gullies run down it.
-    let worn = terrain.maps[1].y != 0 && landform_layer_count() != 0u && terrain.layers[0].kind == LAYER_RIVERS;
+    let worn = terrain.maps[1].z != 0 && landform_layer_count() != 0u && terrain.layers[0].kind == LAYER_RIVERS;
     var ground: ReliefGround;
     if worn { ground = relief_ground(p, level); }
     var eroded = 0;
@@ -653,8 +653,8 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
     // Compose the layers in stack order.
     let c = landform_continent().x;
     var lw = landform_land(c);
-    // Valley floors and river beds are smooth ground (Q8).
-    var calm = 256;
+    // Valley floors and river beds are smooth ground (Q16).
+    var calm = 65536;
     var h = 0;
     var basin = 0;
     var river_bed = false;
@@ -668,9 +668,9 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             if worn {
                 h = ground.height;
                 lw = landform_relief_masks(h);
-                calm = 256 - ((ground.ground * 7) >> 3u);
+                calm = 65536 - ((ground.ground * 7) >> 3u);
                 river_bed = ground.channel;
-                alluvium = ground.ground >= 128;
+                alluvium = ground.ground >= 32768;
             }
             continue;
         }
@@ -695,7 +695,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             continue;
         } else if layer.kind >= LAYER_HILLS && layer.kind <= LAYER_CRATERS {
             x = lf_value[l];
-            if layer.kind != LAYER_HILLS && layer.kind != LAYER_CRATERS { x = mul_shr_signed(x, calm, 8u); }
+            if layer.kind != LAYER_HILLS && layer.kind != LAYER_CRATERS { x = mul_shr_signed(x, calm, 16u); }
         }
         h += landform_masked(layer.mask, x, lw);
     }
