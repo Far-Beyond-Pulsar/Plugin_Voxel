@@ -36,8 +36,8 @@
 //!   brushes reads do not show yet shows them first, so it never shows
 //!   part of an edit either.
 
-use crate::edits::{Brush, Cube, FaceBrush, Meets, apply_depths, meets};
-use crate::grid::{BRICK, Cell, Grid, VolumeMap, VolumePoints};
+use crate::edits::{apply_depths, meets, Brush, Cube, FaceBrush, Meets};
+use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
 use crate::planet::{Matter, Planet, RayHit, Seen, Walked};
 use crate::smooth::{self, Corners, FAR};
 use crate::terrain::material;
