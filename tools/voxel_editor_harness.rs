@@ -132,7 +132,7 @@ struct Harness {
     view: wgpu::TextureView,
     size: [u32; 2],
     out: PathBuf,
-    csv: std::fs::File,
+    csv: engine_fs::FsWriter,
     step: String,
     frame: u64,
     /// The `still` step: a settled view goes idle, so a view that does not
@@ -231,6 +231,7 @@ impl Harness {
                 self.step,
                 self.voxel_word("resident_chunks")
             );
+            self.csv.flush().ok();
             std::process::exit(3);
         }
         times
@@ -369,10 +370,8 @@ impl Harness {
             at(1.0)
         );
         println!(
-            "HARNESS {label}: memory heap {:.0} MB, kept chunks {} ({:.0} MB), resident chunks {}",
+            "HARNESS {label}: memory heap {:.0} MB, resident chunks {}",
             HEAP_LIVE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
-            self.voxel_word("kept_chunks"),
-            self.voxel_stat("kept_bytes") / 1048576.0,
             self.voxel_word("resident_chunks"),
         );
         // The device's own allocations (wgpu's allocator): what is in GPU
@@ -495,7 +494,7 @@ fn main() {
             .expect("<level> <out dir> [width height] [steps...]"),
     );
     let out = PathBuf::from(args.get(1).expect("<out dir>"));
-    std::fs::create_dir_all(&out).expect("create the output directory");
+    engine_fs::virtual_fs::create_dir_all(&out).expect("create the output directory");
     let numeric = |i: usize| args.get(i).and_then(|v| v.parse::<u32>().ok());
     let (size, first_step) = match (numeric(2), numeric(3)) {
         (Some(w), Some(h)) => ([w, h], 4),
@@ -518,7 +517,7 @@ fn main() {
     let project = std::path::absolute(&level).ok().and_then(|level| {
         level
             .ancestors()
-            .find(|dir| dir.join(pulsar_plugins::PROJECT_FILE).is_file())
+            .find(|dir| engine_fs::virtual_fs::is_file(&dir.join(pulsar_plugins::PROJECT_FILE)))
             .map(Path::to_path_buf)
     });
     println!("HARNESS project: {project:?}");
@@ -640,11 +639,13 @@ fn main() {
     // The pipeline the level names, migrated, as the editor's World Settings
     // reads it (a level that names none runs the old default, the default
     // pipelines plugin's deferred graph).
-    let pipeline = std::fs::read_to_string(&level).ok().and_then(|json| {
-        engine_backend::subsystems::render::helio_renderer::pipelines::render_pipeline_of_level(
-            &json,
-        )
-    });
+    let pipeline = engine_fs::virtual_fs::read_to_string(&level)
+        .ok()
+        .and_then(|json| {
+            engine_backend::subsystems::render::helio_renderer::pipelines::render_pipeline_of_level(
+                &json,
+            )
+        });
     println!("HARNESS pipeline: {pipeline:?}");
     renderer.editor_mailbox().set_render_pipeline(pipeline);
     if still {
@@ -674,7 +675,7 @@ fn main() {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let csv = std::fs::File::create(out.join("frames.csv")).expect("frames.csv");
+    let csv = engine_fs::virtual_fs::open_write(&out.join("frames.csv")).expect("frames.csv");
     let mut h = Harness {
         device,
         queue,
@@ -955,9 +956,9 @@ fn main() {
                 h.look(position, look);
                 h.settle(3000);
                 let mut csv = String::from(
-                    "t,altitude_m,ms,coarse,worst_px,switch_px,generated,budget,waiting,fading,plan_age,plan_ms,worst\n",
+                    "t,altitude_m,ms,coarse,worst_px,scale,generated,budget,waiting,fading,plan_age,plan_ms,worst\n",
                 );
-                let (mut times, mut coarse, mut worst, mut switches) =
+                let (mut times, mut coarse, mut worst, mut scales) =
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 let mut samples = Vec::new();
                 // The render thread's milliseconds by phase, over the flight.
@@ -976,22 +977,17 @@ fn main() {
                     for &(name, phase_ms) in h.renderer.last_frame_phases() {
                         phases.entry(name).or_default().push(f64::from(phase_ms));
                     }
-                    let (c, w, sw) = (
+                    let (c, w, scale) = (
                         h.voxel_stat("coarse"),
                         h.voxel_stat("worst_px"),
-                        h.voxel_stat("switch_px"),
+                        h.voxel_stat("scale"),
                     );
                     let work = [
-                        "generated",
-                        "budget",
-                        "waiting",
-                        "fading",
-                        "plan_age",
-                        "plan_ms",
+                        "chunks", "budget", "waiting", "fading", "plan_age", "plan_ms",
                     ]
                     .map(|k| h.voxel_stat(k));
                     csv += &format!(
-                        "{t:.4},{:.1},{ms:.2},{c:.4},{w:.3},{sw:.3},{},{},{},{},{},{},{}
+                        "{t:.4},{:.1},{ms:.2},{c:.4},{w:.3},{scale:.3},{},{},{},{},{},{},{}
 ",
                         position.length() - ground,
                         work[0],
@@ -1008,41 +1004,40 @@ fn main() {
                     }
                     coarse.push(c);
                     worst.push(w);
-                    if sw > 0.0 {
-                        switches.push(sw);
-                    }
+                    scales.push(scale);
                     captured = t >= samples.len() as f64 * sample;
                     if captured {
                         h.capture(&format!("stress_{n}_{:02}", samples.len()));
                         samples.push((position, look));
                     }
                 }
-                std::fs::write(h.out.join(format!("stress_{n}.csv")), csv).expect("stress csv");
+                engine_fs::virtual_fs::write_file(
+                    &h.out.join(format!("stress_{n}.csv")),
+                    csv.as_bytes(),
+                )
+                .expect("stress csv");
                 h.report(&format!("stress {mode} {seconds} s"), &times);
                 let sorted = |v: &[f64]| {
                     let mut v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
                     v.sort_by(f64::total_cmp);
                     v
                 };
-                let (w, sw) = (sorted(&worst), sorted(&switches));
+                let (w, scale) = (sorted(&worst), sorted(&scales));
                 let at = |v: &[f64], q: f64| {
                     v.get(((v.len().max(1) - 1) as f64 * q).round() as usize)
                         .copied()
                         .unwrap_or(f64::NAN)
                 };
                 println!(
-                    "HARNESS stress {mode}: frames over 33 ms {} | coarse mean {:.4} | worst px p50 {:.2} p95 {:.2} max {:.2} | switches {}, px p95 {:.2} max {:.2}, over 1.5 px {}, over 3 px {}",
+                    "HARNESS stress {mode}: frames over 33 ms {} | coarse mean {:.4} | worst px p50 {:.2} p95 {:.2} max {:.2} | scale p95 {:.2} max {:.2}",
                     times.iter().filter(|&&ms| ms > 33.3).count(),
                     coarse.iter().filter(|c| c.is_finite()).sum::<f64>()
                         / coarse.len().max(1) as f64,
                     at(&w, 0.5),
                     at(&w, 0.95),
                     at(&w, 1.0),
-                    sw.len(),
-                    at(&sw, 0.95),
-                    at(&sw, 1.0),
-                    sw.iter().filter(|&&x| x > 1.5).count(),
-                    sw.iter().filter(|&&x| x > 3.0).count()
+                    at(&scale, 0.95),
+                    at(&scale, 1.0)
                 );
                 let mut by_phase: Vec<(&str, f64, f64)> = phases
                     .iter_mut()
@@ -1093,4 +1088,5 @@ fn main() {
             other => panic!("unknown step {other}"),
         }
     }
+    h.csv.finish().expect("frames.csv");
 }

@@ -23,6 +23,8 @@ ui_level_editor = { workspace = true }
 rust-i18n = { workspace = true }
 ui_common = { workspace = true }
 engine_backend = { workspace = true }
+# Whether this machine writes a shared project's files (`save`).
+engine_fs = { workspace = true }
 glam = { workspace = true }
 pulsar_scenedb = { workspace = true }
 tracing = { workspace = true }

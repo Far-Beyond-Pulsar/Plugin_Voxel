@@ -13,7 +13,7 @@
 //!   points the host keeps in focus ([`WorldQueries::focus`]: a camera, the
 //!   players, physics bodies; a worker lists a focus's bricks, the caller
 //!   only says where it is), nearest first from a queue sorted by distance.
-//!   Bricks provably in open air are not sampled.
+//!   Bricks over everything the world holds are not sampled.
 //! * **Reads** ([`WorldQueries::solid`], [`WorldQueries::material`],
 //!   [`WorldQueries::raycast`]) are synchronous and exact over the resident
 //!   bricks, and [`Resident::Pending`] where a brick is not resident yet
@@ -36,9 +36,10 @@
 //!   brushes reads do not show yet shows them first, so it never shows
 //!   part of an edit either.
 
-use crate::edits::{center_half, meets, Brush, Cube, FaceBrush, Meets};
-use crate::grid::{Cell, Grid, VolumeMap, VolumePoints};
-use crate::planet::{Matter, Planet, RayHit, Walked};
+use crate::edits::{apply_depths, meets, Brush, Cube, FaceBrush, Meets};
+use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
+use crate::planet::{Matter, Planet, RayHit, Seen, Walked};
+use crate::smooth::{self, Corners, FAR};
 use crate::terrain::material;
 use glam::DVec3;
 use rayon::prelude::*;
@@ -108,6 +109,10 @@ pub struct Brick {
     /// Each cell's material as `Planet::sample_kind` gives it (0 on a solid
     /// cell: the terrain's rule), when any is not 0.
     materials: Option<Box<[u8]>>,
+    /// A smooth world's distances ([`crate::smooth`]) with the features and
+    /// without them, where the surface is near the brick (else its cells are
+    /// far on their side of it).
+    distances: Option<Box<[[i8; 2]]>>,
     /// The query tick it was last read or wanted at (eviction).
     used: AtomicU64,
 }
@@ -118,20 +123,27 @@ impl Brick {
             all: [0; WORDS],
             ground: [0; WORDS],
             materials: None,
+            distances: None,
             used: AtomicU64::new(tick),
         }
     }
 
     fn sample(planet: &Planet, key: BrickKey, tick: u64) -> Self {
-        // Open air: nothing within the brick's reach of its middle.
+        // Open air: over everything the world holds.
         let diagonal = f64::from(QUERY_BRICK) * planet.grid().voxel_size();
-        if planet.air_clearance(key.center(planet)) > diagonal {
+        if planet.grid().radial(key.center(planet)) - diagonal > planet.outer_radius() {
             return Self::air(tick);
         }
         let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
         let mut brick = Self::air(tick);
         for (index, cell) in cells.iter().enumerate() {
-            brick.set(index, cell.kind == 1, cell.ground, cell.material);
+            brick.set(index, cell.all > 0, cell.ground > 0, cell.material);
+        }
+        if cells
+            .iter()
+            .any(|c| [c.all, c.ground].iter().any(|d| i32::from(d.abs()) != FAR))
+        {
+            brick.distances = Some(cells.iter().map(|c| [c.all, c.ground]).collect());
         }
         brick
     }
@@ -163,6 +175,15 @@ impl Brick {
         words[index / 64] & (1 << (index % 64)) != 0
     }
 
+    /// Cell `index`'s distance to the surface of `matter`.
+    fn distance(&self, index: usize, matter: Matter) -> i32 {
+        match &self.distances {
+            Some(distances) => i32::from(distances[index][usize::from(matter == Matter::Ground)]),
+            None if self.solid(index, matter) => FAR,
+            None => -FAR,
+        }
+    }
+
     fn raw_material(&self, index: usize) -> u32 {
         self.materials.as_ref().map_or(0, |m| u32::from(m[index]))
     }
@@ -172,6 +193,7 @@ impl Brick {
             all: self.all,
             ground: self.ground,
             materials: self.materials.clone(),
+            distances: self.distances.clone(),
             used: AtomicU64::new(self.used.load(Ordering::Relaxed)),
         }
     }
@@ -183,6 +205,10 @@ impl Brick {
     /// crosses: a brush costs its surface, not its volume.
     fn apply(&mut self, grid: &Grid, key: BrickKey, stamps: &Stamps) {
         let lo = key.origin();
+        if grid.is_smooth() {
+            self.apply_depths(grid, key, stamps);
+            return;
+        }
         for fb in stamps.faces.iter().filter(|fb| fb.face() == key.face) {
             match meets(
                 fb,
@@ -214,6 +240,58 @@ impl Brick {
                 }
             }
         }
+    }
+
+    /// [`Self::apply`] in a smooth world: every cell keeps its depth in the
+    /// brushes near it.
+    fn apply_depths(&mut self, grid: &Grid, key: BrickKey, stamps: &Stamps) {
+        let [i0, j0, k0] = key.origin();
+        let points = &stamps.points;
+        let half = QUERY_BRICK / 2;
+        let near: Vec<FaceBrush> = stamps
+            .faces
+            .iter()
+            .filter(|fb| fb.face() == key.face)
+            .filter(|fb| {
+                // Its middle is under 16 cells from any of its cells, the
+                // reach of a brush's depth.
+                let [i, j, k] = [i0 + half, j0 + half, k0 + half];
+                let point = || points.point(key.face, i, j, k, 0);
+                fb.depth(points.sample_half([i, j, k], 0), point, 0, grid) > -smooth::EDIT_FAR
+            })
+            .copied()
+            .collect();
+        if near.is_empty() {
+            return;
+        }
+        let mut distances: Box<[[i8; 2]]> = (0..CELLS)
+            .map(|c| [Matter::All, Matter::Ground].map(|m| self.distance(c, m) as i8))
+            .collect();
+        for j in j0..j0 + QUERY_BRICK {
+            for i in i0..i0 + QUERY_BRICK {
+                let column = points.column(key.face, i, j, 0);
+                for k in k0..k0 + QUERY_BRICK {
+                    let index = BrickKey::index(Cell::new(key.face, i, j, k));
+                    let sample = points.sample_half([i, j, k], 0);
+                    let mut material = self.raw_material(index);
+                    let edited = |distance: i8, material: u32| {
+                        let point = || points.at(column, k, 0);
+                        let brushes = near.iter().copied();
+                        let distance = i32::from(distance);
+                        let (distance, material) =
+                            apply_depths(brushes, sample, point, 0, grid, distance, material);
+                        (distance.clamp(-FAR, FAR) as i8, material)
+                    };
+                    let [all, ground] = distances[index];
+                    let all = edited(all, material);
+                    material = all.1;
+                    let ground = edited(ground, 0).0;
+                    distances[index] = [all.0, ground];
+                    self.set(index, all.0 > 0, ground > 0, material);
+                }
+            }
+        }
+        self.distances = Some(distances);
     }
 
     /// Brush `fb` over every cell.
@@ -250,7 +328,7 @@ impl Brick {
             for i in at[0]..at[0] + 8 {
                 let mut column = None;
                 for k in at[2]..at[2] + 8 {
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    let center = points.sample_half([i, j, k], 0);
                     let held = whole
                         || fb.contains(center, || {
                             points.at(
@@ -304,6 +382,8 @@ impl Stamps {
 
 /// Where brushes may reach: the bricks they can touch.
 struct Reach {
+    /// Columns of bricks touched at any height: face, i, j (`BrickKey`).
+    columns: FxHashSet<(u8, i32, i32)>,
     /// Each brush's centre and the farthest a touched brick's middle can be
     /// from it, and a ball holding them all.
     brushes: Vec<(DVec3, f64)>,
@@ -318,8 +398,8 @@ impl Reach {
             .map(|brush| {
                 // A cube brush reaches sqrt(3) radii (and its height) from its
                 // centre; a brick sqrt(3) halves from its middle.
-                let reach =
-                    brush.radius.max(brush.height) * 1.7321 + brick_m * 0.8661 + grid.voxel_size();
+                let margin = (1 + grid.brush_margin(0)) as f64 * grid.voxel_size();
+                let reach = brush.radius.max(brush.height) * 1.7321 + brick_m * 0.8661 + margin;
                 (DVec3::from_array(brush.center), reach)
             })
             .collect();
@@ -329,12 +409,16 @@ impl Reach {
             .map(|(c, r)| c.distance(middle) + r)
             .fold(-1.0, f64::max);
         Self {
+            columns: FxHashSet::default(),
             brushes,
             all: (middle, radius),
         }
     }
 
     fn touches(&self, planet: &Planet, key: &BrickKey) -> bool {
+        if self.columns.contains(&(key.face, key.i, key.j)) {
+            return true;
+        }
         if self.brushes.is_empty() {
             return false;
         }
@@ -879,6 +963,28 @@ impl WorldQueries {
         self.read(cell, |brick, index| brick.solid(index, matter))
     }
 
+    /// Whether point `p` (the world's own frame) is in solid `matter`: in a
+    /// solid block, or under a smooth world's surface.
+    pub fn solid_point(&self, p: DVec3, matter: Matter) -> Resident<bool> {
+        let grid = *self.planet().grid();
+        let (cell, at) = grid.locate(p);
+        if !grid.is_smooth() {
+            return self.solid(cell, matter);
+        }
+        let mut corners: Corners = [0; 8];
+        let mut pending = false;
+        for (corner, sample) in corners.iter_mut().zip(smooth::corner_cells(cell)) {
+            match self.read(sample, |brick, index| brick.distance(index, matter)) {
+                Resident::Ready(d) => *corner = d,
+                Resident::Pending => pending = true,
+            }
+        }
+        if pending {
+            return Resident::Pending;
+        }
+        Resident::Ready(smooth::holds(&corners, cell, at))
+    }
+
     /// Base cell `cell`'s material (`Planet::material`: `material::AIR` for
     /// air, the terrain's own where no edit or feature set one).
     pub fn material(&self, cell: Cell) -> Resident<u32> {
@@ -919,24 +1025,39 @@ impl WorldQueries {
         let bricks = self.shared.bricks.read().expect("bricks");
         let tick = self.shared.tick.load(Ordering::Relaxed);
         let mut last: Option<(BrickKey, Arc<Brick>)> = None;
-        let walked = planet.walk_cells(origin, direction, max, |cell| {
+        // The brick a read missed.
+        let mut missing = None;
+        let mut read = |cell: Cell| {
             let key = BrickKey::of(cell);
             if last.as_ref().is_none_or(|(k, _)| *k != key) {
-                let brick = bricks.get(&key)?.clone();
+                let Some(brick) = bricks.get(&key) else {
+                    missing = Some(key);
+                    return None;
+                };
                 brick.used.store(tick, Ordering::Relaxed);
-                last = Some((key, brick));
+                last = Some((key, brick.clone()));
             }
             let (_, brick) = last.as_ref().expect("set above");
-            Some(brick.solid(BrickKey::index(cell), matter))
+            Some(brick.distance(BrickKey::index(cell), matter))
+        };
+        let smooth = planet.grid().is_smooth();
+        let walked = planet.walk_cells(origin, direction, max, |cell| {
+            if !smooth {
+                let solid = read(cell)? > 0;
+                return Some(if solid { Seen::Solid } else { Seen::Clear });
+            }
+            let mut corners = [0; 8];
+            for (corner, sample) in corners.iter_mut().zip(smooth::corner_cells(cell)) {
+                *corner = read(sample)?;
+            }
+            Some(Seen::of(corners))
         });
         drop(bricks);
         match walked {
             Walked::Hit(hit) => Resident::Ready(Some(hit)),
             Walked::Miss => Resident::Ready(None),
-            Walked::Stopped(t) => {
-                // The cell it stopped at: just past `t` along the ray.
-                let at = origin + direction.normalize() * (t + planet.grid().voxel_size() * 0.5);
-                self.want(&[BrickKey::of(planet.grid().locate(at).0)]);
+            Walked::Stopped(_) => {
+                self.want(&[missing.expect("a read missed")]);
                 Resident::Pending
             }
         }
@@ -1076,7 +1197,11 @@ impl VolumeQueries {
     #[cfg(test)]
     fn worker_count(&self) -> usize {
         self.pool.as_ref().map_or(0, |p| p.workers.len())
-            + self.volumes.iter().map(|v| v.queries.workers.len()).sum::<usize>()
+            + self
+                .volumes
+                .iter()
+                .map(|v| v.queries.workers.len())
+                .sum::<usize>()
     }
 
     /// Volume `id` is `planet` placed by `transform` (published to its
@@ -1095,7 +1220,9 @@ impl VolumeQueries {
                 v.queries.publish(planet);
             }
             None => {
-                let pool = self.pool.get_or_insert_with(|| QueryPool::new(self.threads));
+                let pool = self
+                    .pool
+                    .get_or_insert_with(|| QueryPool::new(self.threads));
                 let queries = WorldQueries::with_pool(planet, pool.shared.wake.clone());
                 pool.shared
                     .volumes
@@ -1174,8 +1301,7 @@ impl VolumeQueries {
         let mut pending = false;
         for v in self.volumes.iter().filter(|v| Self::near(v, p, 0.0)) {
             let local = v.transform.to_local(p);
-            let planet = v.queries.planet();
-            match v.queries.solid(planet.grid().locate(local).0, matter) {
+            match v.queries.solid_point(local, matter) {
                 Resident::Ready(true) => return Resident::Ready(true),
                 Resident::Ready(false) => {}
                 Resident::Pending => pending = true,
@@ -1328,6 +1454,38 @@ fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
         .collect()
 }
 
+/// Where `new` may differ from `old` with the brushes `ahead` over it,
+/// worlds of one recipe whose histories part after what `old` has sealed:
+/// under any brush since, and in the columns baked since. `None` when `new`
+/// does not know that state (another world, or too long ago).
+fn changed_since(old: &Planet, new: &Planet, ahead: &[Brush]) -> Option<Reach> {
+    if old.recipe_fingerprint() != new.recipe_fingerprint() {
+        return None;
+    }
+    let (a, b) = (old.edits(), new.edits());
+    let baked = b.baked_changes_since(a.baked_state())?;
+    let brushes: Vec<Brush> = (a.sealed_len()..a.len())
+        .filter_map(|i| a.brush(i))
+        .chain((b.sealed_len()..b.len()).filter_map(|i| b.brush(i)))
+        // Large brushes are not baked at the levels they are large at.
+        .chain((a.large.len()..b.large.len()).map(|id| b.large.resolved(id as u32).brush))
+        .chain(ahead.iter().copied())
+        .collect();
+    let mut reach = Reach::new(new.grid(), &brushes);
+    let side = QUERY_BRICK / BRICK;
+    reach.columns = baked
+        .restated
+        .iter()
+        .chain(&baked.world)
+        .filter(|c| c.key.level == 0)
+        .map(|c| {
+            let (i, j) = (c.key.ci.div_euclid(side), c.key.cj.div_euclid(side));
+            (c.key.face, i, j)
+        })
+        .collect();
+    Some(reach)
+}
+
 enum Job {
     /// The next change, against the world reads see (its snapshot and the
     /// brushes shown ahead of it).
@@ -1402,20 +1560,7 @@ fn make_change(shared: &Shared, change: Change, base: Arc<Planet>, pending: Vec<
                     // brushes shown ahead): the bricks it and those brushes
                     // (void now) touched are sampled from it.
                     let touched: Vec<Brush> = changed.iter().chain(&pending).copied().collect();
-                    let how = Rebuild::Sample(planet.clone());
-                    rebuild(
-                        shared,
-                        &base,
-                        &Reach::new(&grid, &touched),
-                        &Reach::new(&grid, &[]),
-                        &how,
-                        |state| {
-                            state.planet = planet;
-                            state.pending.clear();
-                            state.epoch += 1;
-                            adopted(shared, state);
-                        },
-                    );
+                    resample(shared, &base, planet, &Reach::new(&grid, &touched));
                 }
                 (Some(changed), Some(extras)) => {
                     // Its history continued: what it holds past what reads
@@ -1437,6 +1582,12 @@ fn make_change(shared: &Shared, change: Change, base: Arc<Planet>, pending: Vec<
                     );
                 }
                 _ => {
+                    // More edits at once than its history lists one by one
+                    // (sealed since): where they were made is sampled from it.
+                    if let Some(touched) = changed_since(&base, &planet, &pending) {
+                        resample(shared, &base, planet, &touched);
+                        return;
+                    }
                     // Another world: every brick goes.
                     let mut state = shared.state.lock().expect("queries");
                     shared.bricks.write().expect("bricks").clear();
@@ -1456,6 +1607,19 @@ fn make_change(shared: &Shared, change: Change, base: Arc<Planet>, pending: Vec<
             }
         }
     }
+}
+
+/// `planet` replaces the world reads see: the bricks `touched` reaches are
+/// sampled from it, the others stand.
+fn resample(shared: &Shared, base: &Planet, planet: Arc<Planet>, touched: &Reach) {
+    let how = Rebuild::Sample(planet.clone());
+    let nothing = Reach::new(base.grid(), &[]);
+    rebuild(shared, base, touched, &nothing, &how, |state| {
+        state.planet = planet;
+        state.pending.clear();
+        state.epoch += 1;
+        adopted(shared, state);
+    });
 }
 
 /// A snapshot became the world reads see: watches are answered again.
@@ -1587,9 +1751,7 @@ fn execute_job(shared: &Shared, job: Job) {
         Job::List(id, center, radius, planet) => {
             listed(shared, id, region(&planet, center, radius))
         }
-        Job::Brick(key, planet, pending, epoch) => {
-            sample(shared, key, &planet, &pending, epoch)
-        }
+        Job::Brick(key, planet, pending, epoch) => sample(shared, key, &planet, &pending, epoch),
     }
 }
 
@@ -1794,23 +1956,74 @@ mod tests {
         .unwrap()
     }
 
-    /// A point 1.7 m over the ground under the most feature cover of a few
-    /// directions: a forest.
+    /// A brick on steep ground holds the slope beside its middle column, not
+    /// only the ground under it: resident bricks are the world's own cells.
+    #[test]
+    fn bricks_on_steep_ground_are_the_worlds_cells() {
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: 1_737_000.0,
+            terrain: TerrainLayers::moon().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut steep = 0;
+        for n in 0..6000 {
+            let (z, a) = (
+                1.0 - (f64::from(n) + 0.5) / 3000.0,
+                f64::from(n) * 2.399_963,
+            );
+            let s = (1.0 - z * z).sqrt();
+            let foot = planet.surface_point(DVec3::new(s * a.cos(), z, s * a.sin()), 0.0);
+            let (c, _) = planet.grid().locate(foot);
+            let top = planet.column_top(c.face, c.i, c.j, 0);
+            let rise = planet.column_top(c.face, c.i + 8, c.j, 0) - top;
+            if rise < 8 {
+                continue;
+            }
+            steep += 1;
+            let mut key = BrickKey::of(Cell::new(c.face, c.i + 8, c.j, top));
+            for _ in 0..4 {
+                let brick = Brick::sample(&planet, key, 0);
+                let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
+                for (index, cell) in cells.iter().enumerate() {
+                    assert_eq!(
+                        brick.solid(index, Matter::All),
+                        cell.kind() == 1,
+                        "{key:?} cell {index}, a rise of {rise}"
+                    );
+                }
+                key.k += 1;
+            }
+        }
+        assert!(steep >= 20, "{steep} steep places");
+    }
+
+    /// A point 1.7 m over the ground in a forest: 10 cells along its face's `i`
+    /// and 5 along its `j` from a tree's trunk.
     fn forest(planet: &Planet) -> DVec3 {
+        let grid = planet.grid();
         (0..64)
-            .map(|t| {
-                let a = t as f64 * 0.37;
+            .find_map(|t| {
+                let a = f64::from(t) * 0.37;
                 let dir = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
-                let eye = planet.surface_point_of(dir * planet.outer_radius(), 1.7, Matter::Ground);
-                (
-                    planet.ground_height_of(eye, Matter::Ground)
-                        - planet.ground_height_of(eye, Matter::All),
-                    eye,
-                )
+                let above = dir * planet.outer_radius();
+                let ground = planet.surface_point_of(above, 0.0, Matter::Ground);
+                let crown = planet.surface_point_of(above, 0.0, Matter::All).length();
+                if crown - ground.length() < 5.0 {
+                    return None;
+                }
+                // Its trunk, within a crown's reach.
+                let (c, _) = grid.locate(ground);
+                let trunk = (-40..40)
+                    .flat_map(|dj| (-40..40).map(move |di| (c.i + di, c.j + dj)))
+                    .find(|&(i, j)| {
+                        let cell = Cell::new(c.face, i, j, planet.terrain_top(c.face, i, j) + 15);
+                        planet.solid_of(cell, Matter::All) && !planet.solid_of(cell, Matter::Ground)
+                    })?;
+                let beside = grid.cell_center(Cell::new(c.face, trunk.0 + 10, trunk.1 + 5, c.k));
+                Some(planet.surface_point_of(beside, 1.7, Matter::Ground))
             })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap()
-            .1
+            .expect("a forest")
     }
 
     /// Until every change shows and every brick is resident.
@@ -1982,6 +2195,82 @@ mod tests {
         );
     }
 
+    /// A snapshot far ahead of the last (more edits than its history lists
+    /// one by one) samples the bricks they touched again and keeps the rest.
+    #[test]
+    fn a_snapshot_many_edits_ahead_keeps_the_bricks_they_did_not_touch() {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: crate::grid::Shape::Plane,
+            plane_size_m: 512.0,
+            terrain: TerrainLayers::earth().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let ground = planet.surface_point(DVec3::ZERO, 0.0);
+        let dig = |at: DVec3, radius: f64| Brush {
+            center: at.to_array(),
+            radius,
+            shape: BrushShape::Sphere,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        };
+        planet.apply(dig(ground + DVec3::X * 2.0, 0.4)).unwrap();
+        let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
+        queries.focus(1, ground, 6.0);
+        settle(&queries);
+        let resident = |queries: &WorldQueries| queries.shared.bricks.read().unwrap().clone();
+        let before = resident(&queries);
+        // Shown ahead and never in a snapshot: void in the next one.
+        queries.edit(&[dig(ground - DVec3::X * 2.0, 0.4)]);
+        // A hundred small digs far off, three here and one large.
+        for n in 0..100 {
+            planet
+                .apply(dig(
+                    ground + DVec3::new(100.0 + f64::from(n) * 0.3, 0.0, 0.0),
+                    0.2,
+                ))
+                .unwrap();
+        }
+        for n in 0..3 {
+            planet
+                .apply(dig(ground + DVec3::Z * f64::from(n), 0.3))
+                .unwrap();
+        }
+        planet.apply(dig(ground - DVec3::Z * 34.0, 17.0)).unwrap();
+        for n in 0..100 {
+            planet
+                .apply(dig(
+                    ground + DVec3::new(140.0 + f64::from(n) * 0.3, 0.0, 0.0),
+                    0.2,
+                ))
+                .unwrap();
+        }
+        queries.publish(Arc::new(planet.clone()));
+        let started = Instant::now();
+        while queries.editing() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(120));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = resident(&queries);
+        let kept = before
+            .iter()
+            .filter(|(key, brick)| after.get(key).is_some_and(|now| Arc::ptr_eq(now, brick)))
+            .count();
+        assert_eq!(after.len(), before.len());
+        assert!(kept * 2 > before.len(), "{kept} of {} kept", before.len());
+        for (key, brick) in &after {
+            let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
+            for (index, cell) in cells.iter().enumerate() {
+                assert_eq!(
+                    brick.solid(index, Matter::All),
+                    cell.kind() == 1,
+                    "{key:?} {index}"
+                );
+            }
+        }
+    }
+
     /// An edit shows once made (before its snapshot), as a whole; the
     /// snapshot that holds it re-samples its bricks to the planet's own
     /// cells.
@@ -2120,7 +2409,10 @@ mod tests {
                             .raycast(eye, *d, 6.0, Matter::All)
                             .ready()
                             .expect("resident");
-                        assert!(read == *before || read == *after, "a ray saw part of a change: {read:?}, before {before:?}, after {after:?}");
+                        assert!(
+                            read == *before || read == *after,
+                            "a ray saw part of a change: {read:?}, before {before:?}, after {after:?}"
+                        );
                         seen_after |= before != after && read == *after;
                         reads += 1;
                     }
@@ -2255,10 +2547,9 @@ mod tests {
         queries.remove_volume(3);
         assert_eq!(queries.worker_count(), 2);
         assert!(queries.volume(3).is_none());
-        let hit = ready(|| {
-            queries.raycast(DVec3::new(150.0, 4.0, 0.0), DVec3::NEG_Y, 10.0, Matter::All)
-        })
-        .expect("remaining slab hit");
+        let hit =
+            ready(|| queries.raycast(DVec3::new(150.0, 4.0, 0.0), DVec3::NEG_Y, 10.0, Matter::All))
+                .expect("remaining slab hit");
         assert_eq!(hit.id, 6);
     }
 }

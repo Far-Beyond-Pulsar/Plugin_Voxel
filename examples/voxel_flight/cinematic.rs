@@ -74,9 +74,8 @@ const BUILTIN: &[(&str, &str)] = &[
     ("crater", include_str!("cinematic/crater.json")),
 ];
 
-/// Streaming for a render that is not in a hurry: more generation a frame,
-/// and no coarsening for the eye's motion or for what is just off screen (a
-/// turn does not show detail arriving). The level of detail itself stays at
+/// Streaming for a render that is not in a hurry: more generation a frame.
+/// The level of detail itself stays at
 /// the engine's cells of a pixel or less: rendered 2x over and downscaled,
 /// they are half a pixel of what is shown (finer than that, the streaming
 /// never settles). What the environment sets is left alone.
@@ -85,8 +84,6 @@ pub fn offline_defaults() {
         ("HELIO_VOXEL_CHUNKS_BUDGET", "1024"),
         ("HELIO_VOXEL_CHUNKS_GENERATE_MS", "40"),
         ("HELIO_VOXEL_CHUNKS_FRAME_MS", "120"),
-        ("HELIO_VOXEL_OFFSCREEN_PIXELS", "1"),
-        ("HELIO_VOXEL_MOTION_MAX", "1"),
         // Drawn larger than shown and downscaled: no temporal upscaler, no
         // anti-aliasing, every frame on its own.
         ("HELIO_VOXEL_FLIGHT_NO_AA", "1"),

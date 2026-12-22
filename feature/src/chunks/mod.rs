@@ -8,21 +8,17 @@
 //! draw and generate, and generates and evicts them on the GPU within a
 //! budget; [`ChunkWorld::draw`] rasterizes the chunks' boxes to seed each
 //! pixel with the nearest box its ray enters, then traces each pixel's ray
-//! through the cut in a compute pass (shaders/chunk_draw.wgsl), and reports
-//! what rays met so detail goes where it is seen.
+//! through the cut in a compute pass (shaders/chunk_draw.wgsl).
 
 mod brick_cache;
 mod candidates;
 pub mod classify;
 mod drawn;
-mod kept;
 mod kernels;
 mod sun_pages;
 mod targets;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
-pub use kept::KeptChunks;
-use kept::{Kept, PackReadback, KEPT_FORMAT};
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
@@ -37,11 +33,11 @@ pub mod scene;
 
 use crate::edit_store::{ColumnKey, EditStore};
 use crate::edits::FaceBrush;
-use crate::engine::{terrain_bytes, terrain_source, WorldGpu};
+use crate::engine::{terrain_bytes, terrain_source, Form, WorldGpu};
 use crate::grid::Grid;
 use crate::planet::{Edits, Planet};
 use bytemuck::{Pod, Zeroable};
-use classify::{brush_meets, EditView, Ranges};
+use classify::{brick_nodes, brush_meets, span_half, EditView, Ranges};
 pub use classify::{Footprint, Kind, NodeKey};
 use glam::{DMat3, DVec3, Mat4, Vec2, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -50,7 +46,8 @@ use wgpu::util::DeviceExt;
 
 /// Cells along a chunk edge (and columns along a tile edge).
 pub const CHUNK: i32 = 64;
-const TILE_COLUMNS: u64 = 4096;
+/// Columns of a chunk's scratch (`CHUNK_COLUMNS` of chunk_generate.wgsl).
+const CHUNK_COLUMNS: u64 = 4096;
 /// Tiles generated per dispatch (their columns are scratch until their
 /// chunks are built).
 pub(crate) const TILE_BATCH: usize = 512;
@@ -64,19 +61,22 @@ const RANGE_WORDS: usize = 16;
 type Quarters = [Option<Ranges>; 4];
 /// Chunks generated per dispatch (column masks are scratch).
 const CHUNK_BATCH: usize = 2048;
-/// Terrain regions a volume keeps on the GPU at most (`engine::RegionPool`;
-/// streams: 896 bytes each, 29 MB; none for a program without regions).
-const REGION_CAPACITY: usize = 32768;
-/// Chunk slots at most by default (`Capacity::chunks`), within what the
-/// device can bind.
-pub const DEFAULT_CHUNKS: usize = 131072;
+/// Bytes of terrain regions a volume keeps on the GPU at most
+/// (`engine::RegionPool`; none for a program without regions): the relief's
+/// tiles (70 KB each) a view reads, a few dozen a level, twice over.
+const REGION_BYTES: usize = 64 << 20;
+/// Device memory a world may take by default ([`Capacity::of_memory`]).
+const DEFAULT_MEMORY: u64 = 2 << 30;
+/// Bytes a chunk slot takes: its 64-tree, table entries and share of the
+/// leaves (`LEAVES_PER_SLOT`), rounded up.
+const SLOT_BYTES: u64 = 7 << 10;
 /// Chunk slots a world starts with (fewer if its capacity is less): the slot
 /// pool and the leaf pool each double when short (`ChunkWorld::grow_slots`,
 /// `ChunkWorld::grow_leaves`), up to the capacity, so a world holds what its
 /// views have needed (a settled Earth view some 30k chunks), not the most.
 const CHUNKS_START: usize = 8192;
-/// Chunk jobs of `DETAIL_LEVELS` a batch (`cell_materials` slots:
-/// `CELL_WORDS` words a column, 288 KiB each).
+/// Detail jobs a batch (`cell_materials` slots, `Form::job_words` each): the
+/// chunk jobs of `DETAIL_LEVELS`, and all of a smooth world's.
 const DETAIL_JOBS: usize = 128;
 /// Drawn nodes in view an edit changed, generated in the frame it is made
 /// whatever the budget (a small edit's all).
@@ -86,34 +86,22 @@ const EDITED_NOW: usize = 48;
 /// their pairs (an edit's top materials vote in them): a dug wall's detail
 /// pages at every level filled a game's pages after some 80 digs 8 m across.
 const DETAIL_LEVELS: u32 = 2;
-/// Kept chunks (`pack_main`, `restore_main` of chunk_generate.wgsl): words
-/// a frame's packs may take, and packs a frame at most (more evicted
-/// chunks are not kept: they generate again).
-const PACK_WORDS: u64 = 1 << 19;
-const MAX_PACKS: usize = 64;
-/// Bytes a kept chunk counts besides its pack (its entry).
-const KEPT_OVERHEAD: usize = 64;
-/// Kept chunks' bytes (`KeptChunks::to_bytes`): see `kept.rs`.
 /// Words a chunk job's column bits take (`FEATURE_JOB_WORDS` of
 /// chunk_generate.wgsl).
 const FEATURE_JOB_WORDS: u64 = 128;
-/// Words a column of a `cell_materials` slot (`CELL_WORDS` of
-/// chunk_generate.wgsl): 16 of cell bytes, the column's natural top, its
-/// leaves with cells left.
-const CELL_WORDS: u64 = 18;
-/// Most detail pages by default (`Capacity::detail_pages`): 4 KiB each,
-/// one for each leaf page (of `DETAIL_LEVELS`) holding a leaf whose cells
-/// its pair would draw wrong. The pool starts at `DETAIL_PAGES_START` and
-/// doubles when a build finds it full: what a view needs scales with the
-/// level 0-1 surface it shows (at 1600x900: a voxel_craft-like meadow
-/// ~1.3k, the Moon's speckled regolith ~18k, inside an Earth wood ~29k, an
-/// Earth mountain's snow and rock ~81k, its pages ~80% full of leaves that
-/// need them).
-pub const DEFAULT_DETAIL_PAGES: usize = 262_144;
-/// Detail pages a world starts with (fewer if its capacity is less).
+/// Detail pages a world starts with (fewer if its capacity is less):
+/// 4 KiB each, one for each leaf page (of `DETAIL_LEVELS`) holding a leaf
+/// whose cells its pair would draw wrong. The pool doubles when a build
+/// finds it full: what a view needs scales with the level 0-1 surface it
+/// shows (at 1600x900: a voxel_craft-like meadow ~1.3k, the Moon's speckled
+/// regolith ~18k, inside an Earth wood ~29k, an Earth mountain's snow and
+/// rock ~81k, its pages ~80% full of leaves that need them).
 const DETAIL_PAGES_START: u64 = 8192;
 /// Words a detail page (`DETAIL_WORDS` of chunk_generate.wgsl).
 const DETAIL_WORDS: u64 = 1024;
+/// Detail pages a leaf page may have (`detail_pages`): a block world's one,
+/// a smooth world's two, its leaves' samples.
+const LEAF_DETAILS: u64 = 2;
 
 /// `Cull` of chunk_draw.wgsl: two counts, then 65 bins' counts and cursors.
 const CULL_BYTES: u64 = 4 * (2 + 2 * 65);
@@ -136,7 +124,7 @@ const NO_BRUSH: [FaceBrush; 1] = [FaceBrush {
     ball: [0; 4],
 }];
 
-/// Chunk table entries a slot: the drawn nodes (Solid and Buried ones
+/// Chunk table entries a slot: the drawn nodes (Solid ones
 /// without slots) and their ancestors.
 const TABLE_PER_SLOT: usize = 8;
 /// Draws whose timings can be pending at once.
@@ -154,12 +142,9 @@ struct TileJob {
     _pad: [u32; 3],
 }
 
-/// Footprints a volume's pool holds at most by default: their columns, cave
-/// primitives and material slopes (70 KB each), within what the device
-/// binds. A pool starts at `FOOTPRINT_POOL_START` and doubles when it would
-/// reuse a slot used in the last `FOOTPRINT_RECENT` frames
-/// (`Volume::grow_footprints`).
-const FOOTPRINT_POOL: usize = 2048;
+/// Footprints a volume's pool starts with (their columns, cave primitives
+/// and material slopes, 75 KB each); it doubles when it would reuse a slot
+/// used in the last `FOOTPRINT_RECENT` frames (`Volume::grow_footprints`).
 const FOOTPRINT_POOL_START: usize = 128;
 const FOOTPRINT_RECENT: u64 = 120;
 const FOOTPRINT_IDLE_SHRINK: u64 = 600;
@@ -171,56 +156,51 @@ const SLOPE_STRIDE: u64 = 1156;
 /// Level-4 tops a footprint's slopes read, at most (`SLOPE_LATTICE`: 38x38).
 const SLOPE_LATTICE: u64 = 1444;
 
-/// What a [`ChunkWorld`] holds, each within what the device binds: chunk
-/// slots (a chunk's 64-tree and leaves, about 7 KB each), detail pages
-/// (4 KiB each), footprint pool slots (75 KB each and the features'
-/// placements, `CompiledFeatures::stride` squares of 8 bytes; at least two
-/// batches')
-/// cached baked bricks (1 KiB each, before the least recently used are
-/// reused) and edited chunks kept on the CPU (bytes, least recently used
-/// dropped). The default is a game's: 131072 chunks, a world and its device
-/// about 3 GB of device memory. `counters` builds the draw with trace
-/// counters (`take_counts`, `pixel_trace`, `lost_where`: diagnostics, and
-/// a fragment shader with side effects, slower).
+/// What a [`ChunkWorld`] holds at most, each within what the device binds:
+/// chunk slots (`SLOT_BYTES` each), detail pages (4 KiB each), each volume's
+/// footprints (75 KB each and the features' placements,
+/// `CompiledFeatures::stride` squares of 8 bytes; at least two batches') and
+/// its cached baked bricks (2 KiB each, before the least recently used are
+/// reused). A host gives one number, [`Capacity::of_memory`]. `counters`
+/// builds the draw with trace counters (`take_counts`, `pixel_trace`,
+/// `lost_where`: diagnostics, and a fragment shader with side effects,
+/// slower).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
     pub chunks: usize,
     pub detail_pages: usize,
     pub footprints: usize,
-    /// Baked bricks kept on the GPU (1 KiB each; `BrickCache`).
+    /// Baked bricks kept on the GPU (2 KiB each; `BrickCache`).
     pub bricks: usize,
-    /// Bytes of edited chunks kept on the CPU across eviction (`Kept`; 0:
-    /// none kept, every reload generates).
-    pub kept_bytes: usize,
     pub counters: bool,
 }
 
 impl Default for Capacity {
     fn default() -> Self {
-        Self {
-            chunks: DEFAULT_CHUNKS,
-            detail_pages: DEFAULT_DETAIL_PAGES,
-            footprints: FOOTPRINT_POOL,
-            bricks: 65536,
-            kept_bytes: 256 << 20,
-            counters: false,
-        }
+        Self::of_memory(DEFAULT_MEMORY)
     }
 }
 
 impl Capacity {
+    /// The capacity a world and one volume keep within `bytes` of device
+    /// memory: half for chunks, three eighths for the per-voxel materials of
+    /// the finest, the rest for footprints and bricks. The pools start small
+    /// and grow to these; the chunks a view wants past them make its cells
+    /// larger, everywhere alike (`residency::Scale`).
+    pub fn of_memory(bytes: u64) -> Self {
+        Self {
+            chunks: (bytes / 2 / SLOT_BYTES) as usize,
+            detail_pages: (bytes * 3 / 8 / (DETAIL_WORDS * 4)) as usize,
+            footprints: (bytes * 3 / 32 / (75 << 10)) as usize,
+            bricks: (bytes / 32 / BRICK_BYTES) as usize,
+            counters: false,
+        }
+    }
+
     /// A host's [`crate::settings::VOXELS`] values.
     pub fn from_settings(settings: &helio_settings::Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &crate::settings::VOXELS));
-        let n = |key| chosen(settings, key) as usize;
-        Self {
-            chunks: n("chunk_slots"),
-            detail_pages: n("detail_pages"),
-            footprints: n("footprints"),
-            bricks: n("brick_cache"),
-            kept_bytes: n("kept_edits_mb").saturating_mul(1 << 20),
-            counters: false,
-        }
+        Self::of_memory(chosen(settings, "memory_mb") << 20)
     }
 }
 
@@ -381,13 +361,12 @@ struct ChunkJob {
     detail: u32,
 }
 
-/// `ChunkStatic` of chunk_draw.wgsl: a chunk's frame, written when it is
-/// generated (its layers when they are read back).
+/// `ChunkStatic` of chunk_draw.wgsl: a chunk's raster box, written when it
+/// is generated (its layers when they are read back).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ChunkStatic {
     m: [[f32; 4]; 3],
-    inv: [[f32; 4]; 3],
     origin_hi: [f32; 4],
     origin_lo: [f32; 4],
     /// Lowest and one past the highest occupied layer, slot (bits), flags
@@ -396,13 +375,9 @@ struct ChunkStatic {
 }
 
 /// A chunk record's size in vec4s (`chunk_records.wgsl`):
-/// its slot, its `ChunkStatic` (9), its key; and in bytes.
+/// its slot, its `ChunkStatic` (6), its key; and in bytes.
 const RECORD_VEC4S: usize = 2 + std::mem::size_of::<ChunkStatic>() / 16;
 const RECORD_BYTES: usize = RECORD_VEC4S * 16;
-
-/// A volume's eye column (face, i, j), first exact level and form, as
-/// its anchor was placed for (`ChunkWorld::place_anchors`).
-type AnchorColumn = ((u8, i32, i32), u32, bool);
 
 /// `RAY_VOLUME_MOVABLE` of chunk_draw.wgsl: a volume's ray parameters'
 /// `volume.w` when it has moved since it was added.
@@ -445,7 +420,8 @@ struct DrawParams {
     /// Chunk table slots - 1, base cells per face edge, boxes holding the
     /// eye, frame.
     table: [u32; 4],
-    /// The eye in noise-domain units: integer part, fraction.
+    /// The eye in noise-domain units: integer part (its w: the fades'
+    /// clock, `drawn::fade_ticks`), fraction.
     eye_domain: [i32; 4],
     eye_domain_frac: [f32; 4],
     /// Up at the eye (xyz) and the eye's distance from the planet's
@@ -455,13 +431,11 @@ struct DrawParams {
     /// over the ceiling), from f64; z: a plane's eye height over its band's
     /// bottom (its world's lowest solid).
     ceiling: [f32; 4],
-    /// The planet's radius and voxel (m), its first exact level
-    /// ([`exact_level`]), the eye's squared radius less the planet's (from
-    /// f64).
+    /// The planet's radius and voxel (m); by how many of its cells a ray's
+    /// way across a base chunk bends ([`bend`]); a base cell's angle.
     planet: [f32; 4],
-    /// x: the octree's coarsest level; y: nodes fading; z: the chunk an
-    /// eye under the ground walks from; w: the volume's anchor
-    /// (`ChunkWorld::place_anchors`).
+    /// x: the octree's coarsest level; y: nodes fading; z: the chunk over
+    /// an eye under the ground.
     cut: [u32; 4],
     /// x: the sky rays' reach (m) with GI probes, else 0; y: the sun's
     /// angular radius (radians); z: the cosine of the atmosphere's
@@ -500,6 +474,8 @@ struct DrawParams {
     cull: [u32; 4],
     /// Optional camera clip plane in this volume's eye-relative frame.
     clip_plane: [f32; 4],
+    /// The eye on each face's grid.
+    faces: [FaceEye; 6],
 }
 
 /// A pass rectangle's origin's alignment (pixels): whole workgroups of
@@ -663,108 +639,72 @@ struct ChunkMaterials {
     rows: [helio_mats::MaterialRow; crate::engine::MATERIALS],
     variation: [crate::engine::VariationGpu; crate::engine::MATERIALS],
     detail: [f32; 4],
-    shape: [f32; 4],
 }
 
-/// A chunk's affine frame: world = origin + m * cell coordinates.
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    origin: DVec3,
-    m: DMat3,
-    inv: DMat3,
+/// `FaceEye` of chunk_grid.wgsl: an eye on one face's grid.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct FaceEye {
+    /// For each index, in the plane of its axis and the face's normal: the
+    /// cosine and the sine of the eye's angle from the normal, its distance
+    /// from the centre line, and where in its cell it is.
+    index: [[f32; 4]; 2],
+    /// Its cell; where in its layer (f32 bits).
+    cell: [i32; 4],
 }
 
-/// The affine frame of chunk `cz` over `tile`: the grid mapping's central
-/// differences across the chunk, about its middle column at height `z`
-/// (cells in the chunk: its columns' mean top, its ground). Across a chunk
-/// the sphere curves `512 x cell / radius` of a cell from it (0.5 at the
-/// coarsest level on Earth, where tiles span 600 km), and columns, which
-/// meet at the planet's centre, lean `32 x cell / radius` a cell from it
-/// per cell of height: about the ground neighbours agree to a twentieth of
-/// a cell, about a 64-cell chunk's middle they parted by cells where the
-/// ground lay far below it (docs/chunk-octree.md).
-fn chunk_frame(grid: &Grid, tile: Footprint, cz: i32, z: f64) -> Frame {
-    let s = f64::from(1u32 << tile.level);
-    let half = f64::from(CHUNK / 2) * s;
-    let centre = [
-        f64::from(tile.cx * CHUNK) * s + half,
-        f64::from(tile.cy * CHUNK) * s + half,
-        (f64::from(cz * CHUNK) + z) * s,
-    ];
-    let at = |d: [f64; 3]| {
-        grid.position(
-            tile.face,
-            [centre[0] + d[0], centre[1] + d[1], centre[2] + d[2]],
-        )
-    };
-    let n = f64::from(CHUNK);
-    let u = (at([half, 0.0, 0.0]) - at([-half, 0.0, 0.0])) / n;
-    let v = (at([0.0, half, 0.0]) - at([0.0, -half, 0.0])) / n;
-    let w = (at([0.0, 0.0, half]) - at([0.0, 0.0, -half])) / n;
-    let m = DMat3::from_cols(u, v, w);
-    Frame {
-        origin: at([0.0; 3]) - m * DVec3::new(n / 2.0, n / 2.0, z),
-        m,
-        inv: m.inverse(),
-    }
-}
-
-/// The first level drawing walks in the grid's own cells (chunk_draw.wgsl
-/// `exact_level`), not in chunks' affine frames: where a frame strays from
-/// the sphere by a twentieth of a cell across a chunk (512 x cell /
-/// radius: a height and a slope a cell's haze and light show), and
-/// planet-centred f32 positions err by under a fiftieth of one. Level 13
-/// on an Earth at 0.1 m voxels (820 m cells), level 2 on a 3 km world.
-/// None on a plane.
-pub fn exact_level(grid: &Grid) -> u32 {
-    if grid.is_plane() {
-        return u32::MAX;
-    }
-    (0..grid.levels())
-        .find(|&level| {
-            let cell = grid.level_size(level);
-            512.0 * cell / grid.radius() >= 0.05
-                && cell >= 50.0 * grid.radius() * f64::from(f32::EPSILON)
-        })
-        .unwrap_or(grid.levels())
-}
-
-/// Cells an exact chunk's own cells reach past its frame's box (its raster
-/// box grows by them): the grid's points over its occupied layers in its
-/// frame, beyond the box, and half a cell.
-fn reach_past(grid: &Grid, tile: Footprint, cz: i32, frame: &Frame, z: (f32, f32)) -> f32 {
-    let s = f64::from(1u32 << tile.level);
-    let mut excess = 0.0f64;
-    for a in 0..=8 {
-        for b in 0..=8 {
-            for k in [z.0, z.1] {
-                let local = DVec3::new(f64::from(a * 8), f64::from(b * 8), f64::from(k));
-                let at = grid.position(
-                    tile.face,
-                    [
-                        (f64::from(tile.cx * CHUNK) + local.x) * s,
-                        (f64::from(tile.cy * CHUNK) + local.y) * s,
-                        (f64::from(cz * CHUNK) + local.z) * s,
-                    ],
-                );
-                let f = frame.inv * (at - frame.origin);
-                excess = excess
-                    .max(-f.x)
-                    .max(f.x - 64.0)
-                    .max(-f.y)
-                    .max(f.y - 64.0)
-                    .max(f64::from(z.0) - f.z)
-                    .max(f.z - f64::from(z.1));
-            }
+impl FaceEye {
+    /// The eye at `eye` (the volume's frame) on `face` of `grid`. The whole
+    /// parts are exact and the fractions from f64: the shader places cells
+    /// by their difference, to the precision of their distance.
+    fn new(grid: &Grid, face: u8, eye: DVec3) -> Self {
+        let [n, a, b] = crate::grid::face_axes(face);
+        let layer = grid.height(eye) / grid.voxel_size();
+        // An eye very high: the rest in the fraction.
+        let k = layer.floor().clamp(-1e9, 1e9);
+        let mut out = Self {
+            cell: [0, 0, k as i32, ((layer - k) as f32).to_bits() as i32],
+            ..Self::default()
+        };
+        for (axis, along) in [a, b].into_iter().enumerate() {
+            let (across, normal) = (eye.dot(along), eye.dot(n));
+            let (at, [c, s, r]) = if grid.is_plane() {
+                (
+                    across / grid.voxel_size() + f64::from(grid.origin_index()),
+                    [1.0, 0.0, 0.0],
+                )
+            } else {
+                let angle = across.atan2(normal);
+                (
+                    grid.index_of_angle(angle),
+                    [angle.cos(), angle.sin(), across.hypot(normal)],
+                )
+            };
+            out.cell[axis] = at.floor() as i32;
+            out.index[axis] = [c, s, r, at - at.floor()].map(|v| v as f32);
         }
+        out
     }
-    (excess + 0.5) as f32
 }
 
-/// Chunk `cz` of `tile` in `slot` as drawing reads it, with occupied layers
-/// `z` and its frame made about height `about` (cells in the chunk); at an
-/// exact level (from `exact`) how far its cells reach past the frame's box
-/// (m.x_axis.w).
+/// By how many cells a straight way across a chunk of `level` bends from a
+/// line in the grid's cells: a chunk's chord over the sphere. Half a cell at
+/// an Earth's coarsest level, whose tiles span 600 km. None on a plane.
+fn bend(grid: &Grid, level: u32) -> f64 {
+    if grid.is_plane() {
+        return 0.0;
+    }
+    let chunk = f64::from(CHUNK);
+    chunk * chunk / 8.0 * grid.level_size(level) / grid.radius()
+}
+
+/// The raster box of chunk `cz` over `tile` (`ChunkStatic`), in `slot`, with
+/// occupied layers `z`: the grid mapping's central differences across the
+/// chunk, about its middle column at height `about` (cells in the chunk: its
+/// columns' mean top, its ground), as one affine map. Columns meet at the
+/// planet's centre and lean from it: about the ground it holds the cells it
+/// is drawn for, and where they bend from it by more than `SEED_REACH`
+/// allows for it says how far they reach past it (m.x_axis.w).
 fn chunk_static(
     grid: &Grid,
     tile: Footprint,
@@ -772,27 +712,55 @@ fn chunk_static(
     slot: u32,
     z: (f32, f32),
     about: f32,
-    exact: u32,
 ) -> ChunkStatic {
-    let frame = chunk_frame(grid, tile, cz, f64::from(about));
-    let (m, inv) = (frame.m.as_mat3(), frame.inv.as_mat3());
-    let (origin_hi, origin_lo) = split(frame.origin);
-    let flags = u32::from(frame.m.determinant() < 0.0) | (tile.level << 8);
-    let grow = if tile.level >= exact {
-        reach_past(grid, tile, cz, &frame, z)
-    } else {
-        0.0
+    let s = f64::from(1u32 << tile.level);
+    let n = f64::from(CHUNK);
+    // A point of the chunk's cells.
+    let point = |p: DVec3| {
+        grid.position(
+            tile.face,
+            [
+                (f64::from(tile.cx) * n + p.x) * s,
+                (f64::from(tile.cy) * n + p.y) * s,
+                (f64::from(cz) * n + p.z) * s,
+            ],
+        )
     };
+    let centre = DVec3::new(n / 2.0, n / 2.0, f64::from(about));
+    let across =
+        |axis: DVec3| (point(centre + axis * n / 2.0) - point(centre - axis * n / 2.0)) / n;
+    let m = DMat3::from_cols(across(DVec3::X), across(DVec3::Y), across(DVec3::Z));
+    let origin = point(centre) - m * centre;
+    let reach = if bend(grid, tile.level) < 0.05 {
+        0.0
+    } else {
+        // The grid's points over its occupied layers in the box's cells,
+        // beyond them, and half a cell.
+        let inverse = m.inverse();
+        let mut past = 0.0f64;
+        for a in 0..=8 {
+            for b in 0..=8 {
+                for k in [z.0, z.1] {
+                    let cell = DVec3::new(f64::from(a * 8), f64::from(b * 8), f64::from(k));
+                    let at = inverse * (point(cell) - origin);
+                    let lo = DVec3::new(0.0, 0.0, f64::from(z.0));
+                    let hi = DVec3::new(n, n, f64::from(z.1));
+                    past = past
+                        .max((lo - at).max_element())
+                        .max((at - hi).max_element());
+                }
+            }
+        }
+        (past + 0.5) as f32
+    };
+    let columns = m.as_mat3();
+    let (origin_hi, origin_lo) = split(origin);
+    let flags = u32::from(m.determinant() < 0.0) | (tile.level << 8);
     ChunkStatic {
         m: [
-            m.x_axis.extend(grow).to_array(),
-            m.y_axis.extend(0.0).to_array(),
-            m.z_axis.extend(0.0).to_array(),
-        ],
-        inv: [
-            inv.row(0).extend(0.0).to_array(),
-            inv.row(1).extend(0.0).to_array(),
-            inv.row(2).extend(0.0).to_array(),
+            columns.x_axis.extend(reach).to_array(),
+            columns.y_axis.extend(0.0).to_array(),
+            columns.z_axis.extend(0.0).to_array(),
         ],
         origin_hi,
         origin_lo,
@@ -862,27 +830,6 @@ impl Eye {
         (across.length() <= self.reach).then(|| across + axes[2] * d[2])
     }
 
-    /// How far the eye may move before measuring the tile switches between
-    /// [`Self::offset`]'s linear frame and its centre (its nearest point
-    /// across the face meets the frame's reach): infinite where it cannot
-    /// (planes; faces the eye is not over, whose tiles near it lie past the
-    /// reach). Layers do not matter: the reach is across the face.
-    fn reach_margin(&self, tile: Footprint, _range: (i32, i32)) -> f64 {
-        let Some((e, axes)) = self.faces[tile.face as usize].filter(|_| self.reach.is_finite())
-        else {
-            return f64::INFINITY;
-        };
-        let s = f64::from(1u32 << tile.level);
-        let (i0, j0) = (
-            f64::from(tile.cx * CHUNK) * s,
-            f64::from(tile.cy * CHUNK) * s,
-        );
-        let w = f64::from(CHUNK) * s;
-        let across =
-            axes[0] * (e[0].clamp(i0, i0 + w) - e[0]) + axes[1] * (e[1].clamp(j0, j0 + w) - e[1]);
-        (across.length() - self.reach).abs()
-    }
-
     /// From the eye towards the tile's columns between layers `range`:
     /// [`Self::offset`] near it, else to their centre.
     fn toward(&self, grid: &Grid, tile: Footprint, range: (i32, i32)) -> DVec3 {
@@ -929,16 +876,31 @@ fn loaded(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_
     })
 }
 
-/// The footprint of volume `volume` a baked column lies in (a chunk is
-/// eight bricks across).
-fn column_footprint(volume: u16, column: ColumnKey) -> Footprint {
-    Footprint {
-        volume,
-        face: column.face,
-        level: u32::from(column.level),
-        cx: column.ci >> 3,
-        cy: column.cj >> 3,
+/// The footprints of volume `volume` whose chunks read bricks `bricks`
+/// (lowest and highest) of a baked column, and their nodes' layers.
+fn column_footprints(
+    grid: &Grid,
+    volume: u16,
+    column: ColumnKey,
+    bricks: [i32; 2],
+) -> impl Iterator<Item = (Footprint, [i32; 2])> {
+    let level = u32::from(column.level);
+    let lo = brick_nodes(grid, [column.ci, column.cj, bricks[0]]);
+    let mut spans: Vec<(Footprint, [i32; 2])> = Vec::new();
+    for [cx, cy, cz] in lo {
+        let fp = Footprint {
+            volume,
+            face: column.face,
+            level,
+            cx,
+            cy,
+        };
+        match spans.iter_mut().find(|(f, _)| *f == fp) {
+            Some((_, span)) => span[0] = span[0].min(cz),
+            None => spans.push((fp, [cz, bricks[1] >> 3])),
+        }
     }
+    spans.into_iter()
 }
 
 /// The analytic brushes of `edits` resolved per face: the large log's,
@@ -973,12 +935,10 @@ struct GenBatch {
     cached: Vec<TileJob>,
     chunk_jobs: Vec<ChunkJob>,
     refs: Vec<u32>,
-    /// Baked brick tables (512 a job: `BrickCache` slots).
+    /// Baked brick tables (`BrickCache` slots, `Form::bricks` cubed a job).
     baked_refs: Vec<u32>,
     /// `cell_materials` slots taken.
     details: u32,
-    /// Restore jobs the batch carries too (their results follow its jobs').
-    restored: usize,
 }
 
 /// Foliage tiles one ground probe answers at most (`ChunkWorld::probe_ground`): a frame's
@@ -990,6 +950,10 @@ const PROBE_MARGIN_M: f64 = 4.0;
 
 /// Ground changes kept for foliage between takes (`ChunkWorld::take_ground_changes`).
 const GROUND_CHANGES: usize = 16_384;
+/// Bound on queued sun-occlusion invalidation boxes per update (separate from
+/// foliage's [`GROUND_CHANGES`] so steep descents do not silently drop coarse
+/// page invalidations).
+const OCCLUDER_CHANGES: usize = 65_536;
 
 /// Node `key`'s box in world (planet) coordinates: its eight corners' bounds.
 fn node_box(grid: &Grid, key: NodeKey) -> [DVec3; 2] {
@@ -1050,11 +1014,12 @@ impl GenBatch {
         store: &EditStore,
         tile: Footprint,
         cz: i32,
+        bricks: i32,
     ) -> u32 {
-        let mut table = [u32::MAX; 512];
+        let mut table = vec![u32::MAX; bricks.pow(3) as usize];
         let mut any = false;
-        for by in 0..8 {
-            for bx in 0..8 {
+        for by in 0..bricks {
+            for bx in 0..bricks {
                 let key = ColumnKey {
                     face: tile.face,
                     level: tile.level as u8,
@@ -1066,10 +1031,10 @@ impl GenBatch {
                 };
                 for (bk, brick) in column.iter() {
                     let bz = bk - cz * 8;
-                    if !(0..8).contains(&bz) {
+                    if !(0..bricks).contains(&bz) {
                         continue;
                     }
-                    table[((by * 8 + bx) * 8 + bz) as usize] = cache.entry(brick, frame);
+                    table[((by * bricks + bx) * bricks + bz) as usize] = cache.entry(brick, frame);
                     any = true;
                 }
             }
@@ -1146,8 +1111,6 @@ fn edit_view(
         baked: edits.baked.clone(),
         bricks,
         version,
-        volume_depth: (i64::from(planet.volume_bounds().0) / i64::from(planet.grid().layer_mm())
-            + 1) as i32,
     };
     (view, extended)
 }
@@ -1184,15 +1147,6 @@ fn write_faces(queue: &wgpu::Queue, buffer: &wgpu::Buffer, faces: &classify::Fac
     }
 }
 
-/// A batch's restore jobs (slot, pack offset, result index, flags), their
-/// packs, and each restored node with its slot and serial.
-#[derive(Default)]
-struct Restores {
-    jobs: Vec<[u32; 4]>,
-    data: Vec<u32>,
-    nodes: Vec<(NodeKey, u32, u64)>,
-}
-
 /// A generated node's chunk.
 struct Resident {
     slot: u32,
@@ -1203,13 +1157,8 @@ struct Resident {
     /// Whether it was ever drawn (diagnostics: nodes evicted unseen were
     /// generated for nothing).
     shown: bool,
-    /// Whether edits are over it (its chunk is kept when evicted), and its
-    /// last job result's flags.
-    edited: bool,
+    /// Its last job result's flags.
     flags: i32,
-    /// Its footprint's measurement, once read back: kept with its chunk, so
-    /// a restore classifies its footprint as the generation did.
-    measured: Option<Quarters>,
 }
 
 /// What the traces did (counting builds).
@@ -1229,12 +1178,11 @@ pub struct TraceCounts {
     pub lost_pixel: (u32, u32),
     /// Places found lost (any walk, shadows' too), by `lost_at`'s reason.
     pub lost_sites: [u32; 7],
-    /// Walks that ended on the box of a Solid node and of a Buried one
-    /// (rock where no chunk was generated), the last of each's pixel and
+    /// Walks that ended on the box of a Solid node, the last one's pixel and
     /// node (table key: face | level << 8, cx, cy, cz).
-    pub rock_ends: [u32; 2],
-    pub rock_pixels: [(u32, u32); 2],
-    pub rock_nodes: [[i32; 4]; 2],
+    pub rock_ends: u32,
+    pub rock_pixel: (u32, u32),
+    pub rock_node: [i32; 4],
     /// Occlusion rays of the pixels' visibility found on the terrain's own
     /// face (`stream_enter`, a volume's dispatch each).
     pub surface_faces: u32,
@@ -1283,22 +1231,6 @@ const QUERIES: u32 = 14;
 /// these the world keeps its cut and says the planner stopped.
 const MAX_PLANNER_RESTARTS: u32 = 3;
 
-/// `Buried`'s size: a count and 4095 keys.
-const BURIED_BYTES: u64 = 16 * 4096;
-
-/// Ray reports (`feedback`): a pixel of each 2x2 a frame, every pixel over
-/// `REPORT_SWEEP` frames; a workgroup's 32x32 pixels' distinct wanted
-/// nodes, up to one a block of 8x8 pixels in all. The reports' buffer: a
-/// count, then the keys (up to 4096x4096 pixels).
-const REPORT_SWEEP: u64 = 4;
-const FEEDBACK_BLOCK: u32 = 8;
-const FEEDBACK_BYTES: u64 =
-    16 + 16 * (4096 / FEEDBACK_BLOCK as u64) * (4096 / FEEDBACK_BLOCK as u64);
-/// Frames of ray reports a plan must have seen since residency last
-/// changed (and fades ended) before it counts as settled: those in flight
-/// when it changed (a readback slot each), then a sweep of the new cut.
-const REPORT_FRAMES: u64 = TIMING_RING + REPORT_SWEEP;
-
 /// Picks a frame answers (more wait a frame).
 const MAX_PICKS: usize = 8;
 
@@ -1307,50 +1239,21 @@ const MAX_PICKS: usize = 8;
 struct PickSlot {
     buffer: wgpu::Buffer,
     /// Request ids, the inbox they are answered into, snapshots of the chunk
-    /// slots/volumes taken at copy time, and the state as for `Buried`.
+    /// slots/volumes taken at copy time, and its state.
     requests: Vec<u64>,
     slot_keys: Vec<[i32; 4]>,
     volume_tags: Vec<Option<u64>>,
     sink: Option<std::sync::Arc<crate::engine::VolumeAnswers>>,
-    state: ReachState,
+    state: CopyState,
 }
 
-/// A copy of a frame's ray reports (`Buried`, or the feedback's) on its
-/// way back: its bytes.
-struct ReachSlot {
+/// A buffer a frame's results are copied into, on its way back.
+struct CopySlot {
     buffer: wgpu::Buffer,
-    state: ReachState,
-    bytes: u64,
+    state: CopyState,
 }
 
-/// Map the report copies just submitted; read (`read`) and free those
-/// mapped.
-fn take_reports(slots: &mut [ReachSlot], mut read: impl FnMut(&[u8])) {
-    for slot in slots {
-        match &slot.state {
-            ReachState::Copied => {
-                let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let flag = ready.clone();
-                slot.buffer
-                    .slice(..slot.bytes)
-                    .map_async(wgpu::MapMode::Read, move |r| {
-                        if r.is_ok() {
-                            flag.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                    });
-                slot.state = ReachState::Mapping(ready);
-            }
-            ReachState::Mapping(ready) if ready.load(std::sync::atomic::Ordering::Acquire) => {
-                read(&slot.buffer.slice(..slot.bytes).get_mapped_range().unwrap());
-                slot.buffer.unmap();
-                slot.state = ReachState::Free;
-            }
-            _ => {}
-        }
-    }
-}
-
-enum ReachState {
+enum CopyState {
     Free,
     /// Copied in a frame not yet submitted.
     Copied,
@@ -1366,6 +1269,9 @@ struct TimingSlot {
     ready: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// Chunks a measure of the pages a chunk takes is made of, at least.
+const MEASURED_SLOTS: usize = 256;
+
 /// One frame's generation results on their way back from the GPU.
 struct Readback {
     buffer: helio_core::gpu_cache::PooledBuffer,
@@ -1375,6 +1281,8 @@ struct Readback {
     chunks: Vec<(NodeKey, u32, u64)>,
     /// Leaf pool growths when recorded.
     leaf_growths: u32,
+    /// Slots chunks hold once it is done.
+    slots: usize,
 }
 
 /// What [`ChunkWorld::update`] did.
@@ -1395,43 +1303,25 @@ pub struct UpdateStats {
     /// Generated chunks that held nothing to draw (what classification
     /// could not rule out).
     pub emptied_chunks: usize,
-    /// Edited chunks the plan evicted left resident past the frame's packs
-    /// (evicted, kept, by a later plan).
-    pub evictions_deferred: usize,
-    /// Drawn nodes (Solid and Buried ones too), those fading in or out of
+    /// Drawn nodes (Solid ones too), those fading in or out of
     /// a switch between levels, and drawn chunks.
     pub drawn_nodes: usize,
     pub fading_nodes: usize,
     pub drawn_chunks: usize,
     pub resident_chunks: usize,
-    /// Ray reports since the last update (each a node a 32x32 tile's rays
-    /// met: the planner decodes them); the distinct nodes among them, in a
-    /// counting build (`Capacity::counters`, else 0: counting them costs a
-    /// hash a report on the render thread); Buried nodes rays met
-    /// (generated next).
-    pub reports: usize,
-    pub seen: usize,
-    pub reached: usize,
     /// Drawn Mixed nodes in view coarser than wanted, as a share of them.
     pub coarse_share: f64,
     /// Frames since the eye the plan in use was made for, and the worker's
-    /// milliseconds on it (and of those its events, plans and evictions:
-    /// `residency::Plans::parts`) and the nodes it visited; whether it
-    /// arrived this frame.
+    /// milliseconds on it; whether it arrived this frame.
     pub plan_age: u64,
     pub plan_ms: f64,
-    pub plan_parts: [f64; 3],
-    pub plan_visits: usize,
     pub planned: bool,
-    /// [`residency::Plan::worst_px`] of the latest plan, and its node;
-    /// [`residency::Plan::worst_wanted`].
+    /// How many times `lod_pixels` the chunk budget lets cells cover
+    /// (`residency::Plans::scale`; 1: everything wanted fits).
+    pub scale: f64,
+    /// [`residency::Plan::worst_px`] of the latest plan, and its footprint.
     pub worst_px: f64,
-    pub worst_wanted: f64,
-    pub worst: Option<residency::Worst>,
-    /// Level switches in view a plan that arrived this frame made, and
-    /// [`residency::Plan::switch_px`].
-    pub switches: usize,
-    pub switch_px: f64,
+    pub worst: Option<Footprint>,
     /// Chunks this frame could generate.
     pub budget: usize,
     /// CPU milliseconds: results, plan, eviction, generation, drawn set,
@@ -1450,12 +1340,9 @@ pub struct UpdateStats {
     /// CPU milliseconds the pools' growth took this frame (buffers made
     /// and their copies submitted).
     pub grow_ms: f64,
-    /// Edited chunks restored by copy this frame, those generated (from
-    /// the field and the edits over them), and those kept.
-    pub restored_chunks: usize,
+    /// Edited chunks generated this frame (from the field and the edits
+    /// over them).
     pub generated_edited: usize,
-    pub kept_chunks: usize,
-    pub kept_bytes: usize,
 }
 
 /// How [`ChunkWorld::update`] plans and how much it generates a frame.
@@ -1478,31 +1365,17 @@ pub struct ResidencyConfig {
 }
 
 impl Default for ResidencyConfig {
-    /// Cells of a pixel or less where rays met them in the last 90 frames
-    /// (two in view where none did, two out of view past a 20 degree guard;
-    /// up to three where the eye's motion sweeps the image 32 pixels a
-    /// frame; a 45 degree view 1080 pixels tall), 400 km out, half a second
-    /// of prefetch, buried nodes generated where they hold the eye, chunks
-    /// unvisited for 600 frames released; up to 256 footprints and 3 ms of
-    /// generation a 60th of a second, in frames the host's pace long.
+    /// Cells of a pixel or less (two out of view; a 45 degree view 1080
+    /// pixels tall), 400 km out, half a second of prefetch; up to 256
+    /// footprints and 3 ms of generation a 60th of a second, in frames the
+    /// host's pace long.
     fn default() -> Self {
-        let release_frames = 600;
         Self {
             plan: residency::PlanConfig {
                 pixel_angle: 2.0 * std::f64::consts::FRAC_PI_8.tan() / 1080.0,
                 lod_pixels: 1.0,
-                offscreen_pixels: 2.0,
-                view_guard: 0.35,
-                unseen_pixels: 2.0,
-                seen_frames: 90,
-                coarsen: 0.8,
                 max_distance: 400_000.0,
                 prefetch_seconds: 0.5,
-                keep_frames: 120,
-                release_frames,
-                motion_flow: 16.0,
-                motion_max: 3.0,
-                near_cells: 2.0,
             },
             footprints_per_frame: 256,
             generate_ms: Some(3.0),
@@ -1522,18 +1395,8 @@ impl ResidencyConfig {
             plan: residency::PlanConfig {
                 pixel_angle: defaults.plan.pixel_angle,
                 lod_pixels: n("lod_pixels"),
-                offscreen_pixels: n("offscreen_pixels"),
-                view_guard: n("view_guard"),
-                unseen_pixels: n("unseen_pixels"),
-                seen_frames: n("seen_frames") as _,
-                coarsen: n("coarsen"),
                 max_distance: n("view_distance_km") * 1000.0,
                 prefetch_seconds: n("prefetch_seconds"),
-                keep_frames: n("keep_frames") as _,
-                release_frames: n("release_frames") as _,
-                motion_flow: n("motion_flow"),
-                motion_max: n("motion_max"),
-                near_cells: n("near_cells"),
             },
             footprints_per_frame: n("footprints_per_frame") as usize,
             generate_ms: settings.optional("generate_ms"),
@@ -1725,26 +1588,24 @@ pub struct ChunkWorld {
     wide64: bool,
     /// Generation's layouts, shared by every volume's pipelines.
     gen_layout: wgpu::BindGroupLayout,
-    keep_layout: wgpu::BindGroupLayout,
     gen_pipeline_layout: wgpu::PipelineLayout,
-    keep_pipeline_layout: wgpu::PipelineLayout,
     /// Generation pipelines by their source's fingerprint: volumes of one
     /// terrain program and form share them.
     gen_cache:
         FxHashMap<u64, std::sync::Weak<helio_core::compile::Compiling<volumes::GenPipelines>>>,
     layouts: volumes::DrawLayouts,
-    /// Drawing's pipelines for spheres and planes, compiled off the frame
+    /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
     /// from when a volume of that form comes.
-    pipelines: [Option<helio_core::compile::Compiling<volumes::DrawPipelines>>; 2],
+    pipelines: [Option<helio_core::compile::Compiling<volumes::DrawPipelines>>; Form::COUNT],
     /// Each form's passes lighting other volumes' points, compiled once the
     /// world holds more than one volume ([`Self::pipelines_ready`]).
-    cross: [Option<helio_core::compile::Compiling<volumes::CrossPipelines>>; 2],
+    cross: [Option<helio_core::compile::Compiling<volumes::CrossPipelines>>; Form::COUNT],
     /// Each form's ray stream kernels, each compiled once a scheduled
     /// stream needs it ([`Self::want_rays`], in the order the streams need
     /// them: `rays::RayKernel::order`); the eye of the last camera draw
     /// (world, high and low parts) and the cut it left for ray streams
     /// (`rays`).
-    ray_pipelines: [rays::FormRayKernels; 2],
+    ray_pipelines: [rays::FormRayKernels; Form::COUNT],
     rays_wanted: rays::RayKernels,
     ray_eye: wgpu::Buffer,
     ray_cut: Option<std::sync::Arc<rays::RayCut>>,
@@ -1842,13 +1703,6 @@ pub struct ChunkWorld {
     timings: Vec<FrameTimings>,
     /// Fragment, step and hit counts (`HELIO_VOXEL_CHUNKS_COUNT`).
     counters: wgpu::Buffer,
-    /// Buried nodes rays met (`Buried`) and its readback slots.
-    buried: wgpu::Buffer,
-    buried_slots: Vec<ReachSlot>,
-    /// Ray reports (`feedback`): the nodes sampled hits want, its readback
-    /// slots.
-    feedback: wgpu::Buffer,
-    feedback_slots: Vec<ReachSlot>,
     /// Whether draws write the plain colour target (a world drawn alone:
     /// tests, harnesses); a host's gbuffer takes the published surface.
     plain_colour: bool,
@@ -1859,16 +1713,6 @@ pub struct ChunkWorld {
     pick_slots: Vec<PickSlot>,
     /// Each slot's chunk key (`chunk_keys`, mirrored).
     slot_keys: Vec<[i32; 4]>,
-    /// Ray reports since the last update: each frame's table keys of the
-    /// nodes met, as read back (the planner decodes them,
-    /// `residency::Event::Reports`); Buried nodes met.
-    seen: Vec<std::sync::Arc<[[i32; 4]]>>,
-    reached: Vec<NodeKey>,
-    /// Frames of ray reports read and not yet sent to the planner, and the
-    /// planner's count of them when residency last changed or a fade last
-    /// ran: settled takes plans that saw `REPORT_FRAMES` of them since.
-    reports_unsent: u64,
-    quiet_from: u64,
     /// Chunk table changes scattered (`chunk_table.wgsl`), uploaded into
     /// their own buffer (a count, then the changes).
     table_layout: wgpu::BindGroupLayout,
@@ -1876,27 +1720,14 @@ pub struct ChunkWorld {
     /// The frame's small writes as one upload (`FrameUploads`: a copy each
     /// where it is written, one queue write a call that records).
     uploads: helio_core::upload::FrameUploads,
-    /// Chunks' frames and keys written this frame (generated, restored,
-    /// read back), by slot (the last write of a slot wins): uploaded at once
+    /// Chunks' frames and keys written this frame (generated, read
+    /// back), by slot (the last write of a slot wins): uploaded at once
     /// into `records_buffer` and scattered into `statics` and `chunk_keys`
     /// (`chunk_records.wgsl`).
     records: Vec<[[i32; 4]; RECORD_VEC4S]>,
     record_at: FxHashMap<u32, usize>,
     records_layout: wgpu::BindGroupLayout,
     records_buffer: wgpu::Buffer,
-    pack_data: wgpu::Buffer,
-    pack_alloc: wgpu::Buffer,
-    pack_readbacks: std::collections::VecDeque<PackReadback>,
-    pack_pending: Option<PackReadback>,
-    kept: FxHashMap<NodeKey, Kept>,
-    /// Nodes packed this frame or the last, not edited since (their packs
-    /// are kept when they come back).
-    packed_since: FxHashSet<NodeKey>,
-    kept_bytes: usize,
-    kept_limit: usize,
-    /// Resident edited chunks to pack without evicting them
-    /// (`keep_resident`).
-    to_pack: Vec<NodeKey>,
     /// The free leaf pages (a stack, `leaf_alloc` its count) and each
     /// slot's pages.
     free_pages: wgpu::Buffer,
@@ -1933,17 +1764,15 @@ pub struct ChunkWorld {
     /// Chunks built without some detail pages (their leaves draw their
     /// pairs): generated again once the pool grows.
     detail_starved: FxHashSet<NodeKey>,
-    /// Free leaf pages when last read back.
+    /// Free leaf pages when last read back, and the pages a chunk took of
+    /// at least `MEASURED_SLOTS` (0: not measured yet).
     free_pages_seen: u64,
+    chunk_pages: f64,
     /// The volumes, by index (`VolumeId`); the primary one (foliage's
     /// ground, GI probes); those its planner does not know yet; nodes of
     /// removed ones still drawn.
     volumes: Vec<Option<volumes::Volume>>,
     primary: Option<u16>,
-    /// Each volume's anchor this draw (`place_anchors`), by index, and the
-    /// drawn set's version and eye columns they were placed for.
-    anchors: Vec<u32>,
-    anchors_for: Option<(u64, Vec<Option<AnchorColumn>>)>,
     /// Where each volume but the primary was at the last update (foliage's
     /// ground changes where one near the eye moves).
     ground_placed: FxHashMap<u16, crate::volume::VolumeTransform>,
@@ -1965,13 +1794,18 @@ pub struct ChunkWorld {
     /// Bumped whenever per-volume footprint pools grow or shrink so secondary
     /// captures drop cached bind groups over old buffers.
     footprint_epoch: u64,
-    /// What the latest plans were made for (structural events and frames of
-    /// ray reports they saw), the frame they were made for and the worker's
-    /// milliseconds on them.
-    planned: Option<(u64, u64)>,
-    plan_made: (u64, f64, [f64; 3], usize),
+    /// Events the latest plans saw, the frame they were made for, the
+    /// worker's milliseconds on them and their scale.
+    planned: Option<u64>,
+    plan_made: (u64, f64, f64),
+    /// Whether that scale is where the budget leaves it.
+    steady: bool,
     /// Footprints whose columns are on the GPU, and this update's frame.
     frame_now: u64,
+    /// The clock switches between levels fade by (`drawn::fade_ticks`), and
+    /// the last frame's length ([`Self::set_frame_seconds`]).
+    fade_clock: u64,
+    frame_seconds: f64,
     /// Generated nodes with a chunk, and their layers by footprint.
     nodes: FxHashMap<NodeKey, Resident>,
     footprint_nodes: FxHashMap<Footprint, Vec<i32>>,
@@ -2287,69 +2121,36 @@ fn uniform(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayou
 
 /// The chunk shaders as compiled for a world form and terrain program:
 /// generation, then drawing (with diagnostic counters when `counting`).
-/// The draw shader's walk templates (`// WALK {` .. `// } WALK`) twice:
-/// with `walk` (`sky_visibility`), and with `walk_fine`
-/// (`sky_visibility_fine`: the kernel for hits finer than the exact levels).
-fn walk_templates(source: &str) -> String {
-    // Past a marker's line (checkouts may end lines with \r\n).
-    let past_line =
-        |text: &str, at: usize| text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
-    let mut out = String::with_capacity(source.len() * 2);
-    let mut rest = source;
-    while let Some(start) = rest.find("// WALK {") {
-        let end = rest[start..]
-            .find("// } WALK")
-            .expect("closed walk template")
-            + start;
-        let body = &rest[past_line(rest, start)..end];
-        out.push_str(&rest[..start]);
-        out.push_str(body);
-        out.push_str(
-            &body
-                .replace("walk(Walk(", "walk_fine(Walk(")
-                .replace("fn sky_visibility(", "fn sky_visibility_fine("),
-        );
-        rest = &rest[past_line(rest, end)..];
-    }
-    out.push_str(rest);
-    out
-}
-
 pub fn shader_sources(
-    plane: bool,
+    form: Form,
     program: &crate::terrain::TerrainProgram,
     wide64: bool,
     counting: bool,
 ) -> [(&'static str, String); 2] {
     [
-        (
-            "chunk generation",
-            generation_source(plane, program, wide64),
-        ),
-        ("chunk draw", draw_source(plane, counting)),
+        ("chunk generation", generation_source(form, program, wide64)),
+        ("chunk draw", draw_source(form, counting)),
     ]
 }
 
 /// The generation shader of a world form and terrain program.
-fn generation_source(
-    plane: bool,
-    program: &crate::terrain::TerrainProgram,
-    wide64: bool,
-) -> String {
-    terrain_source(plane, program, wide64, true)
+fn generation_source(form: Form, program: &crate::terrain::TerrainProgram, wide64: bool) -> String {
+    terrain_source(form, program, wide64, true)
         + &format!(
             "const HALO_GROUPS: u32 = {}u;
 ",
             crate::engine::HALO_GROUPS
         )
         + &candidates::wgsl_constants()
+        + &form.generation_constants()
         + include_str!("../../shaders/chunk_generate.wgsl")
+        + include_str!("../../shaders/chunk_smooth.wgsl")
 }
 
 /// The draw shader of a world form (with diagnostic counters when
 /// `counting`): it reads no terrain program, so every volume of the form
 /// shares it.
-fn draw_source(plane: bool, counting: bool) -> String {
+fn draw_source(form: Form, counting: bool) -> String {
     // Counters only in a counting build: side effects in a fragment shader
     // can turn early depth tests off.
     // Primary rays count in the trace (`COUNT`), in their walks when
@@ -2376,7 +2177,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\n", crate::grid::DOMAIN_UNIT) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &walk_templates(&source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -2385,14 +2186,11 @@ fn draw_source(plane: bool, counting: bool) -> String {
         .replace("WCOUNT(10)", &wcount(10))
         // Lost places by reason (`lost_at`: counters 5, 6, 7, 11, 12, 13, 15).
         .replace("LOST_SITE", if counting { "atomicAdd(&counters[array<u32, 7>(5u, 6u, 7u, 11u, 12u, 13u, 15u)[site]], 1u);" } else { "" })
-        // Where the last search past the top began: face | level << 8,
-        // cell (counters[200..204]).
-        .replace("LOST_WHERE", if counting { "atomicStore(&counters[200], u32(face | (level << 8u))); atomicStore(&counters[201], bitcast<u32>(cell.x)); atomicStore(&counters[202], bitcast<u32>(cell.y)); atomicStore(&counters[203], bitcast<u32>(cell.z));" } else { "" })
         // The last lost ray's pixel (counters[14]).
         .replace("LOST_PIXEL", if counting { "if counted { atomicStore(&counters[14], pixel.x | (pixel.y << 16u)); }" } else { "" })
-        // Walks ending on a Solid (rock) or Buried node's box, the last
-        // one's pixel and node (counters[240..250]).
-        .replace("ROCK_END", if counting { "if counted { let b = u32(next.level == BURIED); atomicAdd(&counters[240u + b], 1u); atomicStore(&counters[242u + b], pixel.x | (pixel.y << 16u)); atomicStore(&counters[244u + 3u * b], u32(next.hi.x)); atomicStore(&counters[245u + 3u * b], bitcast<u32>(next.lo.x)); atomicStore(&counters[246u + 3u * b], bitcast<u32>(next.lo.y)); atomicStore(&counters[250u + b], bitcast<u32>(next.lo.z)); }" } else { "" })
+        // Walks ending on a Solid node's box, the last one's pixel and node
+        // (counters[240..246]).
+        .replace("ROCK_END", if counting { "if counted { atomicAdd(&counters[240], 1u); atomicStore(&counters[241], pixel.x | (pixel.y << 16u)); atomicStore(&counters[242], u32(key_x(spot.face, 0))); atomicStore(&counters[243], bitcast<u32>(spot.cell.x)); atomicStore(&counters[244], bitcast<u32>(spot.cell.y)); atomicStore(&counters[245], bitcast<u32>(spot.cell.z)); }" } else { "" })
         .replace("WCOUNT_BOXES", if counting { "if counted { atomicAdd(&counters[9], chunk); }" } else { "" })
         // Rays found on the terrain's own face (`stream_enter`, counters[252]).
         .replace("COUNT(252)", &count(252))
@@ -2411,15 +2209,15 @@ fn draw_source(plane: bool, counting: bool) -> String {
         // Diagnostics (counting builds): the chunks one pixel's ray visits
         // (`HELIO_VOXEL_CHUNKS_DEBUG_PIXEL=x,y`), from counters[16].
         .replace(
-            "TRACE_PIXEL(chunk, slot, cube_lo, real)",
+            "TRACE_PIXEL",
             if counting {
-                "if counted && all(pixel == params.debug.zw) && chunk < 24u { atomicStore(&counters[16u + chunk * 5u], slot); atomicStore(&counters[17u + chunk * 5u], bitcast<u32>(cube_lo.x)); atomicStore(&counters[18u + chunk * 5u], bitcast<u32>(cube_lo.y)); atomicStore(&counters[19u + chunk * 5u], bitcast<u32>(cube_lo.z)); atomicStore(&counters[20u + chunk * 5u], u32(real) + 2u * u32(key_level(key.x))); atomicStore(&counters[4], chunk + 1u); }"
+                "if counted && all(pixel == params.debug.zw) && chunk < 24u { atomicStore(&counters[16u + chunk * 5u], box.slot); atomicStore(&counters[17u + chunk * 5u], bitcast<u32>(box.lo.x)); atomicStore(&counters[18u + chunk * 5u], bitcast<u32>(box.lo.y)); atomicStore(&counters[19u + chunk * 5u], bitcast<u32>(box.lo.z)); atomicStore(&counters[20u + chunk * 5u], u32(box.slot != NONE) + 2u * u32(box.level)); atomicStore(&counters[4], chunk + 1u); }"
             } else {
                 ""
             },
         )
-        .replace("FADE_FRAMES", &drawn::FADE_FRAMES.to_string())
-        .replace("PLANE_WORLD", if plane { "true" } else { "false" })
+        .replace("FADE_TICKS", &drawn::FADE_TICKS.to_string())
+        .replace("PLANE_WORLD", if form.plane { "true" } else { "false" })
         .replace("SCENE_MATERIALS", scene::STUB)
 }
 
@@ -2559,21 +2357,6 @@ impl ChunkWorld {
             bind_group_layouts: &[Some(&gen_layout)],
             immediate_size: 0,
         });
-        let keep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("chunk keep"),
-            entries: &[
-                storage(0, true, c),
-                storage(1, false, c),
-                storage(2, false, c),
-                storage(3, true, c),
-                storage(4, true, c),
-            ],
-        });
-        let keep_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("chunk keep"),
-            bind_group_layouts: &[Some(&gen_layout), Some(&keep_layout)],
-            immediate_size: 0,
-        });
         let table_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk table"),
             entries: &[storage(0, true, c), storage(1, false, c)],
@@ -2611,7 +2394,7 @@ impl ChunkWorld {
         });
         let probe_tiles = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk probe tiles"),
-            size: (PROBE_TILES * std::mem::size_of::<ground::ProbeTile>()) as u64,
+            size: (PROBE_TILES * std::mem::size_of::<[f32; 2]>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2747,13 +2530,11 @@ impl ChunkWorld {
             capacity,
             wide64,
             gen_layout,
-            keep_layout,
             gen_pipeline_layout,
-            keep_pipeline_layout,
             gen_cache: FxHashMap::default(),
             layouts,
-            pipelines: [None, None],
-            cross: [None, None],
+            pipelines: [const { None }; Form::COUNT],
+            cross: [const { None }; Form::COUNT],
             ray_pipelines: Default::default(),
             rays_wanted: rays::RayKernels::NONE,
             ray_eye: buffer(
@@ -2809,7 +2590,7 @@ impl ChunkWorld {
             chunk_jobs: buffer("chunk jobs", (CHUNK_BATCH * 32) as u64, s),
             column_masks: buffer(
                 "chunk column masks",
-                CHUNK_BATCH as u64 * TILE_COLUMNS * 8,
+                CHUNK_BATCH as u64 * CHUNK_COLUMNS * 8,
                 wgpu::BufferUsages::STORAGE,
             ),
             chunk_meta: buffer("chunk meta", (slots * 48) as u64, g),
@@ -2824,7 +2605,7 @@ impl ChunkWorld {
             }),
             column_materials: buffer(
                 "chunk column materials",
-                CHUNK_BATCH as u64 * TILE_COLUMNS * 4,
+                CHUNK_BATCH as u64 * CHUNK_COLUMNS * 4,
                 wgpu::BufferUsages::STORAGE,
             ),
             leaf_materials: buffer("chunk leaf materials", leaf_capacity * 2, g),
@@ -2857,45 +2638,9 @@ impl ChunkWorld {
             timing_now: None,
             timings: Vec::new(),
             counters: buffer("chunk counters", 1024, s | wgpu::BufferUsages::COPY_SRC),
-            buried: buffer(
-                "chunk buried hits",
-                BURIED_BYTES,
-                s | wgpu::BufferUsages::COPY_SRC,
-            ),
             plain_colour: true,
             debug_mode: 0,
             counting: capacity.counters,
-            buried_slots: (0..TIMING_RING)
-                .map(|_| ReachSlot {
-                    buffer: buffer(
-                        "chunk buried hits read",
-                        BURIED_BYTES,
-                        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    ),
-                    state: ReachState::Free,
-                    bytes: BURIED_BYTES,
-                })
-                .collect(),
-            feedback: buffer(
-                "chunk feedback",
-                FEEDBACK_BYTES,
-                s | wgpu::BufferUsages::COPY_SRC,
-            ),
-            feedback_slots: (0..TIMING_RING)
-                .map(|_| ReachSlot {
-                    buffer: buffer(
-                        "chunk feedback read",
-                        FEEDBACK_BYTES,
-                        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    ),
-                    state: ReachState::Free,
-                    bytes: 16,
-                })
-                .collect(),
-            seen: Vec::new(),
-            reports_unsent: 0,
-            quiet_from: 0,
-            reached: Vec::new(),
             pick_slots: (0..3)
                 .map(|_| PickSlot {
                     buffer: buffer(
@@ -2907,7 +2652,7 @@ impl ChunkWorld {
                     slot_keys: Vec::new(),
                     volume_tags: Vec::new(),
                     sink: None,
-                    state: ReachState::Free,
+                    state: CopyState::Free,
                 })
                 .collect(),
             slot_keys: vec![[-1, 0, 0, 0]; slots],
@@ -2918,25 +2663,6 @@ impl ChunkWorld {
             record_at: FxHashMap::default(),
             records_layout,
             records_buffer: buffer("chunk records", (16 + 256 * RECORD_BYTES) as u64, s),
-            pack_data: buffer(
-                "chunk packs",
-                PACK_WORDS * 4,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            ),
-            pack_alloc: buffer(
-                "chunk pack directory",
-                (1 + 2 * MAX_PACKS as u64) * 4,
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-            ),
-            pack_readbacks: Default::default(),
-            pack_pending: None,
-            kept: FxHashMap::default(),
-            packed_since: FxHashSet::default(),
-            kept_bytes: 0,
-            kept_limit: capacity.kept_bytes,
-            to_pack: Vec::new(),
             free_pages: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk free pages"),
                 contents: bytemuck::cast_slice(
@@ -2956,17 +2682,15 @@ impl ChunkWorld {
             leaf_max: max_chunks as u64 * LEAVES_PER_SLOT,
             leaf_growths: 0,
             pool_layout,
-            cell_materials: buffer(
-                "chunk cell materials",
-                DETAIL_JOBS as u64 * TILE_COLUMNS * CELL_WORDS * 4,
-                wgpu::BufferUsages::STORAGE,
-            ),
+            // Made for the volumes' forms as they come.
+            cell_materials: buffer("chunk cell materials", 16, wgpu::BufferUsages::STORAGE),
             // No leaf page has a detail page yet.
             detail_pages: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk detail pages"),
                 contents: bytemuck::cast_slice(&vec![
                     u32::MAX;
-                    (leaf_capacity / LEAF_PAGE) as usize
+                    (leaf_capacity / LEAF_PAGE * LEAF_DETAILS)
+                        as usize
                 ]),
                 usage: g,
             }),
@@ -2992,10 +2716,9 @@ impl ChunkWorld {
             detail_overflow_seen: None,
             detail_starved: FxHashSet::default(),
             free_pages_seen: leaf_capacity / LEAF_PAGE,
+            chunk_pages: 0.0,
             volumes: Vec::new(),
             primary: None,
-            anchors: Vec::new(),
-            anchors_for: None,
             ground_placed: FxHashMap::default(),
             unplanned: Vec::new(),
             plan_sent: None,
@@ -3007,8 +2730,11 @@ impl ChunkWorld {
             primary_gen_streak: 0,
             footprint_epoch: 0,
             planned: None,
-            plan_made: (0, 0.0, [0.0; 3], 0),
+            plan_made: (0, 0.0, 1.0),
+            steady: true,
             frame_now: 0,
+            fade_clock: 0,
+            frame_seconds: drawn::FADE_SECONDS / 16.0,
             nodes: Default::default(),
             footprint_nodes: Default::default(),
             held: Default::default(),
@@ -3151,12 +2877,12 @@ impl ChunkWorld {
             e,
             &self.detail_pages,
             "chunk detail pages",
-            pages * 4,
+            pages * LEAF_DETAILS * 4,
         );
         self.queue.write_buffer(
             &self.detail_pages,
-            old_pages * 4,
-            bytemuck::cast_slice(&vec![u32::MAX; added as usize]),
+            old_pages * LEAF_DETAILS * 4,
+            bytemuck::cast_slice(&vec![u32::MAX; (added * LEAF_DETAILS) as usize]),
         );
         // The stack: the new pages, then the old stack (its count's worth
         // valid) over them.
@@ -3331,156 +3057,6 @@ impl ChunkWorld {
     }
 
     /// A generated node's chunk is resident in `slot`.
-    /// `kept` held for `key`, the least recently used dropped past the
-    /// limit.
-    fn keep(&mut self, key: NodeKey, kept: Kept) {
-        self.kept_bytes += KEPT_OVERHEAD + kept.pack.len() * 4;
-        if let Some(old) = self.kept.insert(key, kept) {
-            self.kept_bytes -= KEPT_OVERHEAD + old.pack.len() * 4;
-        }
-        if self.kept_bytes > self.kept_limit {
-            let mut by_use: Vec<(u64, NodeKey)> =
-                self.kept.iter().map(|(k, v)| (v.used, *k)).collect();
-            by_use.sort_unstable_by_key(|(used, _)| *used);
-            for (_, key) in by_use {
-                if self.kept_bytes <= self.kept_limit * 3 / 4 {
-                    break;
-                }
-                self.drop_kept(key);
-            }
-        }
-    }
-
-    /// What was kept of `key` (and a pack of it on its way back) dropped:
-    /// an edit is over it, or it was generated again.
-    fn drop_kept(&mut self, key: NodeKey) {
-        self.packed_since.remove(&key);
-        if let Some(old) = self.kept.remove(&key) {
-            self.kept_bytes -= KEPT_OVERHEAD + old.pack.len() * 4;
-        }
-    }
-
-    /// `key` restored from what was kept of it into a new slot (a restore
-    /// job of `restores`, its result after the batch's `generated` jobs):
-    /// whether it was.
-    /// `fp`'s measurement, while the footprint pool holds it.
-    fn footprint_measured(vol: &volumes::Volume, fp: Footprint) -> Option<Quarters> {
-        vol.pool
-            .slots
-            .get(&fp)
-            .and_then(|&slot| vol.pool_measured[slot as usize])
-    }
-
-    fn restore(
-        &mut self,
-        vol: &mut volumes::Volume,
-        key: NodeKey,
-        restores: &mut Restores,
-        generated: usize,
-        evictions: &mut Vec<u32>,
-        stats: &mut UpdateStats,
-    ) -> bool {
-        if generated + restores.jobs.len() >= CHUNK_BATCH || self.free_slots.is_empty() {
-            return false;
-        }
-        let frame = self.frame_now;
-        let Some(kept) = self.kept.get_mut(&key) else {
-            return false;
-        };
-        kept.used = frame;
-        // Its footprint as generation measured it: a footprint whose nodes
-        // are all restored is never measured again, and the estimate from
-        // its parent may classify it otherwise.
-        let measured = kept.measured;
-        if let Some(quarters) = measured {
-            vol.events
-                .push(residency::Event::Measured(key.footprint(), quarters));
-        }
-        if kept.pack.is_empty() {
-            // Empty: the plan learns it again, nothing is generated.
-            vol.events.push(residency::Event::Emptied(key));
-            stats.restored_chunks += 1;
-            return true;
-        }
-        let flags = kept.flags;
-        let slot = self.free_slots.pop().unwrap();
-        restores
-            .jobs
-            .push([slot, restores.data.len() as u32, 0, flags as u32]);
-        restores.data.extend_from_slice(&kept.pack);
-        self.serial += 1;
-        restores.nodes.push((key, slot, self.serial));
-        let record = chunk_static(
-            &vol.grid,
-            key.footprint(),
-            key.cz,
-            slot,
-            (0.0, 64.0),
-            32.0,
-            vol.exact_level,
-        );
-        self.write_record(slot, &record, key.table_key());
-        self.slot_keys[slot as usize] = key.table_key();
-        let shown = self.drawn_set.holds(key);
-        if let Some(old) = self.insert_resident(
-            key,
-            Resident {
-                slot,
-                serial: self.serial,
-                z: None,
-                shown,
-                edited: true,
-                flags,
-                measured,
-            },
-        ) {
-            evictions.push(old.slot);
-        }
-        stats.shown_chunks += usize::from(shown);
-        stats.restored_chunks += 1;
-        self.changed_nodes.insert(key);
-        vol.events.push(residency::Event::Generated(key));
-        true
-    }
-
-    /// The bind group of pack jobs `packs`, or of restore jobs `restores`
-    /// and their packs `data` (`keep_layout`).
-    fn keep_group(
-        &self,
-        packs: &[[u32; 4]],
-        restores: &[[u32; 4]],
-        data: &[u32],
-    ) -> wgpu::BindGroup {
-        let init = |label: &str, contents: &[u8]| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
-        };
-        let packs = init("chunk pack jobs", bytemuck::cast_slice(packs));
-        let restores_buffer = init("chunk restore jobs", bytemuck::cast_slice(restores));
-        let data = init(
-            "chunk restore packs",
-            bytemuck::cast_slice(if data.is_empty() { &[0u32][..] } else { data }),
-        );
-        self.gpu_cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk keep"),
-                layout: &self.keep_layout,
-                entries: &[
-                    entry(0, &packs),
-                    entry(1, &self.pack_data),
-                    entry(2, &self.pack_alloc),
-                    entry(3, &restores_buffer),
-                    entry(4, &data),
-                ],
-            },
-        )
-    }
-
     fn insert_resident(&mut self, key: NodeKey, resident: Resident) -> Option<Resident> {
         let old = self.nodes.insert(key, resident);
         if old.is_none() {
@@ -3524,7 +3100,7 @@ impl ChunkWorld {
             return 0;
         }
         let room = CHUNK_BATCH
-            .saturating_sub(batch.chunk_jobs.len() + batch.restored)
+            .saturating_sub(batch.chunk_jobs.len())
             .min(czs.len());
         if self.free_slots.len() < room {
             stats.out_of_slots = true;
@@ -3534,14 +3110,7 @@ impl ChunkWorld {
             return 0;
         }
         let grid = vol.grid;
-        let (i, j) = fp.span_half();
-        let shift = fp.level + 1;
-        let span = |c: i32| {
-            (
-                i64::from(c * CHUNK) << shift,
-                (i64::from(c * CHUNK + CHUNK) << shift) - 1,
-            )
-        };
+        let (i, j) = fp.span_half(&grid);
         let edits = vol.edits.clone();
         let baked = edits.bricks.holds(&fp);
         // Each chunk's brushes (from those over the footprint:
@@ -3559,12 +3128,12 @@ impl ChunkWorld {
                 .copied()
                 .filter(|&b| {
                     let fb = &edits.faces[b as usize];
-                    brush_meets(fb, fp.face, fp.level, i, j, span(cz))
+                    brush_meets(fb, fp.face, fp.level, i, j, span_half(&grid, fp.level, cz))
                         && ((b as usize) >= edits.large_faces
                             || fp.level < crate::planet::bake_level(fb))
                 })
                 .collect();
-            let detailed = fp.level < DETAIL_LEVELS;
+            let detailed = grid.is_smooth() || fp.level < DETAIL_LEVELS;
             if detailed && details >= DETAIL_JOBS {
                 break;
             }
@@ -3604,6 +3173,12 @@ impl ChunkWorld {
         };
         // A footprint already in this batch is in the pool by now (its
         // columns are computed before any chunk reads them).
+        if cached {
+            // Measured when it was computed; the planner may not know it.
+            if let Some(quarters) = vol.pool_measured[pool_slot as usize] {
+                vol.events.push(residency::Event::Measured(fp, quarters));
+            }
+        }
         let index = match batch
             .computed
             .iter()
@@ -3647,7 +3222,15 @@ impl ChunkWorld {
                 .count() as u32;
             batch.refs.extend_from_slice(&refs);
             let baked = if baked {
-                batch.baked_table(&mut vol.brick_cache, self.frame_now, &edits.baked, fp, cz)
+                let bricks = Form::of(&grid).bricks() as i32;
+                batch.baked_table(
+                    &mut vol.brick_cache,
+                    self.frame_now,
+                    &edits.baked,
+                    fp,
+                    cz,
+                    bricks,
+                )
             } else {
                 u32::MAX
             };
@@ -3664,13 +3247,11 @@ impl ChunkWorld {
                 detail,
             });
             // Layers not read back yet: the whole chunk.
-            let record = chunk_static(&grid, fp, cz, slot, (0.0, 64.0), 32.0, vol.exact_level);
+            let record = chunk_static(&grid, fp, cz, slot, (0.0, 64.0), 32.0);
             self.write_record(slot, &record, key.table_key());
             self.slot_keys[slot as usize] = key.table_key();
             readback.chunks.push((key, slot, self.serial));
             let shown = self.drawn_set.holds(key);
-            // Generated again: what was kept of it no longer holds.
-            self.drop_kept(key);
             if let Some(old) = self.insert_resident(
                 key,
                 Resident {
@@ -3678,9 +3259,7 @@ impl ChunkWorld {
                     serial: self.serial,
                     z: None,
                     shown,
-                    edited: under_edits,
                     flags: 0,
-                    measured: None,
                 },
             ) {
                 evictions.push(old.slot);
@@ -3699,8 +3278,7 @@ impl ChunkWorld {
     /// levels), within the budget. Edits the change log cannot bridge
     /// (another history, or one past the changes it keeps) regenerate the
     /// volume's resident nodes in place ([`Self::resync_edits`]):
-    /// [`EditSync::Resynced`] (a host may load the chunks it kept for that
-    /// history, `load_kept`). None when there is no such volume.
+    /// [`EditSync::Resynced`]. None when there is no such volume.
     pub fn sync_edits(&mut self, id: VolumeId, planet: &Planet) -> Option<EditSync> {
         let mut vol = self.take_volume(id.0)?;
         let sync = self.sync_volume_edits(&mut vol, planet);
@@ -3787,21 +3365,15 @@ impl ChunkWorld {
         }
         drop(old);
         // Restated bricks (a seal's, an undone seal's: the world is the
-        // same) end what was kept under them, and their nodes are generated
-        // again when the budget allows.
-        let restated: FxHashSet<Footprint> = changes
-            .restated
-            .iter()
-            .map(|c| column_footprint(vol.index, c.key))
-            .collect();
-        if !restated.is_empty() {
-            self.drop_kept_where(|k| restated.contains(&k.footprint()));
-        }
+        // same): their nodes are generated again when the budget allows.
         // Changes of the world (a batch sealed at once, features) are marked
         // as brushes are.
         self.mark_columns(vol, &changes.world);
-        for column in changes.restated.iter().map(|c| c.key) {
-            let fp = column_footprint(vol.index, column);
+        let restated = changes
+            .restated
+            .iter()
+            .flat_map(|c| column_footprints(&vol.grid, vol.index, c.key, c.bricks));
+        for (fp, _) in restated {
             for cz in self.footprint_nodes.get(&fp).cloned().unwrap_or_default() {
                 let key = fp.node(cz);
                 if !vol.urgent.contains(&key) {
@@ -3822,7 +3394,7 @@ impl ChunkWorld {
     /// Edits unrelated to the ones volume `vol` followed: what changed is
     /// unknown, so its every resident node is generated again in place
     /// (drawn ones keep showing their chunks until their new ones come, the
-    /// others go), what was kept of it goes, and its planner classifies
+    /// others go), and its planner classifies
     /// every node again, drawing those edits made Mixed as they were until
     /// generated. The pools, residency and measured footprints stay.
     fn resync_edits(&mut self, vol: &mut volumes::Volume, planet: &Planet, state: EditState) {
@@ -3834,7 +3406,6 @@ impl ChunkWorld {
             volume,
         ));
         vol.edits = std::sync::Arc::new(edit_view(planet, vol.edits.version + 1, None, bricks).0);
-        self.drop_kept_where(|k| k.volume == volume);
         let resident: Vec<NodeKey> = self
             .nodes
             .keys()
@@ -3855,13 +3426,6 @@ impl ChunkWorld {
             vol.events
                 .push(residency::Event::Edited(face, everywhere.clone()));
         }
-        // Drawn uniform nodes Mixed now: their chunks drawn when generated.
-        let uniform: Vec<NodeKey> = self
-            .drawn_set
-            .uniform_nodes()
-            .filter(|k| k.volume == volume)
-            .collect();
-        vol.urgent.extend(uniform);
         self.write_brushes(vol, 0);
         vol.edits_unsent = Some(vol.edits.clone());
         vol.edit_state = state;
@@ -3884,24 +3448,29 @@ impl ChunkWorld {
 
     /// Nodes brush `fb` can change, at every level it applies at: resident
     /// ones in the cut are generated again (urgent), resident ones out of
-    /// it are dropped (generated again if wanted), and drawn Solid or
-    /// Buried ones its surface crosses are generated now, so a dig shows
-    /// the frame it is made.
+    /// it are dropped (generated again if wanted). The planner finds the
+    /// nodes it makes Mixed.
     fn mark_brush(&mut self, vol: &mut volumes::Volume, fb: &FaceBrush) {
         let (ci, cj, w) = (
             i64::from(fb.center[0]),
             i64::from(fb.center[1]),
             i64::from(fb.center[3]),
         );
-        // Half base cells to footprints and node layers of a level.
+        // Half base cells to footprints and node layers of a level, those
+        // whose samples read the brush.
         let to = |half: i64, level: u32| {
             (half.div_euclid(2) >> level).div_euclid(i64::from(CHUNK)) as i32
         };
+        let grid = vol.grid;
+        let across = |lo: i64, hi: i64, level: u32| {
+            let margin = 2 * grid.brush_margin(level);
+            to(lo - margin, level)..=to(hi + margin, level)
+        };
         let span = |level: u32| {
             (
-                to(ci - w, level)..=to(ci + w, level),
-                to(cj - w, level)..=to(cj + w, level),
-                to(i64::from(fb.k_lo), level)..=to(i64::from(fb.k_hi), level),
+                across(ci - w, ci + w, level),
+                across(cj - w, cj + w, level),
+                across(i64::from(fb.k_lo), i64::from(fb.k_hi), level),
             )
         };
         let levels = (0..vol.grid.levels()).take_while(|&l| fb.active(l)).count() as u32;
@@ -3934,8 +3503,6 @@ impl ChunkWorld {
             })
             .collect();
         vol.events.push(residency::Event::Edited(fb.face(), boxes));
-        // What was kept of nodes under it no longer holds.
-        self.drop_kept_where(inside);
         let mut marked: Vec<NodeKey> = Vec::new();
         if footprints > self.footprint_nodes.len() as u64 {
             marked.extend(self.nodes.keys().filter(|k| inside(k)));
@@ -3961,24 +3528,11 @@ impl ChunkWorld {
             }
         }
         self.mark_resident(vol, marked);
-        // Drawn uniform nodes the brush's surface crosses become Mixed.
-        let uniform: Vec<NodeKey> = self
-            .drawn_set
-            .uniform_nodes()
-            .filter(|k| inside(k))
-            .collect();
-        for key in uniform {
-            let bands = vol.edits.surface_bands(fb, key.footprint());
-            let (lo, hi) = key.layers();
-            if bands.iter().any(|&(a, b)| b > a && a < hi && b > lo) {
-                vol.urgent.insert(key);
-            }
-        }
     }
 
     /// Nodes a change of the world in the baked store touched (`columns`,
     /// with their bricks' heights), marked as [`Self::mark_brush`] marks a
-    /// brush's: what was kept of them goes, resident ones in the cut are
+    /// brush's: resident ones in the cut are
     /// generated again (urgent) and the rest dropped, and drawn uniform ones
     /// over the changed bricks become Mixed.
     fn mark_columns(
@@ -3993,17 +3547,11 @@ impl ChunkWorld {
         // layer is eight bricks).
         let mut spans: FxHashMap<Footprint, [i32; 2]> = FxHashMap::default();
         for c in columns {
-            let [lo, hi] = [c.bricks[0] >> 3, c.bricks[1] >> 3];
-            let span = spans
-                .entry(column_footprint(vol.index, c.key))
-                .or_insert([lo, hi]);
-            *span = [span[0].min(lo), span[1].max(hi)];
+            for (fp, [lo, hi]) in column_footprints(&vol.grid, vol.index, c.key, c.bricks) {
+                let span = spans.entry(fp).or_insert([lo, hi]);
+                *span = [span[0].min(lo), span[1].max(hi)];
+            }
         }
-        let inside = |k: &NodeKey| {
-            spans
-                .get(&k.footprint())
-                .is_some_and(|&[lo, hi]| (lo..=hi).contains(&k.cz))
-        };
         // Nodes generated empty there are the planner's to generate again.
         let mut faces: FxHashMap<u8, Vec<residency::NodeBox>> = FxHashMap::default();
         for (fp, &[lo, hi]) in &spans {
@@ -4018,7 +3566,6 @@ impl ChunkWorld {
             vol.events
                 .push(residency::Event::Edited(face, boxes.into()));
         }
-        self.drop_kept_where(inside);
         let marked: Vec<NodeKey> = spans
             .iter()
             .flat_map(|(fp, &[lo, hi])| {
@@ -4031,12 +3578,6 @@ impl ChunkWorld {
             })
             .collect();
         self.mark_resident(vol, marked);
-        let uniform: Vec<NodeKey> = self
-            .drawn_set
-            .uniform_nodes()
-            .filter(|k| inside(k))
-            .collect();
-        vol.urgent.extend(uniform);
     }
 
     /// Resident nodes something changed under: generated again now when the
@@ -4053,26 +3594,11 @@ impl ChunkWorld {
         }
     }
 
-    /// What was kept of the nodes `inside` holds no longer.
-    fn drop_kept_where(&mut self, inside: impl Fn(&NodeKey) -> bool) {
-        let kept: Vec<NodeKey> = self
-            .kept
-            .keys()
-            .chain(&self.packed_since)
-            .filter(|k| inside(k))
-            .copied()
-            .collect();
-        for key in kept {
-            self.drop_kept(key);
-        }
-    }
-
     /// A new planner after the last one's thread ended (it panicked), and
     /// every volume handed to it as new: its chunks go back to the pool, its
     /// nodes leave the cut and its footprints are measured again, as when a
     /// volume is removed and added (what the lost planner knew of them
-    /// cannot be told to the new one event by event). Kept edited chunks
-    /// stay and come back by copy. The terrain streams in again from the
+    /// cannot be told to the new one event by event). The terrain streams in again from the
     /// eye; without this it kept the cut it had and never streamed again.
     fn restart_planner(&mut self) {
         self.planner_restarts += 1;
@@ -4082,11 +3608,7 @@ impl ChunkWorld {
         );
         self.worker = residency::Worker::spawn();
         self.planned = None;
-        self.plan_made = (0, 0.0, [0.0; 3], 0);
-        self.seen.clear();
-        self.reached.clear();
-        self.reports_unsent = 0;
-        self.quiet_from = 0;
+        self.plan_made = (0, 0.0, 1.0);
         let volumes: Vec<u16> = self.volumes.iter().flatten().map(|v| v.index).collect();
         for index in volumes {
             let keys: Vec<NodeKey> = self
@@ -4100,12 +3622,10 @@ impl ChunkWorld {
                     self.dropped.push(old.slot);
                 }
                 self.changed_nodes.insert(key);
-                self.packed_since.remove(&key);
                 self.detail_starved.remove(&key);
             }
             let drawn: Vec<NodeKey> = self.drawn_set.nodes_of(index);
             self.removed_drawn.extend(drawn);
-            self.to_pack.retain(|k| k.volume != index);
             if let Some(vol) = self.volumes[usize::from(index)].as_mut() {
                 vol.events.clear();
                 vol.plan = Default::default();
@@ -4137,10 +3657,16 @@ impl ChunkWorld {
         self.planner_restarts
     }
 
+    /// The next updates' frames are `seconds` long (a 64th of a second until
+    /// said): what switches between levels fade by.
+    pub fn set_frame_seconds(&mut self, seconds: f64) {
+        self.frame_seconds = seconds;
+    }
+
     /// One frame of residency for an eye at world point `eye` moving at
     /// `velocity` (world) and looking along `view`, recorded into `encoder`
     /// (submit it before the next update): take back finished generation
-    /// results and ray reports, plan every volume (each in its own frame,
+    /// results, plan every volume (each in its own frame,
     /// the eye's motion relative to it), evict, and generate a volume's
     /// most wanted nodes within the budget (volumes with work take turns,
     /// edits first). [`Self::draw`] then shows the plans' nodes.
@@ -4161,6 +3687,7 @@ impl ChunkWorld {
         }
         self.claim_timing(frame);
         self.frame_now = frame;
+        self.fade_clock += drawn::fade_ticks(self.frame_seconds);
         if self.worker.stopped() && self.planner_restarts < MAX_PLANNER_RESTARTS {
             self.restart_planner();
         }
@@ -4237,10 +3764,7 @@ impl ChunkWorld {
                     // By quarter: a quarter past a face's edge measured nothing.
                     let quarters: [Option<Ranges>; 4] = std::array::from_fn(|q| {
                         let w = &words[n * RANGE_WORDS + q * 4..n * RANGE_WORDS + q * 4 + 4];
-                        (w[0] <= w[1]).then_some(Ranges {
-                            volume: (w[0], w[1]),
-                            surface: (w[2], w[1]),
-                        })
+                        (w[0] <= w[1]).then_some(Ranges(w[0], w[1]))
                     });
                     let Some(vol) = self.volumes[usize::from(fp.volume)].as_mut() else {
                         continue;
@@ -4262,9 +3786,13 @@ impl ChunkWorld {
                         continue;
                     };
                     self.changed_nodes.insert(key);
-                    if w[3] & 8 != 0 {
-                        // Not stored: wanted again once leaves free up.
-                        stats.out_of_leaves = true;
+                    if w[3] & 16 != 0 {
+                        stats.out_of_details = true;
+                    }
+                    // A smooth chunk is nothing without its leaves' samples.
+                    if w[3] & 8 != 0 || vol.grid.is_smooth() && w[3] & 16 != 0 {
+                        // Not stored: wanted again once pages free up.
+                        stats.out_of_leaves |= w[3] & 8 != 0;
                         evictions.push(self.remove_resident(key).unwrap().slot);
                         vol.events.push(residency::Event::Stale(key));
                     } else if w[3] & 2 != 0 {
@@ -4272,22 +3800,6 @@ impl ChunkWorld {
                         // its faces are the surface where it lies on a
                         // chunk boundary.)
                         let old = self.remove_resident(key).unwrap();
-                        // An edited one is remembered empty (generating it
-                        // again would read the edits over it again).
-                        if old.edited && self.kept_limit > 0 {
-                            let measured = old
-                                .measured
-                                .or(Self::footprint_measured(&vol, key.footprint()));
-                            self.keep(
-                                key,
-                                Kept {
-                                    pack: Vec::new().into(),
-                                    flags: w[3],
-                                    measured,
-                                    used: frame,
-                                },
-                            );
-                        }
                         evictions.push(old.slot);
                         vol.events.push(residency::Event::Emptied(key));
                         stats.emptied_chunks += 1;
@@ -4295,19 +3807,12 @@ impl ChunkWorld {
                         // Out of detail pages: its leaves' pairs show until
                         // the pool grows and it is built again.
                         if w[3] & 16 != 0 {
-                            stats.out_of_details = true;
                             self.detail_starved.insert(key);
                         }
-                        let measured = Self::footprint_measured(&vol, key.footprint());
                         let c = self.nodes.get_mut(&key).unwrap();
                         c.z = Some((w[1], w[2]));
                         c.flags = w[3];
-                        c.measured = measured.or(c.measured);
-                        vol.events.push(residency::Event::Occupied(
-                            key,
-                            (key.cz * CHUNK + w[1], key.cz * CHUNK + w[2]),
-                        ));
-                        // Its frame about its columns' mean top (its ground),
+                        // Its box about its columns' mean top (its ground),
                         // else its occupied layers.
                         let surface = (w[3] as u32) >> 16;
                         let about = if surface == 0xffff {
@@ -4322,7 +3827,6 @@ impl ChunkWorld {
                             c.slot,
                             (w[1] as f32, w[2] as f32),
                             about,
-                            vol.exact_level,
                         );
                         let slot = c.slot;
                         self.write_record(slot, &record, self.slot_keys[slot as usize]);
@@ -4335,6 +3839,11 @@ impl ChunkWorld {
                     .filter(|_| r.leaf_growths == self.leaf_growths)
                 {
                     self.free_pages_seen = free.max(0) as u64;
+                    if r.slots >= MEASURED_SLOTS {
+                        let pages = self.leaf_capacity / LEAF_PAGE;
+                        let used = pages.saturating_sub(self.free_pages_seen);
+                        self.chunk_pages = used as f64 / r.slots as f64;
+                    }
                 }
                 if let [given, overflow, taken, capacity] =
                     words.get(at + 2..at + 6).unwrap_or_default()
@@ -4347,73 +3856,7 @@ impl ChunkWorld {
             }
             r.buffer.unmap();
         }
-        while self
-            .pack_readbacks
-            .front()
-            .is_some_and(|r| r.ready.load(std::sync::atomic::Ordering::Acquire))
-        {
-            let r = self.pack_readbacks.pop_front().unwrap();
-            {
-                let data = r.buffer.slice(..).get_mapped_range().unwrap();
-                let words: &[u32] = bytemuck::cast_slice(&data);
-                let data_at = 1 + 2 * MAX_PACKS;
-                for (n, &(key, flags, measured, serial)) in r.nodes.iter().enumerate() {
-                    let (offset, len) = (words[1 + 2 * n], words[2 + 2 * n] as usize);
-                    // Not packed (out of room), or edited since, or wanted
-                    // again (evicted) or generated again (resident) since.
-                    let current = match serial {
-                        None => !self.nodes.contains_key(&key),
-                        Some(serial) => self.nodes.get(&key).is_some_and(|c| c.serial == serial),
-                    };
-                    if !self.packed_since.remove(&key) || !current {
-                        continue;
-                    }
-                    if offset == u32::MAX || u64::from(offset) + len as u64 > PACK_WORDS {
-                        // Out of room: a resident one is packed again later.
-                        if serial.is_some() {
-                            self.to_pack.push(key);
-                        }
-                        continue;
-                    }
-                    let at = data_at + offset as usize;
-                    self.keep(
-                        key,
-                        Kept {
-                            pack: words[at..at + len].into(),
-                            flags,
-                            measured,
-                            used: frame,
-                        },
-                    );
-                }
-            }
-            r.buffer.unmap();
-        }
         drop(results_scope);
-        // Ray reports: nodes met, and Buried nodes met (generate them).
-        let events_scope = helio_core::CpuScope::new("VoxelChunks: report events");
-        stats.reports = self.seen.iter().map(|r| r.len()).sum();
-        if self.counting {
-            let distinct: FxHashSet<[i32; 4]> =
-                self.seen.iter().flat_map(|r| r.iter().copied()).collect();
-            stats.seen = distinct.len();
-        }
-        stats.reached = self.reached.len();
-        for reports in std::mem::take(&mut self.seen) {
-            for vol in self.volumes.iter_mut().flatten() {
-                vol.events.push(residency::Event::Reports(reports.clone()));
-            }
-        }
-        for key in std::mem::take(&mut self.reached) {
-            if let Some(vol) = self
-                .volumes
-                .get_mut(usize::from(key.volume))
-                .and_then(Option::as_mut)
-            {
-                vol.events.push(residency::Event::Reached(key));
-            }
-        }
-        drop(events_scope);
         lap(&mut stats, 0);
         // 2. The latest plans (made on the worker from an eye a frame or two
         // old) and their evictions; then the next plans, with what slots
@@ -4422,57 +3865,32 @@ impl ChunkWorld {
         let (mut added, mut removed) = (Vec::new(), Vec::new());
         let mut evicted = Vec::new();
         if let Some(plans) = self.worker.poll() {
-            self.planned = Some((plans.events_seen, plans.reports_seen));
-            self.plan_made = (plans.frame, plans.ms, plans.parts, plans.visits);
+            self.planned = Some(plans.events_seen);
+            self.plan_made = (plans.frame, plans.ms, plans.scale);
+            self.steady = plans.steady;
             stats.planned = true;
             for planned in plans.volumes {
                 // A volume removed since its plan was made: nothing of it.
                 let Some(vol) = self.volumes[usize::from(planned.volume)].as_mut() else {
                     continue;
                 };
-                stats.switches += planned.plan.switches;
-                stats.switch_px = stats.switch_px.max(planned.plan.switch_px);
                 vol.plan = planned.plan;
                 vol.planned_for = Some(planned.made_for);
                 evicted.extend(planned.evicted);
-                added.extend(planned.added);
-                removed.extend(planned.removed);
+                added.append(&mut vol.plan.added);
+                removed.append(&mut vol.plan.removed);
             }
         }
         // Removed volumes' nodes leave the cut.
         removed.append(&mut self.removed_drawn);
         stats.plan_age = frame.saturating_sub(self.plan_made.0);
         stats.plan_ms = self.plan_made.1;
-        stats.plan_parts = self.plan_made.2;
-        stats.plan_visits = self.plan_made.3;
-        let mut packs: Vec<(NodeKey, u32, i32, Option<Quarters>, Option<u64>)> = Vec::new();
+        stats.scale = self.plan_made.2;
         for key in evicted {
             let Some(mut vol) = self.take_volume(key.volume) else {
                 continue;
             };
-            // An edited chunk to keep past this frame's packs stays resident
-            // (the planner told so: it is evicted again, packed, by a later
-            // plan) rather than lost to generating again from the history.
-            // An edited chunk, read back and unedited since, is kept.
-            let keep = self.kept_limit > 0
-                && self
-                    .nodes
-                    .get(&key)
-                    .is_some_and(|c| c.edited && c.z.is_some())
-                && !self.kept.contains_key(&key)
-                && !vol.urgent.contains(&key)
-                && !vol.stale.contains(&key);
-            if keep && packs.len() >= MAX_PACKS {
-                vol.events.push(residency::Event::Generated(key));
-                stats.evictions_deferred += 1;
-                self.put_volume(vol);
-                continue;
-            }
             if let Some(old) = self.remove_resident(key) {
-                if keep {
-                    packs.push((key, old.slot, old.flags, old.measured, None));
-                    self.packed_since.insert(key);
-                }
                 evictions.push(old.slot);
                 stats.evicted_unseen += usize::from(!old.shown);
                 stats.evicted_chunks += 1;
@@ -4481,26 +3899,6 @@ impl ChunkWorld {
             vol.stale.remove(&key);
             self.changed_nodes.insert(key);
             self.put_volume(vol);
-        }
-        // Resident edited chunks packed on demand (a save), as room allows.
-        while packs.len() < MAX_PACKS {
-            let Some(key) = self.to_pack.pop() else { break };
-            let Some(c) = self.nodes.get(&key) else {
-                continue;
-            };
-            let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() else {
-                continue;
-            };
-            if c.edited
-                && c.z.is_some()
-                && !self.kept.contains_key(&key)
-                && !self.packed_since.contains(&key)
-                && !vol.urgent.contains(&key)
-                && !vol.stale.contains(&key)
-            {
-                packs.push((key, c.slot, c.flags, c.measured, Some(c.serial)));
-                self.packed_since.insert(key);
-            }
         }
         // Slots and leaf pages kept free for a frame's generation and
         // more: short of either, its pool grows (doubling, up to its most);
@@ -4549,29 +3947,24 @@ impl ChunkWorld {
         stats.grow_ms = grow_clock.elapsed().as_secs_f64() * 1e3;
         drop(grow_scope);
         let jobs_scope = helio_core::CpuScope::new("VoxelChunks: plan jobs");
-        let reserve = reserve(self.slot_capacity);
-        let mut need = reserve.saturating_sub(self.free_slots.len() + evictions.len());
-        let pages = self.leaf_capacity / LEAF_PAGE;
-        let page_reserve = page_reserve(self.leaf_capacity);
-        if self.free_pages_seen < page_reserve && !self.nodes.is_empty() {
-            let per_node =
-                ((pages - self.free_pages_seen) as f64 / self.nodes.len() as f64).max(1.0);
-            need =
-                need.max(((page_reserve - self.free_pages_seen) as f64 / per_node).ceil() as usize);
+        // The chunks the volumes may hold in all: the pool's most, less what
+        // a frame generates before the last one's evictions are back; and
+        // what the most leaf pages hold at the pages chunks take.
+        let mut budget = self.max_chunks - 2 * CHUNK_BATCH.min(self.max_chunks / 4);
+        let most = (self.leaf_max / LEAF_PAGE) as f64 * 0.9;
+        budget = budget.min((most / self.chunk_pages) as usize);
+        // A smooth world's leaf pages each hold their samples' detail pages.
+        let smooth = self.volumes.iter().flatten().any(|v| v.grid.is_smooth());
+        if smooth {
+            let most = self.detail_max as f64 * 0.9 / LEAF_DETAILS as f64;
+            budget = budget.min((most / self.chunk_pages) as usize);
         }
-        // Each volume frees its share, by the chunks it holds.
-        let resident = self.nodes.len().max(1);
         // The eye in each volume's frame, its view and its motion relative
         // to it.
         let now = std::time::Instant::now();
-        let mut unseen = self
-            .volumes
-            .iter()
-            .flatten()
-            .any(|v| v.events.iter().any(residency::Event::structural))
-            || self
-                .planned
-                .is_none_or(|p| p.0 != self.worker.events_sent());
+        let mut unseen = self.volumes.iter().flatten().any(|v| !v.events.is_empty())
+            || self.planned != Some(self.worker.events_sent())
+            || !self.steady;
         let mut jobs = Vec::new();
         for vol in self.volumes.iter_mut().flatten() {
             let local_eye = vol.local_eye(eye);
@@ -4593,8 +3986,7 @@ impl ChunkWorld {
                 .planned_for
                 .is_none_or(|p| p.eye != local_eye || p.view != local_view);
             // A planner that stopped for good (`restart_planner` gave up)
-            // takes no more events: none are kept for it (a frame's ray
-            // reports each frame, for good).
+            // takes no more events: none are kept for it.
             if self.worker.stopped() {
                 vol.events.clear();
             }
@@ -4605,14 +3997,12 @@ impl ChunkWorld {
                     velocity: local_velocity,
                     view: local_view,
                     events: std::mem::take(&mut vol.events),
-                    need: (need * self.held.get(&vol.index).copied().unwrap_or(0))
-                        .div_ceil(resident),
                     edits: vol.edits_unsent.take(),
                 });
             }
         }
         if !jobs.is_empty() {
-            self.worker.submit(frame, &mut self.reports_unsent, jobs);
+            self.worker.submit(frame, budget, jobs);
         }
         drop(jobs_scope);
         lap(&mut stats, 1);
@@ -4620,7 +4010,6 @@ impl ChunkWorld {
             let plan = &vol.plan;
             stats.requests += plan.waiting;
             stats.coarse_share = stats.coarse_share.max(plan.coarse_share);
-            stats.worst_wanted = stats.worst_wanted.max(plan.worst_wanted);
             if plan.worst_px > stats.worst_px {
                 stats.worst_px = plan.worst_px;
                 stats.worst = plan.worst;
@@ -4632,6 +4021,14 @@ impl ChunkWorld {
         // doubles (up to its most); once it has grown since, the chunks
         // built short of pages are built again; full at its most, they
         // keep their leaves' pairs.
+        // A smooth world's chunks all need theirs: it grows before it is full.
+        if smooth
+            && self.detail_overflow_seen.is_none()
+            && self.detail_used_seen * 4 > self.detail_capacity * 3
+            && self.detail_capacity < self.detail_max
+        {
+            self.detail_overflow_seen = Some(self.detail_capacity);
+        }
         if let Some(full_at) = self.detail_overflow_seen.take() {
             helio_core::cpu_scope!("VoxelChunks: grow details");
             if full_at == self.detail_capacity && self.detail_capacity < self.detail_max {
@@ -4675,7 +4072,7 @@ impl ChunkWorld {
             // No volume: evictions wait for one.
             self.dropped = evictions;
             lap(&mut stats, 3);
-            return self.finish_update(encoder, stats, added, removed, frame, unseen);
+            return self.finish_update(encoder, stats, added, removed, unseen);
         };
         self.gen_turn = next_turn;
         self.primary_gen_streak = next_streak;
@@ -4690,6 +4087,7 @@ impl ChunkWorld {
             footprints: Vec::new(),
             chunks: Vec::new(),
             leaf_growths: self.leaf_growths,
+            slots: 0,
         };
         // The frame's generation: `footprints_per_frame` footprints at most
         // and, with a time budget, the measured cost of their columns and
@@ -4777,18 +4175,11 @@ impl ChunkWorld {
                 }
             } else {
                 now += usize::from(forced);
-                if urgent.is_some() && self.drawn_set.kind(key).is_some_and(|k| k != Kind::Mixed) {
-                    // A drawn uniform node an edit made Mixed: its chunk is
-                    // drawn now, before the planner says so.
-                    added.push((key, Kind::Mixed));
-                    removed.push(key);
-                }
             }
         }
         let urgent = &vol.urgent;
         vol.urgent_distance.retain(|k, _| urgent.contains(k));
         // The plan's requests, a footprint's nodes together.
-        let mut restores = Restores::default();
         let requests_scope = helio_core::CpuScope::new("VoxelChunks: generate: plan requests");
         let requests = std::mem::take(&mut vol.plan.requests);
         // The terrain regions of the footprints the next frames may reach,
@@ -4822,25 +4213,15 @@ impl ChunkWorld {
                 continue;
             }
             // Generated since that plan.
-            let mut czs: Vec<i32> = requests[at..end]
+            let czs: Vec<i32> = requests[at..end]
                 .iter()
                 .filter(|k| !self.nodes.contains_key(k))
                 .map(|k| k.cz)
                 .collect();
-            // Kept nodes come back by copy.
-            czs.retain(|&cz| {
-                !self.restore(
-                    &mut vol,
-                    fp.node(cz),
-                    &mut restores,
-                    batch.chunk_jobs.len(),
-                    &mut evictions,
-                    &mut stats,
-                )
-            });
-            batch.restored = restores.jobs.len();
-            if !czs.is_empty()
-                && self.queue_footprint(
+            // One that has to wait (for its candidate blocks) lets the next
+            // ones go on.
+            if !czs.is_empty() {
+                self.queue_footprint(
                     &mut vol,
                     fp,
                     &czs,
@@ -4848,8 +4229,9 @@ impl ChunkWorld {
                     &mut readback,
                     &mut evictions,
                     &mut stats,
-                ) < czs.len()
-            {
+                );
+            }
+            if stats.out_of_slots || vol.blocks.full() {
                 break;
             }
             at = end;
@@ -4864,12 +4246,6 @@ impl ChunkWorld {
             baked_refs,
             ..
         } = batch;
-        // Restored chunks' results follow the generated ones'.
-        let results_at = chunk_jobs.len() as u32;
-        for (n, job) in restores.jobs.iter_mut().enumerate() {
-            job[2] = results_at + n as u32;
-        }
-        readback.chunks.extend(restores.nodes.iter().copied());
         drop(queue_scope);
         let record_scope = helio_core::CpuScope::new("VoxelChunks: generate: record");
         // The batch's footprints: those it computes first (the kernels run
@@ -4922,13 +4298,6 @@ impl ChunkWorld {
             helio_core::cpu_scope!("VoxelChunks: generate: brick cache upload");
             vol.brick_cache.upload(&self.device, &self.queue, encoder);
         }
-        let pack_group = (!packs.is_empty()).then(|| {
-            let jobs: Vec<[u32; 4]> = packs.iter().map(|&(_, slot, ..)| [slot, 0, 0, 0]).collect();
-            encoder.clear_buffer(&self.pack_alloc, 0, Some((1 + 2 * MAX_PACKS as u64) * 4));
-            self.keep_group(&jobs, &[[0; 4]], &[0])
-        });
-        let restore_group = (!restores.jobs.is_empty())
-            .then(|| self.keep_group(&[[0; 4]], &restores.jobs, &restores.data));
         {
             helio_core::cpu_scope!("VoxelChunks: generate: regions flush");
             vol.regions.flush(&self.queue);
@@ -4960,7 +4329,7 @@ impl ChunkWorld {
         }
         // The frame's candidate block jobs and its computed footprints'
         // block tables.
-        let block_jobs = if vol.has_features && computed_count > 0 {
+        let block_jobs = if vol.has_features {
             helio_core::cpu_scope!("VoxelChunks: generate: feature blocks");
             let computed = tile_jobs[..computed_count].iter().map(|t| Footprint {
                 volume: vol.index,
@@ -4979,12 +4348,14 @@ impl ChunkWorld {
                     bytemuck::cast_slice(&jobs),
                 );
             }
-            self.uploads.write(
-                encoder,
-                &vol.feature_blocks,
-                words(candidates::TILES_AT),
-                bytemuck::cast_slice(&tiles),
-            );
+            if !tiles.is_empty() {
+                self.uploads.write(
+                    encoder,
+                    &vol.feature_blocks,
+                    words(candidates::TILES_AT),
+                    bytemuck::cast_slice(&tiles),
+                );
+            }
             if !slots.is_empty() {
                 self.uploads.write(
                     encoder,
@@ -5012,6 +4383,7 @@ impl ChunkWorld {
                 );
             }
         }
+        let brick_columns = Form::of(&vol.grid).bricks().pow(2);
         // A pass per kernel, each timed (`QUERIES`).
         let stamp = |begin: Option<u32>, end: u32| {
             self.queries
@@ -5036,11 +4408,6 @@ impl ChunkWorld {
                 timestamp_writes: stamp(Some(0), 8),
             });
             pass.set_bind_group(0, &group, &[]);
-            if let Some(keep) = &pack_group {
-                pass.set_pipeline(&gen.pack);
-                pass.set_bind_group(1, keep, &[]);
-                pass.dispatch_workgroups(packs.len() as u32, 1, 1);
-            }
             if !evictions.is_empty() {
                 pass.set_pipeline(&gen.evict);
                 pass.dispatch_workgroups((evictions.len() as u32).div_ceil(64), 1, 1);
@@ -5060,7 +4427,7 @@ impl ChunkWorld {
             pass.set_bind_group(0, &group, &[]);
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_columns);
-                pass.dispatch_workgroups(64, computed_count as u32, 1);
+                pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
                 pass.set_pipeline(&gen.tile_slope_heights);
                 pass.dispatch_workgroups(
                     (SLOPE_LATTICE as u32).div_ceil(64),
@@ -5091,7 +4458,7 @@ impl ChunkWorld {
                     1,
                 );
                 pass.set_pipeline(&gen.tile_volumes);
-                pass.dispatch_workgroups(64, computed_count as u32, 1);
+                pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
             }
         }
         {
@@ -5131,7 +4498,7 @@ impl ChunkWorld {
             pass.set_bind_group(0, &group, &[]);
             if !chunk_jobs.is_empty() {
                 pass.set_pipeline(&gen.chunk_columns);
-                pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
+                pass.dispatch_workgroups(brick_columns, chunk_jobs.len() as u32, 1);
             }
         }
         {
@@ -5141,43 +4508,25 @@ impl ChunkWorld {
             });
             pass.set_bind_group(0, &group, &[]);
             // Detail jobs' leaf cells first (`chunk_cells_main`).
-            if chunk_jobs.iter().any(|j| j.detail != u32::MAX) {
-                pass.set_pipeline(&gen.chunk_cells);
+            if let Some(cells) = gen
+                .chunk_cells
+                .as_ref()
+                .filter(|_| chunk_jobs.iter().any(|j| j.detail != u32::MAX))
+            {
+                pass.set_pipeline(cells);
                 pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
             }
             if !chunk_jobs.is_empty() {
                 pass.set_pipeline(&gen.chunk_build);
                 pass.dispatch_workgroups(chunk_jobs.len() as u32, 1, 1);
             }
-            if let Some(keep) = &restore_group {
-                pass.set_pipeline(&gen.restore);
-                pass.set_bind_group(1, keep, &[]);
-                pass.dispatch_workgroups(restores.jobs.len() as u32, 1, 1);
-            }
         }
         self.put_volume(vol);
-        // The packs back (mapped with the results).
-        if !packs.is_empty() {
-            let directory = (1 + 2 * MAX_PACKS as u64) * 4;
-            let buffer = self
-                .readback_pool
-                .get(&self.device, directory + PACK_WORDS * 4);
-            encoder.copy_buffer_to_buffer(&self.pack_alloc, 0, &buffer, 0, directory);
-            encoder.copy_buffer_to_buffer(&self.pack_data, 0, &buffer, directory, PACK_WORDS * 4);
-            self.pack_pending = Some(PackReadback {
-                buffer,
-                ready: Default::default(),
-                nodes: packs
-                    .iter()
-                    .map(|&(key, _, flags, measured, serial)| (key, flags, measured, serial))
-                    .collect(),
-            });
-        }
         // Results back: footprints' layers, each chunk's job result, the
         // free leaf pages.
-        if !tile_jobs.is_empty() || !restores.jobs.is_empty() {
+        if !tile_jobs.is_empty() {
             let tiles = (computed_count * RANGE_WORDS * 4) as u64;
-            let chunks = ((chunk_jobs.len() + restores.jobs.len()) * 16) as u64;
+            let chunks = (chunk_jobs.len() * 16) as u64;
             readback.buffer = self.readback_pool.get(&self.device, tiles + chunks + 24);
             if tiles > 0 {
                 encoder.copy_buffer_to_buffer(&self.tile_ranges, 0, &readback.buffer, 0, tiles);
@@ -5199,16 +4548,17 @@ impl ChunkWorld {
                 tiles + chunks + 8,
                 16,
             );
+            readback.slots = self.slot_capacity - self.free_slots.len() - evictions.len();
             self.pending = Some(readback);
         }
         // Slots evicted now are reused from the next frame.
         self.free_slots.extend(evictions);
         drop(record_scope);
         lap(&mut stats, 3);
-        self.finish_update(encoder, stats, added, removed, frame, unseen)
+        self.finish_update(encoder, stats, added, removed, unseen)
     }
 
-    /// The end of [`Self::update`]: kept chunks' counts, this frame's drawn
+    /// The end of [`Self::update`]: this frame's drawn
     /// nodes and the table entries that changed, the ground changes, and
     /// what settling waits for.
     fn finish_update(
@@ -5217,7 +4567,6 @@ impl ChunkWorld {
         mut stats: UpdateStats,
         added: Vec<(NodeKey, Kind)>,
         removed: Vec<NodeKey>,
-        frame: u64,
         unseen: bool,
     ) -> UpdateStats {
         helio_core::cpu_scope!("VoxelChunks: finish update");
@@ -5226,8 +4575,7 @@ impl ChunkWorld {
             stats.cpu_ms[i] = clock.elapsed().as_secs_f64() * 1e3;
             clock = std::time::Instant::now();
         };
-        stats.kept_chunks = self.kept.len();
-        stats.kept_bytes = self.kept_bytes;
+        let now = self.fade_clock;
         // 4. This frame's drawn nodes and the table entries that changed. The ground
         // under drawn nodes whose chunk changed (generated, dug) changes for foliage now
         // and again once a switch's fade ends; under nodes drawn finer than before, once
@@ -5268,10 +4616,10 @@ impl ChunkWorld {
             let due: Vec<NodeKey> = self
                 .ground_later
                 .iter()
-                .filter(|(at, k)| *at <= frame && k.volume == volume)
+                .filter(|(at, k)| *at <= now && k.volume == volume)
                 .map(|(_, k)| *k)
                 .collect();
-            self.ground_later.retain(|(at, _)| *at > frame);
+            self.ground_later.retain(|(at, _)| *at > now);
             for key in changed.iter().chain(&due) {
                 self.ground_changes
                     .push(world_box(node_box(&grid, *key), &transform));
@@ -5280,13 +4628,15 @@ impl ChunkWorld {
                 changed
                     .iter()
                     .chain(&finer)
-                    .map(|k| (frame + drawn::FADE_FRAMES + 1, *k)),
+                    .map(|k| (now + drawn::FADE_TICKS + 1, *k)),
             );
             // A world nothing asks to draw keeps few: past a bound, the oldest go.
             if self.ground_changes.len() > GROUND_CHANGES {
                 self.ground_changes
                     .drain(..self.ground_changes.len() - GROUND_CHANGES);
             }
+        } else {
+            self.ground_later.clear();
         }
         // The occluders: chunks generated or dug in place where drawn, and
         // chunks drawn finer than before (the cut refining: what the sun's
@@ -5342,8 +4692,8 @@ impl ChunkWorld {
                 }
             }
             for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
-                if list.len() > GROUND_CHANGES {
-                    list.drain(..list.len() - GROUND_CHANGES);
+                if list.len() > OCCLUDER_CHANGES {
+                    list.drain(..list.len() - OCCLUDER_CHANGES);
                 }
             }
         }
@@ -5367,7 +4717,7 @@ impl ChunkWorld {
             }
         }
         self.drawn_set
-            .update(&added, &removed, &self.changed_nodes, frame, chunk_of);
+            .update(&added, &removed, &self.changed_nodes, now, chunk_of);
         self.sync_chunk_table_capacity();
         for (key, _) in &added {
             if let Some(c) = self.nodes.get_mut(key) {
@@ -5420,7 +4770,6 @@ impl ChunkWorld {
         self.last_generated = (stats.generated_footprints, stats.generated_chunks);
         // Settled: plans that saw every event want nothing more.
         let generated = stats.generated_chunks > 0;
-        let mut waiting = 0;
         for vol in self.volumes.iter_mut().flatten() {
             let nodes = &self.nodes;
             vol.last_requests = vol
@@ -5429,15 +4778,7 @@ impl ChunkWorld {
                 .iter()
                 .filter(|k| !nodes.contains_key(k))
                 .count()
-                + usize::from(
-                    unseen || vol.events.iter().any(residency::Event::structural) || generated,
-                );
-            waiting += vol.last_requests;
-        }
-        // Rays must report the cut as it ends up: after the last change and
-        // the last fade (what a finer node uncovers shows once its fade ends).
-        if waiting > 0 || stats.fading_nodes > 0 {
-            self.quiet_from = self.worker.reports_sent();
+                + usize::from(unseen || !vol.events.is_empty() || generated);
         }
         stats.drawn_chunks = self.drawn_set.list.len();
         stats.detail_pages = (self.detail_used_seen, self.detail_capacity);
@@ -5543,7 +4884,7 @@ impl ChunkWorld {
         let Some(slot) = self
             .pick_slots
             .iter_mut()
-            .find(|s| matches!(s.state, ReachState::Free))
+            .find(|s| matches!(s.state, CopyState::Free))
         else {
             return 0;
         };
@@ -5582,7 +4923,7 @@ impl ChunkWorld {
         slot.slot_keys = self.slot_keys.clone();
         slot.volume_tags = volume_tags;
         slot.sink = Some(answers.clone());
-        slot.state = ReachState::Copied;
+        slot.state = CopyState::Copied;
         requests.len()
     }
 
@@ -5597,7 +4938,7 @@ impl ChunkWorld {
     pub fn picks_in_flight(&self) -> bool {
         self.pick_slots
             .iter()
-            .any(|s| !matches!(s.state, ReachState::Free))
+            .any(|s| !matches!(s.state, CopyState::Free))
     }
 
     /// The hit of a pixel's visibility `(slot, cell)` and distance against
@@ -5641,7 +4982,7 @@ impl ChunkWorld {
         // The sun's occlusion requests just copied: mapped.
         if let Some(o) = &mut self.sun_occlusion {
             for r in &mut o.request_slots {
-                if matches!(r.slot.state, ReachState::Copied) {
+                if matches!(r.slot.state, CopyState::Copied) {
                     let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let flag = ready.clone();
                     r.slot
@@ -5652,7 +4993,7 @@ impl ChunkWorld {
                                 flag.store(true, std::sync::atomic::Ordering::Release);
                             }
                         });
-                    r.slot.state = ReachState::Mapping(ready);
+                    r.slot.state = CopyState::Mapping(ready);
                 }
             }
         }
@@ -5661,7 +5002,7 @@ impl ChunkWorld {
         // Picks: answer those mapped, map those just copied.
         for n in 0..self.pick_slots.len() {
             match &self.pick_slots[n].state {
-                ReachState::Copied => {
+                CopyState::Copied => {
                     let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let flag = ready.clone();
                     self.pick_slots[n]
@@ -5672,9 +5013,9 @@ impl ChunkWorld {
                                 flag.store(true, std::sync::atomic::Ordering::Release);
                             }
                         });
-                    self.pick_slots[n].state = ReachState::Mapping(ready);
+                    self.pick_slots[n].state = CopyState::Mapping(ready);
                 }
-                ReachState::Mapping(ready) if ready.load(std::sync::atomic::Ordering::Acquire) => {
+                CopyState::Mapping(ready) if ready.load(std::sync::atomic::Ordering::Acquire) => {
                     let results: Vec<crate::engine::PickResult> = {
                         let pick_slot = &self.pick_slots[n];
                         let data = pick_slot.buffer.slice(..).get_mapped_range().unwrap();
@@ -5698,33 +5039,17 @@ impl ChunkWorld {
                     slot.buffer.unmap();
                     if let Some(sink) = slot.sink.take() {
                         for result in results {
-                            sink.push(crate::engine::VolumeAnswer::Pick(result));
+                            sink.push(result);
                         }
                     }
                     slot.requests.clear();
                     slot.slot_keys.clear();
                     slot.volume_tags.clear();
-                    slot.state = ReachState::Free;
+                    slot.state = CopyState::Free;
                 }
                 _ => {}
             }
         }
-        // Ray reports: Buried nodes met, and the nodes the sampled hits
-        // want (met, with their ancestors).
-        helio_core::cpu_scope!("VoxelChunks: ray reports");
-        let reached = &mut self.reached;
-        take_reports(&mut self.buried_slots, |data| {
-            let words: &[[i32; 4]] = bytemuck::cast_slice(data);
-            let count = (words[0][0] as u32 as usize).min(words.len() - 1);
-            reached.extend(words[1..=count].iter().map(|k| NodeKey::from_table_key(*k)));
-        });
-        let (seen, reports) = (&mut self.seen, &mut self.reports_unsent);
-        take_reports(&mut self.feedback_slots, |data| {
-            *reports += 1;
-            let words: &[[i32; 4]] = bytemuck::cast_slice(data);
-            let count = (words[0][0] as u32 as usize).min(words.len() - 1);
-            seen.push(words[1..=count].into());
-        });
         // Timestamps: map those just submitted, read those mapped.
         helio_core::cpu_scope!("VoxelChunks: timestamps and results");
         let period = f64::from(self.queue.get_timestamp_period()) / 1.0e6;
@@ -5798,10 +5123,6 @@ impl ChunkWorld {
             r.buffer.map_read(r.ready.clone());
             self.readbacks.push_back(r);
         }
-        if let Some(r) = self.pack_pending.take() {
-            r.buffer.map_read(r.ready.clone());
-            self.pack_readbacks.push_back(r);
-        }
     }
 
     /// Whether the residency has settled ([`Self::residency_settled`]) and
@@ -5834,17 +5155,10 @@ impl ChunkWorld {
         self.worker.stopped()
     }
 
-    /// Whether nothing waits to be generated or read back, no switch
-    /// between levels is fading (fades move with drawn frames), and the
-    /// rays have swept the view since residency last changed.
+    /// Whether nothing waits to be generated or read back, and no
+    /// switch between levels is fading (fades move with drawn frames) or
+    /// still to change foliage's ground.
     pub fn residency_settled(&self) -> bool {
-        // Every pixel reports within `REPORT_SWEEP` frames: a plan that has
-        // not seen a sweep of the cut as it is may still want more where
-        // rays meet what the eye's distance does not ask for.
-        let swept = self.targets.is_none()
-            || self
-                .planned
-                .is_some_and(|p| p.1 >= self.quiet_from + REPORT_FRAMES);
         // Each volume's plan shown was made for its edits: what they changed
         // where the cut draws air (no node to mark) is planned.
         let volumes = self.volumes.iter().flatten().all(|v| {
@@ -5858,7 +5172,7 @@ impl ChunkWorld {
             && self.pending.is_none()
             && self.readbacks.is_empty()
             && self.drawn_set.fading() == 0
-            && swept
+            && self.ground_later.is_empty()
     }
 
     /// What keeps the world from settling ([`Self::settled`]'s terms), for
@@ -5880,14 +5194,13 @@ impl ChunkWorld {
             })
             .collect();
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {} reports {:?}/{}",
+            "{}; unplanned {} pending {} readbacks {} fading {} ground {}",
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
             self.readbacks.len(),
             self.drawn_set.fading(),
-            self.planned.map(|p| p.1),
-            self.quiet_from + REPORT_FRAMES,
+            self.ground_later.len(),
         )
     }
 
@@ -6032,7 +5345,7 @@ impl ChunkWorld {
     /// of the volume over the eye's column whose occupied layers reach above
     /// the eye. In a cave the chunks around the eye may be air (freed) or
     /// hold the eye under their occupied layers (out of their raster boxes),
-    /// and the rock beside them (Buried nodes) has no box: a ray seeded by
+    /// and the rock beside them (Solid nodes) has no box: a ray seeded by
     /// the boxes would start far away. An eye off a plane's face (beside a
     /// placed block: `locate` clamps it onto the edge) is over no chunk.
     fn eye_chunk(&self, vol: &volumes::Volume, eye: DVec3) -> u32 {
@@ -6153,7 +5466,7 @@ impl ChunkWorld {
             ],
             eye_domain: {
                 let d = (eye / crate::grid::DOMAIN_UNIT).floor();
-                [d.x as i32, d.y as i32, d.z as i32, 0]
+                [d.x as i32, d.y as i32, d.z as i32, self.fade_clock as i32]
             },
             eye_domain_frac: {
                 let d = eye / crate::grid::DOMAIN_UNIT;
@@ -6190,8 +5503,8 @@ impl ChunkWorld {
                 [
                     g.grid.radius() as f32,
                     g.grid.voxel_size() as f32,
-                    g.exact_level.min(99) as f32,
-                    (eye.length_squared() - g.grid.radius() * g.grid.radius()) as f32,
+                    bend(&g.grid, 0) as f32,
+                    g.grid.delta() as f32,
                 ]
             }),
             cut: [
@@ -6201,9 +5514,7 @@ impl ChunkWorld {
                     Some(g) if v.ortho.is_none() => self.eye_chunk(g, eye),
                     _ => u32::MAX,
                 },
-                grid.and_then(|g| self.anchors.get(usize::from(g.index)))
-                    .copied()
-                    .unwrap_or(u32::MAX),
+                0,
             ],
             // A camera's pixels' sky rays (`set_sky_reach`).
             sky: [
@@ -6284,6 +5595,12 @@ impl ChunkWorld {
                     [local_n.x, local_n.y, local_n.z, v.clip_plane[3]]
                 }
             },
+            faces: std::array::from_fn(|face| match grid {
+                Some(g) if g.grid.faces().contains(&(face as u8)) => {
+                    FaceEye::new(&g.grid, face as u8, eye)
+                }
+                _ => FaceEye::default(),
+            }),
         }
     }
 
@@ -6347,9 +5664,9 @@ impl ChunkWorld {
             .expect("the world records with its pipelines ready")
     }
 
-    /// The drawing pipelines of form `plane` (ready while drawable).
-    fn form_pipelines(&self, plane: bool) -> &volumes::DrawPipelines {
-        self.pipelines[usize::from(plane)]
+    /// The drawing pipelines of `form` (ready while drawable).
+    fn form_pipelines(&self, form: Form) -> &volumes::DrawPipelines {
+        self.pipelines[form.index()]
             .as_ref()
             .and_then(helio_core::compile::Compiling::ready)
             .expect("a held volume's form has its pipelines ready")
@@ -6357,20 +5674,16 @@ impl ChunkWorld {
 
     /// The drawing pipelines of volume `index`'s form.
     fn pipelines_of(&self, index: u16) -> &volumes::DrawPipelines {
-        let plane = self.volumes[usize::from(index)]
-            .as_ref()
-            .is_some_and(|v| v.grid.is_plane());
-        self.form_pipelines(plane)
+        let volume = self.volumes[usize::from(index)].as_ref();
+        self.form_pipelines(Form::of(&volume.expect("a held volume").grid))
     }
 
     /// The passes of volume `index`'s form lighting other volumes' points
     /// (ready once the world holds more than one volume: `cross_volumes`
     /// lists none before).
     fn cross_pipelines(&self, index: u16) -> &volumes::CrossPipelines {
-        let plane = self.volumes[usize::from(index)]
-            .as_ref()
-            .is_some_and(|v| v.grid.is_plane());
-        self.cross[usize::from(plane)]
+        let volume = self.volumes[usize::from(index)].as_ref();
+        self.cross[Form::of(&volume.expect("a held volume").grid).index()]
             .as_ref()
             .and_then(helio_core::compile::Compiling::ready)
             .expect("a world of more than one volume has its cross pipelines")
@@ -6378,11 +5691,11 @@ impl ChunkWorld {
 
     /// The forms of the volumes held, and whether the world holds more than
     /// one volume (so lights across them).
-    fn forms_held(&self) -> ([bool; 2], bool) {
-        let mut forms = [false; 2];
+    fn forms_held(&self) -> ([bool; Form::COUNT], bool) {
+        let mut forms = [false; Form::COUNT];
         let mut count = 0;
         for v in self.volumes.iter().flatten() {
-            forms[usize::from(v.grid.is_plane())] = true;
+            forms[Form::of(&v.grid).index()] = true;
             count += 1;
         }
         (forms, count > 1)
@@ -6398,7 +5711,7 @@ impl ChunkWorld {
     pub fn pipelines_ready(&mut self) -> bool {
         let (forms, across) = self.forms_held();
         if across {
-            for form in 0..2 {
+            for form in 0..Form::COUNT {
                 if !forms[form] || self.cross[form].is_some() {
                     continue;
                 }
@@ -6417,7 +5730,7 @@ impl ChunkWorld {
             }
         }
         if !self.rays_wanted.is_empty() {
-            for form in 0..2 {
+            for form in 0..Form::COUNT {
                 if !forms[form] {
                     continue;
                 }
@@ -6450,7 +5763,7 @@ impl ChunkWorld {
                 .iter()
                 .flatten()
                 .all(|v| v.gen.ready().is_some())
-            && (0..2).all(|form| {
+            && (0..Form::COUNT).all(|form| {
                 !forms[form]
                     || (built(&self.pipelines[form]) && (!across || built(&self.cross[form])))
             })
@@ -6491,7 +5804,8 @@ impl ChunkWorld {
     /// consumers hold what they have while the terrain answers short.
     pub fn ray_pipelines_ready(&self) -> bool {
         let (forms, _) = self.forms_held();
-        (0..2).all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
+        (0..Form::COUNT)
+            .all(|form| !forms[form] || self.ray_pipelines[form].all_ready(self.rays_wanted))
     }
 
     /// Groups `drawn_set`'s chunk slots by volume into `drawn_slots` and
@@ -6533,77 +5847,6 @@ impl ChunkWorld {
             out.insert((self.slot_keys[c.slot as usize][0] >> 16) as u16);
         }
         out
-    }
-
-    /// Each volume's anchor for the walks that enter it from elsewhere
-    /// (`enter_volume`), for an eye at `eye` (world): the finest drawn chunk
-    /// finer than its exact levels over the eye's column (a sphere's frames
-    /// hold near their chunks), else a plane's coarsest drawn chunk (its
-    /// frames are one affine map); none with a single volume and no ray
-    /// stream traced. Placed again only when the drawn set or an eye's
-    /// column changes.
-    fn place_anchors(&mut self, eye: DVec3) {
-        if self.volumes.iter().flatten().count() < 2 && self.rays_wanted.is_empty() {
-            self.anchors.clear();
-            self.anchors_for = None;
-            return;
-        }
-        // Each volume's eye column (face, i, j), exact level and form.
-        let columns: Vec<Option<AnchorColumn>> = self
-            .volumes
-            .iter()
-            .map(|v| {
-                v.as_ref().map(|v| {
-                    let (cell, _) = v.grid.locate(v.transform.to_local(eye));
-                    (
-                        (cell.face, cell.i, cell.j),
-                        v.exact_level,
-                        v.grid.is_plane(),
-                    )
-                })
-            })
-            .collect();
-        let version = self.drawn_set.version();
-        if self
-            .anchors_for
-            .as_ref()
-            .is_some_and(|(v, c)| *v == version && *c == columns)
-        {
-            return;
-        }
-        self.anchors.clear();
-        self.anchors.resize(self.volumes.len(), u32::MAX);
-        // Each volume's best chunk: over the column, its level, slot.
-        let mut best: Vec<Option<(bool, u32, u32)>> = vec![None; self.volumes.len()];
-        for c in &self.drawn_set.list {
-            let key = self.slot_keys[c.slot as usize];
-            let index = (key[0] >> 16) as usize;
-            let Some(Some(((face, i, j), exact, plane))) = columns.get(index) else {
-                continue;
-            };
-            let level = ((key[0] >> 8) & 0xff) as u32;
-            if !plane && level >= *exact {
-                continue;
-            }
-            let over = (key[0] & 0xff) as u8 == *face
-                && (i >> level).div_euclid(CHUNK) == key[1]
-                && (j >> level).div_euclid(CHUNK) == key[2];
-            if !over && !plane {
-                continue;
-            }
-            let better = best[index].is_none_or(|(o, l, _)| {
-                (over && !o) || (over == o && if over { level < l } else { level > l })
-            });
-            if better {
-                best[index] = Some((over, level, c.slot));
-            }
-        }
-        for (anchor, best) in self.anchors.iter_mut().zip(best) {
-            if let Some((_, _, slot)) = best {
-                *anchor = slot;
-            }
-        }
-        self.anchors_for = Some((version, columns));
     }
 
     /// Ray streams needing `kernels` will be traced through this world
@@ -6682,7 +5925,7 @@ impl ChunkWorld {
             self.uploads
                 .write(encoder, &vol.views.rays, 0, bytemuck::bytes_of(&params));
             volumes.push(rays::RayVolume {
-                plane: vol.grid.is_plane(),
+                form: Form::of(&vol.grid),
                 group: self.draw_group(
                     &self.gpu_cache,
                     &vol.views.rays,
@@ -6900,7 +6143,7 @@ impl ChunkWorld {
         // the planner's thread).
         let hdr_bytes = SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize;
         for r in &mut o.request_slots {
-            if let ReachState::Mapping(ready) = &r.slot.state {
+            if let CopyState::Mapping(ready) = &r.slot.state {
                 if ready.load(std::sync::atomic::Ordering::Acquire) {
                     {
                         let data = r.slot.buffer.slice(..).get_mapped_range().unwrap();
@@ -6919,7 +6162,7 @@ impl ChunkWorld {
                         }
                     }
                     r.slot.buffer.unmap();
-                    r.slot.state = ReachState::Free;
+                    r.slot.state = CopyState::Free;
                 }
             }
         }
@@ -6988,7 +6231,7 @@ impl ChunkWorld {
             if let Some(r) = o
                 .request_slots
                 .iter_mut()
-                .find(|r| matches!(r.slot.state, ReachState::Free))
+                .find(|r| matches!(r.slot.state, CopyState::Free))
             {
                 encoder.copy_buffer_to_buffer(
                     &o.requests,
@@ -6997,7 +6240,7 @@ impl ChunkWorld {
                     0,
                     SUN_OCCLUSION_REQUEST_BYTES,
                 );
-                r.slot.state = ReachState::Copied;
+                r.slot.state = CopyState::Copied;
             }
         }
         encoder.clear_buffer(&o.requests, SUN_OCCLUSION_REQUEST_HEADER_BYTES, None);
@@ -7026,7 +6269,10 @@ impl ChunkWorld {
         }
         if std::env::var_os("HELIO_SUN_PAGES_LOG").is_some() && parts.is_some() && stats.traced > 0
         {
-            eprintln!("SUNPAGES frame {frame}: {stats:?}, planner parts {parts:?}");
+            eprintln!(
+                "SUNPAGES frame {frame}: {stats:?}, lod_bias {}, planner parts {parts:?}",
+                o.pages.lod_bias
+            );
         }
         stamp(self, encoder, 13);
     }
@@ -7226,7 +6472,6 @@ impl ChunkWorld {
                     cull_bins: &o.cull_bins,
                     draw_list: &o.draw_list,
                     seed_args: &o.seed_args,
-                    buried: &o.buried,
                     counters: &o.counters,
                     motions: &self.motions,
                 },
@@ -7347,7 +6592,6 @@ impl ChunkWorld {
             cull_bins: &self.cull_bins,
             draw_list: &self.draw_list,
             seed_args: &self.seed_args,
-            buried: &self.buried,
             counters: &self.counters,
             motions: &self.motions,
         }
@@ -7381,7 +6625,6 @@ impl ChunkWorld {
                     entry(10, &self.chunk_table),
                     entry(11, &self.chunk_keys),
                     entry(12, vb.draw_list),
-                    entry(13, vb.buried),
                     entry(14, &self.leaf_pages),
                     entry(15, &self.leaf_normals),
                     entry(16, &self.detail_pages),
@@ -7418,7 +6661,7 @@ impl ChunkWorld {
         timing: Option<(&wgpu::QuerySet, u32)>,
         open: Option<&[[u32; 4]]>,
     ) -> wgpu::BindGroup {
-        let pipelines = self.form_pipelines(vol.grid.is_plane());
+        let pipelines = self.form_pipelines(Form::of(&vol.grid));
         let (pass_index, passes) = (params.volume[1], params.volume[2]);
         match params_from {
             Some((from, at)) => encoder.copy_buffer_to_buffer(
@@ -7444,9 +6687,7 @@ impl ChunkWorld {
             );
         }
         encoder.clear_buffer(vb.cull_state, 0, Some(CULL_BYTES));
-        if pass_index == 0 {
-            encoder.clear_buffer(vb.buried, 0, Some(16));
-        }
+        if pass_index == 0 {}
         let group = self.draw_group(cache, vb.params, vol, vb);
         let (depth, seed, exits, distance) = (
             cache.view(targets.depth),
@@ -7796,7 +7037,6 @@ impl ChunkWorld {
                 cull_bins: &capture.cull_bins,
                 draw_list: &capture.draw_list,
                 seed_args: &capture.seed_args,
-                buried: &capture.buried,
                 counters,
                 motions: &capture.motions,
             }
@@ -7933,11 +7173,9 @@ impl ChunkWorld {
             for (index, group, rect) in groups {
                 let p = self.pipelines_of(*index);
                 pass.set_bind_group(0, group, &[]);
-                for pipeline in [&p.sky_sample, &p.sky_sample_far] {
-                    pass.set_pipeline(pipeline);
-                    let (x, y) = rect_groups(*rect, 32);
-                    pass.dispatch_workgroups(x, y, 1);
-                }
+                pass.set_pipeline(&p.sky_sample);
+                let (x, y) = rect_groups(*rect, 32);
+                pass.dispatch_workgroups(x, y, 1);
             }
         }
         {
@@ -8073,7 +7311,6 @@ impl ChunkWorld {
             clip_plane: [0.0; 4],
             space,
         };
-        self.place_anchors(eye);
         let (moved, prev) = self.volume_motions(encoder, &input, eye_index);
         let timing_ring = self
             .timing_now
@@ -8180,64 +7417,6 @@ impl ChunkWorld {
             eye_index,
             timing,
         );
-        helio_core::cpu_scope!("VoxelChunks: draw: reports");
-        // Ray reports, back without waiting (a frame's copy when a slot is
-        // free): the nodes the sampled hits want, and the Buried nodes rays
-        // met.
-        let room = u64::from(size[0].div_ceil(FEEDBACK_BLOCK))
-            * u64::from(size[1].div_ceil(FEEDBACK_BLOCK));
-        if self
-            .feedback_slots
-            .iter()
-            .any(|s| matches!(s.state, ReachState::Free))
-        {
-            let (distance, visibility) = (
-                self.gpu_cache.view(&targets.distance),
-                self.gpu_cache.view(&targets.visibility),
-            );
-            let feedback_group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk feedback"),
-                    layout: &self.layouts.feedback,
-                    entries: &[
-                        view_entry(4, &distance),
-                        view_entry(7, &visibility),
-                        entry(24, &self.feedback),
-                    ],
-                },
-            );
-            encoder.clear_buffer(&self.feedback, 0, Some(16));
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("chunk feedback"),
-                    timestamp_writes: None,
-                });
-                pass.set_bind_group(1, &feedback_group, &[]);
-                for (index, group, rect) in &groups {
-                    pass.set_pipeline(&self.pipelines_of(*index).feedback);
-                    pass.set_bind_group(0, group, &[]);
-                    let (x, y) = rect_groups(*rect, 32);
-                    pass.dispatch_workgroups(x, y, 1);
-                }
-            }
-            let slot = self
-                .feedback_slots
-                .iter_mut()
-                .find(|s| matches!(s.state, ReachState::Free))
-                .unwrap();
-            slot.bytes = (16 + room * 16).min(FEEDBACK_BYTES);
-            encoder.copy_buffer_to_buffer(&self.feedback, 0, &slot.buffer, 0, slot.bytes);
-            slot.state = ReachState::Copied;
-        }
-        if let Some(slot) = self
-            .buried_slots
-            .iter_mut()
-            .find(|s| matches!(s.state, ReachState::Free))
-        {
-            encoder.copy_buffer_to_buffer(&self.buried, 0, &slot.buffer, 0, BURIED_BYTES);
-            slot.state = ReachState::Copied;
-        }
         if let Some((set, resolve, ring)) = timing {
             // Resolve offsets are 256-byte aligned.
             let at = u64::from(ring) * u64::from(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT);
@@ -8282,12 +7461,9 @@ impl ChunkWorld {
                 words[3][1],
                 words[3][3],
             ],
-            rock_ends: [words[60][0], words[60][1]],
-            rock_pixels: [words[60][2], words[60][3]].map(|p| (p & 0xffff, p >> 16)),
-            rock_nodes: [
-                [words[61][0], words[61][1], words[61][2], words[62][2]].map(|w| w as i32),
-                [words[61][3], words[62][0], words[62][1], words[62][3]].map(|w| w as i32),
-            ],
+            rock_ends: words[60][0],
+            rock_pixel: (words[60][1] & 0xffff, words[60][1] >> 16),
+            rock_node: [words[60][2], words[60][3], words[61][0], words[61][1]].map(|w| w as i32),
             surface_faces: words[63][0],
             ray_skips: std::array::from_fn(|k| f32::from_bits(words[40 + k / 4][k % 4])),
         }
@@ -8340,11 +7516,10 @@ impl ChunkWorld {
 
     /// Answer foliage's ground queries (`chunks::ground`): `queries` (render space,
     /// `tiles.len()` tiles of `per_tile` each) walked down the drawn cut into `hits`, for
-    /// an eye at world `eye` and render-space `camera`. After [`Self::draw`] (its cut and
+    /// the drawn eye at render-space `camera`. After [`Self::draw`] (its cut and
     /// bind group); recorded on `encoder`.
     ///
-    /// A walk starts only where drawn chunks are near: each tile's queries are walked
-    /// from a little over the highest terrain `planet` has at the tile's corners and
+    /// Each tile's queries are walked from a little over the highest terrain `planet` has at the tile's corners and
     /// centre (overhangs included), the same segments below that. Features taller than
     /// that start the walk in them: no ground under a tree's trunk or in a building.
     ///
@@ -8360,7 +7535,6 @@ impl ChunkWorld {
         hits: &wgpu::Buffer,
         tiles: &[helio_foliage_api::AskedTile],
         planet: &Planet,
-        eye: DVec3,
         camera: Vec3,
     ) -> bool {
         if !self.drawable {
@@ -8378,8 +7552,7 @@ impl ChunkWorld {
             return false;
         };
         let vol = self.volumes[usize::from(primary)].as_ref().unwrap();
-        let (grid, transform, plane) = (vol.grid, vol.transform, vol.grid.is_plane());
-        let eye = transform.to_local(eye);
+        let (grid, transform) = (vol.grid, vol.transform);
         let queries_in_all = tiles
             .iter()
             .take(PROBE_TILES)
@@ -8387,7 +7560,7 @@ impl ChunkWorld {
             .max()
             .unwrap_or(0);
         let margin = planet.overhang_height() + PROBE_MARGIN_M;
-        let places: Vec<ground::ProbeTile> = tiles
+        let places: Vec<[f32; 2]> = tiles
             .iter()
             .take(PROBE_TILES)
             .map(|t| {
@@ -8413,8 +7586,10 @@ impl ChunkWorld {
                         )) - grid.radius()
                     })
                     .fold(f64::NEG_INFINITY, f64::max);
-                ground::ProbeTile::new(&grid, f, t.start_height, top + margin, eye, t.first)
-                    .unwrap_or_default()
+                [
+                    f32::from_bits(t.first),
+                    (t.start_height - (top + margin)).max(0.0) as f32,
+                ]
             })
             .collect();
         if places.is_empty() || queries_in_all == 0 {
@@ -8448,7 +7623,7 @@ impl ChunkWorld {
         });
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, &probe_group, &[]);
-        pass.set_pipeline(&self.form_pipelines(plane).ground_probe);
+        pass.set_pipeline(&self.form_pipelines(Form::of(&grid)).ground_probe);
         pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
         // The other volumes near the eye, where they stand on that ground or
         // hold it (`ground_probe_cross`).
@@ -8482,7 +7657,7 @@ impl ChunkWorld {
     /// detail).
     pub fn set_appearance(&mut self, id: VolumeId, appearance: &crate::engine::TerrainAppearance) {
         let Some(vol) = self.volume(id) else { return };
-        let (rows, variation, detail, shape) = crate::engine::material_table(appearance);
+        let (rows, variation, detail) = crate::engine::material_table(appearance);
         self.queue.write_buffer(
             &vol.materials,
             0,
@@ -8490,7 +7665,6 @@ impl ChunkWorld {
                 rows,
                 variation,
                 detail,
-                shape,
             }),
         );
     }
@@ -8923,10 +8097,7 @@ impl ChunkWorld {
         pass.set_bind_group(1, &resolve_group, &[]);
         // Each volume's hits by its own draw (its frame, its materials).
         for (index, group, rect) in volumes {
-            let plane = self.volumes[usize::from(*index)]
-                .as_ref()
-                .is_some_and(|v| v.grid.is_plane());
-            let pipelines = self.form_pipelines(plane);
+            let pipelines = self.pipelines_of(*index);
             match (&pipelines.publish_scene, &scene_group) {
                 (Some(textured), Some(_)) => pass.set_pipeline(textured),
                 _ => pass.set_pipeline(&pipelines.publish),
@@ -8943,81 +8114,6 @@ impl ChunkWorld {
     /// Frames whose GPU times came back since the last call.
     pub fn take_timings(&mut self) -> Vec<FrameTimings> {
         std::mem::take(&mut self.timings)
-    }
-
-    /// Pack every resident edited chunk not kept yet (over the next
-    /// updates, as many a frame as packs fit), so [`Self::kept_chunks`]
-    /// holds the whole world's edited chunks: before saving.
-    pub fn keep_resident(&mut self) {
-        let keys: Vec<NodeKey> = self
-            .nodes
-            .iter()
-            .filter(|(k, c)| c.edited && !self.kept.contains_key(k))
-            .map(|(k, _)| *k)
-            .collect();
-        self.to_pack = keys;
-    }
-
-    /// Edited chunks [`Self::keep_resident`] still has to pack or read back.
-    pub fn keeping(&self) -> usize {
-        self.to_pack.len() + self.packed_since.len()
-    }
-
-    /// The kept chunks, for `planet`'s edits as this world follows them
-    /// (after [`Self::keep_resident`]: the whole world's edited chunks):
-    /// what a save stores ([`KeptChunks::to_bytes`]). Shares the packs.
-    pub fn kept_chunks(&self, id: VolumeId, planet: &Planet) -> KeptChunks {
-        let edits = planet.edits();
-        let mut chunks: Vec<_> = self
-            .kept
-            .iter()
-            .filter(|(key, _)| key.volume == id.0)
-            .map(|(key, kept)| (*key, kept.flags, kept.measured, kept.pack.clone()))
-            .collect();
-        chunks.sort_unstable_by_key(|(k, ..)| (k.face, k.level, k.cx, k.cy, k.cz));
-        KeptChunks {
-            fingerprint: self.volume(id).map_or(0, |v| v.fingerprint.get()),
-            history: (edits.len() as u64, edits.hash()),
-            chunks,
-        }
-    }
-
-    /// `kept`'s chunks kept, restored by copy when wanted: how many. Before
-    /// the volume's first update or after `sync_edits` resynced it;
-    /// refused when they were made by other generation code, terrain or
-    /// world, or for another history than `planet`'s.
-    pub fn load_kept(
-        &mut self,
-        id: VolumeId,
-        planet: &Planet,
-        kept: &KeptChunks,
-    ) -> Result<usize, String> {
-        let Some(vol) = self.volume(id) else {
-            return Err("no such volume".into());
-        };
-        if kept.fingerprint != vol.fingerprint.get() {
-            return Err("kept chunks of other generation code, terrain or world".into());
-        }
-        let edits = planet.edits();
-        if kept.history != (edits.len() as u64, edits.hash()) {
-            return Err("kept chunks of another history".into());
-        }
-        let frame = self.frame_now;
-        for (key, flags, measured, pack) in &kept.chunks {
-            self.keep(
-                NodeKey {
-                    volume: id.0,
-                    ..*key
-                },
-                Kept {
-                    pack: pack.clone(),
-                    flags: *flags,
-                    measured: *measured,
-                    used: frame,
-                },
-            );
-        }
-        Ok(kept.chunks.len())
     }
 
     /// Every resident node generated again (benchmarks: the same work
@@ -9094,11 +8190,9 @@ fn bucket_drawn_slots(
 
 #[cfg(test)]
 mod tests {
-    use super::{moved_from, walk_templates, world_moved_from, CostLine, GenCost};
+    use super::{moved_from, world_moved_from, CostLine, GenCost};
     use glam::{DVec3, Mat4};
 
-    /// Both walks come out of the templates whatever ends the lines (a
-    /// checkout's \r\n lost the fine ones).
     /// A batch's fixed part apart from its tiles': batches of spread sizes
     /// find both; batches of one size find neither (no line).
     #[test]
@@ -9131,15 +8225,15 @@ mod tests {
     }
 
     /// Both shaders parse and validate as naga sees them, for spheres and
-    /// planes, plain and counting builds (no GPU needed).
+    /// planes, blocks and smooth, plain and counting builds (no GPU needed).
     #[test]
     fn chunk_shaders_validate() {
         let planet = crate::Planet::new(crate::PlanetRecipe::default()).unwrap();
         let program = planet.field().program();
-        for plane in [false, true] {
+        for form in crate::engine::Form::ALL {
             for counting in [false, true] {
                 let [generate, (label, draw)] =
-                    super::shader_sources(plane, &program, false, counting);
+                    super::shader_sources(form, &program, false, counting);
                 // The draw again with the scene materials spliced in.
                 let textured = (
                     "chunk draw (scene materials)",
@@ -9147,12 +8241,12 @@ mod tests {
                 );
                 let verify = (
                     "terrain verification",
-                    crate::engine::verify_source(plane, &program, false),
+                    crate::engine::verify_source(form, &program, false),
                 );
                 for (label, source) in [generate, (label, draw), textured, verify] {
                     // HELIO_DUMP_SHADERS=<dir>: the sources, for offline tools.
                     if let Some(dir) = std::env::var_os("HELIO_DUMP_SHADERS") {
-                        let name = format!("{label} {plane} {counting}.wgsl").replace(' ', "_");
+                        let name = format!("{label} {form} {counting}.wgsl").replace(' ', "_");
                         std::fs::write(std::path::Path::new(&dir).join(name), &source).unwrap();
                     }
                     let module = naga::front::wgsl::parse_str(&source)
@@ -9164,64 +8258,13 @@ mod tests {
                     .validate(&module)
                     .unwrap_or_else(|e| {
                         panic!(
-                            "{label} (plane {plane}, counting {counting}): {}",
+                            "{label} ({form}, counting {counting}): {}",
                             e.emit_to_string(&source)
                         )
                     });
                 }
             }
         }
-    }
-
-    /// Kept chunks' bytes hold each chunk's footprint measurement, quarter
-    /// by quarter (one past a face's edge measured nothing; a chunk kept
-    /// before its footprint's came back has none).
-    #[test]
-    fn kept_chunks_keep_their_footprints_measurement() {
-        use super::{KeptChunks, NodeKey, Ranges};
-        let r = |a: i32| Ranges {
-            volume: (a - 9, a + 3),
-            surface: (a - 2, a + 3),
-        };
-        let chunks = vec![
-            (
-                NodeKey {
-                    volume: 0,
-                    face: 2,
-                    level: 0,
-                    cx: 7,
-                    cy: -3,
-                    cz: 1,
-                },
-                5,
-                Some([Some(r(10)), None, Some(r(-40)), Some(r(7))]),
-                vec![1u32, 2, 3].into(),
-            ),
-            (
-                NodeKey {
-                    volume: 0,
-                    face: 4,
-                    level: 3,
-                    cx: 1,
-                    cy: 2,
-                    cz: -1,
-                },
-                2,
-                None,
-                Vec::new().into(),
-            ),
-        ];
-        let kept = KeptChunks {
-            fingerprint: 11,
-            history: (3, 99),
-            chunks,
-        };
-        let back = KeptChunks::from_bytes(&kept.to_bytes()).unwrap();
-        assert_eq!((back.fingerprint, back.history), (11, (3, 99)));
-        for (a, b) in kept.chunks.iter().zip(&back.chunks) {
-            assert_eq!((a.0, a.1, a.2, &a.3[..]), (b.0, b.1, b.2, &b.3[..]));
-        }
-        assert_eq!(back.chunks.len(), 2);
     }
 
     /// A moving, spinning volume's points far from the origin: the last
@@ -9259,36 +8302,6 @@ mod tests {
         // Still: the identity.
         let still = world_moved_from(&now, &now, eye);
         assert!(still.abs_diff_eq(Mat4::IDENTITY, 1e-6), "{still}");
-    }
-
-    #[test]
-    fn walk_templates_expand_with_any_line_ends() {
-        for end in ["\n", "\r\n"] {
-            let source = [
-                "head",
-                "// WALK {",
-                "fn sky_visibility() { walk(Walk(0)); }",
-                "// } WALK",
-                "tail",
-                "",
-            ]
-            .join(end);
-            let out = walk_templates(&source);
-            assert!(
-                out.contains("fn sky_visibility() { walk(Walk(0)); }"),
-                "{out:?}"
-            );
-            assert!(
-                out.contains("fn sky_visibility_fine() { walk_fine(Walk(0)); }"),
-                "{out:?}"
-            );
-            assert!(
-                !out.contains("WALK {")
-                    && out.starts_with("head")
-                    && out.trim_end().ends_with("tail"),
-                "{out:?}"
-            );
-        }
     }
 
     #[test]

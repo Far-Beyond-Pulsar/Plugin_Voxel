@@ -311,7 +311,10 @@ fn copy_object(source: &World, object: Entity, world: &mut World) -> Result<Enti
             .map(|name| name.0.clone())
             .unwrap_or_default(),
         parent: None,
-        transform: source.get::<Transform>(object).map(|t| t.load()).unwrap_or_default(),
+        transform: source
+            .get::<Transform>(object)
+            .map(|t| t.load())
+            .unwrap_or_default(),
         visibility: source
             .get::<Visibility>(object)
             .cloned()

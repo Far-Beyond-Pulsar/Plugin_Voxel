@@ -98,9 +98,9 @@ pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, axis: u32, sign: u
 /// only `scene_demand` calls it) and Helio's specular anti-aliasing, which
 /// they shade normal maps with.
 pub(crate) fn scene_source(draw: &str, capacity: u32) -> String {
-    let real = table_binding(capacity).lower_scene_texture_table(&helio_mats::inline_texture_demand(
-        include_str!("../../shaders/scene_materials.wgsl"),
-    )) + "\n"
+    let real = table_binding(capacity).lower_scene_texture_table(
+        &helio_mats::inline_texture_demand(include_str!("../../shaders/scene_materials.wgsl")),
+    ) + "\n"
         + helio_mats::SPECULAR_AA;
     format!(
         "enable wgpu_binding_array;\n{}",
@@ -236,7 +236,10 @@ mod tests {
     /// which `scene_materials.wgsl` repeats as a literal.
     #[test]
     fn the_shore_fields_binding_follows_the_table() {
-        assert_eq!(super::SHORE_FIELDS_BINDING, 2 + super::table_binding(16).binding_count());
+        assert_eq!(
+            super::SHORE_FIELDS_BINDING,
+            2 + super::table_binding(16).binding_count()
+        );
         let wgsl = include_str!("../../shaders/scene_materials.wgsl");
         assert!(wgsl.contains(&format!(
             "@group(2) @binding({}) var water_shore_fields",

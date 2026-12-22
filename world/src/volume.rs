@@ -238,10 +238,7 @@ impl Volumes {
     fn solid_filtered(&self, space: Option<u32>, p: DVec3, matter: Matter) -> bool {
         self.locate_filtered(space, p)
             .into_iter()
-            .any(|(i, local)| {
-                let planet = &self.volumes[i].planet;
-                planet.solid_of(planet.grid().locate(local).0, matter)
-            })
+            .any(|(i, local)| self.volumes[i].planet.solid_point(local, matter))
     }
 
     /// The nearest hit of a ray from world `origin` along `direction`
@@ -280,7 +277,7 @@ impl Volumes {
         self.locate_filtered(Some(space), p)
     }
 
-    /// Whether world point `p` is in a solid cell of any volume.
+    /// Whether world point `p` is in the solid of any volume.
     pub fn solid(&self, p: DVec3, matter: Matter) -> bool {
         self.solid_filtered(None, p, matter)
     }
@@ -401,14 +398,22 @@ mod tests {
         let dir = DVec3::new(0.0, -1.0, 0.0);
 
         assert_eq!(
-            volumes.raycast_in_space(0, origin, dir, 5_000.0, Matter::All).unwrap().id,
+            volumes
+                .raycast_in_space(0, origin, dir, 5_000.0, Matter::All)
+                .unwrap()
+                .id,
             10
         );
         assert_eq!(
-            volumes.raycast_in_space(3, origin, dir, 5_000.0, Matter::All).unwrap().id,
+            volumes
+                .raycast_in_space(3, origin, dir, 5_000.0, Matter::All)
+                .unwrap()
+                .id,
             20
         );
-        assert!(volumes.raycast_in_space(9, origin, dir, 5_000.0, Matter::All).is_none());
+        assert!(volumes
+            .raycast_in_space(9, origin, dir, 5_000.0, Matter::All)
+            .is_none());
 
         let inside = DVec3::ZERO;
         assert_eq!(volumes.locate(inside).len(), 2);
@@ -418,9 +423,9 @@ mod tests {
         assert_eq!(volumes.locate_in_space(3, inside)[0].0, 1);
         assert!(volumes.locate_in_space(9, inside).is_empty());
 
-        let solid_pt = p1.grid().cell_center(
-            p1.raycast(origin, dir, 5_000.0).unwrap().cell,
-        );
+        let solid_pt = p1
+            .grid()
+            .cell_center(p1.raycast(origin, dir, 5_000.0).unwrap().cell);
         assert!(volumes.solid_in_space(0, solid_pt, Matter::All));
         assert!(volumes.solid_in_space(3, solid_pt, Matter::All));
         assert!(!volumes.solid_in_space(9, solid_pt, Matter::All));

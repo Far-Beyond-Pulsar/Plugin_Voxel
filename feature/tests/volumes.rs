@@ -11,7 +11,7 @@ mod common;
 use common::{gpu, Gpu};
 use glam::{DQuat, DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{Capacity, ChunkWorld, ResidencyConfig, VolumeId};
-use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswer, VolumeAnswers};
+use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::grid::Shape;
 use helio_pass_voxel_planet::layers::TerrainLayers;
 use helio_pass_voxel_planet::planet::Matter;
@@ -33,7 +33,6 @@ const CAPACITY: Capacity = Capacity {
     detail_pages: 16384,
     footprints: 1024,
     bricks: 65536,
-    kept_bytes: 256 << 20,
     counters: false,
 };
 
@@ -118,14 +117,7 @@ struct Picks {
 impl Picks {
     /// The answers so far.
     fn results(&self) -> Vec<PickResult> {
-        self.answers
-            .take()
-            .into_iter()
-            .filter_map(|a| match a {
-                VolumeAnswer::Pick(r) => Some(r),
-                _ => None,
-            })
-            .collect()
+        self.answers.take()
     }
 }
 
@@ -488,7 +480,7 @@ fn a_planet_a_moon_and_a_block_draw_as_one_scene() {
     // draw to its root chunks.)
     let right = forward.cross(up).normalize();
     let ground = earth.surface_point(eye + across * 9.0 + right * 5.0, 0.0);
-    let block_at = ground - up * 1.0;
+    let block_at = ground - up * 2.0;
     let block = VoxelVolume::new(
         5,
         Arc::new(block()),
@@ -1526,4 +1518,79 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
         "empty space capture should have zero hits"
     );
     assert_eq!(empty_capture.sky_texture().size().width, cam.size[0]);
+}
+
+/// A volume added as another goes, while plans and readbacks of the one gone
+/// are still to come, streams in as its own: every pixel is its hit, from
+/// its nodes alone.
+#[test]
+fn a_volume_added_as_another_goes_takes_nothing_of_it() {
+    let Some(gpu) = gpu() else { return };
+    let placed = |tag: u64, height: f64| {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: Shape::Plane,
+            plane_size_m: 51.2,
+            terrain: TerrainLayers::flat_at(height).source(3),
+            ..Default::default()
+        })
+        .unwrap();
+        for n in 0..12 {
+            planet
+                .apply(Brush {
+                    center: [
+                        f64::from(n % 4) * 7.0 - 9.0,
+                        height,
+                        f64::from(n / 4) * 8.0 - 9.0,
+                    ],
+                    radius: 1.1,
+                    shape: BrushShape::Sphere,
+                    op: BrushOp::Remove,
+                    material: 0,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        VoxelVolume::new(tag, Arc::new(planet), VolumeTransform::IDENTITY)
+    };
+    let (gone, stays) = (placed(1, 70.0), placed(2, 1.2));
+    let eye = stays.planet.surface_point(DVec3::ZERO, 2.5);
+    let camera = Camera {
+        eye,
+        forward: Vec3::new(0.8, -0.35, 0.5).normalize(),
+        up: Vec3::Y,
+        size: [320, 180],
+    };
+    let volumes = Volumes::new(vec![stays.clone()]);
+    let mut alone = Scene::new(gpu, &volumes);
+    alone.settle(gpu, &camera);
+    let expected = alone.frame(gpu, &camera, None).drawn_nodes;
+    for frames in 1..4 {
+        let mut scene = Scene::new(gpu, &Volumes::new(vec![gone.clone()]));
+        for _ in 0..frames {
+            scene.frame(gpu, &camera, None);
+        }
+        let old = scene.ids.remove(0);
+        scene.world.remove_volume(old);
+        let new = scene
+            .world
+            .add_volume(stays.id, &stays.planet, stays.transform);
+        scene.ids.push(new);
+        scene
+            .world
+            .wait_for_pipelines()
+            .expect("the volume's pipelines compile");
+        let hits = scene.settle(gpu, &camera);
+        let a = compare(&hits, &volumes, &camera);
+        assert!(a.compared > 1000, "{a:?}");
+        assert!(a.mismatched * 1000 <= a.compared, "{frames}: {a:?}");
+        let drawn = scene.frame(gpu, &camera, None).drawn_nodes;
+        eprintln!("{frames}: {drawn} nodes, {expected} alone");
+        assert_eq!(drawn, expected, "nodes of the volume gone are drawn");
+        // What is gone names its index no more: the next takes it.
+        let next = scene
+            .world
+            .add_volume(gone.id, &gone.planet, gone.transform);
+        assert!(new == old || next == old, "indices are taken again");
+        eprintln!("{frames} frames: {old:?}, then {new:?}");
+    }
 }

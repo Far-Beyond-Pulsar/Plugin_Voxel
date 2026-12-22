@@ -40,8 +40,10 @@ pub(super) const VIEW_PAGES: i32 = 8;
 const VIEW_SHIFT: u32 = VIEW_PAGES.trailing_zeros();
 /// Trace views a frame at most (each culls the drawn chunks and seeds its
 /// rays: the per-view cost), and of those, views of background work (pages
-/// next to fresh requests, pages of a coarser cut).
-pub(super) const MAX_VIEWS: usize = 1;
+/// next to fresh requests, pages of a coarser cut). Multiple foreground
+/// views let distinct clipmap levels stream concurrently within the fixed
+/// [`TRACE_PAGES`] budget during planet descent.
+pub(super) const MAX_VIEWS: usize = 4;
 const BACKGROUND_VIEWS: usize = 1;
 /// Frames a page stays asked for after the last request naming it.
 const ASKED_FRAMES: u64 = 30;
@@ -56,6 +58,18 @@ const JUMP: f64 = 0.05;
 /// Frames a new epoch may take to replace the last before it is dropped
 /// anyway (pages the atlas cannot hold never complete it).
 const HANDOVER_FRAMES: u64 = 120;
+/// Dynamic VSM resolution LOD bias thresholds (fraction of the physical page
+/// atlas): raise `lod_bias` only after [`BIAS_RAISE_HOLD_FRAMES`] consecutive
+/// plans where recent demand (last [`RECENT_DEMAND_FRAMES`] heard frames, not
+/// the 30-frame LRU retention window) exceeds [`ATLAS_HIGH_PAGES`] or hits
+/// `out_of_pages`; relax one level after [`BIAS_HOLD_FRAMES`] calm plans below
+/// [`ATLAS_LOW_PAGES`] so transient camera sweeps and orbit-to-ground descent
+/// never ratchet `lod_bias` up or pin it high.
+const ATLAS_HIGH_PAGES: usize = (SUN_OCCLUSION_PHYSICAL as usize * 3) / 4;
+const ATLAS_LOW_PAGES: usize = (SUN_OCCLUSION_PHYSICAL as usize * 3) / 8;
+const RECENT_DEMAND_FRAMES: u64 = 2;
+const BIAS_RAISE_HOLD_FRAMES: u32 = 5;
+const BIAS_HOLD_FRAMES: u32 = 16;
 
 /// Why a resident page is traced again: the terrain under it changed (at
 /// once), or the cut it was traced through has refined since (in the
@@ -243,6 +257,11 @@ pub(super) struct SunPages {
     pub table: Vec<u32>,
     pub dirty_rows: FxHashSet<usize>,
     next_epoch: u64,
+    /// Dynamic minimum clipmap level (VSM resolution LOD bias) keeping the
+    /// active page working set strictly below [`SUN_OCCLUSION_PHYSICAL`].
+    pub lod_bias: u8,
+    bias_pressure_frames: u32,
+    bias_calm_frames: u32,
     pub stats: SunPageStats,
 }
 
@@ -264,6 +283,9 @@ impl SunPages {
             table: vec![0; SUN_OCCLUSION_TABLE_WORDS as usize],
             dirty_rows: FxHashSet::default(),
             next_epoch: 0,
+            lod_bias: 0,
+            bias_pressure_frames: 0,
+            bias_calm_frames: 0,
             stats: SunPageStats::default(),
         }
     }
@@ -340,8 +362,9 @@ impl SunPages {
         // asked or not (80 pages): what readers without requests (GI hits,
         // fog) find around the eye at their own footprint.
         let finest = self.finest;
+        let min_level = usize::from(self.lod_bias);
         let e = &mut self.epochs[0];
-        for level in 0..LEVELS {
+        for level in min_level..LEVELS {
             let texel = finest * (level as f64).exp2();
             let (t, _) = e.texel_of(eye, texel);
             let page = t.map(|t| (t >> PAGE_SHIFT) as i32);
@@ -405,7 +428,7 @@ impl SunPages {
                 bits &= bits - 1;
                 let index = w * 32 + b;
                 let level = index / per_level;
-                if level >= LEVELS {
+                if level < usize::from(self.lod_bias) || level >= LEVELS {
                     continue;
                 }
                 let at = index % per_level;
@@ -549,11 +572,57 @@ impl SunPages {
             epochs: self.epochs.len(),
             ..Default::default()
         };
+        let prev_out_of_pages = self.stats.out_of_pages;
         let Some(e) = self.epochs.first_mut() else {
             self.stats = stats;
             return Vec::new();
         };
-        e.asked.retain(|_, f| *f + ASKED_FRAMES >= frame);
+        e.asked
+            .retain(|k, f| *f + ASKED_FRAMES >= frame && k.level >= self.lod_bias);
+        // Dynamic VSM resolution LOD bias driven strictly by recent demand
+        // (anchored to `e.heard`, independent of GPU readback latency) rather
+        // than the 30-frame LRU retention window `e.asked`.
+        let ref_frame = e.heard.unwrap_or(frame);
+        let mut recent_by_level = [0usize; LEVELS];
+        let mut recent_total = 0usize;
+        for (k, &f) in &e.asked {
+            if f + RECENT_DEMAND_FRAMES >= ref_frame {
+                recent_by_level[usize::from(k.level)] += 1;
+                recent_total += 1;
+            }
+        }
+        let pressured = recent_total > ATLAS_HIGH_PAGES || prev_out_of_pages;
+        if pressured && usize::from(self.lod_bias) + 1 < LEVELS {
+            self.bias_calm_frames = 0;
+            self.bias_pressure_frames += 1;
+            if self.bias_pressure_frames >= BIAS_RAISE_HOLD_FRAMES {
+                let mut target = self.lod_bias;
+                let mut remaining = recent_total;
+                while usize::from(target) + 1 < LEVELS && remaining > ATLAS_HIGH_PAGES {
+                    remaining = remaining.saturating_sub(recent_by_level[usize::from(target)]);
+                    target += 1;
+                }
+                if prev_out_of_pages && target == self.lod_bias {
+                    target += 1;
+                }
+                self.lod_bias = target;
+                self.bias_pressure_frames = 0;
+                let min_level = self.lod_bias;
+                e.asked.retain(|k, _| k.level >= min_level);
+                e.newly.retain(|k| k.level >= min_level);
+            }
+        } else if self.lod_bias > 0 && recent_total < ATLAS_LOW_PAGES && !prev_out_of_pages {
+            self.bias_pressure_frames = 0;
+            self.bias_calm_frames += 1;
+            if self.bias_calm_frames >= BIAS_HOLD_FRAMES {
+                self.lod_bias -= 1;
+                self.bias_calm_frames = 0;
+            }
+        } else {
+            self.bias_pressure_frames = 0;
+            self.bias_calm_frames = 0;
+        }
+        let lod_bias = self.lod_bias;
         let physical = &self.physical;
         // (class, coarser first, key): 0 missing, 1 changed, 2 next to a
         // fresh request, 3 of a coarser cut.
@@ -571,6 +640,7 @@ impl SunPages {
             }
         }
         let (asked, resident) = (&e.asked, &e.resident);
+        let mut coarse_keys: Vec<PageKey> = Vec::new();
         e.todo.retain(|&key| {
             if !asked.contains_key(&key) {
                 return false;
@@ -585,15 +655,22 @@ impl SunPages {
                     wanted.push((1, std::cmp::Reverse(key.level), key));
                 }
                 Some(Stale::Coarse) => {
-                    if settled {
-                        stats.coarse += 1;
-                        wanted.push((3, std::cmp::Reverse(key.level), key));
-                    }
+                    stats.coarse += 1;
+                    coarse_keys.push(key);
                 }
                 Some(Stale::No) => return false,
             }
             true
         });
+        // Refresh coarse-cut pages only when foreground missing/changed work
+        // is empty (or residency has settled), so refinement refreshes never
+        // starve active camera-descent requests; ortho traces use a
+        // fade-free deterministic cut (`r = -1` in `chunk_draw.wgsl`).
+        if settled || (stats.missing == 0 && stats.stale == 0) {
+            for key in coarse_keys {
+                wanted.push((3, std::cmp::Reverse(key.level), key));
+            }
+        }
         stats.prefetch = near.len();
         wanted.extend(near.into_iter().map(|k| (2, std::cmp::Reverse(k.level), k)));
         // Background work goes by the block with the most of it: a view a
@@ -669,6 +746,7 @@ impl SunPages {
         let rank = |p: u16| {
             let ph = &physical[p as usize];
             let rank = match ph.owner {
+                Some((id, key)) if id == current && key.level < lod_bias => 3,
                 None => 2,
                 Some((id, _)) if id != current => 1,
                 _ => 0,
@@ -681,7 +759,9 @@ impl SunPages {
             (0..SUN_OCCLUSION_PHYSICAL as u16)
                 .filter(|&p| {
                     let ph = &physical[p as usize];
-                    ph.owner.is_none_or(|(id, _)| id != current) || ph.used + KEEP_FRAMES < frame
+                    ph.owner
+                        .is_none_or(|(id, key)| id != current || key.level < lod_bias)
+                        || ph.used + KEEP_FRAMES < frame
                 })
                 .collect()
         };
@@ -812,6 +892,7 @@ pub(super) fn frame(
     finest: f64,
     epochs: &[EpochGrid],
     nears: &[(u64, f64)],
+    lod_bias: u8,
     eye: DVec3,
 ) -> (SunOcclusionFrame, Vec<f32>) {
     let current_id = epochs.first().map_or(u64::MAX, |e| e.id);
@@ -830,11 +911,14 @@ pub(super) fn frame(
         ],
         ..Default::default()
     };
-    for (out, e) in frame.epochs.iter_mut().zip(epochs) {
+    for (ei, (out, e)) in frame.epochs.iter_mut().zip(epochs).enumerate() {
         let [right, down, forward] = e.axes.map(|a| a.as_vec3());
+        // `epochs[0].down.w` carries the planner's dynamic minimum clipmap
+        // level (unused by other plugins; read by `chunk_draw.wgsl`).
+        let bias = if ei == 0 { f32::from(lod_bias) } else { 0.0 };
         *out = SunOcclusionEpoch {
             right: right.extend((e.slot + 1) as f32).to_array(),
-            down: down.extend(0.0).to_array(),
+            down: down.extend(bias).to_array(),
             forward: forward.extend(0.0).to_array(),
             levels: std::array::from_fn(|level| {
                 let (t, f) = e.texel_of(eye, texel(finest, level));
@@ -883,6 +967,7 @@ pub(super) struct Planned {
     pub windows: Vec<Window>,
     pub epochs: Vec<EpochGrid>,
     pub rows: Vec<(usize, Vec<u32>)>,
+    pub lod_bias: u8,
     pub stats: SunPageStats,
     /// Whether its inputs' residency was settled (`PlanJob::settled`): only
     /// such a plan has queued the pages a settled cut traces again.
@@ -920,6 +1005,7 @@ pub(super) struct SunPlanner {
     pub epochs: Vec<EpochGrid>,
     /// Each physical page's epoch and near plane, as last traced.
     nears: Vec<(u64, f64)>,
+    pub lod_bias: u8,
     pub stats: SunPageStats,
     /// Whether the plan taken last was made for a settled residency
     /// ([`Planned::settled`]): its stats then count the pages a settled cut
@@ -962,6 +1048,7 @@ impl SunPlanner {
                         windows,
                         epochs: pages.epochs.iter().map(|e| e.grid).collect(),
                         rows: pages.take_rows(),
+                        lod_bias: pages.lod_bias,
                         stats: pages.stats,
                         settled: job.settled,
                         parts: [t0, t1 - t0, clock.elapsed().as_secs_f64() * 1e3 - t1],
@@ -991,6 +1078,7 @@ impl SunPlanner {
             next: None,
             epochs: Vec::new(),
             nears: vec![(u64::MAX, 0.0); SUN_OCCLUSION_PHYSICAL as usize],
+            lod_bias: 0,
             stats: SunPageStats::default(),
             planned_settled: false,
             spare: Vec::new(),
@@ -1083,6 +1171,7 @@ impl SunPlanner {
         };
         self.in_flight = false;
         self.epochs.clone_from(&planned.epochs);
+        self.lod_bias = planned.lod_bias;
         self.stats = planned.stats;
         self.planned_settled = planned.settled;
         self.spare.append(&mut planned.spent);
@@ -1119,7 +1208,7 @@ impl SunPlanner {
 
     /// The frame for the eye at `eye` ([`frame`]).
     pub fn frame(&self, eye: DVec3) -> (SunOcclusionFrame, Vec<f32>) {
-        frame(self.finest, &self.epochs, &self.nears, eye)
+        frame(self.finest, &self.epochs, &self.nears, self.lod_bias, eye)
     }
 }
 
@@ -1385,7 +1474,7 @@ mod tests {
             let _ = pages.take_rows();
             let t4 = Instant::now();
             let grids: Vec<EpochGrid> = pages.epochs.iter().map(|e| e.grid).collect();
-            let _ = super::frame(pages.finest, &grids, &nears, eye);
+            let _ = super::frame(pages.finest, &grids, &nears, pages.lod_bias, eye);
             let t5 = Instant::now();
             if frame >= frames / 2 {
                 for (p, d) in parts
@@ -1401,5 +1490,131 @@ mod tests {
             "planner ms a frame: asked {:.3} invalidate {:.3} plan {:.3} frame+begin {:.3}; resident {} asked {} missing {} coarse {}",
             parts[0], parts[1], parts[2], parts[3], s.resident, s.asked, s.missing, s.coarse
         );
+    }
+
+    #[test]
+    fn lod_bias_caps_working_set_under_atlas_pressure() {
+        let mut pages = SunPages::new(0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        pages.begin(0, eye, sun);
+        let eye_pages = pages.eye_pages(eye);
+        let epoch = pages.current().unwrap().id;
+        // Ask for 60x60 = 3600 level-0 pages (> ATLAS_HIGH_PAGES = 3072).
+        let mut words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dy in -30i32..30 {
+            for dx in -30i32..30 {
+                let bit = ((WINDOW / 2 + dy) * WINDOW + WINDOW / 2 + dx) as usize;
+                words[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        // Sustained pressure strictly below BIAS_RAISE_HOLD_FRAMES must not raise.
+        for frame in 0..u64::from(BIAS_RAISE_HOLD_FRAMES - 1) {
+            pages.begin(frame, eye, sun);
+            pages.asked(
+                &Asking {
+                    epoch,
+                    frame,
+                    eye_pages,
+                },
+                &words,
+            );
+            pages.plan(frame, false);
+            assert_eq!(
+                pages.lod_bias, 0,
+                "transient pressure must not overshoot lod_bias"
+            );
+        }
+        // On the BIAS_RAISE_HOLD_FRAMES-th consecutive pressured plan, raise to 1.
+        let raise_frame = u64::from(BIAS_RAISE_HOLD_FRAMES - 1);
+        pages.begin(raise_frame, eye, sun);
+        pages.asked(
+            &Asking {
+                epoch,
+                frame: raise_frame,
+                eye_pages,
+            },
+            &words,
+        );
+        pages.plan(raise_frame, false);
+        assert_eq!(pages.lod_bias, 1, "sustained pressure raises lod_bias");
+        assert!(
+            pages.stats.asked <= ATLAS_HIGH_PAGES,
+            "level-0 requests dropped after raising lod_bias: {}",
+            pages.stats.asked
+        );
+        // Relax promptly back to 0 once recent demand drops below ATLAS_LOW_PAGES
+        // (even while older frames' asked entries remain in the 30-frame window).
+        let start = u64::from(BIAS_RAISE_HOLD_FRAMES);
+        let calm_words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for frame in start..=(start + RECENT_DEMAND_FRAMES + u64::from(BIAS_HOLD_FRAMES) + 2) {
+            pages.begin(frame, eye, sun);
+            pages.asked(
+                &Asking {
+                    epoch,
+                    frame,
+                    eye_pages,
+                },
+                &calm_words,
+            );
+            pages.plan(frame, false);
+        }
+        assert_eq!(
+            pages.lod_bias, 0,
+            "calm frames relax lod_bias promptly back to 0"
+        );
+    }
+
+    #[test]
+    fn lod_bias_ignores_stale_30_frame_union_when_recent_demand_is_low() {
+        let mut pages = SunPages::new(0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        pages.begin(0, eye, sun);
+        let eye_pages = pages.eye_pages(eye);
+        let epoch = pages.current().unwrap().id;
+        // Frame 0 sweeps across 3600 level-0 pages (kept for ASKED_FRAMES = 30).
+        let mut big = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dy in -30i32..30 {
+            for dx in -30i32..30 {
+                let bit = ((WINDOW / 2 + dy) * WINDOW + WINDOW / 2 + dx) as usize;
+                big[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        pages.asked(
+            &Asking {
+                epoch,
+                frame: 0,
+                eye_pages,
+            },
+            &big,
+        );
+        pages.plan(0, false);
+        // Subsequent frames ask for only 100 pages (stale 30-frame union stays
+        // > ATLAS_HIGH_PAGES, yet recent demand is well below ATLAS_LOW_PAGES).
+        let mut small = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dy in -5i32..5 {
+            for dx in -5i32..5 {
+                let bit = ((WINDOW / 2 + dy) * WINDOW + WINDOW / 2 + dx) as usize;
+                small[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        for frame in 1..=12u64 {
+            pages.begin(frame, eye, sun);
+            pages.asked(
+                &Asking {
+                    epoch,
+                    frame,
+                    eye_pages,
+                },
+                &small,
+            );
+            pages.plan(frame, false);
+            assert!(!pages.stats.out_of_pages);
+            assert_eq!(
+                pages.lod_bias, 0,
+                "stale LRU entries must not trigger lod_bias on frame {frame}"
+            );
+        }
     }
 }

@@ -1,7 +1,6 @@
 //! A sculpt stroke's undo step: the edits it appended to each terrain's
 //! edit journal (a plugin undo step, `ui_level_editor::extend::ExtensionUndo`).
-//! Retaining only that appended range avoids cloning the terrain's complete
-//! component (and its accumulated edit history) on every stroke.
+//! Undo takes those edits out by name, so the ones others made since stay.
 
 use ui_level_editor::extend::ExtensionUndo;
 use ui_level_editor::scene_edit::ObjectId;
@@ -18,10 +17,9 @@ pub(crate) struct VoxelEditJournalEntry {
     pub(crate) id: ObjectId,
     /// The terrain component instance itself (Pulsar-Native#1035).
     pub(crate) instance: engine_backend::scene::attachments::ComponentInstanceId,
-    pub(crate) before_len: usize,
-    pub(crate) before_revision: u64,
     pub(crate) edits: Vec<voxel_component::data::VoxelBrushEdit>,
-    pub(crate) after_revision: u64,
+    /// Their names while they are in the journal.
+    pub(crate) keys: Vec<voxel_component::data::EditKey>,
 }
 
 impl VoxelEditJournal {
@@ -30,11 +28,11 @@ impl VoxelEditJournal {
         self.entries.iter().map(|entry| entry.id.clone()).collect()
     }
 
-    /// Pop the stroke's edits (`redo`: append them again), through the
+    /// Remove the stroke's edits (`redo`: append them again), through the
     /// terrain component's edit journal.
-    fn apply(&self, scene: &mut SceneDomain, redo: bool) -> bool {
+    fn apply(&mut self, scene: &mut SceneDomain, redo: bool) -> bool {
         let mut world = scene.world_mut();
-        for entry in &self.entries {
+        for entry in &mut self.entries {
             let Some(entity) =
                 engine_backend::scene::attachments::instance_by_id(&world, entry.instance)
             else {
@@ -45,24 +43,13 @@ impl VoxelEditJournal {
                 return false;
             };
             if redo {
-                if terrain.edits.len() != entry.before_len {
-                    return false;
-                }
-                terrain.edits.extend(entry.edits.iter().cloned());
-                terrain.source_revision = entry.after_revision;
-            } else {
-                // Edits folded into the journal's base (a save) are no
-                // longer undoable.
-                if terrain.edits.len() < entry.before_len + entry.edits.len()
-                    || terrain.edits.base_len() > entry.before_len
-                {
-                    return false;
-                }
-                while terrain.edits.len() > entry.before_len {
-                    terrain.edits.pop();
-                }
-                terrain.source_revision = entry.before_revision;
+                let before = terrain.edits.len();
+                terrain.edits.extend(entry.edits.iter().copied());
+                entry.keys = terrain.edits.keys_from(before);
+            } else if !terrain.edits.remove(&entry.keys) {
+                return false;
             }
+            terrain.source_revision = terrain.source_revision.wrapping_add(1);
         }
         true
     }
