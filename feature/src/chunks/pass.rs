@@ -794,6 +794,9 @@ impl ChunkPass {
         }
         self.stats = {
             helio_core::cpu_scope!("VoxelChunks: update");
+            if let Some(seconds) = interval {
+                world.set_frame_seconds(seconds);
+            }
             world.update(
                 encoder,
                 residency_eye,

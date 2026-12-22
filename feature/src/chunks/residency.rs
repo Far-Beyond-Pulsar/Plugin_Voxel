@@ -2251,6 +2251,8 @@ pub struct Worker {
     /// Structural events and frames of ray reports submitted so far.
     events_sent: u64,
     reports_sent: u64,
+    /// The volumes of the job under way.
+    planning: Vec<u16>,
 }
 
 impl Worker {
@@ -2362,6 +2364,7 @@ impl Worker {
             changes: Vec::new(),
             events_sent: 0,
             reports_sent: 0,
+            planning: Vec::new(),
         }
     }
 
@@ -2410,6 +2413,11 @@ impl Worker {
         self.busy
     }
 
+    /// Whether a plan for volume `volume` is still to come.
+    pub fn plans(&self, volume: u16) -> bool {
+        self.planning.contains(&volume)
+    }
+
     /// Plan every volume of `volumes` for `frame` (`reports` frames of ray
     /// reports among their events), unless a job is under way.
     pub fn submit(&mut self, frame: u64, reports: &mut u64, volumes: Vec<VolumeJob>) {
@@ -2422,6 +2430,7 @@ impl Worker {
             .filter(|e| e.structural())
             .count() as u64;
         self.reports_sent += std::mem::take(reports);
+        self.planning.extend(volumes.iter().map(|v| v.volume));
         let sent = self.jobs.send(Job {
             events_seen: self.events_sent,
             reports_seen: self.reports_sent,
@@ -2444,6 +2453,7 @@ impl Worker {
         }
         self.stopped = true;
         self.busy = true;
+        self.planning.clear();
     }
 
     /// The finished plans, if any.
@@ -2455,6 +2465,7 @@ impl Worker {
         match results.try_recv() {
             Ok(plans) => {
                 self.busy = false;
+                self.planning.clear();
                 Some(plans)
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -2482,8 +2493,8 @@ impl Worker {
     }
 }
 
-/// Frames a node must go unvisited before eviction: longer than a fade
-/// between levels (`drawn::FADE_FRAMES`) and a plan's lag.
+/// Frames a node must go unvisited before eviction: longer than a plan's
+/// lag (one still fading out is kept past it: `ChunkWorld::update`).
 const IDLE_FRAMES: u64 = 32;
 
 /// Nodes released for age a plan at most (`PlanConfig::release_frames`):

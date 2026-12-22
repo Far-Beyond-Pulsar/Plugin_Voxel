@@ -445,7 +445,8 @@ struct DrawParams {
     /// Chunk table slots - 1, base cells per face edge, boxes holding the
     /// eye, frame.
     table: [u32; 4],
-    /// The eye in noise-domain units: integer part, fraction.
+    /// The eye in noise-domain units: integer part (its w: the fades'
+    /// clock, `drawn::fade_ticks`), fraction.
     eye_domain: [i32; 4],
     eye_domain_frac: [f32; 4],
     /// Up at the eye (xyz) and the eye's distance from the planet's
@@ -1976,6 +1977,10 @@ pub struct ChunkWorld {
     plan_made: (u64, f64, [f64; 3], usize),
     /// Footprints whose columns are on the GPU, and this update's frame.
     frame_now: u64,
+    /// The clock switches between levels fade by (`drawn::fade_ticks`), and
+    /// the last frame's length ([`Self::set_frame_seconds`]).
+    fade_clock: u64,
+    frame_seconds: f64,
     /// Generated nodes with a chunk, and their layers by footprint.
     nodes: FxHashMap<NodeKey, Resident>,
     footprint_nodes: FxHashMap<Footprint, Vec<i32>>,
@@ -2422,7 +2427,7 @@ fn draw_source(plane: bool, counting: bool) -> String {
                 ""
             },
         )
-        .replace("FADE_FRAMES", &drawn::FADE_FRAMES.to_string())
+        .replace("FADE_TICKS", &drawn::FADE_TICKS.to_string())
         .replace("PLANE_WORLD", if plane { "true" } else { "false" })
         .replace("SCENE_MATERIALS", scene::STUB)
 }
@@ -3013,6 +3018,8 @@ impl ChunkWorld {
             planned: None,
             plan_made: (0, 0.0, [0.0; 3], 0),
             frame_now: 0,
+            fade_clock: 0,
+            frame_seconds: drawn::FADE_SECONDS / 16.0,
             nodes: Default::default(),
             footprint_nodes: Default::default(),
             held: Default::default(),
@@ -4141,6 +4148,12 @@ impl ChunkWorld {
         self.planner_restarts
     }
 
+    /// The next updates' frames are `seconds` long (a 64th of a second until
+    /// said): what switches between levels fade by.
+    pub fn set_frame_seconds(&mut self, seconds: f64) {
+        self.frame_seconds = seconds;
+    }
+
     /// One frame of residency for an eye at world point `eye` moving at
     /// `velocity` (world) and looking along `view`, recorded into `encoder`
     /// (submit it before the next update): take back finished generation
@@ -4165,6 +4178,7 @@ impl ChunkWorld {
         }
         self.claim_timing(frame);
         self.frame_now = frame;
+        self.fade_clock += drawn::fade_ticks(self.frame_seconds);
         if self.worker.stopped() && self.planner_restarts < MAX_PLANNER_RESTARTS {
             self.restart_planner();
         }
@@ -4454,6 +4468,13 @@ impl ChunkWorld {
             let Some(mut vol) = self.take_volume(key.volume) else {
                 continue;
             };
+            // Still on screen, fading out: a later plan evicts it.
+            if self.drawn_set.is_fading(key) {
+                vol.events.push(residency::Event::Generated(key));
+                stats.evictions_deferred += 1;
+                self.put_volume(vol);
+                continue;
+            }
             // An edited chunk to keep past this frame's packs stays resident
             // (the planner told so: it is evicted again, packed, by a later
             // plan) rather than lost to generating again from the history.
@@ -4679,7 +4700,7 @@ impl ChunkWorld {
             // No volume: evictions wait for one.
             self.dropped = evictions;
             lap(&mut stats, 3);
-            return self.finish_update(encoder, stats, added, removed, frame, unseen);
+            return self.finish_update(encoder, stats, added, removed, unseen);
         };
         self.gen_turn = next_turn;
         self.primary_gen_streak = next_streak;
@@ -4843,8 +4864,10 @@ impl ChunkWorld {
                 )
             });
             batch.restored = restores.jobs.len();
-            if !czs.is_empty()
-                && self.queue_footprint(
+            // One that has to wait (for its candidate blocks) lets the next
+            // ones go on.
+            if !czs.is_empty() {
+                self.queue_footprint(
                     &mut vol,
                     fp,
                     &czs,
@@ -4852,8 +4875,9 @@ impl ChunkWorld {
                     &mut readback,
                     &mut evictions,
                     &mut stats,
-                ) < czs.len()
-            {
+                );
+            }
+            if stats.out_of_slots || vol.blocks.full() {
                 break;
             }
             at = end;
@@ -4964,7 +4988,7 @@ impl ChunkWorld {
         }
         // The frame's candidate block jobs and its computed footprints'
         // block tables.
-        let block_jobs = if vol.has_features && computed_count > 0 {
+        let block_jobs = if vol.has_features {
             helio_core::cpu_scope!("VoxelChunks: generate: feature blocks");
             let computed = tile_jobs[..computed_count].iter().map(|t| Footprint {
                 volume: vol.index,
@@ -4983,12 +5007,14 @@ impl ChunkWorld {
                     bytemuck::cast_slice(&jobs),
                 );
             }
-            self.uploads.write(
-                encoder,
-                &vol.feature_blocks,
-                words(candidates::TILES_AT),
-                bytemuck::cast_slice(&tiles),
-            );
+            if !tiles.is_empty() {
+                self.uploads.write(
+                    encoder,
+                    &vol.feature_blocks,
+                    words(candidates::TILES_AT),
+                    bytemuck::cast_slice(&tiles),
+                );
+            }
             if !slots.is_empty() {
                 self.uploads.write(
                     encoder,
@@ -5209,7 +5235,7 @@ impl ChunkWorld {
         self.free_slots.extend(evictions);
         drop(record_scope);
         lap(&mut stats, 3);
-        self.finish_update(encoder, stats, added, removed, frame, unseen)
+        self.finish_update(encoder, stats, added, removed, unseen)
     }
 
     /// The end of [`Self::update`]: kept chunks' counts, this frame's drawn
@@ -5221,7 +5247,6 @@ impl ChunkWorld {
         mut stats: UpdateStats,
         added: Vec<(NodeKey, Kind)>,
         removed: Vec<NodeKey>,
-        frame: u64,
         unseen: bool,
     ) -> UpdateStats {
         helio_core::cpu_scope!("VoxelChunks: finish update");
@@ -5230,6 +5255,7 @@ impl ChunkWorld {
             stats.cpu_ms[i] = clock.elapsed().as_secs_f64() * 1e3;
             clock = std::time::Instant::now();
         };
+        let now = self.fade_clock;
         stats.kept_chunks = self.kept.len();
         stats.kept_bytes = self.kept_bytes;
         // 4. This frame's drawn nodes and the table entries that changed. The ground
@@ -5272,10 +5298,10 @@ impl ChunkWorld {
             let due: Vec<NodeKey> = self
                 .ground_later
                 .iter()
-                .filter(|(at, k)| *at <= frame && k.volume == volume)
+                .filter(|(at, k)| *at <= now && k.volume == volume)
                 .map(|(_, k)| *k)
                 .collect();
-            self.ground_later.retain(|(at, _)| *at > frame);
+            self.ground_later.retain(|(at, _)| *at > now);
             for key in changed.iter().chain(&due) {
                 self.ground_changes
                     .push(world_box(node_box(&grid, *key), &transform));
@@ -5284,7 +5310,7 @@ impl ChunkWorld {
                 changed
                     .iter()
                     .chain(&finer)
-                    .map(|k| (frame + drawn::FADE_FRAMES + 1, *k)),
+                    .map(|k| (now + drawn::FADE_TICKS + 1, *k)),
             );
             // A world nothing asks to draw keeps few: past a bound, the oldest go.
             if self.ground_changes.len() > GROUND_CHANGES {
@@ -5371,7 +5397,7 @@ impl ChunkWorld {
             }
         }
         self.drawn_set
-            .update(&added, &removed, &self.changed_nodes, frame, chunk_of);
+            .update(&added, &removed, &self.changed_nodes, now, chunk_of);
         self.sync_chunk_table_capacity();
         for (key, _) in &added {
             if let Some(c) = self.nodes.get_mut(key) {
@@ -6157,7 +6183,7 @@ impl ChunkWorld {
             ],
             eye_domain: {
                 let d = (eye / crate::grid::DOMAIN_UNIT).floor();
-                [d.x as i32, d.y as i32, d.z as i32, 0]
+                [d.x as i32, d.y as i32, d.z as i32, self.fade_clock as i32]
             },
             eye_domain_frac: {
                 let d = eye / crate::grid::DOMAIN_UNIT;
