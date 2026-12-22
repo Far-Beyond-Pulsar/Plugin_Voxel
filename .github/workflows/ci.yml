@@ -148,12 +148,13 @@ jobs:
       # render real frames; run those on a GPU machine. The tests load the
       # implementation libraries at run time, which `cargo nextest` alone does
       # not build: they are built first, with the same package selection
-      # (Pulsar's ci.yml, `IMPL`).
+      # (Pulsar's ci.yml, `IMPL`) and with `telemetry`, which the examples
+      # turn on for SceneDB's API (as Pulsar's examples step does).
       - name: Tests
         working-directory: pulsar
         timeout-minutes: 60
         env:
-          IMPL: -p scenedb_impl -p profiling_impl -p pulsar_workspace_hack --features scenedb_impl/gpu
+          IMPL: -p scenedb_impl -p profiling_impl -p pulsar_workspace_hack --features scenedb_impl/telemetry
         run: |
           # shellcheck disable=SC2086 # lists of arguments, left unquoted to split
           cargo build $PACKAGES $IMPL $ROOT_FEATURES --lib --tests
