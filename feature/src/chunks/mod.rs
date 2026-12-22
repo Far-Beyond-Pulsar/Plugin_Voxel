@@ -1266,6 +1266,9 @@ struct TimingSlot {
     ready: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// Chunks a measure of the pages a chunk takes is made of, at least.
+const MEASURED_SLOTS: usize = 256;
+
 /// One frame's generation results on their way back from the GPU.
 struct Readback {
     buffer: helio_core::gpu_cache::PooledBuffer,
@@ -1275,6 +1278,8 @@ struct Readback {
     chunks: Vec<(NodeKey, u32, u64)>,
     /// Leaf pool growths when recorded.
     leaf_growths: u32,
+    /// Slots chunks hold once it is done.
+    slots: usize,
 }
 
 /// What [`ChunkWorld::update`] did.
@@ -1756,8 +1761,10 @@ pub struct ChunkWorld {
     /// Chunks built without some detail pages (their leaves draw their
     /// pairs): generated again once the pool grows.
     detail_starved: FxHashSet<NodeKey>,
-    /// Free leaf pages when last read back.
+    /// Free leaf pages when last read back, and the pages a chunk took of
+    /// at least `MEASURED_SLOTS` (0: not measured yet).
     free_pages_seen: u64,
+    chunk_pages: f64,
     /// The volumes, by index (`VolumeId`); the primary one (foliage's
     /// ground, GI probes); those its planner does not know yet; nodes of
     /// removed ones still drawn.
@@ -2748,6 +2755,7 @@ impl ChunkWorld {
             detail_overflow_seen: None,
             detail_starved: FxHashSet::default(),
             free_pages_seen: leaf_capacity / LEAF_PAGE,
+            chunk_pages: 0.0,
             volumes: Vec::new(),
             primary: None,
             anchors: Vec::new(),
@@ -3861,6 +3869,11 @@ impl ChunkWorld {
                     .filter(|_| r.leaf_growths == self.leaf_growths)
                 {
                     self.free_pages_seen = free.max(0) as u64;
+                    if r.slots >= MEASURED_SLOTS {
+                        let pages = self.leaf_capacity / LEAF_PAGE;
+                        let used = pages.saturating_sub(self.free_pages_seen);
+                        self.chunk_pages = used as f64 / r.slots as f64;
+                    }
                 }
                 if let [given, overflow, taken, capacity] =
                     words.get(at + 2..at + 6).unwrap_or_default()
@@ -3968,13 +3981,8 @@ impl ChunkWorld {
         // a frame generates before the last one's evictions are back; and
         // what the most leaf pages hold at the pages chunks take.
         let mut budget = self.max_chunks - 2 * CHUNK_BATCH.min(self.max_chunks / 4);
-        let pages = self.leaf_capacity / LEAF_PAGE;
-        let used = pages.saturating_sub(self.free_pages_seen);
-        if used * 4 > pages {
-            let held = self.nodes.len() as f64 / used as f64;
-            let most = (self.leaf_max / LEAF_PAGE) as f64 * 0.9;
-            budget = budget.min((held * most) as usize);
-        }
+        let most = (self.leaf_max / LEAF_PAGE) as f64 * 0.9;
+        budget = budget.min((most / self.chunk_pages) as usize);
         // The eye in each volume's frame, its view and its motion relative
         // to it.
         let now = std::time::Instant::now();
@@ -4095,6 +4103,7 @@ impl ChunkWorld {
             footprints: Vec::new(),
             chunks: Vec::new(),
             leaf_growths: self.leaf_growths,
+            slots: 0,
         };
         // The frame's generation: `footprints_per_frame` footprints at most
         // and, with a time budget, the measured cost of their columns and
@@ -4550,6 +4559,7 @@ impl ChunkWorld {
                 tiles + chunks + 8,
                 16,
             );
+            readback.slots = self.slot_capacity - self.free_slots.len() - evictions.len();
             self.pending = Some(readback);
         }
         // Slots evicted now are reused from the next frame.
