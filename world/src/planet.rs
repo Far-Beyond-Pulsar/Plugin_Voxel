@@ -1534,7 +1534,7 @@ impl Planet {
         for brush in self
             .large_brushes(face, i, j, None, 0)
             .iter()
-            .chain(&Self::face_brushes(&self.edits.recent, face, i, j, None, 0))
+            .chain(&self.face_brushes(&self.edits.recent, face, i, j, None, 0))
         {
             // Half cells, a cell's centre at an odd one.
             sampled.push((brush.k_lo.div_euclid(2), brush.k_hi.div_euclid(2) + 1));
