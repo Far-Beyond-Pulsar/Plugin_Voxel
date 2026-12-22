@@ -34,7 +34,7 @@ struct DrawParams {
     debug: vec4<u32>, // x: colour by level
     table: vec4<u32>, // x: chunk table slots - 1; y: base cells per face edge; z: drawn chunks; w: frame
     // The eye in noise-domain units (`grid::DOMAIN_UNIT`, planet-centred):
-    // integer part, fraction.
+    // integer part (its w: the fades' clock), fraction.
     eye_domain: vec4<i32>,
     eye_domain_frac: vec4<f32>,
     // Up at the eye (xyz; a plane's +y) and the eye's radius (w).
@@ -1045,16 +1045,16 @@ fn ray_distance(world: vec3<f32>) -> f32 {
 // What a pixel with dither `r` does at a tile of `state` (`drawn::choice`):
 // 1 shows it, 0 looks finer (an ancestor, or the coarse side of a switch
 // between levels this pixel does not show), 2 coarser (the fine side).
-// A fading tile's state holds its first frame: the fade's progress q (of
-// 1024) comes from this frame's.
+// A fading tile's state holds the fade clock's tick it began at: the fade's
+// progress q (of 1024) comes from this frame's tick (`eye_domain.w`).
 fn choice(state: i32, r: i32) -> i32 {
     if state < 2 { return state; }
     let f = state - 2;
     // `r < 0`: deterministic cut for orthographic sun-occlusion pages (never
     // bake a cross-fade dither into the R32Float depth atlas).
     if r < 0 { return select(select(2, 0, (f & 2) != 0), 1, (f & 1) != 0); }
-    let elapsed = (params.table.w - u32(f >> 2u)) & 0xfffffu;
-    let q = i32(min(elapsed * 1024u / FADE_FRAMESu, 1024u));
+    let elapsed = (u32(params.eye_domain.w) - u32(f >> 2u)) & 0xfffffu;
+    let q = i32(min(elapsed * 1024u / FADE_TICKSu, 1024u));
     if (r < q) == ((f & 1) != 0) { return 1; }
     return select(2, 0, (f & 2) != 0);
 }

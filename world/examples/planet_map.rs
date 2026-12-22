@@ -1,6 +1,6 @@
 //! Maps of the default planet (Earth's stack): the whole planet
 //! (equirectangular) and regional views, shaded relief over the ground's
-//! materials, as PNGs.
+//! materials, as PNGs in OUT_DIR (a folder that exists; default here).
 //!
 //! cargo run -p helio-voxel-world --release --example planet_map -- OUT_DIR [lat,lon,km ...]
 //!
@@ -128,8 +128,7 @@ fn level_for(planet: &Planet, pixel_m: f64) -> u32 {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let out = std::path::PathBuf::from(args.next().unwrap_or("planet_map".into()));
-    std::fs::create_dir_all(&out).expect("output directory");
+    let out = std::path::PathBuf::from(args.next().unwrap_or(".".into()));
     let args: Vec<String> = args.collect();
     let started = std::time::Instant::now();
     let stack: helio_voxel_world::layers::TerrainLayers = std::env::var("HELIO_PLANET_MAP_LAYERS")

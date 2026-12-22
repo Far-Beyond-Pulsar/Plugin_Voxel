@@ -112,13 +112,16 @@ impl VoxelKeptChunks {
 /// saw millions of edits is saved and loaded by what it holds. The edits
 /// after the base are listed; the base's are not and cannot be undone.
 ///
-/// Edits belong to the terrain they were made on: `terrain` is that
-/// terrain's fingerprint (form, voxel size, generator, seed and settings;
-/// 0 before any). Another terrain starts with no edits ([`Self::made_on`]).
+/// Edits belong to the grid their positions are on: `grid` is its
+/// fingerprint (form, size and voxel size; 0 before any). They stay when the
+/// ground under them changes (another seed, layer or setting). A terrain
+/// whose grid changes sets them aside and shows those it has for the new one,
+/// none at first ([`Self::on_grid`]): changing back finds them again.
 ///
 /// A save may keep a renderer's chunks of the journal's edits with it
 /// ([`Self::keep_chunks`]); any change of the edits drops them.
-/// Serialized as `{"terrain": .., "base": .., "edits": [..], "kept": ..}`.
+/// Serialized as `{"grid": .., "base": .., "edits": [..], "kept": ..,
+/// "aside": [..]}`.
 #[derive(Clone, Default)]
 pub struct VoxelEditJournal {
     base: Option<std::sync::Arc<VoxelEditBase>>,
@@ -128,7 +131,10 @@ pub struct VoxelEditJournal {
     chunks: Vec<std::sync::Arc<Vec<(VoxelBrushEdit, u64)>>>,
     /// Every edit, the base's included.
     len: usize,
-    terrain: u64,
+    grid: u64,
+    /// The edits of the other grids the terrain had (each with some, none
+    /// with edits set aside of its own).
+    aside: std::sync::Arc<Vec<VoxelEditJournal>>,
 }
 
 /// FNV-1a over an edit, continuing `seed`.
@@ -234,7 +240,7 @@ impl VoxelEditJournal {
     }
     /// Whether `prefix` is this journal's beginning (O(1), by hash).
     pub fn starts_with(&self, prefix: &VoxelEditJournal) -> bool {
-        prefix.terrain == self.terrain
+        prefix.grid == self.grid
             && prefix.len <= self.len
             && self
                 .prefix_hash(prefix.len)
@@ -276,45 +282,64 @@ impl VoxelEditJournal {
     pub fn kept_chunks(&self) -> Option<&VoxelKeptChunks> {
         self.kept.as_deref()
     }
-    /// Fingerprint of the terrain the edits were made on (0: none yet).
-    pub fn terrain(&self) -> u64 {
-        self.terrain
+    /// Fingerprint of the grid the edits are on (0: none yet).
+    pub fn grid(&self) -> u64 {
+        self.grid
     }
-    /// Make the journal belong to `terrain`: edits made on another terrain
-    /// are dropped (they would land on ground that is not there); a journal
-    /// with no terrain yet adopts it. Returns how many edits were dropped.
-    pub fn made_on(&mut self, terrain: u64) -> usize {
-        if self.terrain == terrain {
-            return 0;
+    /// Edits set aside for other grids ([`Self::on_grid`]).
+    pub fn set_aside(&self) -> usize {
+        self.aside.iter().map(Self::len).sum()
+    }
+    /// Put the journal on `grid`: the edits of another are set aside (they
+    /// would land somewhere else) and those set aside for this one are back.
+    /// A journal with no grid yet adopts it. Returns whether its edits
+    /// changed.
+    pub fn on_grid(&mut self, grid: u64) -> bool {
+        if self.grid == grid {
+            return false;
         }
-        if self.terrain == 0 {
-            self.terrain = terrain;
-            return 0;
+        if self.grid == 0 {
+            self.grid = grid;
+            return false;
         }
-        let dropped = self.len;
-        *self = Self {
-            terrain,
-            ..Self::default()
-        };
-        dropped
+        let mut aside = std::mem::take(&mut self.aside).to_vec();
+        let back = aside
+            .iter()
+            .position(|journal| journal.grid == grid)
+            .map(|at| aside.remove(at));
+        let left = std::mem::replace(
+            self,
+            back.unwrap_or_else(|| Self {
+                grid,
+                ..Self::default()
+            }),
+        );
+        let changed = !left.is_empty() || !self.is_empty();
+        if !left.is_empty() {
+            aside.push(left);
+        }
+        self.aside = aside.into();
+        changed
     }
 }
 
 impl PartialEq for VoxelEditJournal {
-    /// Equal length and equal prefix hash (O(1)).
+    /// Equal length and equal prefix hash, on every grid (O(1) each).
     fn eq(&self, other: &Self) -> bool {
-        self.terrain == other.terrain
+        self.grid == other.grid
             && self.len == other.len
             && self.prefix_hash(self.len) == other.prefix_hash(other.len)
+            && self.aside == other.aside
     }
 }
 
 impl std::fmt::Debug for VoxelEditJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoxelEditJournal")
-            .field("terrain", &self.terrain)
+            .field("grid", &self.grid)
             .field("base", &self.base_len())
             .field("len", &self.len)
+            .field("set_aside", &self.set_aside())
             .finish()
     }
 }
@@ -352,14 +377,17 @@ struct SavedKept {
 /// The saved form of a [`VoxelEditJournal`].
 #[derive(Serialize, Deserialize)]
 struct SavedJournal<E> {
+    /// Absent before the journal saw a terrain: it adopts the first.
     #[serde(default)]
-    terrain: u64,
+    grid: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<SavedBase>,
     #[serde(default)]
     edits: E,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<SavedKept>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    aside: Vec<VoxelEditJournal>,
 }
 
 impl Serialize for VoxelEditJournal {
@@ -376,10 +404,11 @@ impl Serialize for VoxelEditJournal {
             chunks: base64::encode(&k.bytes),
         });
         SavedJournal {
-            terrain: self.terrain,
+            grid: self.grid,
             base,
             edits,
             kept,
+            aside: self.aside.to_vec(),
         }
         .serialize(serializer)
     }
@@ -389,7 +418,8 @@ impl<'de> Deserialize<'de> for VoxelEditJournal {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let saved = SavedJournal::<Vec<VoxelBrushEdit>>::deserialize(deserializer)?;
         let mut journal = Self {
-            terrain: saved.terrain,
+            grid: saved.grid,
+            aside: saved.aside.into(),
             ..Self::default()
         };
         if let Some(base) = saved.base {
@@ -493,27 +523,33 @@ mod journal_tests {
 
         let mut a = a;
         assert_eq!(
-            a.made_on(6),
-            0,
-            "a journal without a terrain adopts the first"
+            a.on_grid(6),
+            false,
+            "a journal without a grid adopts the first"
         );
-        assert_eq!((a.terrain(), a.len()), (6, 3000));
-        assert_eq!(
-            a.made_on(7),
-            3000,
-            "edits made on another terrain are dropped"
-        );
-        assert!(a.is_empty() && a.terrain() == 7);
+        assert_eq!((a.grid(), a.len()), (6, 3000));
+        let on_six = a.clone();
+        assert!(a.on_grid(7), "edits of another grid are set aside");
+        assert_eq!((a.grid(), a.len(), a.set_aside()), (7, 0, 3000));
         a.extend((0..3).map(|k| edit(k as f64)));
-        assert_eq!(a.made_on(7), 0);
+        assert!(!a.on_grid(7));
         let json = serde_json::to_value(&a).unwrap();
-        assert_eq!(json["terrain"], 7);
+        assert_eq!(json["grid"], 7);
         assert_eq!(json["edits"].as_array().unwrap().len(), 3);
         let back: VoxelEditJournal = serde_json::from_value(json).unwrap();
         assert_eq!(back, a);
         let mut other = back.clone();
-        other.made_on(8);
+        other.on_grid(8);
         assert!(!other.starts_with(&back) && other != back);
+        // Back on the first grid, from the saved form: its edits again, the
+        // second grid's set aside.
+        other.on_grid(6);
+        assert!(other.starts_with(&on_six) && on_six.starts_with(&other));
+        assert_eq!((other.len(), other.set_aside()), (3000, 3));
+        // On a grid with no edits nothing is kept of it.
+        other.on_grid(9);
+        other.on_grid(7);
+        assert_eq!(other, a);
     }
 
     #[test]

@@ -606,7 +606,9 @@ pub fn validation_sources() -> Vec<(String, String)> {
                             crate::chunks::scene::scene_source(&source, 64),
                         )
                     });
-                    [Some((label.to_string(), source)), textured].into_iter().flatten()
+                    [Some((label.to_string(), source)), textured]
+                        .into_iter()
+                        .flatten()
                 })
                 .map(move |(label, source)| (format!("{label} ({form})"), source))
         })

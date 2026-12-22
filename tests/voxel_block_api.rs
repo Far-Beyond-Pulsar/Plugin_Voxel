@@ -272,10 +272,16 @@ fn moved_and_rotated_terrains_answer_blocks_rays_and_ground_in_world_space() {
     );
     // Rotating local +Y by +90 deg around Z places local (x, y, z) at (100 - y, 25 + x, -40 + z).
     // Local cell (3.05, 1.95, 4.05) is GRASS at world (98.05, 28.05, -35.95).
-    assert_eq!(get(&mut world, entity, [98.05, 28.05, -35.95]), material::GRASS);
+    assert_eq!(
+        get(&mut world, entity, [98.05, 28.05, -35.95]),
+        material::GRASS
+    );
     // Just above local y = 2.0 (world x = 97.95) is AIR until filled.
     set(&mut world, entity, [97.95, 28.05, -35.95], material::BRICK).unwrap();
-    assert_eq!(get(&mut world, entity, [97.95, 28.05, -35.95]), material::BRICK);
+    assert_eq!(
+        get(&mut world, entity, [97.95, 28.05, -35.95]),
+        material::BRICK
+    );
 
     // Raycast along +X toward the tilted plane hits the newly placed brick at local y in [2.0, 2.1].
     let ray_args: Vec<Box<dyn Any>> = vec![
@@ -292,7 +298,10 @@ fn moved_and_rotated_terrains_answer_blocks_rays_and_ground_in_world_space() {
         .unwrap()
         .downcast::<f64>()
         .unwrap();
-    assert!((hit_dist - 7.9).abs() < 0.05, "expected hit near 7.9 m, got {hit_dist}");
+    assert!(
+        (hit_dist - 7.9).abs() < 0.05,
+        "expected hit near 7.9 m, got {hit_dist}"
+    );
 
     // Ground altitude & world-space up at local y = 5.0 (world x = 95.0).
     let alt = *call(
@@ -305,7 +314,10 @@ fn moved_and_rotated_terrains_answer_blocks_rays_and_ground_in_world_space() {
     .unwrap()
     .downcast::<f64>()
     .unwrap();
-    assert!((alt - 3.0).abs() < 0.2, "expected altitude ~3.0 m, got {alt}");
+    assert!(
+        (alt - 3.0).abs() < 0.2,
+        "expected altitude ~3.0 m, got {alt}"
+    );
 
     let up_x = *call(
         &mut world,

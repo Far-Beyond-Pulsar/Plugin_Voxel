@@ -109,8 +109,10 @@ impl CandidateBlocks {
     }
 
     /// The blocks footprint `fp`'s squares span kept for `frame`, a job
-    /// queued for each the pool lacks: false when the frame's jobs or the
-    /// pool have no room for them (then `fp` is not computed this frame).
+    /// queued for each the pool lacks. False when the frame's jobs or the
+    /// pool have no room for them all: `fp` is not computed this frame, and
+    /// what had room is there for the next, so a footprint of more blocks
+    /// than a frame's jobs takes several.
     pub(crate) fn reserve(
         &mut self,
         features: &CompiledFeatures,
@@ -126,10 +128,10 @@ impl CandidateBlocks {
                 missing.push(key);
             }
         }
-        if self.jobs.len() + missing.len() > BLOCK_JOBS {
-            return false;
-        }
         for key in missing {
+            if self.full() {
+                return false;
+            }
             match self.pool.take(key, frame) {
                 None => return false,
                 Some((_, true)) => {}
@@ -142,6 +144,11 @@ impl CandidateBlocks {
             }
         }
         true
+    }
+
+    /// Whether the frame evaluates no more blocks.
+    pub(crate) fn full(&self) -> bool {
+        self.jobs.len() >= BLOCK_JOBS
     }
 
     /// The frame's jobs (taken), and the tables of its computed footprints
@@ -178,5 +185,58 @@ impl CandidateBlocks {
             }
         }
         (std::mem::take(&mut self.jobs), tiles, slots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feature_recipe::FeatureRecipe;
+    use crate::planet::{Planet, PlanetRecipe};
+
+    /// Footprints whose squares span more blocks than a frame evaluates are
+    /// computed after enough frames, whatever order they ask in.
+    #[test]
+    fn a_footprint_of_more_blocks_than_a_frame_evaluates_is_computed() {
+        let mut recipe = FeatureRecipe::earth();
+        // The same growths again, closer together: a dense wood.
+        let narrow: Vec<_> = recipe.spawns.clone();
+        for (n, spawn) in narrow.iter().cycle().take(8).enumerate() {
+            let mut spawn = spawn.clone();
+            spawn.name = format!("{} {n}", spawn.name);
+            spawn.spacing_m = recipe.spawns.last().unwrap().spacing_m;
+            recipe.spawns.push(spawn);
+        }
+        let planet = Planet::new(PlanetRecipe {
+            features: recipe.grow(0.1, 7),
+            ..Default::default()
+        })
+        .unwrap();
+        let features = planet.features();
+        let fp = |n: i32| Footprint {
+            volume: 0,
+            face: 2,
+            level: 3,
+            cx: 40 + 7 * n,
+            cy: -3,
+        };
+        let spanned = blocks(features, fp(0)).count();
+        assert!(spanned > BLOCK_JOBS, "{spanned} blocks");
+        let mut kept = CandidateBlocks::new();
+        let mut waiting = vec![fp(0), fp(1), fp(2)];
+        let mut frames = 0;
+        while !waiting.is_empty() {
+            frames += 1;
+            assert!(frames <= 3 * spanned.div_ceil(BLOCK_JOBS), "never computed");
+            let mut computed = Vec::new();
+            waiting.retain(|&fp| {
+                let ready = kept.reserve(features, fp, frames as u64);
+                computed.extend(ready.then_some(fp));
+                !ready
+            });
+            let (jobs, _, slots) = kept.take_batch(features, computed.iter().copied());
+            assert!(jobs.len() <= BLOCK_JOBS);
+            assert_eq!(slots.is_empty(), computed.is_empty());
+        }
     }
 }
