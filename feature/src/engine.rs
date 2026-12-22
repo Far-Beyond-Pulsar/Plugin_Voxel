@@ -293,7 +293,7 @@ pub(crate) struct RegionPool {
     /// Regions being made off the frame ([`Self::reserve`]), and those made
     /// and not yet in the pool.
     making: rustc_hash::FxHashSet<[u32; 2]>,
-    made: std::sync::Arc<std::sync::Mutex<Vec<([u32; 2], Vec<u32>)>>>,
+    made: std::sync::Arc<crate::region_makers::Made>,
 }
 
 impl RegionPool {
@@ -432,19 +432,21 @@ impl RegionPool {
     /// Have regions `keys` made off the frame if they are not resident
     /// (a footprint the frame may reach: its regions come together).
     pub(crate) fn request(&mut self, keys: &[[u32; 2]]) {
-        let Some(source) = self.source.clone() else {
+        for &k in keys {
+            if !self.resident.contains_key(&k) {
+                self.make(k);
+            }
+        }
+    }
+
+    /// Have region `key` made off the frame ([`crate::region_makers`]),
+    /// unless it is being made.
+    fn make(&mut self, key: [u32; 2]) {
+        let Some(source) = &self.source else {
             return;
         };
-        for &k in keys {
-            if self.resident.contains_key(&k) || !self.making.insert(k) {
-                continue;
-            }
-            let (source, made, words) = (source.clone(), self.made.clone(), self.words);
-            rayon::spawn(move || {
-                let mut w = vec![0u32; words];
-                source.0.region(k, &mut w[..source.0.words()]);
-                made.lock().unwrap_or_else(|e| e.into_inner()).push((k, w));
-            });
+        if self.making.insert(key) {
+            crate::region_makers::make(source.clone(), key, self.words, &self.made);
         }
     }
 
@@ -454,13 +456,13 @@ impl RegionPool {
     }
 
     /// Whether regions `keys` are all resident, kept through `frame` if
-    /// so. Missing ones are made off the frame (the thread pool) and enter
+    /// so. Missing ones are made off the frame and enter
     /// the pool on a later call: a footprint waits for its regions instead
     /// of the frame making them.
     pub(crate) fn reserve(&mut self, keys: &[[u32; 2]], frame: u64) -> bool {
-        let Some(source) = self.source.clone() else {
+        if self.source.is_none() {
             return true;
-        };
+        }
         self.admit(frame);
         let mut ready = true;
         for &k in keys {
@@ -469,14 +471,7 @@ impl RegionPool {
                 continue;
             }
             ready = false;
-            if self.making.insert(k) {
-                let (source, made, words) = (source.clone(), self.made.clone(), self.words);
-                rayon::spawn(move || {
-                    let mut w = vec![0u32; words];
-                    source.0.region(k, &mut w[..source.0.words()]);
-                    made.lock().unwrap_or_else(|e| e.into_inner()).push((k, w));
-                });
-            }
+            self.make(k);
         }
         ready
     }
