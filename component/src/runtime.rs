@@ -184,7 +184,7 @@ pub struct TerrainWorld {
     requests: BuildTx,
     results: Mutex<mpsc::Receiver<Landed>>,
     /// Brick queries over the world shown, made with the first world built.
-    queries: OnceLock<WorldQueries>,
+    queries: OnceLock<Arc<WorldQueries>>,
     /// What the drawn world is asked, and its inbox.
     asked: Mutex<Asked>,
     answers: Arc<VolumeAnswers>,
@@ -416,6 +416,11 @@ impl TerrainWorld {
     /// Brick queries over the world shown (exact cells and ray walks near
     /// a focus, answered by worker threads); `None` before the first world.
     pub fn queries(&self) -> Option<&WorldQueries> {
+        self.shared_queries().map(Arc::as_ref)
+    }
+
+    /// [`Self::queries`], for whoever keeps them.
+    pub(crate) fn shared_queries(&self) -> Option<&Arc<WorldQueries>> {
         self.queries.get()
     }
 
@@ -497,9 +502,8 @@ impl TerrainWorld {
                     match self.queries.get() {
                         Some(queries) => queries.publish(world.planet.clone()),
                         None => {
-                            let _ = self
-                                .queries
-                                .set(WorldQueries::new(world.planet.clone(), QUERY_THREADS));
+                            let queries = WorldQueries::new(world.planet.clone(), QUERY_THREADS);
+                            let _ = self.queries.set(Arc::new(queries));
                         }
                     }
                     state.shown = Some(Arc::new(world));

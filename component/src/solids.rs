@@ -2,20 +2,26 @@
 //! ([`pulsar_solids`]): its ground and edits, features left out, read from
 //! the world its runtime shows.
 //!
-//! Answers are given in vertical columns, so a planet answers only around
-//! its top, where its own vertical is the world's.
+//! Columns are vertical, so a planet answers them only around its top, where
+//! its own vertical is the world's. Its surface, for what collides with it, it
+//! answers everywhere: a block is a query brick, features included, as the
+//! world's queries hold it ([`WorldQueries::skin`]).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::DVec3;
 use helio_pass_voxel_planet::edits::BrushOp;
-use helio_pass_voxel_planet::queries::changed_brushes;
-use helio_pass_voxel_planet::{Planet, VolumeTransform};
+use helio_pass_voxel_planet::queries::{
+    BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes,
+};
+use helio_pass_voxel_planet::{Grid, Matter, Planet, VolumeTransform};
 use pulsar_scenedb::World;
-use pulsar_solids::{ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource};
+use pulsar_solids::{
+    Block, BlockId, ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, Surface,
+};
 
-use crate::runtime::VoxelTerrainRuntime;
 use crate::VoxelTerrainComponent;
+use crate::runtime::VoxelTerrainRuntime;
 
 /// The most a terrain's vertical may lean from the world's where it answers:
 /// the sine of one degree.
@@ -28,6 +34,8 @@ pub struct TerrainSolids(Mutex<State>);
 #[derive(Default)]
 struct State {
     shown: Option<(Arc<Planet>, VolumeTransform)>,
+    /// The cells of the world shown, kept where they are asked for.
+    queries: Option<Arc<WorldQueries>>,
     changes: ChangeLog,
 }
 
@@ -38,9 +46,18 @@ impl TerrainSolids {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Answers for `planet`, placed by `transform`, from now on.
-    pub fn show(&self, planet: &Arc<Planet>, transform: VolumeTransform) {
+    /// Answers for `planet`, placed by `transform`, from now on; its surface
+    /// from `queries`, which were given it before.
+    pub fn show(
+        &self,
+        planet: &Arc<Planet>,
+        transform: VolumeTransform,
+        queries: Option<&Arc<WorldQueries>>,
+    ) {
         let state = &mut *self.state();
+        if state.queries.is_none() {
+            state.queries = queries.cloned();
+        }
         let edited = match &state.shown {
             Some((old, at)) if *at == transform => {
                 if Arc::ptr_eq(old, planet) {
@@ -121,6 +138,77 @@ impl SolidSource for TerrainSolids {
     fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
         self.state().changes.since(cursor, out)
     }
+
+    fn blocks(&self, region: &Region, out: &mut Vec<(BlockId, Region)>) {
+        let Some((planet, transform)) = self.state().shown.clone() else {
+            return;
+        };
+        let grid = planet.grid();
+        let (centre, half) = (
+            (region.min + region.max) * 0.5,
+            (region.max - region.min) * 0.5,
+        );
+        let found = helio_pass_voxel_planet::queries::region(
+            &planet,
+            transform.to_local(centre),
+            half.length(),
+        );
+        for key in found {
+            let bounds = brick_bounds(grid, key, transform);
+            if bounds.meets(region) {
+                out.push((BlockId([key.face.into(), key.i, key.j, key.k]), bounds));
+            }
+        }
+    }
+
+    fn block(&self, BlockId([face, i, j, k]): BlockId) -> Block {
+        let (transform, queries) = {
+            let state = self.state();
+            let (Some((_, transform)), Some(queries)) = (&state.shown, &state.queries) else {
+                return Block::Loading;
+            };
+            (*transform, queries.clone())
+        };
+        // The cells of an edit are changed a few milliseconds after it.
+        if queries.editing() > 0 {
+            return Block::Loading;
+        }
+        let key = BrickKey {
+            face: face as u8,
+            i,
+            j,
+            k,
+        };
+        match queries.skin(key, Matter::All) {
+            Resident::Pending => Block::Loading,
+            Resident::Ready(None) => Block::Open,
+            Resident::Ready(Some(skin)) => Block::Surface(Surface {
+                origin: transform.to_world(skin.origin),
+                vertices: skin
+                    .vertices
+                    .iter()
+                    .map(|v| transform.dir_to_world(v.as_dvec3()).as_vec3())
+                    .collect(),
+                triangles: skin.triangles,
+            }),
+        }
+    }
+}
+
+/// A box around brick `key`'s surface: a smooth one's reaches a cell out of
+/// it.
+fn brick_bounds(grid: &Grid, key: BrickKey, transform: VolumeTransform) -> Region {
+    let low = key.origin().map(f64::from);
+    let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+    for corner in 0..8 {
+        let at = [0, 1, 2].map(|axis| {
+            let end = f64::from(QUERY_BRICK) + 1.0;
+            low[axis] + if corner >> axis & 1 == 1 { end } else { -1.0 }
+        });
+        let at = transform.to_world(grid.position(key.face, at));
+        (min, max) = (min.min(at), max.max(at));
+    }
+    Region { min, max }
 }
 
 /// The scene's enabled terrains (`SolidsRegistration::sources`). One whose
@@ -137,7 +225,9 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
             runtime.world(),
             crate::world::terrain_transform(world, entity),
         ) {
-            runtime.solids().show(&planet, transform);
+            runtime
+                .solids()
+                .show(&planet, transform, runtime.shared_queries());
         }
         out.push(PlacedSource {
             id: entity.bits(),
@@ -150,8 +240,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
 mod tests {
     use super::*;
     use glam::DQuat;
-    use helio_pass_voxel_planet::edits::{Brush, BrushShape};
     use helio_pass_voxel_planet::PlanetRecipe;
+    use helio_pass_voxel_planet::edits::{Brush, BrushShape};
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
@@ -210,7 +300,7 @@ mod tests {
         );
         let room = DVec3::new(100.0, surface(100.0, -50.0) - 8.0, -50.0);
         let dug = Arc::new(dig(&planet, place.to_local(room), 2.0));
-        solids.show(&dug, place);
+        solids.show(&dug, place, None);
         let columns = floors(&solids, area).unwrap();
         let voxel = planet.grid().voxel_size();
         for (column, [x, z]) in area.centres() {
@@ -254,14 +344,14 @@ mod tests {
         let place = VolumeTransform::from_position(DVec3::new(5.0, 0.0, 0.0));
         let solids = TerrainSolids::default();
         let mut regions = Vec::new();
-        solids.show(&first, place);
+        solids.show(&first, place, None);
         let cursor = solids.changes(0, &mut regions);
         assert_eq!(std::mem::take(&mut regions), [Region::EVERYWHERE]);
 
         let at = DVec3::new(0.0, first.grid().radius(), 0.0);
         let dug = Arc::new(dig(&first, at, 3.0));
         for shown in [&dug, &dug, &first] {
-            solids.show(shown, place);
+            solids.show(shown, place, None);
         }
         let cursor = solids.changes(cursor, &mut regions);
         assert_eq!(regions.len(), 2, "the dig and its undo");
@@ -274,8 +364,75 @@ mod tests {
             );
         }
 
-        solids.show(&first, VolumeTransform::IDENTITY);
+        solids.show(&first, VolumeTransform::IDENTITY, None);
         solids.changes(cursor, &mut regions);
         assert_eq!(regions, [Region::EVERYWHERE]);
+    }
+
+    /// The blocks around a place hold the ground there, wherever the planet
+    /// is and however it is turned, before and after it is dug.
+    #[test]
+    fn blocks_hold_the_ground_around_a_place() {
+        let first = Arc::new(planet());
+        let place = VolumeTransform::new(
+            DVec3::new(-3000.0, 500.0, 70.0),
+            DQuat::from_euler(glam::EulerRot::XYZ, 0.4, 1.3, -0.8),
+        );
+        let top = first.surface_point(DVec3::new(0.3, -0.2, 1.0).normalize(), 0.0);
+        let up = place.dir_to_world(first.grid().up(top));
+        let (a, b) = up.any_orthonormal_pair();
+        let region = Region::around(place.to_world(top), DVec3::splat(1.5));
+        let queries = Arc::new(WorldQueries::new(first.clone(), 2));
+        let solids = TerrainSolids::default();
+        let dug = Arc::new(dig(&first, top, 0.8));
+        for shown in [&first, &dug] {
+            queries.publish(shown.clone());
+            solids.show(shown, place, Some(&queries));
+            let mut blocks = Vec::new();
+            solids.blocks(&region, &mut blocks);
+            assert!((4..=64).contains(&blocks.len()), "{} blocks", blocks.len());
+            let mut triangles = Vec::new();
+            for (id, bounds) in blocks {
+                let surface = loop {
+                    match solids.block(id) {
+                        Block::Loading => std::thread::sleep(std::time::Duration::from_millis(1)),
+                        Block::Open => break Surface::default(),
+                        Block::Surface(surface) => break surface,
+                    }
+                };
+                let corner = |v: u32| surface.origin + surface.vertices[v as usize].as_dvec3();
+                for triangle in &surface.triangles {
+                    let corners = triangle.map(corner);
+                    let inside = |p: &DVec3| bounds.holds(&Region::around(*p, DVec3::ZERO));
+                    assert!(corners.iter().all(inside), "{bounds:?} holds {corners:?}");
+                    triangles.push(corners);
+                }
+            }
+            for n in 0..64 {
+                let aside =
+                    a * (f64::from(n % 8) * 0.31 - 1.1) + b * (f64::from(n / 8) * 0.29 - 1.0);
+                let from = place.to_world(top) + aside + up * 1.4;
+                let hit = triangles
+                    .iter()
+                    .filter_map(|&[a, b, c]| {
+                        let n = (b - a).cross(c - a);
+                        let t = (a - from).dot(n) / -up.dot(n);
+                        let p = from - up * t;
+                        let within = [(a, b), (b, c), (c, a)]
+                            .iter()
+                            .all(|&(a, b)| (b - a).cross(p - a).dot(n) >= -1.0e-12);
+                        (n.dot(up) > 0.0 && within && t > 0.0).then_some(t)
+                    })
+                    .min_by(f64::total_cmp);
+                let expected = shown.raycast(place.to_local(from), place.dir_to_local(-up), 2.6);
+                if let Some(expected) = expected.filter(|hit| hit.distance > 0.0) {
+                    let hit = hit.expect("ground under it");
+                    assert!(
+                        (hit - expected.distance).abs() < 1.0e-3,
+                        "{hit} for {expected:?}"
+                    );
+                }
+            }
+        }
     }
 }
