@@ -1135,10 +1135,8 @@ impl ChunkWorld {
         planet: &Planet,
         transform: VolumeTransform,
     ) -> VolumeId {
-        let index = self
-            .volumes
-            .iter()
-            .position(Option::is_none)
+        let index = (0..self.volumes.len())
+            .find(|&n| self.volumes[n].is_none() && !self.on_its_way(n as u16))
             .unwrap_or(self.volumes.len());
         assert!(
             index < MAX_VOLUMES,
@@ -1397,6 +1395,21 @@ impl ChunkWorld {
             self.primary = Some(index16);
         }
         VolumeId(index16)
+    }
+
+    /// Whether something that names volume index `index` is still to come: a
+    /// plan or a readback of a volume removed since. Another volume does not
+    /// take the index before (it would take them for its own).
+    fn on_its_way(&self, index: u16) -> bool {
+        self.worker.plans(index)
+            || self.readbacks.iter().any(|r| {
+                r.footprints.iter().any(|fp| fp.volume == index)
+                    || r.chunks.iter().any(|(key, ..)| key.volume == index)
+            })
+            || self
+                .pack_readbacks
+                .iter()
+                .any(|r| r.nodes.iter().any(|(key, ..)| key.volume == index))
     }
 
     /// Remove volume `id`: its chunks go back to the pool, its nodes leave

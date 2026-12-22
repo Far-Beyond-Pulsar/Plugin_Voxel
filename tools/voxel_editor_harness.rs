@@ -132,7 +132,7 @@ struct Harness {
     view: wgpu::TextureView,
     size: [u32; 2],
     out: PathBuf,
-    csv: std::fs::File,
+    csv: engine_fs::FsWriter,
     step: String,
     frame: u64,
     /// The `still` step: a settled view goes idle, so a view that does not
@@ -231,6 +231,7 @@ impl Harness {
                 self.step,
                 self.voxel_word("resident_chunks")
             );
+            self.csv.flush().ok();
             std::process::exit(3);
         }
         times
@@ -495,7 +496,7 @@ fn main() {
             .expect("<level> <out dir> [width height] [steps...]"),
     );
     let out = PathBuf::from(args.get(1).expect("<out dir>"));
-    std::fs::create_dir_all(&out).expect("create the output directory");
+    engine_fs::virtual_fs::create_dir_all(&out).expect("create the output directory");
     let numeric = |i: usize| args.get(i).and_then(|v| v.parse::<u32>().ok());
     let (size, first_step) = match (numeric(2), numeric(3)) {
         (Some(w), Some(h)) => ([w, h], 4),
@@ -518,7 +519,7 @@ fn main() {
     let project = std::path::absolute(&level).ok().and_then(|level| {
         level
             .ancestors()
-            .find(|dir| dir.join(pulsar_plugins::PROJECT_FILE).is_file())
+            .find(|dir| engine_fs::virtual_fs::is_file(&dir.join(pulsar_plugins::PROJECT_FILE)))
             .map(Path::to_path_buf)
     });
     println!("HARNESS project: {project:?}");
@@ -640,11 +641,13 @@ fn main() {
     // The pipeline the level names, migrated, as the editor's World Settings
     // reads it (a level that names none runs the old default, the default
     // pipelines plugin's deferred graph).
-    let pipeline = std::fs::read_to_string(&level).ok().and_then(|json| {
-        engine_backend::subsystems::render::helio_renderer::pipelines::render_pipeline_of_level(
-            &json,
-        )
-    });
+    let pipeline = engine_fs::virtual_fs::read_to_string(&level)
+        .ok()
+        .and_then(|json| {
+            engine_backend::subsystems::render::helio_renderer::pipelines::render_pipeline_of_level(
+                &json,
+            )
+        });
     println!("HARNESS pipeline: {pipeline:?}");
     renderer.editor_mailbox().set_render_pipeline(pipeline);
     if still {
@@ -674,7 +677,7 @@ fn main() {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let csv = std::fs::File::create(out.join("frames.csv")).expect("frames.csv");
+    let csv = engine_fs::virtual_fs::open_write(&out.join("frames.csv")).expect("frames.csv");
     let mut h = Harness {
         device,
         queue,
@@ -1017,7 +1020,11 @@ fn main() {
                         samples.push((position, look));
                     }
                 }
-                std::fs::write(h.out.join(format!("stress_{n}.csv")), csv).expect("stress csv");
+                engine_fs::virtual_fs::write_file(
+                    &h.out.join(format!("stress_{n}.csv")),
+                    csv.as_bytes(),
+                )
+                .expect("stress csv");
                 h.report(&format!("stress {mode} {seconds} s"), &times);
                 let sorted = |v: &[f64]| {
                     let mut v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
@@ -1093,4 +1100,5 @@ fn main() {
             other => panic!("unknown step {other}"),
         }
     }
+    h.csv.finish().expect("frames.csv");
 }

@@ -233,7 +233,7 @@ frame of `ChunkPass`:
 2. **The drawn cut** (`drawn.rs`). The chunk table holds every drawn node
    and every ancestor of one, with its kind and the box its content may
    occupy (an ancestor's: the union of its children's); Empty nodes have
-   no entry. Switches between levels fade over `FADE_FRAMES` frames with a
+   no entry. Switches between levels fade over `FADE_SECONDS` (0.25 s) with a
    per-pixel dither. Only a frame's changes are uploaded.
 3. **Draw** (`ChunkWorld::draw`). Chunk boxes are rasterized (seed); each
    pixel's ray enters only the boxes it hits and walks the cut (`walk()`):

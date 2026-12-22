@@ -80,6 +80,9 @@ jobs:
         with:
           components: rustfmt, clippy
           cache-workspaces: pulsar
+          # As in Pulsar's ci.yml: unset, the action exports `-D warnings`, which fails on any
+          # crate of the workspace and replaces the flags of `.cargo/config.toml`.
+          rustflags: ""
 
       - name: Free disk space
         run: |
@@ -142,10 +145,19 @@ jobs:
           tool: nextest
 
       # Pulsar's `ci` profile (.config/nextest.toml) leaves out the suites that
-      # render real frames; run those on a GPU machine.
+      # render real frames; run those on a GPU machine. The tests load the
+      # implementation libraries at run time, which `cargo nextest` alone does
+      # not build: they are built first, with the same package selection
+      # (Pulsar's ci.yml, `IMPL`) and with `telemetry`, which the examples
+      # turn on for SceneDB's API (as Pulsar's examples step does).
       - name: Tests
         working-directory: pulsar
         timeout-minutes: 60
+        env:
+          IMPL: -p scenedb_impl -p profiling_impl -p pulsar_workspace_hack --features scenedb_impl/telemetry
         run: |
-          # shellcheck disable=SC2086 # one -p per word
-          cargo nextest run --profile ci $PACKAGES $ROOT_FEATURES --no-fail-fast --no-tests=pass
+          # shellcheck disable=SC2086 # lists of arguments, left unquoted to split
+          cargo build $PACKAGES $IMPL $ROOT_FEATURES --lib --tests
+          # shellcheck disable=SC2086
+          cargo nextest run --profile ci $PACKAGES $IMPL $ROOT_FEATURES --no-fail-fast --no-tests=pass \
+            -E 'not package(scenedb_impl) and not package(profiling_impl) and not package(pulsar_workspace_hack)'

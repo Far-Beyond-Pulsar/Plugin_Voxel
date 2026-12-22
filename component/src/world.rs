@@ -26,8 +26,8 @@ use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
-    VolumeTransform, grid::Shape, terrain,
+    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
+    grid::Shape, terrain,
 };
 use helio_voxel_data::{
     VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditBase, VoxelEditJournal,
@@ -65,24 +65,6 @@ pub fn world_recipe(
     let mut recipe = ground_recipe(shape, planet_radius, plane_size, voxel_size, source);
     recipe.features = features.grow(voxel_size, recipe.terrain.seed);
     recipe
-}
-
-/// Fingerprint of the ground a terrain makes, its features included: its
-/// edits belong to it (`VoxelEditJournal::made_on`). The features count as
-/// their recipe (never grown here, so it is cheap every frame); a world
-/// without features keeps its recipe's own fingerprint.
-pub fn ground_fingerprint(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
-    features: &FeatureRecipe,
-) -> u64 {
-    features_fingerprint(
-        ground_recipe(shape, planet_radius, plane_size, voxel_size, source).fingerprint(),
-        features,
-    )
 }
 
 /// The world without its features.
@@ -210,35 +192,14 @@ impl WorldSource {
             ..self.recipe.clone()
         }
     }
-
-    /// Fingerprint of the ground: edits belong to it
-    /// (`VoxelEditJournal::made_on`, [`ground_fingerprint`]).
-    pub fn fingerprint(&self) -> u64 {
-        features_fingerprint(self.recipe.fingerprint(), &self.features)
-    }
-}
-
-/// `ground` with the features' recipe mixed in (a world without features
-/// keeps its recipe's own fingerprint).
-fn features_fingerprint(ground: u64, features: &FeatureRecipe) -> u64 {
-    if features.is_empty() {
-        return ground;
-    }
-    let recipe = serde_json::to_string(features).expect("a feature recipe serializes");
-    recipe
-        .bytes()
-        .fold(ground, |h, byte| {
-            (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-        })
-        .max(1)
 }
 
 /// The world-space rigid transform and positive uniform scale of a terrain
 /// instance's owner.
 pub fn owner_transform(world: &World, entity: Entity) -> Result<(VolumeTransform, f64), String> {
     let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-    let transform =
-        pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner).unwrap_or_default();
+    let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)
+        .unwrap_or_default();
     if transform.position.iter().any(|v| !v.is_finite())
         || transform.rotation.iter().any(|v| !v.is_finite())
     {
@@ -417,7 +378,7 @@ pub fn journals_to_compact(world: &World) -> Vec<(Entity, PlanetRecipe, VoxelEdi
 /// Append edits to a terrain's journal after checking that each applies
 /// to its grid: how scripts, gameplay and the editor's sculpt tool edit a
 /// terrain. The terrain's runtime applies them to its world off the game
-/// thread ([`crate::runtime`]); when that world lands, the blocks each
+/// thread ([`crate::runtime`]); once that world is shown, the blocks each
 /// edit broke, placed and recoloured become the terrain's block events,
 /// counted from what it baked (`Planet::edit_yield`): cell by cell for a
 /// small edit, by region past `edit_yield::EXACT_CELLS` cells, so a
@@ -815,8 +776,10 @@ impl VoxelTerrainComponent {
     fn clip_near(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
         let transform = terrain_transform(world, entity)?;
-        Ok((planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
-            .clamp(0.05, 50_000.0))
+        Ok(
+            (planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
+                .clamp(0.05, 50_000.0),
+        )
     }
 
     /// The farthest a camera at the point may need to see, in metres: the

@@ -577,7 +577,8 @@ impl SunPages {
             self.stats = stats;
             return Vec::new();
         };
-        e.asked.retain(|k, f| *f + ASKED_FRAMES >= frame && k.level >= self.lod_bias);
+        e.asked
+            .retain(|k, f| *f + ASKED_FRAMES >= frame && k.level >= self.lod_bias);
         // Dynamic VSM resolution LOD bias driven strictly by recent demand
         // (anchored to `e.heard`, independent of GPU readback latency) rather
         // than the 30-frame LRU retention window `e.asked`.
@@ -1519,7 +1520,10 @@ mod tests {
                 &words,
             );
             pages.plan(frame, false);
-            assert_eq!(pages.lod_bias, 0, "transient pressure must not overshoot lod_bias");
+            assert_eq!(
+                pages.lod_bias, 0,
+                "transient pressure must not overshoot lod_bias"
+            );
         }
         // On the BIAS_RAISE_HOLD_FRAMES-th consecutive pressured plan, raise to 1.
         let raise_frame = u64::from(BIAS_RAISE_HOLD_FRAMES - 1);
@@ -1555,7 +1559,10 @@ mod tests {
             );
             pages.plan(frame, false);
         }
-        assert_eq!(pages.lod_bias, 0, "calm frames relax lod_bias promptly back to 0");
+        assert_eq!(
+            pages.lod_bias, 0,
+            "calm frames relax lod_bias promptly back to 0"
+        );
     }
 
     #[test]
@@ -1604,7 +1611,10 @@ mod tests {
             );
             pages.plan(frame, false);
             assert!(!pages.stats.out_of_pages);
-            assert_eq!(pages.lod_bias, 0, "stale LRU entries must not trigger lod_bias on frame {frame}");
+            assert_eq!(
+                pages.lod_bias, 0,
+                "stale LRU entries must not trigger lod_bias on frame {frame}"
+            );
         }
     }
 }

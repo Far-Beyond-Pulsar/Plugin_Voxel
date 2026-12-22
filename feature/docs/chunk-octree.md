@@ -486,12 +486,16 @@ kind, content)`:
   whole box, an ancestor's the union of its children's). Empty nodes have
   no entry: a refined ancestor whose child has none is air there.
 
-**Fades.** A switch between levels draws both sides for `FADE_FRAMES` (16)
-frames, and each pixel shows one by a dither in [0, 1024) that moves each
-frame, so TSR blends them. The fade's progress comes from the frame, so a
-fade costs nothing while it runs. Incoming nodes show where the dither is
+**Fades.** A switch between levels draws both sides for `FADE_SECONDS`
+(0.25 s, and at least `FADE_MIN_FRAMES`), and each pixel shows one by a
+dither in [0, 1024) that moves each frame, so TSR blends them. The fade's
+progress comes from a clock the shader reads (`eye_domain.w`,
+`ChunkWorld::set_frame_seconds`), so a fade lasts as long at any frame rate
+and costs nothing while it runs. Incoming nodes show where the dither is
 under the progress, outgoing ones where it is not: every point is shown
-once. A plan that changes a switch under way ends it at once.
+once. A plan that changes a switch under way ends it at once; a chunk that
+is only read back during its fade goes on fading, and a node fading out is
+not evicted before it is gone.
 
 ## Drawing
 

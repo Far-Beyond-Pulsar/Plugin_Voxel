@@ -49,8 +49,7 @@ impl Default for PlanetRecipe {
 
 impl PlanetRecipe {
     /// Fingerprint of the ground this recipe makes (form, voxel size,
-    /// generator, seed and settings, the settings compared as JSON values):
-    /// edits belong to it (`VoxelEditJournal::made_on`).
+    /// generator, seed and settings, the settings compared as JSON values).
     pub fn fingerprint(&self) -> u64 {
         let settings: serde_json::Value =
             serde_json::from_str(&self.terrain.settings).unwrap_or(serde_json::Value::Null);
@@ -481,7 +480,9 @@ impl<K: std::hash::Hash + Eq, V: Clone> TerrainCache<K, V> {
 /// Sharded, short-locked view of `Planet::placements` for [`FeatureEval`]:
 /// locks are held only for hash-map lookups/inserts, never across terrain or
 /// candidate evaluation.
-struct ShardedPlacements<'a>(&'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>);
+struct ShardedPlacements<'a>(
+    &'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>,
+);
 
 impl PlacementStore for ShardedPlacements<'_> {
     fn get(&mut self, key: &(u32, u8, i32, i32)) -> Option<(Option<Placement>, Option<bool>)> {
@@ -1085,19 +1086,28 @@ impl Planet {
             };
             let mut cache = ShardedPlacements(&self.placements);
             FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
-                .brick(
-                face,
-                origin,
-                n,
-                &mut features,
-            );
+                .brick(face, origin, n, &mut features);
         }
+        let edited = self.edited_in(face, origin, n);
+        let over = (self.overhang_height() / self.grid.voxel_size()).ceil() as i32;
         let mut out = Vec::with_capacity(cells);
         for j in j0..j0 + n {
             for i in i0..i0 + n {
+                let column = (((j - j0) * n + (i - i0)) * n) as usize;
+                // Over the ground and any overhang: the features alone.
+                if !edited && k0 >= self.column_top(face, i, j, 0) + over {
+                    out.extend((column..column + n as usize).map(|c| {
+                        let (kind, material) = features::apply(features[c], 0, 0);
+                        BrickCell {
+                            kind,
+                            material,
+                            ground: false,
+                        }
+                    }));
+                    continue;
+                }
                 let large = self.large_brushes(face, i, j, None, 0);
                 let recent = Self::face_brushes(&self.edits.recent, face, i, j, None, 0);
-                let column = (((j - j0) * n + (i - i0)) * n) as usize;
                 let volume = self.volume_column(face, i, j, 0);
                 for k in k0..k0 + n {
                     let generated = self.column_kind(&volume, face, i, j, k, 0);
@@ -1126,6 +1136,25 @@ impl Planet {
             }
         }
         out
+    }
+    /// Whether an edit may touch the `n`^3 base cells at `origin` of `face`.
+    fn edited_in(&self, face: u8, origin: [i32; 3], n: i32) -> bool {
+        let range = |a: usize| [i64::from(origin[a]), i64::from(origin[a] + n - 1)];
+        let bricks = |a: usize| origin[a].div_euclid(BRICK)..=(origin[a] + n - 1).div_euclid(BRICK);
+        [&self.edits.large, &self.edits.recent]
+            .iter()
+            .any(|log| !log.query(face, range(0), range(1), range(2), 0).is_empty())
+            || bricks(0).any(|ci| {
+                bricks(1).any(|cj| {
+                    let key = ColumnKey {
+                        face,
+                        level: 0,
+                        ci,
+                        cj,
+                    };
+                    self.edits.baked.column(&key).is_some()
+                })
+            })
     }
     /// [`Self::kind`] for cells walked by a ray: the column's top and
     /// brushes are looked up once per column, not per cell.
@@ -1713,7 +1742,11 @@ impl Planet {
         }
         g.at_radial(p, g.layer_radius(f64::from(k)) + clearance)
     }
-    /// Distance from `eye` to the nearest possible solid cell, conservative.
+    /// How far the nearest solid cell is from `eye`: to the ground under it
+    /// and beside it (a cliff, the slope it flies along), to features' most
+    /// height over that ground and to additions; 0 under any of them. The
+    /// ground beside it is sampled ([`Self::ground_beside`]), so this sizes a
+    /// near plane or a step with a margin; it does not prove a place empty.
     pub fn air_clearance(&self, eye: DVec3) -> f64 {
         let r = self.grid.radial(eye);
         let above_outer = r - self.outer_radius();
@@ -1725,9 +1758,44 @@ impl Planet {
         let ground = (f64::from(cell.k - top - self.features_above()) * self.grid.voxel_size()
             - self.overhang_height())
         .max(0.0);
+        let ground = self.ground_beside(eye, ground);
         // Additions stand above the generated ground: a near plane a
         // quarter of the height over it clipped a wall built beside the eye.
         self.addition_clearance(eye, cell, ground)
+    }
+    /// `limit`, or less where the ground around `eye` comes nearer than the
+    /// ground under it: columns in rings around it, each ring half as wide
+    /// again as the last and turned against it, out to the nearest found.
+    fn ground_beside(&self, eye: DVec3, limit: f64) -> f64 {
+        const DIRECTIONS: u32 = 12;
+        let g = &self.grid;
+        let up = g.up(eye);
+        let a = up.any_orthonormal_vector();
+        let b = up.cross(a);
+        let height = g.height(eye);
+        let over = f64::from(self.features_above()) * g.voxel_size() + self.overhang_height();
+        let mut nearest = limit;
+        let mut distance = 2.0 * g.voxel_size();
+        let mut turn = 0.0f64;
+        while distance < nearest {
+            for n in 0..DIRECTIONS {
+                let angle = turn + f64::from(n) * std::f64::consts::TAU / f64::from(DIRECTIONS);
+                let (sin, cos) = angle.sin_cos();
+                let at = eye + (a * cos + b * sin) * distance;
+                let (cell, _) = g.locate(at);
+                if g.is_plane() && !(0..g.cells()).contains(&cell.i.max(cell.j)) {
+                    continue;
+                }
+                let top = f64::from(self.column_top(cell.face, cell.i, cell.j, 0));
+                // On a planet the ground falls away under the tangent.
+                let drop = g.height(at) - height;
+                let under = height + drop - top * g.voxel_size() - over;
+                nearest = nearest.min(distance.hypot(under.max(0.0)));
+            }
+            distance *= 1.5;
+            turn += 2.399_963;
+        }
+        nearest
     }
     /// `limit`, or less where an addition (an Add brush or a baked solid
     /// cell) may lie within `limit` of `eye`, conservatively.
@@ -2222,6 +2290,42 @@ mod tests {
         let near = q.air_clearance(eye);
         assert!(near <= 8.0, "a sealed column 8 m away: {near} m");
         let _ = g;
+    }
+
+    /// Beside a slope the ground comes nearer than the ground below: the
+    /// clearance is no more than the distance to a solid cell up the slope.
+    #[test]
+    fn air_clearance_sees_the_ground_beside_it() {
+        let p = Planet::new(PlanetRecipe {
+            radius_m: 1_737_000.0,
+            terrain: crate::layers::TerrainLayers::moon().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let g = *p.grid();
+        let (mut steep, mut worst) = (0, 0.0f64);
+        for n in 0..4000 {
+            let (z, a) = (
+                1.0 - (f64::from(n) + 0.5) / 2000.0,
+                f64::from(n) * 2.399_963,
+            );
+            let s = (1.0 - z * z).sqrt();
+            let up = DVec3::new(s * a.cos(), z, s * a.sin());
+            let side = up.any_orthonormal_vector();
+            let foot = p.surface_point(up, 0.0);
+            let beside = p.surface_point(foot + side * 20.0, 0.0);
+            if g.height(beside) - g.height(foot) < 20.0 {
+                continue;
+            }
+            steep += 1;
+            let eye = foot + up * (g.height(beside) - g.height(foot));
+            worst = worst.max(p.air_clearance(eye) / eye.distance(beside));
+        }
+        assert!(steep >= 5, "{steep} steep places");
+        assert!(
+            worst <= 1.2,
+            "clearance {worst} times the distance to the slope"
+        );
     }
 
     /// In a dug pit the camera's altitude is its height above the pit's

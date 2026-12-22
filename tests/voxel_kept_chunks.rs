@@ -86,8 +86,9 @@ fn open_project() {
     static PROJECT: std::sync::Once = std::sync::Once::new();
     PROJECT.call_once(|| {
         let folder = std::env::temp_dir().join(format!("voxel_kept_chunks_{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("Pulsar.toml"), "# a test project\n").unwrap();
+        engine_fs::virtual_fs::create_dir_all(&folder).unwrap();
+        engine_fs::virtual_fs::write_file(&folder.join("Pulsar.toml"), b"# a test project\n")
+            .unwrap();
         engine_state::EngineContext::new().set_global();
         engine_state::set_project_path(folder.display().to_string());
     });
