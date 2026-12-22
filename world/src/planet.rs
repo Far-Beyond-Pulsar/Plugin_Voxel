@@ -2503,13 +2503,31 @@ mod tests {
             (rng >> 8) as i32 % (2 * n + 1) - n
         };
         for n in 0..RECENT_BRUSHES as i32 * 2 {
-            let at = Cell::new(face, middle + random(20), middle + random(20), top + random(60));
+            let at = Cell::new(
+                face,
+                middle + random(20),
+                middle + random(20),
+                top + random(60),
+            );
             planet
                 .apply(Brush {
                     center: planet.grid().cell_center(at).to_array(),
-                    radius: voxel * if n % 40 == 0 { 40.0 } else { f64::from(2 + n % 9) },
-                    shape: if n % 3 == 0 { BrushShape::Cube } else { BrushShape::Sphere },
-                    op: if n % 2 == 0 { BrushOp::Remove } else { BrushOp::Add },
+                    radius: voxel
+                        * if n % 40 == 0 {
+                            40.0
+                        } else {
+                            f64::from(2 + n % 9)
+                        },
+                    shape: if n % 3 == 0 {
+                        BrushShape::Cube
+                    } else {
+                        BrushShape::Sphere
+                    },
+                    op: if n % 2 == 0 {
+                        BrushOp::Remove
+                    } else {
+                        BrushOp::Add
+                    },
                     material: material::STONE,
                     height: 0.0,
                 })
@@ -2522,9 +2540,14 @@ mod tests {
             split += usize::from(runs.len() > 1);
             assert!(runs.windows(2).all(|w| Some(w[0].1) < w[1].0), "{runs:?}");
             for k in top - 400..top + 400 {
-                let in_run = runs.iter().any(|&(low, high)| low.is_none_or(|low| low <= k) && k < high);
+                let in_run = runs
+                    .iter()
+                    .any(|&(low, high)| low.is_none_or(|low| low <= k) && k < high);
                 let solid = planet.solid_of(Cell::new(face, i, j, k), Matter::Ground);
-                assert_eq!(in_run, solid, "column {i} {j}, layer {k}, top {top}: {runs:?}");
+                assert_eq!(
+                    in_run, solid,
+                    "column {i} {j}, layer {k}, top {top}: {runs:?}"
+                );
             }
         }
         assert!(split > 50, "only {split} columns had more than one run");

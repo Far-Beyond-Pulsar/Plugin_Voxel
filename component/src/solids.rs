@@ -14,8 +14,8 @@ use helio_pass_voxel_planet::{Planet, VolumeTransform};
 use pulsar_scenedb::World;
 use pulsar_solids::{ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource};
 
-use crate::VoxelTerrainComponent;
 use crate::runtime::VoxelTerrainRuntime;
+use crate::VoxelTerrainComponent;
 
 /// The most a terrain's vertical may lean from the world's where it answers:
 /// the sine of one degree.
@@ -33,7 +33,9 @@ struct State {
 
 impl TerrainSolids {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Answers for `planet`, placed by `transform`, from now on.
@@ -52,9 +54,12 @@ impl TerrainSolids {
             Some(brushes) => {
                 for brush in brushes.iter().filter(|brush| brush.op != BrushOp::Paint) {
                     // A box brush reaches its corners, and turns with the ground.
-                    let reach = brush.radius * 3f64.sqrt() + brush.height + planet.grid().voxel_size();
+                    let reach =
+                        brush.radius * 3f64.sqrt() + brush.height + planet.grid().voxel_size();
                     let centre = transform.to_world(DVec3::from_array(brush.center));
-                    state.changes.push(Region::around(centre, DVec3::splat(reach)));
+                    state
+                        .changes
+                        .push(Region::around(centre, DVec3::splat(reach)));
                 }
             }
             None => state.changes.push(Region::EVERYWHERE),
@@ -103,7 +108,11 @@ impl SolidSource for TerrainSolids {
                     }
             };
             for (bottom, top) in planet.solid_runs(cell.face, cell.i, cell.j) {
-                out.add(column, bottom.map_or(f64::NEG_INFINITY, height), height(top));
+                out.add(
+                    column,
+                    bottom.map_or(f64::NEG_INFINITY, height),
+                    height(top),
+                );
             }
         }
         true
@@ -124,9 +133,10 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
         let Some(runtime) = VoxelTerrainRuntime::of(world, entity) else {
             continue;
         };
-        if let (Some(planet), Ok(transform)) =
-            (runtime.world(), crate::world::terrain_transform(world, entity))
-        {
+        if let (Some(planet), Ok(transform)) = (
+            runtime.world(),
+            crate::world::terrain_transform(world, entity),
+        ) {
             runtime.solids().show(&planet, transform);
         }
         out.push(PlacedSource {
@@ -140,8 +150,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
 mod tests {
     use super::*;
     use glam::DQuat;
-    use helio_pass_voxel_planet::PlanetRecipe;
     use helio_pass_voxel_planet::edits::{Brush, BrushShape};
+    use helio_pass_voxel_planet::PlanetRecipe;
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
@@ -187,10 +197,17 @@ mod tests {
         };
         let surface = |x: f64, z: f64| {
             let above = DVec3::new(x, planet.max_terrain_height() + 10.0, z);
-            above.y - planet.ground_height_of(place.to_local(above), helio_pass_voxel_planet::Matter::Ground)
+            above.y
+                - planet.ground_height_of(
+                    place.to_local(above),
+                    helio_pass_voxel_planet::Matter::Ground,
+                )
         };
         let solids = TerrainSolids::default();
-        assert!(floors(&solids, area).is_none(), "unknown before a world is shown");
+        assert!(
+            floors(&solids, area).is_none(),
+            "unknown before a world is shown"
+        );
         let room = DVec3::new(100.0, surface(100.0, -50.0) - 8.0, -50.0);
         let dug = Arc::new(dig(&planet, place.to_local(room), 2.0));
         solids.show(&dug, place);
@@ -200,7 +217,11 @@ mod tests {
             let top = columns[column].last().unwrap();
             assert_eq!(top[1], f64::INFINITY);
             let expected = surface(x, z);
-            assert!((top[0] - expected).abs() < 2.0 * voxel, "{x} {z}: {} for {expected}", top[0]);
+            assert!(
+                (top[0] - expected).abs() < 2.0 * voxel,
+                "{x} {z}: {} for {expected}",
+                top[0]
+            );
             let aside = ((x - room.x).powi(2) + (z - room.z).powi(2)).sqrt();
             if aside < 1.5 {
                 let half = (4.0 - aside * aside).sqrt();
@@ -208,8 +229,14 @@ mod tests {
                     .iter()
                     .find(|span| span[0] < room.y && room.y < span[1])
                     .unwrap_or_else(|| panic!("no room at {x} {z}: {:?}", columns[column]));
-                assert!((inside[0] - (room.y - half)).abs() < 2.0 * voxel, "{inside:?}");
-                assert!((inside[1] - (room.y + half)).abs() < 2.0 * voxel, "{inside:?}");
+                assert!(
+                    (inside[0] - (room.y - half)).abs() < 2.0 * voxel,
+                    "{inside:?}"
+                );
+                assert!(
+                    (inside[1] - (room.y + half)).abs() < 2.0 * voxel,
+                    "{inside:?}"
+                );
             }
         }
         // Where the planet's vertical leans too far, it does not answer.
@@ -241,7 +268,10 @@ mod tests {
         for region in std::mem::take(&mut regions) {
             let size = region.max - region.min;
             assert!(size.max_element() < 12.0, "{region:?}");
-            assert!((region.min + size / 2.0 - at - place.position).length() < 1e-6, "{region:?}");
+            assert!(
+                (region.min + size / 2.0 - at - place.position).length() < 1e-6,
+                "{region:?}"
+            );
         }
 
         solids.show(&first, VolumeTransform::IDENTITY);
