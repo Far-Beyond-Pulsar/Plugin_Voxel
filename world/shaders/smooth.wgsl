@@ -99,9 +99,12 @@ fn smooth_cross(c: SmoothCell, a: vec3<f32>, b: vec3<f32>) -> f32 {
         }
     }
     // The stretch is monotonic: false position, the stale end's value
-    // halved (Illinois), closes on the crossing.
-    for (var n = 0; n < 4; n++) {
-        let s = mix(from_s, to_s, clamp(from_f / (from_f - to_f), 0.0, 1.0));
+    // halved (Illinois), closes on the crossing. The estimate is the answer,
+    // not an end: one that rounds to the air's side leaves the solid end
+    // where it was.
+    var s = to_s;
+    for (var n = 0; n < 5; n++) {
+        s = mix(from_s, to_s, clamp(from_f / (from_f - to_f), 0.0, 1.0));
         let f = start + s * (c1 + s * (c2 + s * c3));
         if f >= 0.0 {
             to_s = s; to_f = f;
@@ -111,5 +114,5 @@ fn smooth_cross(c: SmoothCell, a: vec3<f32>, b: vec3<f32>) -> f32 {
             to_f *= 0.5;
         }
     }
-    return to_s;
+    return s;
 }

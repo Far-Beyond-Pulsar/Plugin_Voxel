@@ -461,6 +461,17 @@ fn foliage_grows_on_the_voxel_ground() {
         replaced.len(),
         before.len()
     );
+    for (a, b) in replaced.iter().zip(&before).filter(|(a, b)| a != b).take(8) {
+        let d = a.root - b.root;
+        eprintln!(
+            "  type {} for {}, {:.1} m from the eye: {:.4} m up, {:.4} m beside",
+            a.kind,
+            b.kind,
+            (b.root - eye).length(),
+            d.dot(up),
+            (d - up * d.dot(up)).length()
+        );
+    }
     assert!(
         replaced == before,
         "placing the same ground again changed {moved} blades"

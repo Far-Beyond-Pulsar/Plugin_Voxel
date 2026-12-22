@@ -870,33 +870,36 @@ fn land_near(
     panic!("no land");
 }
 
-/// Highest terrain within `span` (face fraction) of face coordinates
-/// (fi, fj), sampled on a coarse level: (direction, height above datum m).
+/// A summit within `span` (face fraction) of face coordinates (fi, fj):
+/// the highest ground on a coarse level, followed up level by level, so few
+/// of the landscape's finest tiles are made: (direction, height above datum m).
 fn highest_near(planet: &Planet, face: u8, fi: f64, fj: f64, span: f64) -> (DVec3, f64) {
     let grid = planet.grid();
-    let level = 10u32;
-    let n = f64::from(grid.cells() >> level);
-    let size = f64::from(1u32 << level);
-    let mut best = (DVec3::ZERO, f64::MIN);
-    for a in 0..96 {
-        for b in 0..96 {
-            let u = (fi + span * (f64::from(a) / 95.0 * 2.0 - 1.0)).clamp(0.0, 0.999);
-            let v = (fj + span * (f64::from(b) / 95.0 * 2.0 - 1.0)).clamp(0.0, 0.999);
-            let (i, j) = ((u * n) as i32, (v * n) as i32);
-            let h = f64::from(planet.column_top(face, i, j, level)) * grid.voxel_size() * size;
-            if h > best.1 {
-                best = (
-                    grid.direction(
-                        face,
-                        (f64::from(i) + 0.5) * size,
-                        (f64::from(j) + 0.5) * size,
-                    ),
-                    h,
-                );
-            }
-        }
+    let mut around = [fi, fj];
+    let mut span = span;
+    let mut height = 0.0;
+    for (level, across) in [(18u32, 96), (15, 24), (12, 24), (10, 12)] {
+        let size = f64::from(1u32 << level);
+        let n = f64::from(grid.cells()) / size;
+        let along = |centre: f64, step: i32| {
+            let off = f64::from(step) / f64::from(across - 1) * 2.0 - 1.0;
+            ((centre + span * off).clamp(0.0, 0.999) * n) as i32
+        };
+        let (i, j, h) = (0..across * across)
+            .map(|s| (along(around[0], s % across), along(around[1], s / across)))
+            .map(|(i, j)| (i, j, planet.column_height(face, i, j, level)))
+            .max_by_key(|&(.., h)| h)
+            .expect("samples");
+        height = f64::from(h) / 1000.0;
+        around = [(f64::from(i) + 0.5) / n, (f64::from(j) + 0.5) / n];
+        // The next level looks at this cell and those beside it.
+        span = 1.5 / n;
     }
-    best
+    let cells = f64::from(grid.cells());
+    (
+        grid.direction(face, around[0] * cells, around[1] * cells),
+        height,
+    )
 }
 
 /// Residency settings for chunk trees at the flight's resolution

@@ -1,7 +1,9 @@
 //! What CPU world queries cost on Earth with its features (a measurement,
 //! run with `--ignored --nocapture`).
 
-use glam::DVec3;
+mod common;
+
+use common::forest;
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 use helio_voxel_world::layers::TerrainLayers;
 use helio_voxel_world::{Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe};
@@ -16,25 +18,6 @@ fn earth() -> Planet {
         ..Default::default()
     })
     .unwrap()
-}
-
-/// A surface point (1.7 m up) under the most feature cells around a few
-/// directions: a forest.
-fn forest(planet: &Planet) -> DVec3 {
-    let mut best = (0, DVec3::ZERO);
-    for t in 0..64 {
-        let a = t as f64 * 0.37;
-        let dir = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
-        let eye = planet.surface_point_of(dir * planet.outer_radius(), 1.7, Matter::Ground);
-        let all = planet.ground_height_of(eye, Matter::All);
-        let ground = planet.ground_height_of(eye, Matter::Ground);
-        let crowns = (ground - all).max(0.0);
-        let score = (crowns * 10.0) as i32;
-        if score > best.0 {
-            best = (score, eye);
-        }
-    }
-    best.1
 }
 
 fn time<T>(what: &str, n: usize, mut f: impl FnMut(usize) -> T) {

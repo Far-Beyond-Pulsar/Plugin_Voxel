@@ -195,6 +195,21 @@ fn grid_enter(ray: GridRay, lo: vec3<i32>, hi: vec3<i32>, grow: f32) -> f32 {
     return max(outer, max(near.x, near.y));
 }
 
+// Where a ray beside a plane at time t comes in over its edge (t itself when
+// it is only rounded out of it), or NEVER.
+fn plane_enter(ray: GridRay, t: f32) -> GridExit {
+    let up = ray.dx > vec2<f32>(0.0);
+    let n = vec2<i32>(i32(params.table.y));
+    let still = ray.dx == vec2<f32>(0.0);
+    let first = -vec2<f32>(ray.cell.xy) - ray.frac.xy;
+    let beside = still & ((ray.px < first * params.planet.y) | (ray.px >= (first + vec2<f32>(n)) * params.planet.y));
+    let near = select(((first + vec2<f32>(select(n, vec2<i32>(0), up))) * params.planet.y - ray.px) / ray.dx, vec2<f32>(-NEVER), still);
+    let far = select(((first + vec2<f32>(select(vec2<i32>(0), n, up))) * params.planet.y - ray.px) / ray.dx, vec2<f32>(NEVER), still);
+    let axis = select(1u, 0u, near.x >= near.y);
+    let enter = max(near[axis], t);
+    return GridExit(select(enter, NEVER, any(beside) || enter >= min(far.x, far.y)), axis, up[axis]);
+}
+
 // A place on the grid: a face, the base cell there and the point itself
 // (cells from the eye's cell). Not `ok`: off a plane's edge.
 struct Spot {

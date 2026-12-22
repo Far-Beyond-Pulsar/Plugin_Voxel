@@ -1168,8 +1168,20 @@ fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes:
     for (; chunk < boxes; chunk++) {
         let over = select(b + t > 0.0 && q0 + t * (2.0 * b + t) > 0.0, b > 0.0 && q0 + b * t > 0.0, PLANE_WORLD);
         if over { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
-        // Off a plane's edge.
-        if !spot.ok { break; }
+        // Off a plane's edge: in by its side, or past it for good.
+        if !spot.ok {
+            let ray = grid_ray(spot.face, org, dir);
+            let side = plane_enter(ray, t);
+            if side.t >= t_end { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
+            t = side.t;
+            let n = i32(params.table.y);
+            let at = grid_at(ray, t);
+            var cell = ray.cell + vec3<i32>(floor(at));
+            cell = vec3<i32>(clamp(cell.xy, vec2<i32>(0), vec2<i32>(n - 1)), cell.z);
+            cell[side.axis] = select(n - 1, 0, side.up);
+            spot = Spot(spot.face, cell, at, true);
+            last = pack_place(vec3<i32>(0), side.axis, side.up);
+        }
         WCOUNT(3)
         let box = place_at(spot.face, level, spot.cell, r);
         if box.level == LOST {
