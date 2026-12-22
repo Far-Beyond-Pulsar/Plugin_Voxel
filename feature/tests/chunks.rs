@@ -5,10 +5,8 @@
 mod common;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
-use helio_pass_voxel_planet::chunks::{
-    residency, Capacity, ChunkWorld, KeptChunks, ResidencyConfig, VolumeId,
-};
-use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswer, VolumeAnswers};
+use helio_pass_voxel_planet::chunks::{residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId};
+use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::Shape;
 use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
@@ -96,7 +94,6 @@ const TEST_CAPACITY: Capacity = Capacity {
     detail_pages: 16384,
     footprints: 1024,
     bricks: 65536,
-    kept_bytes: 256 << 20,
     counters: false,
 };
 
@@ -111,14 +108,7 @@ struct Picks {
 impl Picks {
     /// The answers so far.
     fn results(&self) -> Vec<PickResult> {
-        self.answers
-            .take()
-            .into_iter()
-            .filter_map(|a| match a {
-                VolumeAnswer::Pick(r) => Some(r),
-                _ => None,
-            })
-            .collect()
+        self.answers.take()
     }
 }
 
@@ -1269,11 +1259,21 @@ fn varied_spots(
 ) -> Vec<(String, u8, i32, i32)> {
     let n = planet.grid().cells() as u64;
     let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
-    let places: Vec<(u8, i32, i32)> = (0..candidates)
+    // Twenty five to a country, within 200 m: worn ground comes in tiles,
+    // which each place would make by itself.
+    let near = 2_000.min(n / 4);
+    let countries: Vec<(u8, i32, i32)> = (0..candidates.div_ceil(25))
         .map(|_| {
             let face = (next() % 6) as u8;
-            let i = (next() % (n - 64)) as i32 + 32;
-            (face, i, (next() % (n - 64)) as i32 + 32)
+            let i = (next() % (n - 2 * near - 64)) as i32 + 32;
+            (face, i, (next() % (n - 2 * near - 64)) as i32 + 32)
+        })
+        .collect();
+    let places: Vec<(u8, i32, i32)> = (0..candidates)
+        .map(|c| {
+            let (face, i, j) = countries[c / 25];
+            let [a, b] = [next(), next()].map(|v| (v % (2 * near)) as i32);
+            (face, i + a, j + b)
         })
         // Seas by a coarse level: a place's own needs the worn ground there.
         .filter(|&(face, i, j)| planet.column_top(face, i >> 10, j >> 10, 10) > 0)
@@ -1697,49 +1697,6 @@ fn edit_cost_against_history() {
     }
 }
 
-/// Settle `view`, summing the edited chunks restored and generated and the
-/// generation's GPU milliseconds; its hits.
-fn settle_counting(
-    gpu: &Gpu,
-    world: &mut World,
-    planet: &Planet,
-    view: &View,
-) -> (Vec<Option<PickHit>>, (usize, usize), f64, u64) {
-    let started = world.frame;
-    let (mut restored, mut generated, mut gpu_ms) = (0, 0, 0.0);
-    world.chunks.take_timings();
-    loop {
-        let stats = world.frame(gpu, planet, view, None);
-        restored += stats.restored_chunks;
-        generated += stats.generated_edited;
-
-        gpu_ms += world
-            .chunks
-            .take_timings()
-            .iter()
-            .map(|t| t.generate)
-            .sum::<f64>();
-        if world.chunks.settled() {
-            break;
-        }
-        assert!(
-            world.frame - started < 4000,
-            "residency did not settle: {stats:?}"
-        );
-    }
-    (
-        world.chunks.read_hits(),
-        (restored, generated),
-        gpu_ms,
-        world.frame - started,
-    )
-}
-
-/// Edited chunks the plan evicts are kept (packed, read back) and come
-/// back by copy: a dig site under 2000 large digs, settled, left for a far
-/// view (a world of 9000 chunk slots evicts it), then seen again, draws
-/// every pixel as it did, its edited chunks restored, not generated again
-/// from the field and the history (against a world that keeps nothing).
 /// A site under 2000 digs 8 m across, a few metres ahead of the ground at
 /// a land direction: the planet, the direction, and its frame (ground, up,
 /// forward).
@@ -1769,85 +1726,12 @@ fn dug_site() -> (Planet, DVec3, [DVec3; 3]) {
     (planet, dir, [ground, up, fwd])
 }
 
-#[test]
-fn edited_chunks_come_back_by_copy() {
-    let Some(gpu) = gpu() else { return };
-    let (mut planet, dir, [ground, up, fwd]) = dug_site();
-    let here = ground_view(&planet, dir, [320, 180]);
-    let far = ground_view(&planet, land(&planet, 4, 0.3, 0.7), [320, 180]);
-    let run = |planet: &Planet, kept_bytes: usize| {
-        let capacity = Capacity {
-            chunks: 9000,
-            kept_bytes,
-            ..TEST_CAPACITY
-        };
-        let mut world = World::with_capacity(gpu, planet, capacity);
-        let (first, ..) = settle_counting(&gpu, &mut world, planet, &here);
-        settle_counting(&gpu, &mut world, planet, &far);
-        let stats = world.frame(&gpu, planet, &far, None);
-        let (again, (restored, generated), gpu_ms, frames) =
-            settle_counting(&gpu, &mut world, planet, &here);
-        let same = first
-            .iter()
-            .zip(&again)
-            .filter(|(a, b)| {
-                a.map(|h| (h.cell, h.level, h.material, h.distance.to_bits()))
-                    == b.map(|h| (h.cell, h.level, h.material, h.distance.to_bits()))
-            })
-            .count();
-        eprintln!("KEPT {kept_bytes} bytes: {} kept at the far view ({} KiB); back: edited chunks {restored} restored, {generated} generated; {gpu_ms:.2} ms of generation GPU over {frames} frames; {same}/{} pixels as before", stats.kept_chunks, stats.kept_bytes / 1024, first.len());
-        (restored, generated, same, first.len(), world)
-    };
-    let (none, regenerated, ..) = run(&planet, 0);
-    let (restored, generated, same, pixels, mut world) = run(&planet, TEST_CAPACITY.kept_bytes);
-    // An edit over restored chunks shows exactly; left and seen again, the
-    // chunks it changed come back with it.
-    planet
-        .apply(Brush {
-            center: (ground + fwd * 12.0 - up * 2.0).to_array(),
-            radius: 3.0,
-            shape: BrushShape::Sphere,
-            op: BrushOp::Add,
-            material: material::BRICK,
-            height: 0.0,
-        })
-        .unwrap();
-    world.sync(&gpu, &planet);
-    let (compared, mismatched) = compare(&gpu, &mut world, &planet, &here);
-    assert!(
-        compared > 1000 && mismatched * 1000 <= compared,
-        "after the edit: {mismatched}/{compared}"
-    );
-    settle_counting(&gpu, &mut world, &planet, &far);
-    let (_, (restored_again, _), ..) = settle_counting(&gpu, &mut world, &planet, &here);
-    let (compared_again, mismatched_again) = compare(&gpu, &mut world, &planet, &here);
-    eprintln!("KEPT after an edit: {mismatched}/{compared}; left and back, {restored_again} restored, {mismatched_again}/{compared_again}");
-    assert!(
-        compared_again > 1000 && mismatched_again * 1000 <= compared_again,
-        "back after the edit: {mismatched_again}/{compared_again}"
-    );
-
-    // The edited chunks evicted come back restored (those evicted before
-    // their pack came back, or past a frame's packs, generate again); a
-    // world that keeps nothing generates them all.
-    assert!(
-        restored > 50 && generated * 4 < restored,
-        "edited chunks: {restored} restored, {generated} generated"
-    );
-    assert!(
-        none == 0 && regenerated > 50,
-        "keeping nothing: {none} restored, {regenerated} generated"
-    );
-    assert_eq!(same, pixels, "every pixel as before");
-}
-
 /// Without slot pressure, chunks the cut left are released once unvisited
-/// for `release_frames`: the dug site left for a far view goes (more edited
-/// chunks a plan than a frame packs: the rest wait resident for later
-/// frames' packs), residency falls to the far view's own, and the site
-/// seen again comes back by copy, every pixel as before.
+/// for `release_frames`: the dug site left for a far view goes, residency
+/// falls to the far view's own, and the site seen again is generated again,
+/// every pixel as before.
 #[test]
-fn edited_chunks_released_by_age_come_back_by_copy() {
+fn edited_chunks_released_by_age_come_back_the_same() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir, _) = dug_site();
     let here = ground_view(&planet, dir, [320, 180]);
@@ -1859,15 +1743,14 @@ fn edited_chunks_released_by_age_come_back_by_copy() {
     let settle = |world: &mut World,
                   view: &View,
                   config: &ResidencyConfig|
-     -> (Vec<Option<PickHit>>, (usize, usize)) {
+     -> (Vec<Option<PickHit>>, usize) {
         let started = world.frame;
-        let (mut restored, mut generated) = (0, 0);
+        let mut generated = 0;
         loop {
             let stats = world.frame_with(&gpu, &planet, view, config);
-            restored += stats.restored_chunks;
             generated += stats.generated_edited;
             if world.chunks.settled() {
-                return (world.chunks.read_hits(), (restored, generated));
+                return (world.chunks.read_hits(), generated);
             }
             assert!(
                 world.frame - started < 4000,
@@ -1878,19 +1761,18 @@ fn edited_chunks_released_by_age_come_back_by_copy() {
     let (first, _) = settle(&mut world, &here, &config);
     let (_, _) = settle(&mut world, &far, &config);
     let settled_far = world.frame(&gpu, &planet, &far, None).resident_chunks;
-    let (mut evicted, mut deferred, mut stats) = (0, 0, None);
+    let (mut evicted, mut stats) = (0, None);
     for _ in 0..release + 200 {
         let s = world.frame_with(&gpu, &planet, &far, &config);
         evicted += s.evicted_chunks;
-        deferred += s.evictions_deferred;
         stats = Some(s);
     }
     let stats = stats.unwrap();
     let mut fresh = World::new(&gpu, &planet);
     let (_, _) = settle(&mut fresh, &far, &config);
     let wanted = fresh.frame(&gpu, &planet, &far, None).resident_chunks;
-    eprintln!("RELEASE far view: {settled_far} resident settled, {} after {} frames ({evicted} evicted, {deferred} deferred to later packs), {} kept; a fresh world {wanted}", stats.resident_chunks, release + 200, stats.kept_chunks);
-    let (again, (restored, generated)) = settle(&mut world, &here, &config);
+    eprintln!("RELEASE far view: {settled_far} resident settled, {} after {} frames ({evicted} evicted); a fresh world {wanted}", stats.resident_chunks, release + 200);
+    let (again, generated) = settle(&mut world, &here, &config);
     let same = first
         .iter()
         .zip(&again)
@@ -1899,103 +1781,17 @@ fn edited_chunks_released_by_age_come_back_by_copy() {
                 == b.map(|h| (h.cell, h.level, h.material, h.distance.to_bits()))
         })
         .count();
-    eprintln!("RELEASE back: edited chunks {restored} restored, {generated} generated; {same}/{} pixels as before", first.len());
+    eprintln!(
+        "RELEASE back: {generated} edited chunks generated; {same}/{} pixels as before",
+        first.len()
+    );
     assert!(
         stats.resident_chunks * 5 <= wanted * 6,
         "{} resident after release, a fresh world {wanted}",
         stats.resident_chunks
     );
-    assert!(
-        deferred > 0 && stats.kept_chunks > 200,
-        "edited chunks kept: {} ({deferred} deferred)",
-        stats.kept_chunks
-    );
-    // Restores count every time a kept chunk comes back: 624 to 1323 over
-    // runs (fewer with other tests on the GPU), the generated about 20.
-    assert!(
-        restored > 200 && generated * 4 < restored,
-        "edited chunks: {restored} restored, {generated} generated"
-    );
+    assert!(generated > 200, "{generated} edited chunks generated again");
     assert_eq!(same, first.len(), "every pixel as before");
-}
-
-/// A saved world's edited chunks come back with it: packed (those resident
-/// too, `keep_resident`) and saved as bytes beside the edit snapshot, a
-/// world made from the loaded snapshot restores them by copy instead of
-/// generating them from the field and the history, and draws every pixel
-/// as the saved world did. Kept chunks of another history, or damaged, are
-/// refused.
-#[test]
-fn a_loaded_world_restores_its_edited_chunks() {
-    let Some(gpu) = gpu() else { return };
-    let (planet, dir, _) = dug_site();
-    let here = ground_view(&planet, dir, [320, 180]);
-    let mut saved = World::new(&gpu, &planet);
-    let (hits, ..) = settle_counting(&gpu, &mut saved, &planet, &here);
-    saved.chunks.keep_resident();
-    for _ in 0..400 {
-        if saved.chunks.keeping() == 0 {
-            break;
-        }
-        saved.frame(&gpu, &planet, &here, None);
-    }
-    assert_eq!(saved.chunks.keeping(), 0, "packing the resident chunks");
-    let bytes = saved.chunks.kept_chunks(VolumeId(0), &planet).to_bytes();
-    let snapshot = planet.snapshot();
-    let loaded = Planet::from_snapshot(PlanetRecipe::default(), &snapshot).unwrap();
-    let chunks = KeptChunks::from_bytes(&bytes).unwrap();
-    let mut world = World::new(&gpu, &loaded);
-    let kept = world
-        .chunks
-        .load_kept(VolumeId(0), &loaded, &chunks)
-        .unwrap();
-    let (again, (restored, generated), keeping_ms, _) =
-        settle_counting(&gpu, &mut world, &loaded, &here);
-    let mut cold = World::new(&gpu, &loaded);
-    let (_, (_, regenerated), generating_ms, _) = settle_counting(&gpu, &mut cold, &loaded, &here);
-    let same = hits
-        .iter()
-        .zip(&again)
-        .filter(|(a, b)| {
-            a.map(|h| (h.cell, h.level, h.material, h.distance.to_bits()))
-                == b.map(|h| (h.cell, h.level, h.material, h.distance.to_bits()))
-        })
-        .count();
-    eprintln!(
-        "LOADED {kept} kept chunks, {} KiB of them besides the snapshot's {} KiB; edited chunks {restored} restored, {generated} generated ({regenerated} without them); {keeping_ms:.1} ms of generation GPU ({generating_ms:.1} without); {same}/{} pixels as saved",
-        bytes.len() / 1024,
-        snapshot.len() / 1024,
-        hits.len()
-    );
-    assert!(
-        kept > 100 && restored > 100,
-        "{kept} kept, {restored} restored"
-    );
-    assert!(
-        generated * 4 < restored && regenerated > 100,
-        "edited chunks: {generated} generated with the kept ones, {regenerated} without"
-    );
-    assert_eq!(same, hits.len(), "every pixel as saved");
-    // Another history: refused.
-    let mut other = Planet::from_snapshot(PlanetRecipe::default(), &snapshot).unwrap();
-    other
-        .apply(Brush {
-            center: other.surface_point(dir, 0.0).to_array(),
-            radius: 1.0,
-            shape: BrushShape::Sphere,
-            op: BrushOp::Remove,
-            material: 0,
-            height: 0.0,
-        })
-        .unwrap();
-    assert!(World::new(&gpu, &other)
-        .chunks
-        .load_kept(VolumeId(0), &other, &chunks)
-        .is_err());
-    // Damaged bytes: refused.
-    let mut damaged = bytes.clone();
-    damaged[40] ^= 1;
-    assert!(KeptChunks::from_bytes(&damaged).is_err());
 }
 
 /// Edits sealed under a running world: a crater and a mound too large to

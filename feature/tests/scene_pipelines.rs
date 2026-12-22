@@ -26,7 +26,6 @@ fn the_world_compiles_its_pipelines_with_the_scene_materials() {
         detail_pages: 16384,
         footprints: 1024,
         bricks: 65536,
-        kept_bytes: 256 << 20,
         counters: false,
     };
     let mut seconds: Vec<f64> = (0..5)

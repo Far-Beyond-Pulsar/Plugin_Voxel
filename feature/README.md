@@ -61,8 +61,8 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/edits.rs` | Brushes (sphere/cube, remove/add/paint), per-face integer resolution (`FaceBrush`), the ordered `EditLog` and its spatial index. |
 | `../world/src/edit_store.rs` | Baked edits: what sealed brushes did to each cell, in sparse 8³ bricks with majority-built coarser levels. |
 | `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `air_clearance`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
-| `../world/src/record.rs`, `../world/src/snapshot.rs` | Saving edits: snapshots of what the edits left (large and recent brushes as records, baked bricks), and recipe fingerprints. Hosts keep the brush journal itself (`helio_voxel_data::VoxelEditJournal`). |
-| `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, kept chunks, the draw (seed raster, trace, sun and sky light, gbuffer publish), picks, timings. |
+| `../world/src/fingerprint.rs` | Fingerprints of a recipe and of a grid. A world is saved as its edits: the ordered journal (`helio_voxel_data::VoxelEditJournal`), in a file beside the level that saves only add to (`helio_voxel_data::edit_file`); `Planet::apply_all` bakes a loaded list, each brick once. |
+| `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, the draw (seed raster, trace, sun and sky light, gbuffer publish), picks, timings. |
 | `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Buried, Empty, Solid) from its footprint's ranges and the edits over it. |
 | `src/chunks/residency.rs` | The planner (on a worker thread): which nodes are drawn, generated next and released for a moving eye, from distance and what rays met. |
 | `src/chunks/drawn.rs` | The drawn cut: drawn nodes, their ancestors' content boxes and level fades, uploaded as the changes of each frame. |
@@ -70,7 +70,7 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `src/chunks/rays.rs` | The terrain as a tracer of Helio's ray streams (`helio_frame_api::rays::stream`): the cut each draw leaves for them, the passes a consumer's node gets, their kernels ([Ray streams](docs/chunk-octree.md#ray-streams)). |
 | `src/chunks/scene.rs`, `shaders/scene_materials.wgsl` | Voxel materials drawn with the host's scene materials (Helio material rows and textures for each material's top, side and bottom faces), on devices with texture binding arrays. The same file notes which mip of each of those textures the terrain on screen reads (`voxel_scene_demand`, run by `scene_demand` in `chunk_draw.wgsl`, [Texture feedback](#texture-feedback)). |
 | `src/engine.rs` | What hosts share with the pass (`PlanetFrame`, picks, appearance) and the terrain half of the shaders (`terrain_source`), checked by `verify_field`. |
-| `shaders/chunk_generate.wgsl` | Footprint columns (two-rate nodes, material slopes, cave primitives, volume extents, feature placements), chunk columns (field, cliff shapes and caves, features, edits, materials), 64-tree build, eviction, packing and restoring kept chunks. |
+| `shaders/chunk_generate.wgsl` | Footprint columns (two-rate nodes, material slopes, cave primitives, volume extents, feature placements), chunk columns (field, cliff shapes and caves, features, edits, materials), 64-tree build, eviction. |
 | `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, sun and local light shadows, sky visibility, appearance, gbuffer publish, ray reports, and ray streams' traces and surfaces. |
 | `shaders/chunk_table.wgsl` | Scatters a frame's chunk-table changes. |
 | `tests/chunks.rs` | GPU correctness against the CPU planet (see [Tests](#tests)). |
@@ -172,8 +172,7 @@ touch first (coarsest, then drawn ones nearest first, within the frame's
 budget: a small dig shows the frame it is made, a blast's far and hidden
 nodes follow over the next frames), changed baked columns regenerate as
 budget allows, and an unrelated history rebuilds the world. Edited chunks
-the plan evicts are packed and kept on the CPU (and in saves), so they come
-back by copy.
+the plan evicts are generated again when they are wanted.
 
 The `EditLog` keeps an adaptive octree per face whose leaves list, in order,
 only the brushes that can still change a cell inside them: CPU queries (ray
@@ -370,8 +369,8 @@ unit tests, `tests/chunks.rs`, `tests/wide_products.rs`) and
 - Underground: a hall dug 300 m under the ground and a world's hollowed
   core, seen from inside, with no chunks in the rock over them.
 - Materials: edited cells, dug walls and uniform leaves draw
-  `Planet::material`; edited chunks come back by copy after eviction and
-  from a save.
+  `Planet::material`; edited chunks come back the same after
+  eviction, and a loaded level is the world it was saved as.
 - Features render exactly and draw their stamps' materials; coarse
   feature cells are solid on the CPU.
 - Terrain shadows fall on meshes in front of it.
@@ -597,14 +596,12 @@ evaluation.
   no events for it (it kept a frame's ray reports each frame).
 - A thread that panics holding one of a world's caches does not take the
   world's queries with it.
-- An edit snapshot whose checksum holds but whose bricks name a level or face
-  the grid lacks, or whose bounds are not numbers, is refused.
+- An edit file's record whose checksum does not hold is passed over; a file
+  that lacks the state its level names is said, tried again each second, and
+  the terrain stays unbuilt rather than shown without its edits.
 
 ### Since the first round
 
-- A volume's pack fingerprint is hashed on the thread pool, not in the frame
-  that adds the volume: making Earth's world on the frame thread 61.7 to
-  68.1 ms, now 36.5 to 39.6 ms (buffers and the tables' upload are the rest).
 - `WorldQueries::focus` only says where a focus is; a worker lists its
   bricks, and the workers take wanted bricks from a queue sorted by distance.
   `focus()` 2.8 to 4.5 ms on the caller, now 0.01 ms; a 16 m focus (6609
@@ -625,12 +622,8 @@ evaluation.
   thread when a ray leaves the resident bricks (a 100 m ray over new ground
   10 ms): `raycast_distance` cannot give half an answer, so long rays are
   `cast_ray`'s.
-- The component's edit journal lists every edit since the last editor save
-  (64 bytes each): a game that edits for hours never folds it. The builder
-  thread could keep a snapshot of its world every few thousand edits and
-  hand the journal a base, as a save does.
-- Kept chunks are checked by checksum, fingerprint and history, not by
-  structure: a pack is copied to the GPU as it is.
+- The component's edit journal holds every edit in memory (about 80 bytes
+  each): 100,000 are 8 MB.
 - The packaged game's load-in is not measured (see "In the editor").
 
 ## Texture feedback

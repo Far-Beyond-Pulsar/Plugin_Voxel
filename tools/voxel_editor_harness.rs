@@ -370,10 +370,8 @@ impl Harness {
             at(1.0)
         );
         println!(
-            "HARNESS {label}: memory heap {:.0} MB, kept chunks {} ({:.0} MB), resident chunks {}",
+            "HARNESS {label}: memory heap {:.0} MB, resident chunks {}",
             HEAP_LIVE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
-            self.voxel_word("kept_chunks"),
-            self.voxel_stat("kept_bytes") / 1048576.0,
             self.voxel_word("resident_chunks"),
         );
         // The device's own allocations (wgpu's allocator): what is in GPU

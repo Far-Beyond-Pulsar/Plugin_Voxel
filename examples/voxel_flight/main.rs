@@ -2737,7 +2737,7 @@ fn refinement_gate(output: &std::path::Path, mode: &str, samples: usize) {
 /// the camera's rays through those pixels against the CPU raycast along the
 /// same rays.
 fn pick_probe(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3) {
-    use helio_pass_voxel_planet::engine::{PickRequest, VolumeAnswer, VolumeAnswers};
+    use helio_pass_voxel_planet::engine::{PickRequest, VolumeAnswers};
     let Ok(points) = std::env::var("HELIO_VOXEL_PICKS") else {
         return;
     };
@@ -2797,14 +2797,7 @@ fn pick_probe(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3) {
         let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
     }
     flight.requests = VolumeRequests::default();
-    let results: Vec<_> = answers
-        .take()
-        .into_iter()
-        .filter_map(|a| match a {
-            VolumeAnswer::Pick(r) => Some(r),
-            _ => None,
-        })
-        .collect();
+    let results = answers.take();
     for (n, p) in pixels.iter().enumerate() {
         let dir = rays[n];
         let cpu = flight.planet.raycast(eye, dir, 100_000.0);

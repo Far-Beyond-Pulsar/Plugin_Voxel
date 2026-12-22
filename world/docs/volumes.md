@@ -308,8 +308,7 @@ height, slope, cliff amplitude, the owners' primitives over it).
 Volumes are terrain: edits apply over them in order (large brushes, baked
 cells, recent brushes), a dig into a cave opens it, a fill closes it.
 Networks never read edits (as features do not), so every chunk and every
-query sees the same caves. Kept chunks' fingerprints include the volume
-constants.
+query sees the same caves.
 
 ## Materials
 

@@ -15,14 +15,11 @@ mod brick_cache;
 mod candidates;
 pub mod classify;
 mod drawn;
-mod kept;
 mod kernels;
 mod sun_pages;
 mod targets;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
-pub use kept::KeptChunks;
-use kept::{Kept, PackReadback, KEPT_FORMAT};
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
@@ -87,14 +84,6 @@ const EDITED_NOW: usize = 48;
 /// their pairs (an edit's top materials vote in them): a dug wall's detail
 /// pages at every level filled a game's pages after some 80 digs 8 m across.
 const DETAIL_LEVELS: u32 = 2;
-/// Kept chunks (`pack_main`, `restore_main` of chunk_generate.wgsl): words
-/// a frame's packs may take, and packs a frame at most (more evicted
-/// chunks are not kept: they generate again).
-const PACK_WORDS: u64 = 1 << 19;
-const MAX_PACKS: usize = 64;
-/// Bytes a kept chunk counts besides its pack (its entry).
-const KEPT_OVERHEAD: usize = 64;
-/// Kept chunks' bytes (`KeptChunks::to_bytes`): see `kept.rs`.
 /// Words a chunk job's column bits take (`FEATURE_JOB_WORDS` of
 /// chunk_generate.wgsl).
 const FEATURE_JOB_WORDS: u64 = 128;
@@ -177,9 +166,8 @@ const SLOPE_LATTICE: u64 = 1444;
 /// (4 KiB each), footprint pool slots (75 KB each and the features'
 /// placements, `CompiledFeatures::stride` squares of 8 bytes; at least two
 /// batches')
-/// cached baked bricks (1 KiB each, before the least recently used are
-/// reused) and edited chunks kept on the CPU (bytes, least recently used
-/// dropped). The default is a game's: 131072 chunks, a world and its device
+/// and cached baked bricks (1 KiB each, before the least recently used are
+/// reused). The default is a game's: 131072 chunks, a world and its device
 /// about 3 GB of device memory. `counters` builds the draw with trace
 /// counters (`take_counts`, `pixel_trace`, `lost_where`: diagnostics, and
 /// a fragment shader with side effects, slower).
@@ -190,9 +178,6 @@ pub struct Capacity {
     pub footprints: usize,
     /// Baked bricks kept on the GPU (1 KiB each; `BrickCache`).
     pub bricks: usize,
-    /// Bytes of edited chunks kept on the CPU across eviction (`Kept`; 0:
-    /// none kept, every reload generates).
-    pub kept_bytes: usize,
     pub counters: bool,
 }
 
@@ -203,7 +188,6 @@ impl Default for Capacity {
             detail_pages: DEFAULT_DETAIL_PAGES,
             footprints: FOOTPRINT_POOL,
             bricks: 65536,
-            kept_bytes: 256 << 20,
             counters: false,
         }
     }
@@ -219,7 +203,6 @@ impl Capacity {
             detail_pages: n("detail_pages"),
             footprints: n("footprints"),
             bricks: n("brick_cache"),
-            kept_bytes: n("kept_edits_mb").saturating_mul(1 << 20),
             counters: false,
         }
     }
@@ -979,8 +962,6 @@ struct GenBatch {
     baked_refs: Vec<u32>,
     /// `cell_materials` slots taken.
     details: u32,
-    /// Restore jobs the batch carries too (their results follow its jobs').
-    restored: usize,
 }
 
 /// Foliage tiles one ground probe answers at most (`ChunkWorld::probe_ground`): a frame's
@@ -1190,15 +1171,6 @@ fn write_faces(queue: &wgpu::Queue, buffer: &wgpu::Buffer, faces: &classify::Fac
     }
 }
 
-/// A batch's restore jobs (slot, pack offset, result index, flags), their
-/// packs, and each restored node with its slot and serial.
-#[derive(Default)]
-struct Restores {
-    jobs: Vec<[u32; 4]>,
-    data: Vec<u32>,
-    nodes: Vec<(NodeKey, u32, u64)>,
-}
-
 /// A generated node's chunk.
 struct Resident {
     slot: u32,
@@ -1209,13 +1181,8 @@ struct Resident {
     /// Whether it was ever drawn (diagnostics: nodes evicted unseen were
     /// generated for nothing).
     shown: bool,
-    /// Whether edits are over it (its chunk is kept when evicted), and its
-    /// last job result's flags.
-    edited: bool,
+    /// Its last job result's flags.
     flags: i32,
-    /// Its footprint's measurement, once read back: kept with its chunk, so
-    /// a restore classifies its footprint as the generation did.
-    measured: Option<Quarters>,
 }
 
 /// What the traces did (counting builds).
@@ -1456,12 +1423,9 @@ pub struct UpdateStats {
     /// CPU milliseconds the pools' growth took this frame (buffers made
     /// and their copies submitted).
     pub grow_ms: f64,
-    /// Edited chunks restored by copy this frame, those generated (from
-    /// the field and the edits over them), and those kept.
-    pub restored_chunks: usize,
+    /// Edited chunks generated this frame (from the field and the edits
+    /// over them).
     pub generated_edited: usize,
-    pub kept_chunks: usize,
-    pub kept_bytes: usize,
 }
 
 /// How [`ChunkWorld::update`] plans and how much it generates a frame.
@@ -1731,9 +1695,7 @@ pub struct ChunkWorld {
     wide64: bool,
     /// Generation's layouts, shared by every volume's pipelines.
     gen_layout: wgpu::BindGroupLayout,
-    keep_layout: wgpu::BindGroupLayout,
     gen_pipeline_layout: wgpu::PipelineLayout,
-    keep_pipeline_layout: wgpu::PipelineLayout,
     /// Generation pipelines by their source's fingerprint: volumes of one
     /// terrain program and form share them.
     gen_cache:
@@ -1882,27 +1844,14 @@ pub struct ChunkWorld {
     /// The frame's small writes as one upload (`FrameUploads`: a copy each
     /// where it is written, one queue write a call that records).
     uploads: helio_core::upload::FrameUploads,
-    /// Chunks' frames and keys written this frame (generated, restored,
-    /// read back), by slot (the last write of a slot wins): uploaded at once
+    /// Chunks' frames and keys written this frame (generated, read
+    /// back), by slot (the last write of a slot wins): uploaded at once
     /// into `records_buffer` and scattered into `statics` and `chunk_keys`
     /// (`chunk_records.wgsl`).
     records: Vec<[[i32; 4]; RECORD_VEC4S]>,
     record_at: FxHashMap<u32, usize>,
     records_layout: wgpu::BindGroupLayout,
     records_buffer: wgpu::Buffer,
-    pack_data: wgpu::Buffer,
-    pack_alloc: wgpu::Buffer,
-    pack_readbacks: std::collections::VecDeque<PackReadback>,
-    pack_pending: Option<PackReadback>,
-    kept: FxHashMap<NodeKey, Kept>,
-    /// Nodes packed this frame or the last, not edited since (their packs
-    /// are kept when they come back).
-    packed_since: FxHashSet<NodeKey>,
-    kept_bytes: usize,
-    kept_limit: usize,
-    /// Resident edited chunks to pack without evicting them
-    /// (`keep_resident`).
-    to_pack: Vec<NodeKey>,
     /// The free leaf pages (a stack, `leaf_alloc` its count) and each
     /// slot's pages.
     free_pages: wgpu::Buffer,
@@ -2569,21 +2518,6 @@ impl ChunkWorld {
             bind_group_layouts: &[Some(&gen_layout)],
             immediate_size: 0,
         });
-        let keep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("chunk keep"),
-            entries: &[
-                storage(0, true, c),
-                storage(1, false, c),
-                storage(2, false, c),
-                storage(3, true, c),
-                storage(4, true, c),
-            ],
-        });
-        let keep_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("chunk keep"),
-            bind_group_layouts: &[Some(&gen_layout), Some(&keep_layout)],
-            immediate_size: 0,
-        });
         let table_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk table"),
             entries: &[storage(0, true, c), storage(1, false, c)],
@@ -2757,9 +2691,7 @@ impl ChunkWorld {
             capacity,
             wide64,
             gen_layout,
-            keep_layout,
             gen_pipeline_layout,
-            keep_pipeline_layout,
             gen_cache: FxHashMap::default(),
             layouts,
             pipelines: [None, None],
@@ -2928,25 +2860,6 @@ impl ChunkWorld {
             record_at: FxHashMap::default(),
             records_layout,
             records_buffer: buffer("chunk records", (16 + 256 * RECORD_BYTES) as u64, s),
-            pack_data: buffer(
-                "chunk packs",
-                PACK_WORDS * 4,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            ),
-            pack_alloc: buffer(
-                "chunk pack directory",
-                (1 + 2 * MAX_PACKS as u64) * 4,
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-            ),
-            pack_readbacks: Default::default(),
-            pack_pending: None,
-            kept: FxHashMap::default(),
-            packed_since: FxHashSet::default(),
-            kept_bytes: 0,
-            kept_limit: capacity.kept_bytes,
-            to_pack: Vec::new(),
             free_pages: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk free pages"),
                 contents: bytemuck::cast_slice(
@@ -3343,156 +3256,6 @@ impl ChunkWorld {
     }
 
     /// A generated node's chunk is resident in `slot`.
-    /// `kept` held for `key`, the least recently used dropped past the
-    /// limit.
-    fn keep(&mut self, key: NodeKey, kept: Kept) {
-        self.kept_bytes += KEPT_OVERHEAD + kept.pack.len() * 4;
-        if let Some(old) = self.kept.insert(key, kept) {
-            self.kept_bytes -= KEPT_OVERHEAD + old.pack.len() * 4;
-        }
-        if self.kept_bytes > self.kept_limit {
-            let mut by_use: Vec<(u64, NodeKey)> =
-                self.kept.iter().map(|(k, v)| (v.used, *k)).collect();
-            by_use.sort_unstable_by_key(|(used, _)| *used);
-            for (_, key) in by_use {
-                if self.kept_bytes <= self.kept_limit * 3 / 4 {
-                    break;
-                }
-                self.drop_kept(key);
-            }
-        }
-    }
-
-    /// What was kept of `key` (and a pack of it on its way back) dropped:
-    /// an edit is over it, or it was generated again.
-    fn drop_kept(&mut self, key: NodeKey) {
-        self.packed_since.remove(&key);
-        if let Some(old) = self.kept.remove(&key) {
-            self.kept_bytes -= KEPT_OVERHEAD + old.pack.len() * 4;
-        }
-    }
-
-    /// `key` restored from what was kept of it into a new slot (a restore
-    /// job of `restores`, its result after the batch's `generated` jobs):
-    /// whether it was.
-    /// `fp`'s measurement, while the footprint pool holds it.
-    fn footprint_measured(vol: &volumes::Volume, fp: Footprint) -> Option<Quarters> {
-        vol.pool
-            .slots
-            .get(&fp)
-            .and_then(|&slot| vol.pool_measured[slot as usize])
-    }
-
-    fn restore(
-        &mut self,
-        vol: &mut volumes::Volume,
-        key: NodeKey,
-        restores: &mut Restores,
-        generated: usize,
-        evictions: &mut Vec<u32>,
-        stats: &mut UpdateStats,
-    ) -> bool {
-        if generated + restores.jobs.len() >= CHUNK_BATCH || self.free_slots.is_empty() {
-            return false;
-        }
-        let frame = self.frame_now;
-        let Some(kept) = self.kept.get_mut(&key) else {
-            return false;
-        };
-        kept.used = frame;
-        // Its footprint as generation measured it: a footprint whose nodes
-        // are all restored is never measured again, and the estimate from
-        // its parent may classify it otherwise.
-        let measured = kept.measured;
-        if let Some(quarters) = measured {
-            vol.events
-                .push(residency::Event::Measured(key.footprint(), quarters));
-        }
-        if kept.pack.is_empty() {
-            // Empty: the plan learns it again, nothing is generated.
-            vol.events.push(residency::Event::Emptied(key));
-            stats.restored_chunks += 1;
-            return true;
-        }
-        let flags = kept.flags;
-        let slot = self.free_slots.pop().unwrap();
-        restores
-            .jobs
-            .push([slot, restores.data.len() as u32, 0, flags as u32]);
-        restores.data.extend_from_slice(&kept.pack);
-        self.serial += 1;
-        restores.nodes.push((key, slot, self.serial));
-        let record = chunk_static(
-            &vol.grid,
-            key.footprint(),
-            key.cz,
-            slot,
-            (0.0, 64.0),
-            32.0,
-            vol.exact_level,
-        );
-        self.write_record(slot, &record, key.table_key());
-        self.slot_keys[slot as usize] = key.table_key();
-        let shown = self.drawn_set.holds(key);
-        if let Some(old) = self.insert_resident(
-            key,
-            Resident {
-                slot,
-                serial: self.serial,
-                z: None,
-                shown,
-                edited: true,
-                flags,
-                measured,
-            },
-        ) {
-            evictions.push(old.slot);
-        }
-        stats.shown_chunks += usize::from(shown);
-        stats.restored_chunks += 1;
-        self.changed_nodes.insert(key);
-        vol.events.push(residency::Event::Generated(key));
-        true
-    }
-
-    /// The bind group of pack jobs `packs`, or of restore jobs `restores`
-    /// and their packs `data` (`keep_layout`).
-    fn keep_group(
-        &self,
-        packs: &[[u32; 4]],
-        restores: &[[u32; 4]],
-        data: &[u32],
-    ) -> wgpu::BindGroup {
-        let init = |label: &str, contents: &[u8]| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
-        };
-        let packs = init("chunk pack jobs", bytemuck::cast_slice(packs));
-        let restores_buffer = init("chunk restore jobs", bytemuck::cast_slice(restores));
-        let data = init(
-            "chunk restore packs",
-            bytemuck::cast_slice(if data.is_empty() { &[0u32][..] } else { data }),
-        );
-        self.gpu_cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk keep"),
-                layout: &self.keep_layout,
-                entries: &[
-                    entry(0, &packs),
-                    entry(1, &self.pack_data),
-                    entry(2, &self.pack_alloc),
-                    entry(3, &restores_buffer),
-                    entry(4, &data),
-                ],
-            },
-        )
-    }
-
     fn insert_resident(&mut self, key: NodeKey, resident: Resident) -> Option<Resident> {
         let old = self.nodes.insert(key, resident);
         if old.is_none() {
@@ -3536,7 +3299,7 @@ impl ChunkWorld {
             return 0;
         }
         let room = CHUNK_BATCH
-            .saturating_sub(batch.chunk_jobs.len() + batch.restored)
+            .saturating_sub(batch.chunk_jobs.len())
             .min(czs.len());
         if self.free_slots.len() < room {
             stats.out_of_slots = true;
@@ -3681,8 +3444,6 @@ impl ChunkWorld {
             self.slot_keys[slot as usize] = key.table_key();
             readback.chunks.push((key, slot, self.serial));
             let shown = self.drawn_set.holds(key);
-            // Generated again: what was kept of it no longer holds.
-            self.drop_kept(key);
             if let Some(old) = self.insert_resident(
                 key,
                 Resident {
@@ -3690,9 +3451,7 @@ impl ChunkWorld {
                     serial: self.serial,
                     z: None,
                     shown,
-                    edited: under_edits,
                     flags: 0,
-                    measured: None,
                 },
             ) {
                 evictions.push(old.slot);
@@ -3711,8 +3470,7 @@ impl ChunkWorld {
     /// levels), within the budget. Edits the change log cannot bridge
     /// (another history, or one past the changes it keeps) regenerate the
     /// volume's resident nodes in place ([`Self::resync_edits`]):
-    /// [`EditSync::Resynced`] (a host may load the chunks it kept for that
-    /// history, `load_kept`). None when there is no such volume.
+    /// [`EditSync::Resynced`]. None when there is no such volume.
     pub fn sync_edits(&mut self, id: VolumeId, planet: &Planet) -> Option<EditSync> {
         let mut vol = self.take_volume(id.0)?;
         let sync = self.sync_volume_edits(&mut vol, planet);
@@ -3799,16 +3557,7 @@ impl ChunkWorld {
         }
         drop(old);
         // Restated bricks (a seal's, an undone seal's: the world is the
-        // same) end what was kept under them, and their nodes are generated
-        // again when the budget allows.
-        let restated: FxHashSet<Footprint> = changes
-            .restated
-            .iter()
-            .map(|c| column_footprint(vol.index, c.key))
-            .collect();
-        if !restated.is_empty() {
-            self.drop_kept_where(|k| restated.contains(&k.footprint()));
-        }
+        // same): their nodes are generated again when the budget allows.
         // Changes of the world (a batch sealed at once, features) are marked
         // as brushes are.
         self.mark_columns(vol, &changes.world);
@@ -3834,7 +3583,7 @@ impl ChunkWorld {
     /// Edits unrelated to the ones volume `vol` followed: what changed is
     /// unknown, so its every resident node is generated again in place
     /// (drawn ones keep showing their chunks until their new ones come, the
-    /// others go), what was kept of it goes, and its planner classifies
+    /// others go), and its planner classifies
     /// every node again, drawing those edits made Mixed as they were until
     /// generated. The pools, residency and measured footprints stay.
     fn resync_edits(&mut self, vol: &mut volumes::Volume, planet: &Planet, state: EditState) {
@@ -3846,7 +3595,6 @@ impl ChunkWorld {
             volume,
         ));
         vol.edits = std::sync::Arc::new(edit_view(planet, vol.edits.version + 1, None, bricks).0);
-        self.drop_kept_where(|k| k.volume == volume);
         let resident: Vec<NodeKey> = self
             .nodes
             .keys()
@@ -3946,8 +3694,6 @@ impl ChunkWorld {
             })
             .collect();
         vol.events.push(residency::Event::Edited(fb.face(), boxes));
-        // What was kept of nodes under it no longer holds.
-        self.drop_kept_where(inside);
         let mut marked: Vec<NodeKey> = Vec::new();
         if footprints > self.footprint_nodes.len() as u64 {
             marked.extend(self.nodes.keys().filter(|k| inside(k)));
@@ -3990,7 +3736,7 @@ impl ChunkWorld {
 
     /// Nodes a change of the world in the baked store touched (`columns`,
     /// with their bricks' heights), marked as [`Self::mark_brush`] marks a
-    /// brush's: what was kept of them goes, resident ones in the cut are
+    /// brush's: resident ones in the cut are
     /// generated again (urgent) and the rest dropped, and drawn uniform ones
     /// over the changed bricks become Mixed.
     fn mark_columns(
@@ -4030,7 +3776,6 @@ impl ChunkWorld {
             vol.events
                 .push(residency::Event::Edited(face, boxes.into()));
         }
-        self.drop_kept_where(inside);
         let marked: Vec<NodeKey> = spans
             .iter()
             .flat_map(|(fp, &[lo, hi])| {
@@ -4065,26 +3810,11 @@ impl ChunkWorld {
         }
     }
 
-    /// What was kept of the nodes `inside` holds no longer.
-    fn drop_kept_where(&mut self, inside: impl Fn(&NodeKey) -> bool) {
-        let kept: Vec<NodeKey> = self
-            .kept
-            .keys()
-            .chain(&self.packed_since)
-            .filter(|k| inside(k))
-            .copied()
-            .collect();
-        for key in kept {
-            self.drop_kept(key);
-        }
-    }
-
     /// A new planner after the last one's thread ended (it panicked), and
     /// every volume handed to it as new: its chunks go back to the pool, its
     /// nodes leave the cut and its footprints are measured again, as when a
     /// volume is removed and added (what the lost planner knew of them
-    /// cannot be told to the new one event by event). Kept edited chunks
-    /// stay and come back by copy. The terrain streams in again from the
+    /// cannot be told to the new one event by event). The terrain streams in again from the
     /// eye; without this it kept the cut it had and never streamed again.
     fn restart_planner(&mut self) {
         self.planner_restarts += 1;
@@ -4112,12 +3842,10 @@ impl ChunkWorld {
                     self.dropped.push(old.slot);
                 }
                 self.changed_nodes.insert(key);
-                self.packed_since.remove(&key);
                 self.detail_starved.remove(&key);
             }
             let drawn: Vec<NodeKey> = self.drawn_set.nodes_of(index);
             self.removed_drawn.extend(drawn);
-            self.to_pack.retain(|k| k.volume != index);
             if let Some(vol) = self.volumes[usize::from(index)].as_mut() {
                 vol.events.clear();
                 vol.plan = Default::default();
@@ -4291,22 +4019,6 @@ impl ChunkWorld {
                         // its faces are the surface where it lies on a
                         // chunk boundary.)
                         let old = self.remove_resident(key).unwrap();
-                        // An edited one is remembered empty (generating it
-                        // again would read the edits over it again).
-                        if old.edited && self.kept_limit > 0 {
-                            let measured = old
-                                .measured
-                                .or(Self::footprint_measured(&vol, key.footprint()));
-                            self.keep(
-                                key,
-                                Kept {
-                                    pack: Vec::new().into(),
-                                    flags: w[3],
-                                    measured,
-                                    used: frame,
-                                },
-                            );
-                        }
                         evictions.push(old.slot);
                         vol.events.push(residency::Event::Emptied(key));
                         stats.emptied_chunks += 1;
@@ -4317,11 +4029,9 @@ impl ChunkWorld {
                             stats.out_of_details = true;
                             self.detail_starved.insert(key);
                         }
-                        let measured = Self::footprint_measured(&vol, key.footprint());
                         let c = self.nodes.get_mut(&key).unwrap();
                         c.z = Some((w[1], w[2]));
                         c.flags = w[3];
-                        c.measured = measured.or(c.measured);
                         vol.events.push(residency::Event::Occupied(
                             key,
                             (key.cz * CHUNK + w[1], key.cz * CHUNK + w[2]),
@@ -4362,48 +4072,6 @@ impl ChunkWorld {
                     if *overflow != 0 {
                         self.detail_overflow_seen = Some(*capacity as u64);
                     }
-                }
-            }
-            r.buffer.unmap();
-        }
-        while self
-            .pack_readbacks
-            .front()
-            .is_some_and(|r| r.ready.load(std::sync::atomic::Ordering::Acquire))
-        {
-            let r = self.pack_readbacks.pop_front().unwrap();
-            {
-                let data = r.buffer.slice(..).get_mapped_range().unwrap();
-                let words: &[u32] = bytemuck::cast_slice(&data);
-                let data_at = 1 + 2 * MAX_PACKS;
-                for (n, &(key, flags, measured, serial)) in r.nodes.iter().enumerate() {
-                    let (offset, len) = (words[1 + 2 * n], words[2 + 2 * n] as usize);
-                    // Not packed (out of room), or edited since, or wanted
-                    // again (evicted) or generated again (resident) since.
-                    let current = match serial {
-                        None => !self.nodes.contains_key(&key),
-                        Some(serial) => self.nodes.get(&key).is_some_and(|c| c.serial == serial),
-                    };
-                    if !self.packed_since.remove(&key) || !current {
-                        continue;
-                    }
-                    if offset == u32::MAX || u64::from(offset) + len as u64 > PACK_WORDS {
-                        // Out of room: a resident one is packed again later.
-                        if serial.is_some() {
-                            self.to_pack.push(key);
-                        }
-                        continue;
-                    }
-                    let at = data_at + offset as usize;
-                    self.keep(
-                        key,
-                        Kept {
-                            pack: words[at..at + len].into(),
-                            flags,
-                            measured,
-                            used: frame,
-                        },
-                    );
                 }
             }
             r.buffer.unmap();
@@ -4464,7 +4132,6 @@ impl ChunkWorld {
         stats.plan_ms = self.plan_made.1;
         stats.plan_parts = self.plan_made.2;
         stats.plan_visits = self.plan_made.3;
-        let mut packs: Vec<(NodeKey, u32, i32, Option<Quarters>, Option<u64>)> = Vec::new();
         for key in evicted {
             let Some(mut vol) = self.take_volume(key.volume) else {
                 continue;
@@ -4476,29 +4143,7 @@ impl ChunkWorld {
                 self.put_volume(vol);
                 continue;
             }
-            // An edited chunk to keep past this frame's packs stays resident
-            // (the planner told so: it is evicted again, packed, by a later
-            // plan) rather than lost to generating again from the history.
-            // An edited chunk, read back and unedited since, is kept.
-            let keep = self.kept_limit > 0
-                && self
-                    .nodes
-                    .get(&key)
-                    .is_some_and(|c| c.edited && c.z.is_some())
-                && !self.kept.contains_key(&key)
-                && !vol.urgent.contains(&key)
-                && !vol.stale.contains(&key);
-            if keep && packs.len() >= MAX_PACKS {
-                vol.events.push(residency::Event::Generated(key));
-                stats.evictions_deferred += 1;
-                self.put_volume(vol);
-                continue;
-            }
             if let Some(old) = self.remove_resident(key) {
-                if keep {
-                    packs.push((key, old.slot, old.flags, old.measured, None));
-                    self.packed_since.insert(key);
-                }
                 evictions.push(old.slot);
                 stats.evicted_unseen += usize::from(!old.shown);
                 stats.evicted_chunks += 1;
@@ -4507,26 +4152,6 @@ impl ChunkWorld {
             vol.stale.remove(&key);
             self.changed_nodes.insert(key);
             self.put_volume(vol);
-        }
-        // Resident edited chunks packed on demand (a save), as room allows.
-        while packs.len() < MAX_PACKS {
-            let Some(key) = self.to_pack.pop() else { break };
-            let Some(c) = self.nodes.get(&key) else {
-                continue;
-            };
-            let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() else {
-                continue;
-            };
-            if c.edited
-                && c.z.is_some()
-                && !self.kept.contains_key(&key)
-                && !self.packed_since.contains(&key)
-                && !vol.urgent.contains(&key)
-                && !vol.stale.contains(&key)
-            {
-                packs.push((key, c.slot, c.flags, c.measured, Some(c.serial)));
-                self.packed_since.insert(key);
-            }
         }
         // Slots and leaf pages kept free for a frame's generation and
         // more: short of either, its pool grows (doubling, up to its most);
@@ -4814,7 +4439,6 @@ impl ChunkWorld {
         let urgent = &vol.urgent;
         vol.urgent_distance.retain(|k, _| urgent.contains(k));
         // The plan's requests, a footprint's nodes together.
-        let mut restores = Restores::default();
         let requests_scope = helio_core::CpuScope::new("VoxelChunks: generate: plan requests");
         let requests = std::mem::take(&mut vol.plan.requests);
         // The terrain regions of the footprints the next frames may reach,
@@ -4848,23 +4472,11 @@ impl ChunkWorld {
                 continue;
             }
             // Generated since that plan.
-            let mut czs: Vec<i32> = requests[at..end]
+            let czs: Vec<i32> = requests[at..end]
                 .iter()
                 .filter(|k| !self.nodes.contains_key(k))
                 .map(|k| k.cz)
                 .collect();
-            // Kept nodes come back by copy.
-            czs.retain(|&cz| {
-                !self.restore(
-                    &mut vol,
-                    fp.node(cz),
-                    &mut restores,
-                    batch.chunk_jobs.len(),
-                    &mut evictions,
-                    &mut stats,
-                )
-            });
-            batch.restored = restores.jobs.len();
             // One that has to wait (for its candidate blocks) lets the next
             // ones go on.
             if !czs.is_empty() {
@@ -4893,12 +4505,6 @@ impl ChunkWorld {
             baked_refs,
             ..
         } = batch;
-        // Restored chunks' results follow the generated ones'.
-        let results_at = chunk_jobs.len() as u32;
-        for (n, job) in restores.jobs.iter_mut().enumerate() {
-            job[2] = results_at + n as u32;
-        }
-        readback.chunks.extend(restores.nodes.iter().copied());
         drop(queue_scope);
         let record_scope = helio_core::CpuScope::new("VoxelChunks: generate: record");
         // The batch's footprints: those it computes first (the kernels run
@@ -4951,13 +4557,6 @@ impl ChunkWorld {
             helio_core::cpu_scope!("VoxelChunks: generate: brick cache upload");
             vol.brick_cache.upload(&self.device, &self.queue, encoder);
         }
-        let pack_group = (!packs.is_empty()).then(|| {
-            let jobs: Vec<[u32; 4]> = packs.iter().map(|&(_, slot, ..)| [slot, 0, 0, 0]).collect();
-            encoder.clear_buffer(&self.pack_alloc, 0, Some((1 + 2 * MAX_PACKS as u64) * 4));
-            self.keep_group(&jobs, &[[0; 4]], &[0])
-        });
-        let restore_group = (!restores.jobs.is_empty())
-            .then(|| self.keep_group(&[[0; 4]], &restores.jobs, &restores.data));
         {
             helio_core::cpu_scope!("VoxelChunks: generate: regions flush");
             vol.regions.flush(&self.queue);
@@ -5067,11 +4666,6 @@ impl ChunkWorld {
                 timestamp_writes: stamp(Some(0), 8),
             });
             pass.set_bind_group(0, &group, &[]);
-            if let Some(keep) = &pack_group {
-                pass.set_pipeline(&gen.pack);
-                pass.set_bind_group(1, keep, &[]);
-                pass.dispatch_workgroups(packs.len() as u32, 1, 1);
-            }
             if !evictions.is_empty() {
                 pass.set_pipeline(&gen.evict);
                 pass.dispatch_workgroups((evictions.len() as u32).div_ceil(64), 1, 1);
@@ -5180,35 +4774,13 @@ impl ChunkWorld {
                 pass.set_pipeline(&gen.chunk_build);
                 pass.dispatch_workgroups(chunk_jobs.len() as u32, 1, 1);
             }
-            if let Some(keep) = &restore_group {
-                pass.set_pipeline(&gen.restore);
-                pass.set_bind_group(1, keep, &[]);
-                pass.dispatch_workgroups(restores.jobs.len() as u32, 1, 1);
-            }
         }
         self.put_volume(vol);
-        // The packs back (mapped with the results).
-        if !packs.is_empty() {
-            let directory = (1 + 2 * MAX_PACKS as u64) * 4;
-            let buffer = self
-                .readback_pool
-                .get(&self.device, directory + PACK_WORDS * 4);
-            encoder.copy_buffer_to_buffer(&self.pack_alloc, 0, &buffer, 0, directory);
-            encoder.copy_buffer_to_buffer(&self.pack_data, 0, &buffer, directory, PACK_WORDS * 4);
-            self.pack_pending = Some(PackReadback {
-                buffer,
-                ready: Default::default(),
-                nodes: packs
-                    .iter()
-                    .map(|&(key, _, flags, measured, serial)| (key, flags, measured, serial))
-                    .collect(),
-            });
-        }
         // Results back: footprints' layers, each chunk's job result, the
         // free leaf pages.
-        if !tile_jobs.is_empty() || !restores.jobs.is_empty() {
+        if !tile_jobs.is_empty() {
             let tiles = (computed_count * RANGE_WORDS * 4) as u64;
-            let chunks = ((chunk_jobs.len() + restores.jobs.len()) * 16) as u64;
+            let chunks = (chunk_jobs.len() * 16) as u64;
             readback.buffer = self.readback_pool.get(&self.device, tiles + chunks + 24);
             if tiles > 0 {
                 encoder.copy_buffer_to_buffer(&self.tile_ranges, 0, &readback.buffer, 0, tiles);
@@ -5239,7 +4811,7 @@ impl ChunkWorld {
         self.finish_update(encoder, stats, added, removed, unseen)
     }
 
-    /// The end of [`Self::update`]: kept chunks' counts, this frame's drawn
+    /// The end of [`Self::update`]: this frame's drawn
     /// nodes and the table entries that changed, the ground changes, and
     /// what settling waits for.
     fn finish_update(
@@ -5257,8 +4829,6 @@ impl ChunkWorld {
             clock = std::time::Instant::now();
         };
         let now = self.fade_clock;
-        stats.kept_chunks = self.kept.len();
-        stats.kept_bytes = self.kept_bytes;
         // 4. This frame's drawn nodes and the table entries that changed. The ground
         // under drawn nodes whose chunk changed (generated, dug) changes for foliage now
         // and again once a switch's fade ends; under nodes drawn finer than before, once
@@ -5729,7 +5299,7 @@ impl ChunkWorld {
                     slot.buffer.unmap();
                     if let Some(sink) = slot.sink.take() {
                         for result in results {
-                            sink.push(crate::engine::VolumeAnswer::Pick(result));
+                            sink.push(result);
                         }
                     }
                     slot.requests.clear();
@@ -5828,10 +5398,6 @@ impl ChunkWorld {
         if let Some(r) = self.pending.take() {
             r.buffer.map_read(r.ready.clone());
             self.readbacks.push_back(r);
-        }
-        if let Some(r) = self.pack_pending.take() {
-            r.buffer.map_read(r.ready.clone());
-            self.pack_readbacks.push_back(r);
         }
     }
 
@@ -8979,81 +8545,6 @@ impl ChunkWorld {
         std::mem::take(&mut self.timings)
     }
 
-    /// Pack every resident edited chunk not kept yet (over the next
-    /// updates, as many a frame as packs fit), so [`Self::kept_chunks`]
-    /// holds the whole world's edited chunks: before saving.
-    pub fn keep_resident(&mut self) {
-        let keys: Vec<NodeKey> = self
-            .nodes
-            .iter()
-            .filter(|(k, c)| c.edited && !self.kept.contains_key(k))
-            .map(|(k, _)| *k)
-            .collect();
-        self.to_pack = keys;
-    }
-
-    /// Edited chunks [`Self::keep_resident`] still has to pack or read back.
-    pub fn keeping(&self) -> usize {
-        self.to_pack.len() + self.packed_since.len()
-    }
-
-    /// The kept chunks, for `planet`'s edits as this world follows them
-    /// (after [`Self::keep_resident`]: the whole world's edited chunks):
-    /// what a save stores ([`KeptChunks::to_bytes`]). Shares the packs.
-    pub fn kept_chunks(&self, id: VolumeId, planet: &Planet) -> KeptChunks {
-        let edits = planet.edits();
-        let mut chunks: Vec<_> = self
-            .kept
-            .iter()
-            .filter(|(key, _)| key.volume == id.0)
-            .map(|(key, kept)| (*key, kept.flags, kept.measured, kept.pack.clone()))
-            .collect();
-        chunks.sort_unstable_by_key(|(k, ..)| (k.face, k.level, k.cx, k.cy, k.cz));
-        KeptChunks {
-            fingerprint: self.volume(id).map_or(0, |v| v.fingerprint.get()),
-            history: (edits.len() as u64, edits.hash()),
-            chunks,
-        }
-    }
-
-    /// `kept`'s chunks kept, restored by copy when wanted: how many. Before
-    /// the volume's first update or after `sync_edits` resynced it;
-    /// refused when they were made by other generation code, terrain or
-    /// world, or for another history than `planet`'s.
-    pub fn load_kept(
-        &mut self,
-        id: VolumeId,
-        planet: &Planet,
-        kept: &KeptChunks,
-    ) -> Result<usize, String> {
-        let Some(vol) = self.volume(id) else {
-            return Err("no such volume".into());
-        };
-        if kept.fingerprint != vol.fingerprint.get() {
-            return Err("kept chunks of other generation code, terrain or world".into());
-        }
-        let edits = planet.edits();
-        if kept.history != (edits.len() as u64, edits.hash()) {
-            return Err("kept chunks of another history".into());
-        }
-        let frame = self.frame_now;
-        for (key, flags, measured, pack) in &kept.chunks {
-            self.keep(
-                NodeKey {
-                    volume: id.0,
-                    ..*key
-                },
-                Kept {
-                    pack: pack.clone(),
-                    flags: *flags,
-                    measured: *measured,
-                    used: frame,
-                },
-            );
-        }
-        Ok(kept.chunks.len())
-    }
-
     /// Every resident node generated again (benchmarks: the same work
     /// each time), drawn as it is meanwhile.
     pub fn regenerate_all(&mut self) {
@@ -9205,57 +8696,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Kept chunks' bytes hold each chunk's footprint measurement, quarter
-    /// by quarter (one past a face's edge measured nothing; a chunk kept
-    /// before its footprint's came back has none).
-    #[test]
-    fn kept_chunks_keep_their_footprints_measurement() {
-        use super::{KeptChunks, NodeKey, Ranges};
-        let r = |a: i32| Ranges {
-            volume: (a - 9, a + 3),
-            surface: (a - 2, a + 3),
-        };
-        let chunks = vec![
-            (
-                NodeKey {
-                    volume: 0,
-                    face: 2,
-                    level: 0,
-                    cx: 7,
-                    cy: -3,
-                    cz: 1,
-                },
-                5,
-                Some([Some(r(10)), None, Some(r(-40)), Some(r(7))]),
-                vec![1u32, 2, 3].into(),
-            ),
-            (
-                NodeKey {
-                    volume: 0,
-                    face: 4,
-                    level: 3,
-                    cx: 1,
-                    cy: 2,
-                    cz: -1,
-                },
-                2,
-                None,
-                Vec::new().into(),
-            ),
-        ];
-        let kept = KeptChunks {
-            fingerprint: 11,
-            history: (3, 99),
-            chunks,
-        };
-        let back = KeptChunks::from_bytes(&kept.to_bytes()).unwrap();
-        assert_eq!((back.fingerprint, back.history), (11, (3, 99)));
-        for (a, b) in kept.chunks.iter().zip(&back.chunks) {
-            assert_eq!((a.0, a.1, a.2, &a.3[..]), (b.0, b.1, b.2, &b.3[..]));
-        }
-        assert_eq!(back.chunks.len(), 2);
     }
 
     /// A moving, spinning volume's points far from the origin: the last

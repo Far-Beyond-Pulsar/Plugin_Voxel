@@ -45,15 +45,11 @@ impl PlanetFrame {
     }
 }
 
-/// A volume of a frame: the world and where it is, how it looks, the chunks
-/// a save kept of its edits, and what its owner asks of the drawn world.
+/// A volume of a frame: the world and where it is, how it looks, and what
+/// its owner asks of the drawn world.
 #[derive(Clone)]
 pub struct VolumeFrame {
     pub volume: VoxelVolume,
-    /// Chunks a save kept of the volume's edits: a volume built for exactly
-    /// those edits restores them by copy instead of generating them (others
-    /// are refused, [`crate::chunks::ChunkWorld::load_kept`]).
-    pub kept: Option<Arc<crate::chunks::KeptChunks>>,
     /// The owner's art settings (none: the terrain generator's own).
     pub appearance: Option<TerrainAppearance>,
     /// How smooth its surfaces are lit, 0 to 1, over whichever appearance
@@ -67,7 +63,6 @@ impl VolumeFrame {
     pub fn new(volume: VoxelVolume) -> Self {
         Self {
             volume,
-            kept: None,
             appearance: None,
             smoothing: 0.0,
             requests: VolumeRequests::default(),
@@ -81,16 +76,13 @@ impl VolumeFrame {
 pub struct VolumeRequests {
     /// The drawn surface under rays from a camera's eye.
     pub picks: Vec<PickRequest>,
-    /// Pack the volume's resident edited chunks for a save (a request id;
-    /// a newer id asks again).
-    pub keep: Option<u64>,
     /// The owner's inbox.
     pub answers: Option<Arc<VolumeAnswers>>,
 }
 
 /// A request for the first terrain hit drawn along a ray from a camera's
 /// eye (world frame), answered a frame or two later by the pass whose
-/// camera is at that eye ([`VolumeAnswer::Pick`]).
+/// camera is at that eye ([`PickResult`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickRequest {
     pub id: u64,
@@ -125,33 +117,19 @@ pub struct PickHit {
     pub material: u32,
 }
 
-/// What the pass answers a volume's owner.
-#[derive(Clone)]
-pub enum VolumeAnswer {
-    Pick(PickResult),
-    /// The resident edited chunks of the world shown, for keep request
-    /// `id`: valid for that world's edits
-    /// ([`crate::chunks::ChunkWorld::kept_chunks`]).
-    Kept {
-        id: u64,
-        planet: Arc<Planet>,
-        chunks: crate::chunks::KeptChunks,
-    },
-}
-
 /// A volume owner's inbox: the pass pushes answers, the owner takes them.
 #[derive(Default)]
-pub struct VolumeAnswers(Mutex<Vec<VolumeAnswer>>);
+pub struct VolumeAnswers(Mutex<Vec<PickResult>>);
 
 impl VolumeAnswers {
-    pub fn push(&self, answer: VolumeAnswer) {
+    pub fn push(&self, answer: PickResult) {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(answer);
     }
 
-    pub fn take(&self) -> Vec<VolumeAnswer> {
+    pub fn take(&self) -> Vec<PickResult> {
         std::mem::take(
             &mut *self
                 .0
@@ -922,58 +900,52 @@ pub fn verify_field(
     planet: &Planet,
     samples: u32,
 ) -> Result<(), String> {
+    use rayon::prelude::*;
     let grid = *planet.grid();
     let field = planet.field();
-    let mut rng = 0x1234_5678u64;
-    let mut next = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
+    // Each sample draws from a sequence of its own.
+    let draws = |of: u64| {
+        let mut rng = (of + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng >> 11
+        }
     };
     let volumes = planet.volumes();
-    // The volume's draws come from a sequence of their own, so the
-    // columns are the same as without volumes.
-    let mut vrng = 0x9E37_79B9_7F4A_7C15u64;
-    let mut vnext = || {
-        vrng ^= vrng << 13;
-        vrng ^= vrng >> 7;
-        vrng ^= vrng << 17;
-        vrng
-    };
-    // Samples share places, a few hundred each: worn ground comes in tiles,
-    // which a place of its own for each sample would all make. A quarter of
-    // the places lie on a face's edge.
+    // Samples share places, a few hundred each, one place after another: worn
+    // ground comes in tiles, which a place of its own for each sample would
+    // all make, and which are kept for a while only. A quarter of the places
+    // lie on a face's edge.
+    const PER_PLACE: u32 = 512;
     let whole = grid.cells().max(1) as u64;
-    let places: Vec<(i32, [i32; 2])> = (0..samples.div_ceil(256))
-        .map(|n| {
-            let face = if grid.is_plane() {
-                i32::from(crate::grid::PLANE_FACE)
-            } else {
-                (next() % 6) as i32
-            };
-            let along = (next() % whole) as i32;
-            let across = if n % 4 == 0 {
-                (next() % 2) as i32 * (whole as i32 - 1)
-            } else {
-                (next() % whole) as i32
-            };
-            (face, [across, along])
-        })
-        .collect();
-    let mut columns = Vec::new();
-    let mut volume = Vec::new();
-    for s in 0..samples {
+    let place = |n: u32| -> (i32, [i32; 2]) {
+        let mut next = draws(u64::from(n) << 32);
+        let face = if grid.is_plane() {
+            i32::from(crate::grid::PLANE_FACE)
+        } else {
+            (next() % 6) as i32
+        };
+        let along = (next() % whole) as i32;
+        let across = if n % 4 == 0 {
+            (next() % 2) as i32 * (whole as i32 - 1)
+        } else {
+            (next() % whole) as i32
+        };
+        (face, [across, along])
+    };
+    let sample = |s: u32| {
+        let mut next = draws(u64::from(s));
         let level = (next() % u64::from(grid.levels())) as u32;
         let last = (grid.cells() >> level).max(1) as i32 - 1;
-        let (face, at) = places[(next() % places.len() as u64) as usize];
+        let (face, at) = place(s / PER_PLACE);
         // As far as a level's chunks go around an eye.
         let reach = (64 << level).min((1_500.0 / grid.voxel_size()) as i64) >> level;
-        let mut near = |at: i32| {
+        let [i, j] = at.map(|at| {
             let off = (next() % (2 * reach as u64 + 1)) as i32 - reach as i32;
             ((at >> level) + off).clamp(0, last)
-        };
-        let (i, j) = (near(at[0]), near(at[1]));
+        });
         // A layer near the top, and a slope for the cliff shapes (eighths).
         let column = crate::terrain::Column {
             face: face as u8,
@@ -982,42 +954,38 @@ pub fn verify_field(
             level,
         };
         let top = crate::terrain::top_cells(&grid, field.height(column), level);
-        columns.push([face, i, j, level as i32]);
-        volume.push([(vnext() % 64) as i32, top + (vnext() % 81) as i32 - 40]);
-        // Every third sample, a cell of a cave primitive as well, at a
-        // level that resolves it.
-        let Some(v) = volumes.filter(|v| v.caves() && s % 3 == 1) else {
-            continue;
-        };
-        let regions = (grid.cells() >> v.region_shift()).max(1) as u64;
-        for _ in 0..16 {
-            let (ri, rj) = ((vnext() % regions) as i32, (vnext() % regions) as i32);
-            let network = planet.cave_network(face as u8, ri, rj);
-            if network.is_empty() {
-                continue;
-            }
-            let p = network[(vnext() % network.len() as u64) as usize];
-            let deepest = v
-                .deepest_level(p.flags & crate::volumes::CHAMBER != 0)
-                .max(0) as u64;
-            let level = (vnext() % (deepest + 1)) as u32;
-            let t = (vnext() % 17) as i64;
-            let at = |n: usize| p.a[n] + (p.b[n] - p.a[n]) * t / 16;
-            let reach = i64::from(p.r) * ((vnext() % 5) as i64 - 2) / 2;
-            let spread = i64::from(p.rv) * ((vnext() % 7) as i64 - 3) / 2;
-            columns.push([
-                face,
-                ((at(0) + reach) >> 2 >> level) as i32,
-                ((at(1) - reach) >> 2 >> level) as i32,
-                level as i32,
-            ]);
-            volume.push([
-                (vnext() % 64) as i32,
-                ((at(2) + spread) >> 2 >> level) as i32,
-            ]);
-            break;
-        }
-    }
+        let near = (
+            [face, i, j, level as i32],
+            [(next() % 64) as i32, top + (next() % 81) as i32 - 40],
+        );
+        // Every third sample, a cell of a cave primitive about the place as
+        // well, at a level that resolves it.
+        let cave = volumes.filter(|v| v.caves() && s % 3 == 1).and_then(|v| {
+            let last = (grid.cells() >> v.region_shift()).max(1) as i32 - 1;
+            (0..16).find_map(|_| {
+                let [ri, rj] = at
+                    .map(|at| ((at >> v.region_shift()) + (next() % 3) as i32 - 1).clamp(0, last));
+                let network = planet.cave_network(face as u8, ri, rj);
+                let p = network.get((next() % network.len().max(1) as u64) as usize)?;
+                let deepest = v
+                    .deepest_level(p.flags & crate::volumes::CHAMBER != 0)
+                    .max(0) as u64;
+                let level = (next() % (deepest + 1)) as u32;
+                let t = (next() % 17) as i64;
+                let on = |n: usize| p.a[n] + (p.b[n] - p.a[n]) * t / 16;
+                let reach = i64::from(p.r) * ((next() % 5) as i64 - 2) / 2;
+                let spread = i64::from(p.rv) * ((next() % 7) as i64 - 3) / 2;
+                let cell = |v: i64| (v >> 2 >> level) as i32;
+                Some((
+                    [face, cell(on(0) + reach), cell(on(1) - reach), level as i32],
+                    [(next() % 64) as i32, cell(on(2) + spread)],
+                ))
+            })
+        });
+        std::iter::once(near).chain(cave)
+    };
+    let (columns, volume): (Vec<[i32; 4]>, Vec<[i32; 2]>) =
+        (0..samples).into_par_iter().flat_map_iter(sample).unzip();
     verify_cells(device, queue, planet, &columns, &volume)
 }
 
@@ -1231,7 +1199,8 @@ fn verify_cells(
         .get_mapped_range()
         .map_err(|e| e.to_string())?;
     let gpu: &[[i32; 4]] = bytemuck::cast_slice(&data[..bytes as usize]);
-    for (((a, e), v), g) in inputs.iter().zip(&extra).zip(&volume).zip(gpu) {
+    let differs = |n: usize| {
+        let (a, e, v, g) = (&inputs[n], &extra[n], &volume[n], &gpu[n]);
         let level = a.w as u32;
         let face = a.x as u8;
         let p = grid.domain_point(face, a.y, a.z, level);
@@ -1260,13 +1229,14 @@ fn verify_cells(
                 .wrapping_add(drains[2].wrapping_mul(23))
                 .wrapping_add(drains[3].wrapping_mul(29)),
         ];
-        if *g != cpu {
-            return Err(format!(
-                "column {a} with inputs {e}, volume {v}: GPU {g:?}, CPU {cpu:?}"
-            ));
-        }
-    }
-    Ok(())
+        (*g != cpu)
+            .then(|| format!("column {a} with inputs {e}, volume {v}: GPU {g:?}, CPU {cpu:?}"))
+    };
+    use rayon::prelude::*;
+    (0..inputs.len())
+        .into_par_iter()
+        .find_map_first(differs)
+        .map_or(Ok(()), Err)
 }
 
 /// The terrain verification shader of [`verify_field`]: the terrain half

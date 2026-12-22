@@ -176,24 +176,6 @@ pub static VOXELS: Group = Group {
              Changing it loads the voxel worlds again",
         ),
         pick(
-            "kept_edits_mb",
-            "Kept Edited Chunks",
-            "Memory",
-            &[
-                choice("0", "Off"),
-                choice("128", "128 MiB"),
-                choice("256", "256 MiB"),
-                choice("512", "512 MiB"),
-                choice("1024", "1 GiB"),
-                choice("2048", "2 GiB"),
-                choice("4096", "4 GiB"),
-            ],
-            "256",
-            "CPU memory for edited chunks kept after they are evicted, so returning to them \
-             copies them instead of generating them again. Changing it loads the voxel worlds \
-             again",
-        ),
-        pick(
             "sky_rays",
             "Sky Occlusion Quality",
             "Lighting",

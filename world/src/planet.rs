@@ -295,29 +295,6 @@ impl Edits {
             }
         }
     }
-    /// Edits from their layers (a snapshot): `large` and `baked` hold the
-    /// first `sealed.0` brushes of a history with hash `sealed.1`, `recent`
-    /// the rest. Nothing of it is undoable.
-    pub(crate) fn from_parts(
-        grid: &Grid,
-        large: &[Brush],
-        baked: EditStore,
-        sealed: (usize, u64),
-        recent: &[Brush],
-    ) -> Result<Self, String> {
-        let mut edits = Edits {
-            large: Self::log(grid, large.iter().copied())?,
-            baked,
-            recent: Self::log(grid, recent.iter().copied())?,
-            sealed_count: sealed.0,
-            sealed_hash: sealed.1,
-            ..Default::default()
-        };
-        for brush in recent {
-            edits.record(brush);
-        }
-        Ok(edits)
-    }
     /// A recent log holding `brushes`.
     fn log(grid: &Grid, brushes: impl Iterator<Item = Brush>) -> Result<EditLog, String> {
         let mut log = EditLog::default();
@@ -382,7 +359,7 @@ pub enum Matter {
 pub struct Planet {
     /// Shared by copies (with features, hundreds of kilobytes).
     recipe: Arc<PlanetRecipe>,
-    /// `record::recipe_fingerprint` of the recipe, once: a recipe with
+    /// `fingerprint::recipe_fingerprint` of the recipe, once: a recipe with
     /// features serializes to hundreds of kilobytes (renderers compare it
     /// every frame).
     fingerprint: u64,
@@ -545,7 +522,7 @@ impl Planet {
         )?);
         let volumes = field.volumes().filter(|v| v.caves() || v.cliffs()).cloned();
         Ok(Self {
-            fingerprint: crate::record::recipe_fingerprint(&recipe),
+            fingerprint: crate::fingerprint::recipe_fingerprint(&recipe),
             recipe: Arc::new(recipe),
             grid,
             field,
@@ -564,7 +541,7 @@ impl Planet {
     pub fn recipe(&self) -> &PlanetRecipe {
         &self.recipe
     }
-    /// The recipe's fingerprint (`record::recipe_fingerprint`).
+    /// The recipe's fingerprint (`fingerprint::recipe_fingerprint`).
     pub fn recipe_fingerprint(&self) -> u64 {
         self.fingerprint
     }
@@ -635,18 +612,6 @@ impl Planet {
     pub fn edits(&self) -> &Edits {
         &self.edits
     }
-    /// Conservative radial bounds of the edits: the top of every addition
-    /// and the bottom of every removal.
-    pub(crate) fn edit_bounds(&self) -> (f64, f64) {
-        (self.edit_top, self.edit_bottom)
-    }
-    /// Replace the edits (a loaded snapshot) with their bounds.
-    pub(crate) fn restore_edits(&mut self, edits: Edits, (top, bottom): (f64, f64)) {
-        self.edits = edits;
-        self.edit_top = top;
-        self.edit_bottom = bottom;
-        self.revision += 1;
-    }
     /// Increments with every applied or undone edit.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -663,6 +628,35 @@ impl Planet {
         Ok(id)
     }
 
+    /// Apply `brushes` in order. A long list (a level's edits) seals all but
+    /// the latest [`RECENT_BRUSHES`] at once: each brick they reach is
+    /// written once, and none of those is undone after.
+    pub fn apply_all(&mut self, brushes: &[Brush]) -> Result<(), String> {
+        let bulk = brushes.len().saturating_sub(RECENT_BRUSHES);
+        let (sealed, recent) = brushes.split_at(if bulk > UNDO_SEALS * SEAL_BATCH {
+            bulk
+        } else {
+            0
+        });
+        if !sealed.is_empty() {
+            self.seal_all()?;
+            let before = self.edits.baked_state();
+            let store = self.bake(sealed)?;
+            let edits = &mut self.edits;
+            edits.sealed_count += sealed.len();
+            edits.sealed_hash = sealed
+                .iter()
+                .fold(edits.sealed_hash, |h, b| crate::edits::brush_hash(h, b));
+            edits.undo_seals = Default::default();
+            let columns = changed_columns(&store, &edits.baked);
+            edits.changed(before, columns, true);
+        }
+        for brush in recent {
+            self.apply(*brush)?;
+        }
+        Ok(())
+    }
+
     /// Bake `brushes` into the baked store in order (large ones over the
     /// cells already baked, at their bake level and into the large layer):
     /// what the store replaced.
@@ -674,23 +668,28 @@ impl Planet {
         let edits = &mut self.edits;
         edits.baked.begin_record();
         let mut changed = Vec::new();
-        for (brush, faces) in brushes.iter().zip(&resolved) {
-            if faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF) {
-                for fb in faces {
-                    changed.extend(edits.baked.bake(&self.grid, fb, brush.op));
-                }
-            } else {
-                for fb in faces {
+        let small = |faces: &[FaceBrush]| faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF);
+        let all: Vec<(&Brush, &[FaceBrush])> =
+            brushes.iter().zip(resolved.iter().map(|f| &**f)).collect();
+        for run in all.chunk_by(|a, b| small(a.1) && small(b.1)) {
+            if small(run[0].1) {
+                let run: Vec<_> = run
+                    .iter()
+                    .flat_map(|(brush, faces)| faces.iter().map(|fb| (fb, brush.op)))
+                    .collect();
+                changed.extend(edits.baked.bake(&self.grid, 0, &run));
+                continue;
+            }
+            // Every large brush is a run of its own.
+            for (brush, faces) in run {
+                for fb in *faces {
                     changed.extend(edits.baked.apply_over(&self.grid, fb, brush.op));
-                    changed.extend(
-                        edits
-                            .baked
-                            .bake_at(&self.grid, fb, brush.op, bake_level(fb)),
-                    );
+                    let level = bake_level(fb);
+                    changed.extend(edits.baked.bake(&self.grid, level, &[(fb, brush.op)]));
                 }
                 edits
                     .large
-                    .push(&self.grid, *brush)
+                    .push(&self.grid, **brush)
                     .expect("resolved above");
             }
         }

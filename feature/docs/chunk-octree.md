@@ -395,26 +395,9 @@ stand-ins:
   baked bricks stay on the GPU across batches (`BrickCache`, 64 MB by
   default), so a regenerated chunk sends its table, not its bricks.
 
-**Kept chunks.** An edited chunk (generated under brushes or baked bricks)
-the plan evicts is packed on the GPU before its pages go back
-(`pack_main`: meta, mids, leaves, materials, normals and detail pages,
-about 12 KB), read back with the frame's results (64 a frame) and kept on
-the CPU (`Capacity::kept_bytes`, 256 MB by default, least recently used
-dropped), with its footprint's measured ranges. A kept node the plan
-wants again is restored by copy (`restore_main`): no footprint, terrain
-program or brushes; the planner is given the footprint's measurement
-again (one whose nodes are all restored is never measured, and the
-estimate from its parent classifies it otherwise). An edit over a kept
-node drops it.
-
-Saves keep them too: `ChunkWorld::keep_resident` packs the resident
-edited chunks, `kept_chunks` takes them, and `KeptChunks::to_bytes` writes
-a header (a fingerprint of the generation shaders, terrain constants and
-world, and the history's length and hash) and the chunks deflated.
-`ChunkWorld::load_kept` keeps a volume's before its first update or after
-a resync, for exactly that history; others are refused. Hosts reach this through
-`PlanetFrame::kept` and its export (`KeptExport`), and save them beside the
-edit snapshot (Pulsar's `VoxelKeptChunks`).
+An evicted edited chunk is generated again when it is wanted: its table of
+baked bricks and its large brushes come from the terrain's edit store, so a
+save holds only the edits.
 
 ## Materials
 

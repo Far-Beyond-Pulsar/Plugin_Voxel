@@ -35,9 +35,6 @@ pub(super) struct GenPipelines {
     pub chunk_cells: wgpu::ComputePipeline,
     pub chunk_build: wgpu::ComputePipeline,
     pub evict: wgpu::ComputePipeline,
-    /// Kept chunks: packing evicted edited chunks, restoring them.
-    pub pack: wgpu::ComputePipeline,
-    pub restore: wgpu::ComputePipeline,
 }
 
 impl GenPipelines {
@@ -45,18 +42,17 @@ impl GenPipelines {
         device: &wgpu::Device,
         source: &str,
         gen_layout: &wgpu::PipelineLayout,
-        keep_layout: &wgpu::PipelineLayout,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("chunk generation"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let compute = |layout: &wgpu::PipelineLayout, entry: &str| {
+        let compute = |entry: &str| {
             helio_core::shader::create_compute_pipeline(
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
-                    layout: Some(layout),
+                    layout: Some(gen_layout),
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
@@ -65,26 +61,22 @@ impl GenPipelines {
             )
         };
         let mut kernels = super::kernels::Kernels::new(device);
-        let tile_nodes = kernels.add(|| compute(gen_layout, "tile_nodes_main"));
-        let tile_columns = kernels.add(|| compute(gen_layout, "tile_columns_main"));
-        let tile_caves = kernels.add(|| compute(gen_layout, "tile_caves_main"));
-        let tile_volumes = kernels.add(|| compute(gen_layout, "tile_volumes_main"));
-        let tile_slope_nodes = kernels.add(|| compute(gen_layout, "tile_slope_nodes_main"));
-        let tile_slope_heights = kernels.add(|| compute(gen_layout, "tile_slope_heights_main"));
-        let tile_slopes = kernels.add(|| compute(gen_layout, "tile_slopes_main"));
-        let feature_block_quads = kernels.add(|| compute(gen_layout, "feature_block_quads_main"));
-        let feature_block_nodes = kernels.add(|| compute(gen_layout, "feature_block_nodes_main"));
-        let feature_block_grounds =
-            kernels.add(|| compute(gen_layout, "feature_block_grounds_main"));
-        let feature_block_candidates =
-            kernels.add(|| compute(gen_layout, "feature_block_candidates_main"));
-        let tile_features = kernels.add(|| compute(gen_layout, "tile_features_main"));
-        let chunk_columns = kernels.add(|| compute(gen_layout, "chunk_columns_main"));
-        let chunk_cells = kernels.add(|| compute(gen_layout, "chunk_cells_main"));
-        let chunk_build = kernels.add(|| compute(gen_layout, "chunk_build_main"));
-        let evict = kernels.add(|| compute(gen_layout, "evict"));
-        let pack = kernels.add(|| compute(keep_layout, "pack_main"));
-        let restore = kernels.add(|| compute(keep_layout, "restore_main"));
+        let tile_nodes = kernels.add(|| compute("tile_nodes_main"));
+        let tile_columns = kernels.add(|| compute("tile_columns_main"));
+        let tile_caves = kernels.add(|| compute("tile_caves_main"));
+        let tile_volumes = kernels.add(|| compute("tile_volumes_main"));
+        let tile_slope_nodes = kernels.add(|| compute("tile_slope_nodes_main"));
+        let tile_slope_heights = kernels.add(|| compute("tile_slope_heights_main"));
+        let tile_slopes = kernels.add(|| compute("tile_slopes_main"));
+        let feature_block_quads = kernels.add(|| compute("feature_block_quads_main"));
+        let feature_block_nodes = kernels.add(|| compute("feature_block_nodes_main"));
+        let feature_block_grounds = kernels.add(|| compute("feature_block_grounds_main"));
+        let feature_block_candidates = kernels.add(|| compute("feature_block_candidates_main"));
+        let tile_features = kernels.add(|| compute("tile_features_main"));
+        let chunk_columns = kernels.add(|| compute("chunk_columns_main"));
+        let chunk_cells = kernels.add(|| compute("chunk_cells_main"));
+        let chunk_build = kernels.add(|| compute("chunk_build_main"));
+        let evict = kernels.add(|| compute("evict"));
         kernels.compile();
         Self {
             tile_nodes: tile_nodes.take(),
@@ -103,8 +95,6 @@ impl GenPipelines {
             chunk_cells: chunk_cells.take(),
             chunk_build: chunk_build.take(),
             evict: evict.take(),
-            pack: pack.take(),
-            restore: restore.take(),
         }
     }
 }
@@ -157,8 +147,6 @@ pub(super) struct Volume {
     pub rock: u8,
     /// The world's height range in base layers (the roots' estimate).
     pub height_layers: (i32, i32),
-    /// What its packs depend on (`kept_chunks`).
-    pub fingerprint: PackFingerprint,
     pub gen: std::sync::Arc<helio_core::compile::Compiling<GenPipelines>>,
     pub world: wgpu::Buffer,
     pub terrain: wgpu::Buffer,
@@ -1074,44 +1062,6 @@ pub(super) struct CrossPipelines {
     pub ground_probe: wgpu::ComputePipeline,
 }
 
-/// What a volume's packs depend on (`ChunkWorld::kept_chunks`): a hash of
-/// the generation shaders, the terrain's constants and tables, the volume
-/// layer's constants and the world. A terrain's tables are tens of megabytes
-/// (a planet's maps), so it is hashed on the thread pool from when the
-/// volume comes, not in the frame that adds it; only a save and a load of
-/// kept chunks read it, and wait the few milliseconds it may still take.
-pub(super) struct PackFingerprint(
-    std::sync::Arc<(std::sync::Mutex<Option<u64>>, std::sync::Condvar)>,
-);
-
-impl PackFingerprint {
-    /// The hash of `before`, `tables` and `after`, one after another (as of
-    /// their bytes in one run: what saved kept chunks were made with).
-    fn start(before: Vec<u8>, tables: std::sync::Arc<[u32]>, after: Vec<u8>) -> Self {
-        let shared = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
-        let out = shared.clone();
-        rayon::spawn(move || {
-            let hash = [&before[..], bytemuck::cast_slice(&tables), &after[..]]
-                .into_iter()
-                .fold(crate::record::FNV64, crate::record::fnv64_more);
-            *out.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
-            out.1.notify_all();
-        });
-        Self(shared)
-    }
-
-    /// The hash, waited for if it is not made yet.
-    pub fn get(&self) -> u64 {
-        let mut hash = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match *hash {
-                Some(hash) => return hash,
-                None => hash = self.0 .1.wait(hash).unwrap_or_else(|e| e.into_inner()),
-            }
-        }
-    }
-}
-
 /// Footprints a world of `grid` has at every level (its pool never needs
 /// more slots).
 fn footprints_of(grid: &Grid) -> u64 {
@@ -1173,7 +1123,7 @@ impl ChunkWorld {
             ));
         }
         let gen_source = generation_source(plane, &program, self.wide64);
-        let source_key = crate::record::fnv64(gen_source.as_bytes());
+        let source_key = crate::fingerprint::fnv64(gen_source.as_bytes());
         let gen = match self
             .gen_cache
             .get(&source_key)
@@ -1181,33 +1131,18 @@ impl ChunkWorld {
         {
             Some(gen) => gen,
             None => {
-                let (source, gen_layout, keep_layout) = (
-                    gen_source.clone(),
-                    self.gen_pipeline_layout.clone(),
-                    self.keep_pipeline_layout.clone(),
-                );
+                let (source, gen_layout) = (gen_source, self.gen_pipeline_layout.clone());
                 let gen = std::sync::Arc::new(helio_core::compile::Compiling::start(
                     &device,
                     "voxel generation pipelines",
-                    move |device| GenPipelines::new(device, &source, &gen_layout, &keep_layout),
+                    move |device| GenPipelines::new(device, &source, &gen_layout),
                 ));
                 self.gen_cache
                     .insert(source_key, std::sync::Arc::downgrade(&gen));
                 gen
             }
         };
-        // What generated packs depend on: the generation shaders, the
-        // terrain's and volume layer's constants and the world
-        // (`kept_chunks`).
         let volume_constants = crate::engine::volume_constants(planet);
-        let fingerprint = {
-            let mut before =
-                format!("chunk packs {KEPT_FORMAT} {DETAIL_LEVELS} {}", gen_source).into_bytes();
-            before.extend_from_slice(&terrain_bytes(&program));
-            let mut after = bytemuck::bytes_of(&volume_constants).to_vec();
-            after.extend_from_slice(bytemuck::bytes_of(&WorldGpu::new(planet)));
-            PackFingerprint::start(before, program.tables.clone(), after)
-        };
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1300,7 +1235,6 @@ impl ChunkWorld {
             floor: planet.inner_radius() - grid.radius() - CEILING_MARGIN,
             rock: planet.rock_material() as u8,
             height_layers,
-            fingerprint,
             gen,
             world: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk world"),
@@ -1413,14 +1347,10 @@ impl ChunkWorld {
                 r.footprints.iter().any(|fp| fp.volume == index)
                     || r.chunks.iter().any(|(key, ..)| key.volume == index)
             })
-            || self
-                .pack_readbacks
-                .iter()
-                .any(|r| r.nodes.iter().any(|(key, ..)| key.volume == index))
     }
 
     /// Remove volume `id`: its chunks go back to the pool, its nodes leave
-    /// the cut, and what was kept of it is dropped.
+    /// the cut.
     pub fn remove_volume(&mut self, id: VolumeId) {
         let Some(vol) = self
             .volumes
@@ -1448,8 +1378,6 @@ impl ChunkWorld {
         // Its nodes leave the cut the next update.
         let drawn: Vec<NodeKey> = self.drawn_set.nodes_of(vol.index);
         self.removed_drawn.extend(drawn);
-        self.drop_kept_where(|k| k.volume == vol.index);
-        self.to_pack.retain(|k| k.volume != vol.index);
         if self.primary == Some(vol.index) {
             self.primary = self.volumes.iter().flatten().map(|v| v.index).next();
         }

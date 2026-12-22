@@ -1,4 +1,4 @@
-use crate::edit_store::Brick;
+use crate::edit_store::Packed;
 use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
 
@@ -19,7 +19,7 @@ pub(super) const BRICK_BYTES: u64 = 1024;
 /// least recently used first once `limit` are taken (the buffer grows to
 /// them, and past them when one frame wants more).
 pub(super) struct BrickCache {
-    pub(super) entries: FxHashMap<usize, (u32, std::sync::Arc<Brick>, u64)>,
+    pub(super) entries: FxHashMap<usize, (u32, Packed, u64)>,
     pub(super) free: Vec<u32>,
     /// Slots handed out; the buffer holds `buffer_slots`.
     pub(super) slots: u32,
@@ -27,7 +27,7 @@ pub(super) struct BrickCache {
     pub(super) buffer: wgpu::Buffer,
     pub(super) buffer_slots: u32,
     /// Bricks given slots since the last upload.
-    pub(super) pending: Vec<(u32, std::sync::Arc<Brick>)>,
+    pub(super) pending: Vec<(u32, Packed)>,
 }
 
 impl BrickCache {
@@ -57,14 +57,14 @@ impl BrickCache {
 
     /// `brick`'s table entry for `frame`: its slot (uploaded at the next
     /// [`Self::upload`] when new), or its uniform edit.
-    pub(super) fn entry(&mut self, brick: &std::sync::Arc<Brick>, frame: u64) -> u32 {
-        let key = std::sync::Arc::as_ptr(brick) as usize;
+    pub(super) fn entry(&mut self, brick: &Packed, frame: u64) -> u32 {
+        let key = brick.id();
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.2 = frame;
             return entry.0;
         }
-        let entry = if brick.cells.iter().all(|c| *c == brick.cells[0]) {
-            UNIFORM_BRICK | u32::from(brick.cells[0].0)
+        let entry = if let Some(edit) = brick.uniform() {
+            UNIFORM_BRICK | u32::from(edit.0)
         } else {
             let slot = self
                 .free
@@ -117,8 +117,9 @@ impl BrickCache {
         queue: &wgpu::Queue,
         encoder: &mut helio_core::CommandRecorder<'_>,
     ) {
-        let words = |brick: &Brick| {
+        let words = |brick: &Packed| {
             brick
+                .unpack()
                 .cells
                 .chunks(2)
                 .map(|p| u32::from(p[0].0) | (u32::from(p[1].0) << 16))

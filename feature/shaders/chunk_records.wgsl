@@ -1,5 +1,5 @@
 // Chunk records (`ChunkWorld::flush_records`): the frames (`ChunkStatic`,
-// 9 vec4s) and keys of the chunks generated, restored or read back this
+// 9 vec4s) and keys of the chunks generated or read back this
 // frame, uploaded at once and scattered into their slots. records[0].x is
 // their count; record n is records[1 + 11n] (x: its slot), its frame, its
 // key. A thread a vec4 written.

@@ -6,10 +6,10 @@
 //! asks of the drawn world (picks, a save's chunks) into the owner's inbox.
 
 use super::{
-    residency, Capacity, CaptureState, CaptureView, ChunkWorld, EditSync, FrameTimings,
-    LightingConfig, ResidencyConfig, UpdateStats, VolumeId,
+    residency, Capacity, CaptureState, CaptureView, ChunkWorld, FrameTimings, LightingConfig,
+    ResidencyConfig, UpdateStats, VolumeId,
 };
-use crate::engine::{PlanetFrame, TerrainAppearance, VolumeAnswer, VOXEL_FRAME};
+use crate::engine::{PlanetFrame, TerrainAppearance, VOXEL_FRAME};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use helio_core::Result as HelioResult;
 use helio_core::{
@@ -40,9 +40,6 @@ struct HeldVolume {
     recipe: u64,
     /// The appearance and smoothing shown.
     look: (Option<TerrainAppearance>, f32),
-    /// The keep request whose chunks are packing, and the last answered.
-    exporting: Option<u64>,
-    kept: Option<u64>,
     /// The newest pick request taken (answered here or not this camera's).
     picked: u64,
 }
@@ -75,9 +72,6 @@ pub struct ChunkPass {
     shown: Option<Arc<PlanetFrame>>,
     /// Frames left to draw after a look changed ([`LOOK_SETTLE_FRAMES`]).
     settling: u32,
-    /// How the kept chunks of the last volume added went into it: how
-    /// many, or why they were refused.
-    kept_loaded: Option<Result<usize, String>>,
     last_eye: [Option<(DVec3, std::time::Instant)>; 2],
     /// Stereo draws can share a head-centred residency viewpoint while tracing
     /// from each actual eye. Inter-eye distance must not become movement velocity.
@@ -138,7 +132,6 @@ impl ChunkPass {
             held: Vec::new(),
             shown: None,
             settling: 0,
-            kept_loaded: None,
             last_eye: [None; 2],
             residency_eye: None,
             stats: UpdateStats::default(),
@@ -201,23 +194,17 @@ impl ChunkPass {
         self.residency_eye = eye;
     }
 
-    /// Whether residency settles, the ray kernels compile, a save's chunks
-    /// pack, picks wait or a new look settles: a host rendering on demand
+    /// Whether residency settles, the ray kernels compile, picks
+    /// wait or a new look settles: a host rendering on demand
     /// keeps drawing meanwhile.
     fn wants_frames(&self) -> bool {
         let asked = self.shown.as_ref().is_some_and(|frame| {
             frame.volumes.iter().any(|v| {
                 let held = self.held.iter().find(|h| h.id == v.volume.id);
-                let keep = v
-                    .requests
-                    .keep
-                    .is_some_and(|id| held.is_none_or(|h| h.kept != Some(id)));
-                let picks = v
-                    .requests
+                v.requests
                     .picks
                     .iter()
-                    .any(|r| held.is_none_or(|h| r.id > h.picked));
-                keep || picks
+                    .any(|r| held.is_none_or(|h| r.id > h.picked))
             })
         });
         asked
@@ -228,12 +215,6 @@ impl ChunkPass {
                 .as_ref()
                 .is_none_or(|w| !w.settled() || !w.ray_pipelines_ready())
                 && self.shown.as_ref().is_some_and(|f| !f.volumes.is_empty())
-    }
-
-    /// How the kept chunks of the last volume added went into it: how many
-    /// it keeps, or why they were refused (`None`: it had none).
-    pub fn kept_loaded(&self) -> Option<&Result<usize, String>> {
-        self.kept_loaded.as_ref()
     }
 
     /// Whether volumes' chunks are held.
@@ -285,11 +266,8 @@ impl ChunkPass {
         let s = &self.stats;
         let gpu = self.timings.last();
         format!(
-            "chunks settled={} kept_loaded={:?} kept_chunks={} kept_bytes={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} deferred={} fading={} waiting={} footprints={} chunks={} reports={} seen={} reached={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} switch_px={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
+            "chunks settled={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} deferred={} fading={} waiting={} footprints={} chunks={} reports={} seen={} reached={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} switch_px={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
             self.settled(),
-            self.kept_loaded,
-            s.kept_chunks,
-            s.kept_bytes,
             s.detail_pages.0,
             s.detail_pages.1,
             s.chunk_slots,
@@ -401,7 +379,6 @@ impl RenderPass for ChunkPass {
             }
             self.held = std::mem::take(&mut previous.held);
             self.shown = previous.shown.take();
-            self.kept_loaded = previous.kept_loaded.take();
             self.settling = previous.settling;
         } else {
             // The old world's memory goes before the new one is made.
@@ -573,7 +550,7 @@ impl ChunkPass {
             let synced = at
                 .filter(|&n| self.held[n].recipe == recipe)
                 .and_then(|n| world.sync_edits(self.held[n].volume, planet));
-            if let Some(sync) = synced {
+            if synced.is_some() {
                 let mut h = self.held.swap_remove(at.unwrap());
                 world.set_transform(h.volume, v.volume.transform);
                 world.set_space(h.volume, v.volume.space);
@@ -585,13 +562,6 @@ impl ChunkPass {
                     );
                     h.look = look;
                     self.settling = LOOK_SETTLE_FRAMES;
-                }
-                // Another history (a level loaded): its saved chunks too.
-                if sync == EditSync::Resynced {
-                    self.kept_loaded = v
-                        .kept
-                        .as_ref()
-                        .map(|kept| world.load_kept(h.volume, planet, kept));
                 }
                 held.push(h);
                 continue;
@@ -608,18 +578,12 @@ impl ChunkPass {
                     &shown_appearance(look.0, look.1, || planet.field().appearance()),
                 );
             }
-            self.kept_loaded = v
-                .kept
-                .as_ref()
-                .map(|kept| world.load_kept(volume, planet, kept));
             self.last_eye = [None; 2];
             held.push(HeldVolume {
                 id: v.volume.id,
                 volume,
                 recipe,
                 look,
-                exporting: None,
-                kept: None,
                 picked: 0,
             });
         }
@@ -661,27 +625,6 @@ impl ChunkPass {
         if let Some(v) = primary_volume(world, &self.held, &frame) {
             self.planet_ground
                 .set_volume(*v.volume.planet.grid(), v.volume.transform);
-        }
-        // A save's keep request: a volume's resident edited chunks packed
-        // (over the next updates), then answered for its world.
-        for (h, v) in self.held.iter_mut().zip(&frame.volumes) {
-            let wanted = v.requests.keep.filter(|id| h.kept != Some(*id));
-            let (Some(id), Some(answers)) = (wanted, &v.requests.answers) else {
-                h.exporting = None;
-                continue;
-            };
-            if h.exporting != Some(id) {
-                world.keep_resident();
-                h.exporting = Some(id);
-            } else if world.keeping() == 0 {
-                answers.push(VolumeAnswer::Kept {
-                    id,
-                    planet: v.volume.planet.clone(),
-                    chunks: world.kept_chunks(h.volume, &v.volume.planet),
-                });
-                h.kept = Some(id);
-                h.exporting = None;
-            }
         }
         self.shown = Some(frame);
         Ok(())

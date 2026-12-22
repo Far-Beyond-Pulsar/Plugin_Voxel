@@ -817,11 +817,11 @@ fn source_hashes() -> [u64; 5] {
     static HASHES: OnceLock<[u64; 5]> = OnceLock::new();
     *HASHES.get_or_init(|| {
         [
-            crate::record::fnv64(include_str!("planet_maps.rs").as_bytes()),
-            crate::record::fnv64(include_str!("landform.rs").as_bytes()),
-            crate::record::fnv64(include_str!("noise.rs").as_bytes()),
-            crate::record::fnv64(include_str!("grid.rs").as_bytes()),
-            crate::record::fnv64(include_str!("relief.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("planet_maps.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("landform.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("noise.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("grid.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("relief.rs").as_bytes()),
         ]
     })
 }
@@ -835,7 +835,7 @@ pub fn fingerprint(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> u64 {
     for hash in source_hashes() {
         bytes.extend_from_slice(&hash.to_le_bytes());
     }
-    crate::record::fnv64(&bytes)
+    crate::fingerprint::fnv64(&bytes)
 }
 
 /// Where bakes are kept: `HELIO_PLANET_MAPS_CACHE` (a directory; empty
@@ -913,14 +913,14 @@ fn encode(key: u64, maps: &PlanetMaps) -> Vec<u8> {
         out.extend_from_slice(bytemuck::cast_slice(v));
     }
     out.extend_from_slice(&maps.to);
-    let sum = crate::record::fnv64(&out);
+    let sum = crate::fingerprint::fnv64(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out
 }
 
 fn decode(bytes: &[u8], key: u64) -> Option<PlanetMaps> {
     let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
-    if crate::record::fnv64(body).to_le_bytes() != sum || !body.starts_with(FILE_MAGIC) {
+    if crate::fingerprint::fnv64(body).to_le_bytes() != sum || !body.starts_with(FILE_MAGIC) {
         return None;
     }
     let mut at = FILE_MAGIC.len();
@@ -1752,11 +1752,11 @@ mod tests {
         let k = stack.ground(&grid, 3).unwrap();
         let spec = stack.map_spec(3).unwrap();
         let expected = [
-            crate::record::fnv64(include_str!("planet_maps.rs").as_bytes()),
-            crate::record::fnv64(include_str!("landform.rs").as_bytes()),
-            crate::record::fnv64(include_str!("noise.rs").as_bytes()),
-            crate::record::fnv64(include_str!("grid.rs").as_bytes()),
-            crate::record::fnv64(include_str!("relief.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("planet_maps.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("landform.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("noise.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("grid.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("relief.rs").as_bytes()),
         ];
         assert_eq!(source_hashes(), expected);
         assert_eq!(fingerprint(&spec, &k, &grid), fingerprint(&spec, &k, &grid));
