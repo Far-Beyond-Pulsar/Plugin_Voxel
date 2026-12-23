@@ -75,6 +75,7 @@ pub fn decode(record: &[u8]) -> Option<(u32, VoxelBrushEdit)> {
             0 => VoxelBrushOp::Remove,
             1 => VoxelBrushOp::Add,
             2 => VoxelBrushOp::Paint,
+            3 => VoxelBrushOp::Fell,
             _ => return None,
         },
         material: u32_at(4),

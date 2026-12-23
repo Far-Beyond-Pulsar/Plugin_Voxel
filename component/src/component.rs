@@ -235,6 +235,15 @@ fn default_air_tint() -> [f32; 3] {
     [1.0; 3]
 }
 
+fn yes() -> bool {
+    true
+}
+fn default_largest_piece() -> u32 {
+    1 << 18
+}
+fn default_most_pieces() -> u32 {
+    64
+}
 fn default_plane_size() -> f64 {
     4_096.0
 }
@@ -266,6 +275,7 @@ fn default_plane_size() -> f64 {
 #[category("Environment", category_color = "#6F9FD1")]
 #[category("Materials", category_color = "#B07FD1")]
 #[category("Editing", category_color = "#D18F6F")]
+#[category("Falling", category_color = "#C79A5B")]
 pub struct VoxelTerrainComponent {
     /// Runtime-only events committed by world methods and drained after the
     /// method releases its World borrow. Clones start with an empty outbox.
@@ -421,6 +431,39 @@ pub struct VoxelTerrainComponent {
     /// Whether it can be dug and built (the sculpt tool, block methods).
     #[property(category = "Editing")]
     pub editable: bool,
+    /// Whether what a dig leaves hanging on nothing falls while the game
+    /// runs.
+    #[serde(default = "yes")]
+    #[property(category = "Falling", label = "Loose pieces fall")]
+    pub falling: bool,
+    /// The most voxels a piece may have; what is larger stays.
+    #[serde(default = "default_largest_piece")]
+    #[property(
+        min = 1,
+        max = 4194304,
+        step = 1000,
+        category = "Falling",
+        label = "Largest piece (voxels)"
+    )]
+    pub largest_piece: u32,
+    /// How many pieces there may be; past it the oldest go.
+    #[serde(default = "default_most_pieces")]
+    #[property(min = 0, max = 1000, step = 1, category = "Falling")]
+    pub most_pieces: u32,
+    /// How long a piece stays; 0: for ever.
+    #[serde(default)]
+    #[property(
+        min = 0.0,
+        max = 86400.0,
+        step = 1.0,
+        category = "Falling",
+        label = "Pieces stay (s)"
+    )]
+    pub piece_lifetime: f32,
+    /// The pieces that fell and where they lie, saved with the level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallen: Vec<crate::falling::FallenPiece>,
+
     /// Generator/configuration revision. It is serialized with authored
     /// config but omitted from the property editor.
     pub source_revision: u64,
@@ -459,6 +502,11 @@ impl Default for VoxelTerrainComponent {
             edge_darkening: 1.0,
             step_softness: 1.0,
             editable: true,
+            falling: true,
+            largest_piece: default_largest_piece(),
+            most_pieces: default_most_pieces(),
+            piece_lifetime: 0.0,
+            fallen: Vec::new(),
             source_revision: 0,
             edits: VoxelEditJournal::default(),
         }
@@ -538,6 +586,11 @@ impl Clone for VoxelTerrainComponent {
             edge_darkening: self.edge_darkening,
             step_softness: self.step_softness,
             editable: self.editable,
+            falling: self.falling,
+            largest_piece: self.largest_piece,
+            most_pieces: self.most_pieces,
+            piece_lifetime: self.piece_lifetime,
+            fallen: self.fallen.clone(),
             source_revision: self.source_revision,
             edits: self.edits.clone(),
         }

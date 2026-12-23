@@ -203,6 +203,7 @@ fn rocks_turn_while_the_game_runs_and_go_on_from_where_physics_left_them() {
         at,
         velocity: glam::Vec3::X,
         spin: glam::Vec3::ZERO,
+        rests: false,
         left,
     };
     let there = Placement {

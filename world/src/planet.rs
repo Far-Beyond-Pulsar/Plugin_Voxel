@@ -154,6 +154,9 @@ const CHANGES_COLUMNS_KEPT: usize = 1 << 20;
 /// under the store. Every cell then reads `recent(baked(large(terrain)))`,
 /// the brushes in their order.
 ///
+/// A [`BrushOp::Fell`] is no shape but the cells of a piece: it is sealed as
+/// it is applied, with every brush before it, and never among `recent`.
+///
 /// Memory is bounded by the edits' effect, not their count: sealed brushes
 /// leave only their baked cells (and large ones their analytic record), a
 /// hash of the history, and for the latest seals what they replaced, so
@@ -280,6 +283,13 @@ impl Edits {
             into.extend(change.columns.iter().copied());
         }
         Some(out)
+    }
+    fn keep_undo(&mut self, seal: SealUndo) {
+        let undo_seals = Arc::make_mut(&mut self.undo_seals);
+        undo_seals.push_back(Arc::new(seal));
+        if undo_seals.len() > UNDO_SEALS {
+            undo_seals.pop_front();
+        }
     }
     fn record(&mut self, brush: &Brush) {
         self.recent_hash
@@ -709,6 +719,9 @@ impl Planet {
         self.revision
     }
     pub fn apply(&mut self, brush: Brush) -> Result<u32, String> {
+        if brush.op == BrushOp::Fell {
+            return self.fell(brush);
+        }
         self.edits.recent.push(&self.grid, brush)?;
         self.edits.record(&brush);
         let id = (self.edits.len() - 1) as u32;
@@ -718,6 +731,28 @@ impl Planet {
         self.reach(&brush);
         self.revision += 1;
         Ok(id)
+    }
+
+    /// Seals the brushes before a [`BrushOp::Fell`] and it, by itself: it
+    /// is cells, not a shape.
+    fn fell(&mut self, brush: Brush) -> Result<u32, String> {
+        self.seal_all()?;
+        let before = self.edits.baked_state();
+        let large = self.edits.large.clone();
+        let store = self.bake(&[brush])?;
+        let edits = &mut self.edits;
+        let hash = crate::edits::brush_hash(edits.sealed_hash, &brush);
+        (edits.sealed_count, edits.sealed_hash) = (edits.sealed_count + 1, hash);
+        let columns = changed_columns(&store, &edits.baked);
+        edits.keep_undo(SealUndo {
+            brushes: vec![(brush, hash)],
+            store,
+            large,
+            before,
+        });
+        edits.changed(before, columns, true);
+        self.revision += 1;
+        Ok((self.edits.len() - 1) as u32)
     }
 
     /// Apply `brushes` in order. A long list (a level's edits) seals all but
@@ -759,11 +794,14 @@ impl Planet {
             .collect::<Result<_, _>>()?;
         self.edits.baked.begin_record();
         let mut changed = Vec::new();
-        let small = |faces: &[FaceBrush]| faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF);
+        let small = |(brush, faces): &(&Brush, &[FaceBrush])| {
+            brush.op != BrushOp::Fell
+                && faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF)
+        };
         let all: Vec<(&Brush, &[FaceBrush])> =
             brushes.iter().zip(resolved.iter().map(|f| &**f)).collect();
-        for run in all.chunk_by(|a, b| small(a.1) && small(b.1)) {
-            if small(run[0].1) {
+        for run in all.chunk_by(|a, b| small(a) && small(b)) {
+            if small(&run[0]) {
                 let run: Vec<_> = run
                     .iter()
                     .flat_map(|(brush, faces)| faces.iter().map(|fb| (fb, brush.op)))
@@ -773,6 +811,13 @@ impl Planet {
             }
             // Every large brush is a run of its own.
             for (brush, faces) in run {
+                if brush.op == BrushOp::Fell {
+                    let (cell, _) = self.grid.locate(DVec3::from_array(brush.center));
+                    if let Some(piece) = self.loose_at(cell, crate::fall::MAX_LOOSE) {
+                        changed.extend(self.edits.baked.carve(&piece.bricks));
+                    }
+                    continue;
+                }
                 for fb in *faces {
                     let edits = &mut self.edits;
                     changed.extend(edits.baked.apply_over(&self.grid, fb, brush.op));
@@ -822,8 +867,8 @@ impl Planet {
         let reach = brush.radius * 1.7321 + brush.height + self.grid.voxel_size();
         let centre = self.grid.radial(DVec3::from_array(brush.center));
         match brush.op {
-            crate::edits::BrushOp::Add => self.edit_top = self.edit_top.max(centre + reach),
-            crate::edits::BrushOp::Remove => {
+            BrushOp::Add => self.edit_top = self.edit_top.max(centre + reach),
+            BrushOp::Remove | BrushOp::Fell => {
                 self.edit_bottom = self.edit_bottom.min(centre - reach)
             }
             _ => {}
@@ -866,16 +911,12 @@ impl Planet {
         edits.sealed_hash = *hashes.last().unwrap_or(&edits.sealed_hash);
         edits.recent = Edits::log(&self.grid, brushes[n..].iter().copied())?;
         let columns = changed_columns(&store, &edits.baked);
-        let undo_seals = Arc::make_mut(&mut edits.undo_seals);
-        undo_seals.push_back(Arc::new(SealUndo {
+        edits.keep_undo(SealUndo {
             brushes: brushes[..n].iter().copied().zip(hashes).collect(),
             store,
             large,
             before,
-        }));
-        if undo_seals.len() > UNDO_SEALS {
-            undo_seals.pop_front();
-        }
+        });
         edits.changed(before, columns, false);
         Ok(())
     }
@@ -902,7 +943,10 @@ impl Planet {
             .splice(0..0, undo.brushes.iter().map(|(_, h)| *h));
         (edits.sealed_count, edits.sealed_hash) = (undo.before.sealed, undo.before.hash);
         let columns = changed_columns(&undone, &edits.baked);
-        edits.changed(before, columns, false);
+        // Its brushes show the same from the recent ones, but for one that
+        // only shows baked.
+        let world = undo.brushes.iter().any(|(b, _)| b.op == BrushOp::Fell);
+        edits.changed(before, columns, world);
         Some(())
     }
     /// Conservative bound on terrain surface height above the datum (m).

@@ -98,6 +98,7 @@ pub fn planet_brush(edit: &VoxelBrushEdit) -> Brush {
             VoxelBrushOp::Remove => BrushOp::Remove,
             VoxelBrushOp::Add => BrushOp::Add,
             VoxelBrushOp::Paint => BrushOp::Paint,
+            VoxelBrushOp::Fell => BrushOp::Fell,
         },
         material: edit.material,
         height: edit.height,
@@ -315,7 +316,8 @@ pub fn append_edits(
     }
     let grid = entity_grid(world, entity, component)?;
     for edit in &edits {
-        if edit.op != VoxelBrushOp::Remove && !material::is_solid(edit.material) {
+        let puts = matches!(edit.op, VoxelBrushOp::Add | VoxelBrushOp::Paint);
+        if puts && !material::is_solid(edit.material) {
             return Err(format!(
                 "material {} is not a solid terrain material (1 to {})",
                 edit.material,

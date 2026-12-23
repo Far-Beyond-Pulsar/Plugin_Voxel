@@ -35,6 +35,11 @@ pub enum BrushOp {
     Add,
     /// Recolour existing solid cells.
     Paint,
+    /// Take away what hangs on the cell at the centre, all of it, if it is
+    /// loose ([`crate::fall`]); the radius reaches around it. What it takes
+    /// is found in the world as the brushes before it left it, so it is baked
+    /// at once and never tested cell by cell.
+    Fell,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,6 +247,7 @@ impl Brush {
             BrushOp::Remove => 0u32,
             BrushOp::Add => 1,
             BrushOp::Paint => 2,
+            BrushOp::Fell => 3,
         };
         (op << 4) | (shape << 6) | (self.material << 8)
     }

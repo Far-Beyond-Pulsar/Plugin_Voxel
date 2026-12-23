@@ -18,7 +18,8 @@
 //! terrain describes, turns the edits a build applied into the terrain's
 //! block events, and stamps sculpt samples whose picks were answered
 //! ([`crate::sculpt`]). It steps the asteroid fields too
-//! ([`crate::asteroids::field`]).
+//! ([`crate::asteroids::field`]) and keeps the pieces that fell off terrains
+//! ([`crate::falling`]).
 //!
 //! What the renderer draws is what the runtimes publish: every frame the
 //! scene's voxel worlds go to the voxel pass as a payload
@@ -202,6 +203,8 @@ pub struct TerrainWorld {
     look_settling: std::sync::atomic::AtomicBool,
     /// The world shown as solid ground for other plugins.
     solids: Arc<crate::solids::TerrainSolids>,
+    /// What fell off it.
+    fallen: Arc<crate::falling::Fallen>,
     /// Brick walks wait for their bricks instead of answering later (tests).
     wait_for_bricks: std::sync::atomic::AtomicBool,
 }
@@ -282,6 +285,7 @@ impl TerrainWorld {
             look: Mutex::default(),
             look_settling: Default::default(),
             solids: Arc::default(),
+            fallen: Arc::default(),
             wait_for_bricks: Default::default(),
         }
     }
@@ -437,6 +441,11 @@ impl TerrainWorld {
         &self.solids
     }
 
+    /// What fell off the terrain ([`crate::falling`]).
+    pub fn fallen(&self) -> &Arc<crate::falling::Fallen> {
+        &self.fallen
+    }
+
     /// Ask for the world `target` describes, unless it is shown, being built
     /// (the next step asks again if it changed meanwhile) or failed.
     fn want(&self, target: WorldTarget) {
@@ -514,6 +523,9 @@ impl TerrainWorld {
                             let _ = self.queries.set(Arc::new(queries));
                         }
                     }
+                    let since = applied.as_ref();
+                    self.fallen
+                        .landed(&world, since.map(|(base, brushes)| (base, &brushes[..])));
                     state.shown = Some(Arc::new(world));
                     if let Some((base, brushes)) = applied {
                         self.count(base, brushes);
@@ -774,6 +786,7 @@ impl VoxelWorlds {
         let mut landed = false;
         for (entity, runtime) in &runtimes {
             landed |= runtime.receive() | runtime.again();
+            runtime.fallen.receive();
             queue_events(world, *entity, runtime.counted());
         }
         landed |= crate::asteroids::field::receive(world);
@@ -832,6 +845,21 @@ impl VoxelWorlds {
             match target {
                 Ok(target) => runtime.want(target),
                 Err(error) => runtime.reject(error),
+            }
+            // Without a place, the object is on its way out.
+            if let (Some(terrain), Ok((at, _))) = (
+                world.get::<VoxelTerrainComponent>(entity),
+                crate::world::owner_transform(world, entity),
+            ) {
+                let object = pulsar_scene_model::attachments::owner_of(world, entity);
+                let at = pulsar_solids::Placement {
+                    position: at.position,
+                    rotation: at.rotation,
+                };
+                let shown = runtime.shown();
+                runtime
+                    .fallen
+                    .follow(terrain, object.unwrap_or(entity), at, shown);
             }
         }
     }

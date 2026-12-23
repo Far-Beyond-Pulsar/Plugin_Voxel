@@ -23,13 +23,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::body::{BodyShape, VoxelBody};
 use crate::edit_store::{Brick, BrickKey, EditStore, Mask, BRICK_CELLS};
-use crate::edits::Brush;
+use crate::edits::{Brush, BrushOp, BrushShape};
 use crate::grid::{Cell, Grid, BRICK};
 use crate::planet::{Planet, Standing};
 use crate::terrain::material;
 use crate::volume::VolumeTransform;
 
-/// The most cells a piece may have: what a [`crate::BrushOp::Fell`] looks for.
+/// The most cells a piece may have: what a [`BrushOp::Fell`] looks for.
 pub const MAX_LOOSE: u64 = 1 << 22;
 /// The widest dig around which is looked, in cells from its centre: past it a
 /// dig is landscaping, and looking around it would take seconds.
@@ -44,7 +44,7 @@ pub struct Loose {
 }
 
 impl Loose {
-    /// One of its cells: what a [`crate::BrushOp::Fell`] names it by.
+    /// One of its cells: what a [`BrushOp::Fell`] names it by.
     pub fn cell(&self) -> Cell {
         let (key, mask) = self.bricks[0];
         let z = (0..8).find(|&z| mask[z] != 0).expect("a brick has a cell");
@@ -364,6 +364,26 @@ impl Planet {
     /// The piece `cell` is of, if it is loose and of at most `limit` cells.
     pub fn loose_at(&self, cell: Cell, limit: u64) -> Option<Loose> {
         Search::new(self).piece(cell, limit)
+    }
+
+    /// The edit that takes `piece` away.
+    pub fn fell_brush(&self, piece: &Loose) -> Brush {
+        let grid = self.grid();
+        let centre = grid.cell_center(piece.cell());
+        let far = piece.bricks.iter().map(|(key, _)| {
+            let middle = origin(key).map(|v| f64::from(v) + f64::from(BRICK) * 0.5);
+            grid.position(key.face, middle).distance(centre)
+        });
+        // From the middle of the farthest brick to its corner.
+        let reach = far.fold(0.0, f64::max) + f64::from(BRICK) * 0.87 * grid.voxel_size();
+        Brush {
+            center: centre.to_array(),
+            radius: reach,
+            shape: BrushShape::Sphere,
+            op: BrushOp::Fell,
+            material: 0,
+            height: 0.0,
+        }
     }
 
     /// A loose piece as a body, and where its frame is in the world's: its y

@@ -24,12 +24,14 @@
 //!   drawn world.
 //! * [`volume`] — worlds placed in a scene by f64 transforms, any number
 //!   of them, queried by world positions.
+//! * [`fall`] — what a dig leaves hanging on nothing, found and made a body.
 //! * [`body`] — free-form bodies: asteroids and broken-off pieces, a box of
 //!   voxels with no ground under it and no up.
 pub mod body;
 pub mod edit_store;
 pub mod edit_yield;
 pub mod edits;
+pub mod fall;
 pub mod feature_recipe;
 pub mod features;
 pub mod fingerprint;

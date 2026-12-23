@@ -43,12 +43,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         temporal: true,
     });
 
-    // The rocks of asteroid fields, for the pass that draws voxel bodies.
+    // The rocks of asteroid fields and what fell off terrains, for the pass
+    // that draws voxel bodies.
     p.add(ScenePayloadRegistration {
         origin: p.origin(),
         key: VOXEL_BODIES.key(),
-        publish: voxel_component::asteroids::field::publish_payload,
-        settling: voxel_component::asteroids::field::settling,
+        publish: voxel_component::bodies::publish_payload,
+        settling: voxel_component::bodies::settling,
         // Bodies fade between their levels of detail pixel by pixel.
         temporal: true,
     });

@@ -6,6 +6,7 @@ use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
+use voxel_component::falling;
 use voxel_component::runtime::VoxelWorlds;
 use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
@@ -13,12 +14,19 @@ use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrai
 const ROCKS: System =
     System::new("pulsar.voxel.rocks", asteroids::run).before(&["pulsar.physics.step"]);
 
+/// What hangs falls while the game runs, before physics takes it.
+const FALLS: System =
+    System::new("pulsar.voxel.falling", falling::run).before(&["pulsar.physics.step"]);
+
 /// Everything the voxel plugin registers for a game.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Component classes ───────────────────────────────────────────────────
 
     p.components()
-        .class::<VoxelTerrainComponent>(ClassSpec::default())
+        .class::<VoxelTerrainComponent>(ClassSpec {
+            systems: &[FALLS],
+            ..ClassSpec::default()
+        })
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
         .class::<AsteroidFieldComponent>(ClassSpec {
             systems: &[ROCKS],
@@ -75,11 +83,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         sources: voxel_component::solids::sources,
     });
 
-    // The rocks of asteroid fields, for physics.
+    // The rocks of asteroid fields and what fell off terrains, for physics.
     p.add(pulsar_solids::loose::LooseRegistration {
         origin: p.origin(),
-        name: "voxel.rocks",
-        sources: asteroids::loose,
+        name: "voxel.bodies",
+        sources: voxel_component::bodies::sources,
     });
 
     #[cfg(feature = "gpu")]

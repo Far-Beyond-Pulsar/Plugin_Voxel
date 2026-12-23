@@ -12,8 +12,7 @@
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use glam::DVec3;
-use helio_voxel_world::edits::BrushOp;
-use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes};
+use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
 use helio_voxel_world::{Cell, Grid, Matter, Planet, Standing, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::{
@@ -75,19 +74,16 @@ impl TerrainSolids {
         state.object = Some(object);
         let (moved, edited) = match &state.shown {
             Some((old, at)) if Arc::ptr_eq(old, planet) => (*at != transform, Some(Vec::new())),
-            Some((old, at)) => (*at != transform, changed_brushes(old, planet)),
+            Some((old, at)) => (*at != transform, changed_places(old, planet)),
             None => (true, None),
         };
         if moved || edited.is_none() {
             state.changes.push(Region::EVERYWHERE);
         }
         match edited {
-            Some(brushes) => {
-                for brush in brushes.iter().filter(|brush| brush.op != BrushOp::Paint) {
-                    // A box brush reaches its corners, and turns with the ground.
-                    let reach =
-                        brush.radius * 3f64.sqrt() + brush.height + planet.grid().voxel_size();
-                    let (centre, reach) = (DVec3::from_array(brush.center), DVec3::splat(reach));
+            Some(places) => {
+                for (centre, reach) in places {
+                    let reach = DVec3::splat(reach);
                     state.block_changes.push(Region::around(centre, reach));
                     if !moved {
                         let centre = transform.to_world(centre);
@@ -314,7 +310,7 @@ mod tests {
     use super::*;
     use glam::DQuat;
     use helio_voxel_world::PlanetRecipe;
-    use helio_voxel_world::edits::{Brush, BrushShape};
+    use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
 
     const OBJECT: Entity = Entity::DANGLING;
 

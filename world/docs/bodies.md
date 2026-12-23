@@ -1,6 +1,6 @@
 # Free-form bodies
 
-An asteroid, a boulder, a piece that broke off the ground: a small thing of voxels with no ground under it
+An asteroid, a boulder, a piece that broke off the ground ([falling pieces](falling.md)): a small thing of voxels with no ground under it
 (`helio_voxel_world::body`). A planet is a recipe evaluated where it is looked at; a body holds its cells.
 
 ## Data
@@ -30,7 +30,7 @@ Not there: smooth bodies, planar reflections of them, texture streaming asking f
 
 ## Asteroid fields
 
-`voxel_component::asteroids`. The seed places the rocks (`layout`), apart and many small to a few large; each has one
+`voxel_component::asteroids`, on the store it shares with what falls off terrains (`voxel_component::bodies`). The seed places the rocks (`layout`), apart and many small to a few large; each has one
 of the shapes, turned and scaled. A rock nothing is near turns by its `Motion`, worked out when asked for. A dig is
 saved as a ball in its rock's own frame, so it stays in place on a rock that turns, and gives that rock its own shape.
 What a dig cuts off is a rock of its own, up to 256 of them, which a level does not save.

@@ -162,8 +162,13 @@ fn a_tree_falls_when_its_trunk_is_cut() {
             crown.cells,
             started.elapsed()
         );
-        let off = body.voxels() as f64 / crown.cells as f64;
-        assert!((0.9..1.6).contains(&off), "{off}");
+        // Cells are narrower than high away from the middle of a face.
+        let c = trunk;
+        let at = |i, j, k| grid.cell_center(Cell::new(c.face, c.i + i, c.j + j, c.k + k));
+        let sides = [at(1, 0, 0), at(0, 1, 0), at(0, 0, 1)].map(|p| p - at(0, 0, 0));
+        let cell = sides[0].cross(sides[1]).dot(sides[2]).abs();
+        let off = body.voxels() as f64 * grid.voxel_size().powi(3) / (crown.cells as f64 * cell);
+        assert!((0.95..1.05).contains(&off), "{off}");
         // Its cells are over the cut, in the way that is up there.
         let up = place.rotation * DVec3::Y;
         assert!(up.dot(foot.normalize()) > 0.9999);
@@ -204,5 +209,104 @@ fn filling_a_brick_goes_through_faces_only() {
             let side: Mask = std::array::from_fn(|z| full[z] & back[z]);
             assert_eq!(back, side, "axis {axis}");
         }
+    }
+}
+
+/// Every solid cell around, with its material, at a level.
+fn cells(planet: &Planet, level: u32) -> Vec<(u32, u32)> {
+    let half = planet.grid().cells() / 2 >> level;
+    let mut out = Vec::new();
+    for i in -4..40 >> level {
+        for j in -40..4 >> level {
+            for k in -4..24 >> level {
+                out.push(planet.sample_kind(level, 2, half + i, half + j, k));
+            }
+        }
+    }
+    out
+}
+
+/// Taking a piece away takes its cells and no others, at every level, the same
+/// when a level's edits are applied at once; undone, all is as it was; and
+/// what a dig that never was would have cut off stays.
+#[test]
+fn felling_takes_the_piece_and_can_be_undone() {
+    let mut planet = flat();
+    let y = table(&mut planet, 20, 20, 6);
+    let dig = cube([20, y + 2, 20], 0.5, 0.5, BrushOp::Remove);
+    planet.apply(dig).unwrap();
+    let cut = cells(&planet, 0);
+    let piece = planet.loose_after(&dig, MAX_LOOSE).remove(0);
+    let fell = planet.fell_brush(&piece);
+    let old = planet.clone();
+    planet.apply(fell).unwrap();
+    let felled = cells(&planet, 0);
+    let solid = |cells: &[(u32, u32)]| cells.iter().filter(|c| c.0 == 1).count() as u64;
+    assert_eq!(solid(&cut) - solid(&felled), piece.cells);
+    let gone = planet.grid().cell_center(piece.cell());
+    assert!(!planet.solid(piece.cell()));
+    assert!(solid(&cells(&planet, 1)) < solid(&cells(&old, 1)));
+    let places = crate::queries::changed_places(&old, &planet).unwrap();
+    assert!(places.iter().any(|(at, reach)| at.distance(gone) <= *reach));
+    assert!(places.iter().all(|(at, reach)| at.length() + reach < 100.0));
+
+    // More digging on top, and the same edits at once.
+    let later = cube([22, y, 21], 1.5, 1.5, BrushOp::Remove);
+    planet.apply(later).unwrap();
+    let mut brushes = Vec::new();
+    let mut again = planet.clone();
+    while let Some(brush) = again.undo() {
+        brushes.insert(0, brush);
+        if brush == fell {
+            assert_eq!(cells(&again, 0), cut, "the piece is back");
+            let back = crate::queries::changed_places(&planet, &again);
+            assert!(back.is_none_or(|places| {
+                places.iter().any(|(at, reach)| at.distance(gone) <= *reach)
+            }));
+        }
+    }
+    assert_eq!(brushes.len(), planet.edits().len());
+    let mut once = flat();
+    once.apply_all(&brushes).unwrap();
+    assert_eq!(once.edits().hash(), planet.edits().hash());
+    for level in 0..3 {
+        assert_eq!(cells(&once, level), cells(&planet, level), "level {level}");
+    }
+
+    // Without the dig it stands, and the edit takes nothing.
+    let mut stands = flat();
+    brushes.retain(|brush| *brush != dig);
+    stands.apply_all(&brushes).unwrap();
+    assert!(stands.solid(piece.cell()));
+}
+
+/// A long history, most of it baked at once, is the one applied in turn.
+#[test]
+fn a_long_history_with_falls_is_the_same_baked_at_once() {
+    let mut planet = flat();
+    let mut brushes = Vec::new();
+    let mut add = |planet: &mut Planet, brush: Brush| {
+        planet.apply(brush).unwrap();
+        brushes.push(brush);
+    };
+    for n in 0..60 {
+        let (x, z) = (n % 8 * 5, n / 8 * 5);
+        let y = ground(&planet, x, z);
+        for up in 0..70 {
+            add(&mut planet, cube([x, y + up, z], 0.5, 0.5, BrushOp::Add));
+        }
+        let dig = cube([x, y + 3, z], 0.5, 0.5, BrushOp::Remove);
+        add(&mut planet, dig);
+        let pieces = planet.loose_after(&dig, MAX_LOOSE);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].cells, 66);
+        let fell = planet.fell_brush(&pieces[0]);
+        add(&mut planet, fell);
+    }
+    let mut once = flat();
+    once.apply_all(&brushes).unwrap();
+    assert_eq!(once.edits().hash(), planet.edits().hash());
+    for level in 0..3 {
+        assert_eq!(cells(&once, level), cells(&planet, level), "level {level}");
     }
 }

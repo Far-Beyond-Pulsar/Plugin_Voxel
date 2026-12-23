@@ -176,6 +176,24 @@ impl VoxelEditJournal {
     pub fn keys_from(&self, start: usize) -> Vec<EditKey> {
         self.entries(start).map(|e| e.key).collect()
     }
+    /// Which edit is named `key`, when it is listed.
+    pub fn find(&self, key: EditKey) -> Option<usize> {
+        // Keys go up.
+        let (mut low, mut high) = (self.unread, self.len);
+        while low < high {
+            let n = low + (high - low) / 2;
+            match self.entry(n)?.key.cmp(&key) {
+                std::cmp::Ordering::Less => low = n + 1,
+                std::cmp::Ordering::Equal => return Some(n),
+                std::cmp::Ordering::Greater => high = n,
+            }
+        }
+        None
+    }
+    /// The name of edit `index`, when it is listed.
+    pub fn key(&self, index: usize) -> Option<EditKey> {
+        self.entry(index).map(|e| e.key)
+    }
     /// Hash of the first `count` edits (0 for none), for counts from the
     /// unread on.
     pub fn prefix_hash(&self, count: usize) -> Option<u64> {

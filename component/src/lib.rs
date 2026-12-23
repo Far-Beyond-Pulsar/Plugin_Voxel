@@ -11,6 +11,8 @@
 //! - Asteroid fields ([`asteroids`]): thousands of floating rocks as one
 //!   component, drawn (`helio_pass_voxel_planet::bodies::VOXEL_BODIES`), dug
 //!   and moved by physics.
+//! - What falls when a dig leaves it hanging ([`falling`]), which are bodies
+//!   as an asteroid field's rocks are ([`bodies`]).
 //! - The materials a terrain extends the built-in ones with ([`materials`])
 //!   and what its ground looks like with them (`ground_look`).
 //! - Where a terrain is solid, for other plugins ([`solids`]), and how a
@@ -29,9 +31,11 @@
 //! in one place.
 
 pub mod asteroids;
+pub mod bodies;
 pub mod component;
 mod component_runtime;
 pub mod edit_files;
+pub mod falling;
 pub mod features;
 pub mod gravity;
 #[cfg(feature = "gpu")]
