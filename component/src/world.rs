@@ -882,6 +882,32 @@ impl VoxelTerrainComponent {
 
     /// The world's air: "custom" (the authored sky), "none", "earthlike",
     /// "thin" or "dense".
+    /// How strongly the planet pulls at its ground, m/s² (0: the level's
+    /// gravity acts here too).
+    #[world_method(pure, category = "Voxel|Environment")]
+    fn gravity(world: &World, entity: Entity) -> Result<f64, String> {
+        Ok(f64::from(terrain(world, entity)?.gravity))
+    }
+
+    #[world_method(category = "Voxel|Environment")]
+    fn set_gravity(world: &mut World, entity: Entity, gravity: f64) -> Result<(), String> {
+        terrain_mut(world, entity)?.gravity = non_negative(gravity, "gravity")?;
+        Ok(())
+    }
+
+    /// How far from its centre the planet pulls, in its radii.
+    #[world_method(pure, category = "Voxel|Environment")]
+    fn gravity_reach(world: &World, entity: Entity) -> Result<f64, String> {
+        Ok(terrain(world, entity)?.gravity_reach)
+    }
+
+    #[world_method(category = "Voxel|Environment")]
+    fn set_gravity_reach(world: &mut World, entity: Entity, radii: f64) -> Result<(), String> {
+        let radii = f64::from(non_negative(radii, "a reach")?);
+        terrain_mut(world, entity)?.gravity_reach = radii;
+        Ok(())
+    }
+
     #[world_method(pure, category = "Voxel|Environment")]
     fn air(world: &World, entity: Entity) -> Result<String, String> {
         Ok(terrain(world, entity)?.air.name().into())

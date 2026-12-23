@@ -555,6 +555,9 @@ fn scripts_read_and_set_every_world_setting() {
     )
     .unwrap();
     call(&mut world, entity, "set_air_haze", vec![Box::new(3.0f64)]).unwrap();
+    call(&mut world, entity, "set_gravity", vec![Box::new(1.5f64)]).unwrap();
+    let reach = vec![Box::new(3.0f64) as Box<dyn std::any::Any>];
+    call(&mut world, entity, "set_gravity_reach", reach).unwrap();
     call(&mut world, entity, "set_editable", vec![Box::new(false)]).unwrap();
     assert_eq!(text(&mut world, "world_shape"), "sphere");
     assert_eq!(number(&mut world, "planet_radius"), 1_737_400.0);
@@ -563,6 +566,8 @@ fn scripts_read_and_set_every_world_setting() {
     assert_eq!(number(&mut world, "air_density"), 0.5);
     assert_eq!(number(&mut world, "air_tint_blue"), f64::from(0.6f32));
     assert_eq!(number(&mut world, "air_haze"), 3.0);
+    assert_eq!(number(&mut world, "gravity"), 1.5);
+    assert_eq!(number(&mut world, "gravity_reach"), 3.0);
     let seed = call(&mut world, entity, "seed", vec![]).unwrap().unwrap();
     assert_eq!(*seed.downcast::<i64>().unwrap(), -3);
     let editable = call(&mut world, entity, "is_editable", vec![])

@@ -43,6 +43,7 @@ engine_backend = { path = "../../../crates/core/engine_backend", default-feature
 helio_component = { workspace = true }
 pulsar_world_registry = { workspace = true }
 pulsar_class = { workspace = true }
+pulsar_gravity = { workspace = true }
 pulsar_solids = { workspace = true }
 pulsar_settings = { workspace = true }
 # The editor's extension points.

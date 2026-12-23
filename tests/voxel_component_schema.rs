@@ -67,6 +67,8 @@ fn the_inspector_shows_the_whole_world_description() {
             "generator",
             "seed",
             "features",
+            "gravity",
+            "gravity_reach",
             "air",
             "air_density",
             "air_tint",

@@ -227,6 +227,10 @@ fn default_air_scale() -> f32 {
     1.0
 }
 
+fn default_gravity_reach() -> f64 {
+    2.0
+}
+
 fn default_air_tint() -> [f32; 3] {
     [1.0; 3]
 }
@@ -333,6 +337,31 @@ pub struct VoxelTerrainComponent {
     #[property(category = "Features")]
     pub features: Vec<VoxelFeatureSpawn>,
 
+    /// How strongly a planet pulls toward its own centre at its ground, in
+    /// m/s² (Earth 9.81, the Moon 1.62). 0, and any plane: the level's own
+    /// gravity acts here as everywhere.
+    #[serde(default)]
+    #[property(
+        min = 0.0,
+        max = 100.0,
+        step = 0.01,
+        category = "Environment",
+        label = "Gravity (m/s²)"
+    )]
+    pub gravity: f32,
+    /// How far from its centre a planet pulls, in its radii. It pulls less
+    /// the farther away, and over the last fifth gives over to the level's
+    /// gravity.
+    #[serde(default = "default_gravity_reach")]
+    #[property(
+        min = 1.5,
+        max = 100.0,
+        step = 0.1,
+        category = "Environment",
+        label = "Gravity reach (radii)"
+    )]
+    pub gravity_reach: f64,
+
     /// The world's air: a preset, or `Custom` for the entity's
     /// `AtmosphereComponent` as authored.
     #[serde(default)]
@@ -418,6 +447,8 @@ impl Default for VoxelTerrainComponent {
             seed: 0,
             generator_parameters: String::new(),
             features: Vec::new(),
+            gravity: 0.0,
+            gravity_reach: default_gravity_reach(),
             air: VoxelAir::default(),
             air_density: default_air_scale(),
             air_tint: default_air_tint(),
@@ -495,6 +526,8 @@ impl Clone for VoxelTerrainComponent {
             seed: self.seed,
             generator_parameters: self.generator_parameters.clone(),
             features: self.features.clone(),
+            gravity: self.gravity,
+            gravity_reach: self.gravity_reach,
             air: self.air,
             air_density: self.air_density,
             air_tint: self.air_tint,

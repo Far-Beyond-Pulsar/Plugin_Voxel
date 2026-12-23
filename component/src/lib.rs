@@ -10,7 +10,8 @@
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
 //! - The materials a terrain extends the built-in ones with ([`materials`])
 //!   and what its ground looks like with them (`ground_look`).
-//! - Where a terrain is solid, for other plugins ([`solids`]).
+//! - Where a terrain is solid, for other plugins ([`solids`]), and how a
+//!   planet pulls ([`gravity`]).
 //! - File formats: the edit journal (in the component) and its file beside
 //!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
@@ -21,13 +22,14 @@
 //!
 //! This crate registers nothing itself: the plugin's root crate
 //! (`voxel_plugin`) submits the component classes, the feature, its
-//! settings, the material names, the scene subsystem, the solids and the frame payload,
+//! settings, the material names, the scene subsystem, the solids, the gravity and the frame payload,
 //! in one place.
 
 pub mod component;
 mod component_runtime;
 pub mod edit_files;
 pub mod features;
+pub mod gravity;
 #[cfg(feature = "gpu")]
 mod ground_look;
 pub mod materials;

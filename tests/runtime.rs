@@ -170,6 +170,45 @@ fn plane_worlds_follow_the_component_and_its_settings() {
 /// The ground methods cameras call: altitude over the ground below,
 /// clip planes that follow the clear air, and a lift out of solid
 /// ground that leaves dug caves alone.
+/// A planet that has gravity pulls toward its centre, as large as its object
+/// makes it, through the engine's own question.
+#[test]
+fn a_planet_pulls_toward_its_centre_and_a_plane_does_not() {
+    use pulsar_scene_model::{Transform, TransformValue};
+    let mut terrain = planet_terrain();
+    let (mut world, entity) = scene_with(terrain.clone());
+    let owner = pulsar_scene_model::attachments::owner_of(&world, entity).unwrap();
+    world.insert(
+        owner,
+        Transform::new(TransformValue {
+            position: [1.0e7, -2.0e7, 0.0],
+            scale: [2.0; 3],
+            ..TransformValue::default()
+        }),
+    );
+    let mut wells = |terrain: &VoxelTerrainComponent| {
+        *world.get_mut::<VoxelTerrainComponent>(entity).unwrap() = terrain.clone();
+        pulsar_gravity::wells(&world)
+    };
+    assert!(wells(&terrain).is_empty(), "levels made before have none");
+    terrain.gravity = 9.81;
+    let [earth] = wells(&terrain)[..] else {
+        panic!("one planet pulls");
+    };
+    assert_eq!(earth.object, owner);
+    assert_eq!(earth.centre, DVec3::new(1.0e7, -2.0e7, 0.0));
+    let radius = 2.0 * 6_371_000.0;
+    assert_eq!((earth.radius, earth.reach), (radius, 2.0 * radius));
+    assert!((earth.pull - 9.81).abs() < 1.0e-6);
+    terrain.gravity_reach = 0.0;
+    assert!(
+        wells(&terrain)[0].reach > 1.25 * radius,
+        "all of it at its ground"
+    );
+    terrain.shape = voxel_component::VoxelWorldShape::Plane;
+    assert!(wells(&terrain).is_empty());
+}
+
 #[test]
 fn ground_methods_answer_from_the_world_shown() {
     let (mut world, entity) = scene_with(planet_terrain());

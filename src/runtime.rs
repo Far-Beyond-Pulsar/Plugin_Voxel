@@ -52,6 +52,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         install: |scene| scene.register_subsystem(VoxelWorlds::default()),
     });
 
+    // How planets pull, for what falls, stands and looks for the way up.
+    p.add(pulsar_gravity::GravityRegistration {
+        origin: p.origin(),
+        name: "voxel.planets",
+        wells: voxel_component::gravity::wells,
+    });
+
     // Where the terrains are solid, for what runs on them (fluids).
     p.add(pulsar_solids::SolidsRegistration {
         origin: p.origin(),
