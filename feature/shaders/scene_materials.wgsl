@@ -158,6 +158,12 @@ fn voxel_scene_face(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, i
     return SceneFace(row, uv, tile_px);
 }
 
+// A tile this wide on the screen shows none of its texture but the mean, one
+// four times as wide all of it: a tile of a few pixels repeats as a grid
+// over the whole view, and what varies there is the land (`material_albedo`'s
+// patches). The normals' spread stays in the roughness.
+const REPEATS_PX: f32 = 14.0;
+
 // Material `m`'s surface on face `face` (`face_of`, along `axis`) of cell
 // `cell` (its index at `level`) of `level`. `in_cell` is the hit's place in the cell. A texture spans
 // the material's tile (`VoxelFaces`, whole base cells; one by default) and
@@ -180,6 +186,7 @@ fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>
     let material = scene_materials[shown.row];
     let uv = shown.uv;
     let tile_px = shown.tile_px;
+    let detail = smoothstep(REPEATS_PX, 4.0 * REPEATS_PX, tile_px);
     var relief = vec3<f32>(1.0);
     var texel = vec3<f32>(1.0);
     var height = 1.0;
@@ -189,6 +196,8 @@ fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>
         height = sampled.a;
         // Its last mip is its mean (`VoxelFace::colour` holds the same).
         relief = texel / max(scene_texture_read_level(material.tex_base_color, uv, 16.0).rgb, vec3<f32>(0.002));
+        relief = mix(vec3<f32>(1.0), relief, detail);
+        height = mix(1.0, height, detail);
     }
     var roughness = material.roughness_metallic.x;
     var metallic = clamp(material.roughness_metallic.y, 0.0, 1.0);
@@ -207,7 +216,7 @@ fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>
     if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && scene_texture_valid(material.tex_normal) {
         let slot = material.tex_normal;
         let n = scene_sample(slot, uv, tile_px).rgb * 2.0 - 1.0;
-        normal = n / max(length(n), 1e-4);
+        normal = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n / max(length(n), 1e-4), detail));
         // The spread of the normals under the pixel's whole footprint, along
         // its longer side (not the half pixel the direction is sampled at):
         // the mip whose texels are that long.
