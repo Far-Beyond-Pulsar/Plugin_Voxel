@@ -1944,8 +1944,18 @@ mod tests {
                 eye_pages: pages.eye_pages(eye),
             };
             pages.asked(&asking, &[]);
-            let turned = pages.current().unwrap().sun.dot(sun).clamp(-1.0, 1.0).acos();
-            assert!(turned < 4.0 * TURN, "frame {frame}: {turned} {:?}", pages.stats);
+            let turned = pages
+                .current()
+                .unwrap()
+                .sun
+                .dot(sun)
+                .clamp(-1.0, 1.0)
+                .acos();
+            assert!(
+                turned < 4.0 * TURN,
+                "frame {frame}: {turned} {:?}",
+                pages.stats
+            );
         }
         assert!(pages.current().unwrap().id > 2);
     }
