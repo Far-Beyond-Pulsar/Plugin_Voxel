@@ -312,6 +312,63 @@ frames = "shots/shot_00_*.png"
 
 
 [[case]]
+name = "voxel_craft_lamps_reference"
+guards = """
+The reference `voxel_craft_lamps` is measured against: the same terrain, lamps
+and crates, the reference path tracer at one bounce (`max_depth` 1: the sun's
+and the lamps' samples, their shadow rays through both tracers), its image
+(debug view 62) after 6000 settled frames."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_SHOT_AT = "7000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_LAMPS = "8", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "direct"
+frames = "shots/shot_00.png"
+
+[[case]]
+name = "voxel_craft_lamps"
+guards = """
+Terrain with meshes and lamps: voxel_craft's first pose with eight street lamps
+and a crate beside each standing on the voxels (`VOXEL_CRAFT_LAMPS=8`), the
+grass and the clouds off, the lighting's direct light (debug view 22) against
+the reference path tracer's. The other cases have terrain and a sun or meshes
+and lamps. Catches a mesh's shadow missing on terrain or terrain's on a mesh
+(each kind has a tracer of its own), a lamp's light through the ground, the
+sampled lamps and the sun's pixel rays not adding up where both reach, and
+(reported) what the frame costs."""
+exe = "voxel_craft"
+package = "helio-voxel-examples"
+timeout_s = 1500
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_LAMPS = "8", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "path_traced"
+id = "direct_pt"
+frames = "shots/shot_00_*.png"
+reference = "voxel_craft_lamps_reference"
+max = { mre = 0.25 }
+
+[[case.metric]]
+type = "image"
+id = "direct"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "shots/shot_00_*.png"
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "frames: gpu "
+report_only = true
+
+[[case]]
 name = "voxel_craft_pose0_no_rq"
 guards = """
 voxel_craft's first pose on the tier without hardware ray queries
