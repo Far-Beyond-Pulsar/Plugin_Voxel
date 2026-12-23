@@ -2770,7 +2770,9 @@ fn lets_light_through(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
 // rays from one origin; read by the walk's kernel after it): the entry
 // (`enter_volume`, `on_solid_face`) and the walk run as kernels of their
 // own, so the walk's keeps its registers. `what`: START_* (x) and the
-// chunk of a solid cell the ray starts in (y); `at`: the time it starts at
+// chunk of a solid cell the ray starts in (y), or the dither its walk looks
+// at a switch between levels with (z, START_WALK: `stream_side`); `at`: the
+// time it starts at
 // (bits), its hit pair, its cell (6 bits an axis), and what it leaves
 // (THROUGH, STEPS, ON_TERRAIN).
 struct RayStart {
@@ -2843,6 +2845,36 @@ fn on_ground(face: SolidFace, org: vec3<f32>, dir: vec3<f32>, within: f32, bare:
     return OnGround(true, false, min((deep + 2e-3 * cell) / rise, cell));
 }
 
+// Which side of a switch between levels a ray from eye-relative `org` sees
+// (its dither `r`), and the solid face it starts on there (`on_solid_face`).
+struct StreamSide {
+    r: i32,
+    face: SolidFace,
+}
+
+// While levels switch, a pixel shows one side by a dither of its own and a
+// ray of a stream draws another by its row: a ray that leaves the coarse
+// side's ground could walk the finer side's, which stands over it, and find
+// itself shadowed (dark specks along every switch in a fast flight). So a
+// ray that says it leaves a surface (`within`) and is on no face of the side
+// its row gives it takes the side it is on.
+fn stream_side(org: vec3<f32>, r: i32, within: f32, bare: f32) -> StreamSide {
+    let own = StreamSide(r, on_solid_face(org, r, within, bare));
+    if within <= 0.0 || params.cut.y == 0u || on_side(own.face) { return own; }
+    for (var k = 0; k < 2; k++) {
+        let other = k * 1023;
+        let face = on_solid_face(org, other, within, bare);
+        if on_side(face) { return StreamSide(other, face); }
+    }
+    return own;
+}
+
+// Whether a surface's origin is on `face`: a cell's side with air across, not
+// in the solid.
+fn on_side(face: SolidFace) -> bool {
+    return face.found && face.slot != NONE && face.axis < 3u;
+}
+
 // Ray `index`'s start in this volume, within `reach`. `within` (m; 0: a
 // thousandth of a cell, ON_FACE, at most half the contract's offset of a
 // ray of no width there): how far off a solid face an origin is on
@@ -2855,12 +2887,15 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
     let dir = to_local(ray.dir);
     var start = enter_volume(org, dir, reach);
     if start < 0.0 { return out; }
+    var r = fade_dither(vec2<u32>(index & 63u, index >> 6u));
     // From the origin itself (it starts in the volume) on a solid cell's
     // face: in the cell; a cell that lets light through (`lets_light_through`)
     // is passed, the walk starting where the ray leaves it (THROUGH).
     if start == 0.0 {
         let bare = 0.5 * scene_surface_offset(ray.origin, 0.0);
-        var face = on_solid_face(org, fade_dither(vec2<u32>(index & 63u, index >> 6u)), within, bare);
+        let side = stream_side(org, r, within, bare);
+        r = side.r;
+        var face = side.face;
         // A smooth cell is found by its samples; whether the origin is on or
         // in its ground, and where the ray leaves it, by their blend.
         var ground = OnGround(face.found, true, 0.0);
@@ -2914,6 +2949,7 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
     }
     out.at.x = bitcast<u32>(start);
     out.what.x = START_WALK;
+    out.what.z = r;
     return out;
 }
 
@@ -2934,7 +2970,7 @@ fn stream_walk(index: u32, ray: SceneRay, s: RayStart, reach: f32) -> StreamEnd 
     let q = vec2<u32>(index & 63u, index >> 6u);
     let org = stream_origin(ray);
     let dir = to_local(ray.dir);
-    let end = walk(org, dir, t, reach, fade_dither(q), stream_boxes(), level_near(org + dir * t), NONE, false, q);
+    let end = walk(org, dir, t, reach, s.what.z, stream_boxes(), level_near(org + dir * t), NONE, false, q);
     // Its first cell solid where it starts: from inside.
     return StreamEnd(end.hit && end.t < reach, end, end.t <= 0.0);
 }

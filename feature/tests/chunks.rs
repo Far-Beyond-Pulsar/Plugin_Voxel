@@ -7065,6 +7065,171 @@ fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
     r
 }
 
+/// The ground's normal is its slope right up to the side of a cube face: a
+/// coarse level's last leaves reach over the side, and the columns past it,
+/// where nothing stands, once left those leaves without a slope, so they were
+/// lit as flat steps (a dotted dark line along the side from orbit). Seen from
+/// 3 km over a face's side, each hit's normal is the exact terrain's, taken
+/// across the same few cells, as nearly beside the side as away from it.
+#[test]
+fn a_cube_face_s_side_keeps_the_ground_s_slope() {
+    use helio_frame_api::rays::stream::unpack_unit;
+    let Some(gpu) = gpu() else { return };
+    // Bare hills on a small planet whose faces are no whole number of a
+    // coarse level's leaves across.
+    let mut terrain = TerrainLayers::moon().heightfield();
+    terrain.layers = vec![Layer {
+        kind: LayerKind::Hills,
+        height_m: 44.0,
+        scale_km: 0.48,
+        octaves: 5,
+        persistence: 0.35,
+        ..Layer::default()
+    }];
+    let planet = Planet::new(PlanetRecipe {
+        radius_m: 20_000.0,
+        voxel_size_m: 1.0,
+        terrain: terrain.source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let n = f64::from(planet.grid().cells());
+    let j = n * 0.4;
+    let edge = planet.grid().direction(4, n, j);
+    let along = (planet.grid().direction(4, n, j + 64.0) - edge).normalize();
+    // Into the face whose last leaves reach over its side.
+    let inward = planet.grid().direction(4, n - 64.0, j) - edge;
+    let across = edge.cross(along).normalize();
+    let across = across * across.dot(inward).signum();
+    let eye = planet.surface_point(edge, 3000.0);
+    let view = View::new(eye, (-edge).as_vec3(), [320, 180]);
+    let mut world = ray_world(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    // A pixel of the view, in radians.
+    let spread = {
+        let m = view.view_proj(&planet);
+        (view.pixel_dir(m, 161, 90) - view.pixel_dir(m, 160, 90)).length()
+    };
+    let rays: Vec<SceneRay> = (0..160 * 80)
+        .map(|k| {
+            let (a, b) = (f64::from(k % 160) - 79.5, f64::from(k / 160) - 39.5);
+            let dir = (-edge + (across * a + along * b) * spread).normalize();
+            common::scene_ray(eye, eye, dir, 1e30, spread as f32)
+        })
+        .collect();
+    let (hits, surfaces) = common::trace_stream_full(gpu, &world.chunks, eye, &rays);
+    // Hits and the sum of their normals' errors: beside the side, away from it.
+    let mut beside = (0usize, 0.0f64);
+    let mut away = (0usize, 0.0f64);
+    for (k, (hit, surface)) in hits.iter().zip(&surfaces).enumerate() {
+        let Some((t, false)) = terrain_hit(hit) else {
+            continue;
+        };
+        let p = eye + DVec3::from_array(rays[k].dir.map(f64::from)) * t;
+        // The exact ground two pixels each way.
+        let step = 2.0 * spread * t;
+        let top = |d: DVec3| planet.surface_point((p + d * step).normalize(), 0.0);
+        let exact = (top(across) - top(-across))
+            .cross(top(along) - top(-along))
+            .normalize();
+        let normal = DVec3::from_array(unpack_unit(surface.normal).map(f64::from));
+        let error = 1.0 - normal.dot(exact).abs();
+        let pixels = p.dot(across) / (spread * t);
+        let sum = if (0.0..3.0).contains(&pixels) {
+            &mut beside
+        } else {
+            &mut away
+        };
+        sum.0 += 1;
+        sum.1 += error;
+    }
+    let mean = |(count, sum): (usize, f64)| sum / count as f64;
+    eprintln!(
+        "beside: {} hits, mean error {:.5}; away: {}, {:.5}",
+        beside.0,
+        mean(beside),
+        away.0,
+        mean(away)
+    );
+    assert!(beside.0 > 200 && away.0 > 10_000, "{beside:?} {away:?}");
+    assert!(
+        mean(beside) <= 1.5 * mean(away) + 1e-3,
+        "{} beside the side, {} away",
+        mean(beside),
+        mean(away)
+    );
+}
+
+/// While levels switch, each side is drawn through a dither of its own row or
+/// pixel, and the finer side stands over the coarser one in places: a ray that
+/// names the surface it leaves sees the side it is on, not the one its row
+/// draws, so the ground never shadows itself. Straight up from a bare
+/// terrain's own tops nothing is in the way, so every ray is let through, in
+/// every frame of a fast flight (before, some were stopped by the other side).
+#[test]
+fn a_switch_between_levels_shadows_nothing() {
+    use helio_frame_api::rays::stream::{unpack_unit, RayClass};
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 2, 0.31, 0.62);
+    let eye = planet.surface_point(dir, 120.0);
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    let fwd = up.cross(side);
+    let mut view = View::new(eye, (fwd - up).normalize().as_vec3(), [320, 180]);
+    let mut world = ray_world(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    let (mut switching, mut left, mut stopped) = (0, 0, 0);
+    for _ in 0..12 {
+        view.eye += fwd * 12.0;
+        let stats = world.frame(gpu, &planet, &view, None);
+        switching += stats.fading_nodes;
+        let eye = view.eye;
+        let starts: Vec<DVec3> = (0..96 * 96)
+            .map(|k| {
+                let (a, b) = (f64::from(k % 96) - 48.0, f64::from(k / 96) - 8.0);
+                eye + side * (a * 4.13) + fwd * (b * 4.17)
+            })
+            .collect();
+        let down: Vec<SceneRay> = starts
+            .iter()
+            .map(|&o| common::scene_ray(eye, o, -up, 1000.0, 0.0))
+            .collect();
+        let (hits, surfaces) =
+            common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &down, None, 0);
+        // In another order than the rays that found the ground.
+        let rays: Vec<SceneRay> = (0..starts.len())
+            .rev()
+            .filter_map(|k| {
+                let (t, false) = terrain_hit(&hits[k])? else {
+                    return None;
+                };
+                let face = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+                (face.dot(up) > 0.9).then(|| leaving(eye, starts[k] - up * t, face, up, 0.0))
+            })
+            .collect();
+        let rows = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        let answers = common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&rows),
+            0,
+        )
+        .0;
+        left += rays.len();
+        stopped += answers.iter().filter(|h| h.through()[0] < 0.5).count();
+    }
+    eprintln!("{left} rays, {stopped} stopped, {switching} nodes switching");
+    assert!(
+        switching > 100 && left > 50_000,
+        "{switching} switching, {left} rays"
+    );
+    assert_eq!(stopped, 0, "of {left} rays");
+}
+
 /// Item 1, the rule. A ray that names the surface it leaves (a pixel's,
 /// `ORIGIN_SURFACE`, as wide as its footprint; or a hit's own origin word,
 /// zero-wide as the reference's) is found on the terrain's own face within
