@@ -10,11 +10,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::DVec3;
-use helio_pass_voxel_planet::edits::BrushOp;
-use helio_pass_voxel_planet::queries::{
-    BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes,
-};
-use helio_pass_voxel_planet::{Grid, Matter, Planet, VolumeTransform};
+use helio_voxel_world::edits::BrushOp;
+use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes};
+use helio_voxel_world::{Grid, Matter, Planet, VolumeTransform};
 use pulsar_scenedb::World;
 use pulsar_solids::{
     Block, BlockId, ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, Surface,
@@ -148,11 +146,8 @@ impl SolidSource for TerrainSolids {
             (region.min + region.max) * 0.5,
             (region.max - region.min) * 0.5,
         );
-        let found = helio_pass_voxel_planet::queries::region(
-            &planet,
-            transform.to_local(centre),
-            half.length(),
-        );
+        let found =
+            helio_voxel_world::queries::region(&planet, transform.to_local(centre), half.length());
         for key in found {
             let bounds = brick_bounds(grid, key, transform);
             if bounds.meets(region) {
@@ -240,8 +235,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
 mod tests {
     use super::*;
     use glam::DQuat;
-    use helio_pass_voxel_planet::PlanetRecipe;
-    use helio_pass_voxel_planet::edits::{Brush, BrushShape};
+    use helio_voxel_world::PlanetRecipe;
+    use helio_voxel_world::edits::{Brush, BrushShape};
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
@@ -288,10 +283,7 @@ mod tests {
         let surface = |x: f64, z: f64| {
             let above = DVec3::new(x, planet.max_terrain_height() + 10.0, z);
             above.y
-                - planet.ground_height_of(
-                    place.to_local(above),
-                    helio_pass_voxel_planet::Matter::Ground,
-                )
+                - planet.ground_height_of(place.to_local(above), helio_voxel_world::Matter::Ground)
         };
         let solids = TerrainSolids::default();
         assert!(

@@ -8,8 +8,8 @@ use pulsar_scenedb::{Entity, World};
 
 use crate::world::{WorldSource, entity_grid, entity_source};
 use crate::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelWorldShape};
-use helio_pass_voxel_planet::fingerprint::grid_fingerprint;
-use helio_pass_voxel_planet::grid::Shape;
+use helio_voxel_world::fingerprint::grid_fingerprint;
+use helio_voxel_world::grid::Shape;
 
 /// Put every terrain's edits on its grid (form, size, voxel size): a
 /// terrain resized since sets the edits of its old grid aside and has back
