@@ -166,7 +166,7 @@ fn planets_are_added_beside_the_first_world() {
         );
         assert_eq!(
             setup.added,
-            [setup.terrain.clone()],
+            std::slice::from_ref(&setup.terrain),
             "nothing but the planet"
         );
         planets.push(setup.terrain);

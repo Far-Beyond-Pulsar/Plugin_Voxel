@@ -8,7 +8,7 @@
 //! World Settings migrates it; settings, post-process, TSR mode, idle and
 //! settling rules, pointer queue), so a capture is what a user sees. It
 //! links the roots of the kinds a voxel world composes; a level using
-//! another kind (meshes, water) renders without it here. A view is captured when the
+//! another kind (meshes) renders without it here. A view is captured when the
 //! renderer goes idle (`render_frame` returns `None`): residency and TSR
 //! have settled and the editor would hold that frame on screen.
 //!
@@ -45,6 +45,7 @@
 //!   frame limit ends the run with exit code 3 and no capture.
 //! - `debug:<mode>`: later views render the renderer's debug view `mode`
 //!   (the toolbar's view mode: 0 lit, 26 the voxel sun's visibility).
+//! - `grid:<0|1>`: the editor's grid in later views.
 //! - `at:<x>:<y>:<z>`: later views are placed over this direction from the
 //!   planet's centre (an editor session's `eye` from its logs).
 //! - `down:<metres>`: move the camera that far down the local vertical (into
@@ -78,6 +79,7 @@ use lights_plugin as _;
 use materials_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
+use water_plugin as _;
 
 use engine_backend::subsystems::render::{
     EditorCameraState, HelioRenderer, PendingPointerEvent, ToolRay,
@@ -839,6 +841,11 @@ fn main() {
                 let mode = number(1, 0.0) as u32;
                 h.renderer.editor_mailbox().set_viewport_debug_mode(mode);
                 println!("HARNESS debug view {mode}");
+            }
+            "grid" => {
+                h.renderer
+                    .editor_mailbox()
+                    .set_viewport_grid(number(1, 1.0) != 0.0);
             }
             "at" => {
                 direction =

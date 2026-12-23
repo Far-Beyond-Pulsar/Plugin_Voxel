@@ -332,7 +332,6 @@ const PLANET_TURN: f64 = 2.399_963;
 fn planet_place(world: &World, radius: f64, reach: f64) -> [f64; 3] {
     let mut worlds: Vec<(String, DVec3, f64, f64)> =
         attachments::enabled_components::<VoxelTerrainComponent>(world)
-            .into_iter()
             .filter_map(|(instance, owner, terrain)| {
                 let (at, scale) = crate::world::owner_transform(world, instance).ok()?;
                 let id = world.stable_id_of(owner)?.to_string();

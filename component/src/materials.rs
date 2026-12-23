@@ -495,7 +495,11 @@ mod tests {
             ..VoxelMaterial::default()
         };
         assert_eq!(
-            terrain_appearance(own.clone(), &[textured.clone()], GroundDetail::default()),
+            terrain_appearance(
+                own.clone(),
+                std::slice::from_ref(&textured),
+                GroundDetail::default()
+            ),
             own
         );
 
