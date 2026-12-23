@@ -38,6 +38,7 @@ pub mod planet_maps;
 pub mod queries;
 pub mod relief;
 mod ridge_envelope;
+pub mod skin;
 pub mod smooth;
 pub mod stamp;
 pub mod terrain;
