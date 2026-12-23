@@ -4,9 +4,10 @@
 //! of a mask is child or cell `(x, y, z)`. A full child stores nothing.
 
 use super::*;
+use glam::Vec3;
 
 /// One chunk's tree, in the order the shaders read it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChunkTree {
     pub root_occ: u64,
     pub root_full: u64,
@@ -22,13 +23,43 @@ pub struct ChunkTree {
     pub leaves: Vec<Leaf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Leaf {
     pub mask: u64,
     /// What most of its cells are made of.
     pub material: u8,
     /// Each cell's material where they differ.
     pub cells: Option<Box<[u8; 64]>>,
+    /// Which way out of the solid it faces, by the cells around it (zero:
+    /// no way more than another): what its cells are lit by from afar.
+    pub normal: Vec3,
+}
+
+/// A chunk of a body's level, by what it holds: bodies made from one another
+/// (a rock and its dug copy) share the chunks no edit touched, and equal
+/// handles are the same chunk.
+#[derive(Clone, Debug)]
+pub struct BodyChunk(Chunk);
+
+impl PartialEq for BodyChunk {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Chunk::Full(a), Chunk::Full(b)) => a == b,
+            (Chunk::Blocks(a), Chunk::Blocks(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BodyChunk {}
+
+impl std::hash::Hash for BodyChunk {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            Chunk::Full(m) => u64::from(*m).hash(state),
+            Chunk::Blocks(blocks) => (Arc::as_ptr(blocks) as usize as u64).hash(state),
+        }
+    }
 }
 
 /// The most common of `materials` but air (the lower on a tie; 0: none).
@@ -45,6 +76,30 @@ fn most(materials: impl Iterator<Item = u8>) -> u8 {
 }
 
 impl VoxelBody {
+    /// Chunk `key` of `level` (`None`: air).
+    pub fn chunk(&self, level: u32, key: IVec3) -> Option<BodyChunk> {
+        let chunk = self.levels.get(level as usize)?.get(&key)?;
+        Some(BodyChunk(chunk.clone()))
+    }
+
+    /// How many cells of each pair cube (2x2x2 cells) of chunk `key` and of
+    /// those one past its sides are solid.
+    fn pair_counts(&self, level: u32, key: IVec3) -> Vec<u8> {
+        let level = &self.levels[level as usize];
+        let around: [Option<&Chunk>; 27] =
+            std::array::from_fn(|i| level.get(&(key + cube_of(i as i32, 3) - 1)));
+        (0..PAIRS.pow(3))
+            .map(|i| {
+                // Pair cubes from the chunk's corner; -1 and 32 are beside it.
+                let pair = cube_of(i, PAIRS) - 1;
+                let chunk = pair.div_euclid(IVec3::splat(CHUNK / 2)) + 1;
+                let at = pair.rem_euclid(IVec3::splat(CHUNK / 2)) * 2;
+                around[(chunk.x + 3 * chunk.y + 9 * chunk.z) as usize]
+                    .map_or(0, |chunk| chunk.pair_count(at))
+            })
+            .collect()
+    }
+
     /// Chunk `key` of `level` as the renderer's tree (`None`: air).
     pub fn tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
         let chunk = self.levels.get(level as usize)?.get(&key)?;
@@ -63,6 +118,7 @@ impl VoxelBody {
             tree.mid_material = [*m; 64];
             return Some(tree);
         }
+        let pairs = self.pair_counts(level, key);
         for mid in 0..64 {
             tree.first[mid] = tree.leaves.len() as u32;
             // A mid is 2^3 blocks, a block 2^3 leaves.
@@ -141,11 +197,33 @@ impl VoxelBody {
                     mask,
                     material,
                     cells: (!one).then_some(cells),
+                    normal: leaf_normal(&pairs, at * 4 + cell_of_64(leaf)),
                 });
             }
         }
         (tree.root_occ != 0).then_some(tree)
     }
+}
+
+/// Pair cubes of [`VoxelBody::pair_counts`]'s side.
+const PAIRS: i32 = CHUNK / 2 + 2;
+
+/// Place `i` of a cube of `side` places a side.
+fn cube_of(i: i32, side: i32) -> IVec3 {
+    IVec3::new(i % side, i / side % side, i / side / side)
+}
+
+/// Which way leaf `leaf` of a chunk faces: out of the solid in the 8 cells a
+/// side around it, from the chunk's [`VoxelBody::pair_counts`].
+fn leaf_normal(pairs: &[u8], leaf: IVec3) -> Vec3 {
+    let mut into = IVec3::ZERO;
+    for i in 0..64 {
+        let near = cube_of(i, 4);
+        let at = leaf * 2 + near;
+        let count = pairs[(at.x + PAIRS * at.y + PAIRS * PAIRS * at.z) as usize];
+        into += (near * 2 - 3) * i32::from(count);
+    }
+    -into.as_vec3().normalize_or_zero()
 }
 
 /// Child or cell `bit` of a node.

@@ -312,3 +312,47 @@ fn a_body_weighs_what_its_voxels_do() {
         }
     }
 }
+
+/// A leaf of a ball's surface faces away from the ball's centre, across
+/// chunk borders too, and one inside or in a slab's middle faces nowhere in
+/// particular.
+#[test]
+fn a_leaf_faces_out_of_the_solid() {
+    let centre = DVec3::new(3.0, -5.0, 60.0);
+    let body = VoxelBody::new(1.0, &Balls(vec![(centre, 40.0, 7)]));
+    let (mut leaves, mut worst) = (0, 1.0f64);
+    for key in body.chunks(0) {
+        let tree = body.tree(0, key).unwrap();
+        for mid in 0..64 {
+            let [occ, full] = tree.mids[mid];
+            let mut next = tree.first[mid] as usize;
+            for leaf in (0..64).filter(|leaf| (occ & !full) >> leaf & 1 != 0) {
+                let bits = |b: i32| IVec3::new(b & 3, b >> 2 & 3, b >> 4);
+                let at = key * 64 + bits(mid as i32) * 16 + bits(leaf) * 4;
+                let out = (at.as_dvec3() + 2.0 - centre).normalize();
+                worst = worst.min(out.dot(tree.leaves[next].normal.as_dvec3()));
+                next += 1;
+                leaves += 1;
+            }
+        }
+    }
+    // A leaf's own size against the ball's radius, and the steps of cells.
+    assert!(leaves > 1000 && worst > 0.93, "{leaves} leaves, {worst}");
+}
+
+/// A dug copy keeps the chunks the dig did not touch, and only those.
+#[test]
+fn a_dug_copy_shares_the_chunks_it_kept() {
+    let body = VoxelBody::new(1.0, &Balls(vec![(DVec3::ZERO, 70.0, 7)]));
+    let mut dug = body.clone();
+    let edit = dug.ball(DVec3::new(70.0, 0.0, 0.0), 6.0, None);
+    for level in 0..body.levels() {
+        for key in body.chunks(level) {
+            assert_eq!(
+                body.chunk(level, key) != dug.chunk(level, key),
+                edit.chunks.contains(&(level, key)),
+                "level {level} chunk {key}"
+            );
+        }
+    }
+}

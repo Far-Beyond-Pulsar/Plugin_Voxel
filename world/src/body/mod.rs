@@ -171,6 +171,21 @@ impl Chunk {
         }
     }
 
+    /// How many of the 2x2x2 cells at `c` (from its corner, even) are solid.
+    fn pair_count(&self, c: IVec3) -> u8 {
+        let Self::Blocks(blocks) = self else {
+            return 8;
+        };
+        match &blocks[block_index(c / BLOCK)] {
+            Block::Air => 0,
+            Block::Full(_) => 8,
+            Block::Cells(cells) => {
+                let (leaf, bit) = leaf_bit(c);
+                (cells.solid[leaf] >> bit & 0x0033_0033).count_ones() as u8
+            }
+        }
+    }
+
     fn blocks(&self) -> [Block; BLOCKS] {
         match self {
             Self::Full(m) => std::array::from_fn(|_| Block::Full(*m)),
@@ -320,6 +335,14 @@ impl VoxelBody {
                     (chunk.block(i) != Block::Air).then_some([lo, lo + size])
                 })
             })
+            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+    }
+
+    /// The box of `level`'s chunks that hold anything, from the first to one
+    /// past the last.
+    pub fn chunk_box(&self, level: u32) -> Option<[IVec3; 2]> {
+        self.chunks(level)
+            .map(|key| [key, key + 1])
             .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
     }
 
