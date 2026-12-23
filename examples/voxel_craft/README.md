@@ -115,6 +115,9 @@ VOXEL_CRAFT_SHOTS=shots cargo run -p helio-voxel-examples --release --bin voxel_
   burst. The tour renders at a fixed 1/60 s step, so two runs of one build
   shoot the same frames; the suite's cases (`regression/cases.toml`: poses 0
   and 12) are judged against stored references.
+* `VOXEL_CRAFT_LAMPS=<n>`: stand `n` street lamps, a crate beside each, on
+  the ground ahead of the first pose, in two rows (`lamps.rs`): meshes and
+  lamps among the voxels, each shadowing the other.
 * `VOXEL_CRAFT_TRUNK=1`: at frame 700, move the camera 4 m in front of the
   nearest tree log (within 15 m) and log that log and the voxels in
   front of it, so the next shot looks at a trunk (pair it with
