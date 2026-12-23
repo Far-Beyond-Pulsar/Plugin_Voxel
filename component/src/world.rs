@@ -13,7 +13,7 @@
 //! `plane_size`, `voxel_size`, `is_smooth`, `seed`, `air`, `air_density`, `air_tint_*`,
 //! `air_haze`, `is_editable` and their `set_*`; its features by preset
 //! (`use_feature_preset`). Material ids are the
-//! engine terrain materials (`helio_pass_voxel_planet::terrain::material`);
+//! engine terrain materials (`helio_voxel_world::terrain::material`);
 //! 0 is air. They shape the built-in generator's layer stack through
 //! [`VoxelTerrainLayersComponent`]: `use_preset`, `add_layer`,
 //! `remove_layer`, `layer_count` and the per-layer setters; the world
@@ -22,10 +22,10 @@
 use std::sync::Arc;
 
 use glam::{DQuat, DVec3};
-use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
+use helio_voxel_world::queries::{Answer, Query, Resident, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
-pub use helio_pass_voxel_planet::terrain::material;
-use helio_pass_voxel_planet::{
+pub use helio_voxel_world::terrain::material;
+use helio_voxel_world::{
     Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
     grid::{Shape, Surface},
     terrain,
@@ -33,7 +33,7 @@ use helio_pass_voxel_planet::{
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
 use pulsar_scenedb::{Entity, World};
 
-use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
+use helio_voxel_world::feature_recipe::FeatureRecipe;
 
 use crate::{
     VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
@@ -43,7 +43,7 @@ use crate::{
 /// Base colour (linear 0..1 sRGB-encoded components, as authored) of material
 /// `id` in the built-in appearance, for editor palettes.
 pub fn material_colour(id: u32) -> [f32; 3] {
-    let table = helio_pass_voxel_planet::terrain::TerrainAppearance::default();
+    let table = helio_voxel_world::terrain::TerrainAppearance::default();
     let colour = table
         .materials
         .get(id as usize)

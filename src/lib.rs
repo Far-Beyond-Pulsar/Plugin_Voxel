@@ -38,6 +38,8 @@ pub use voxel_component;
 #[cfg(feature = "editor")]
 pub use voxel_editor;
 
+#[cfg(feature = "gpu")]
+mod rendering;
 pub mod runtime;
 
 #[cfg(feature = "editor")]

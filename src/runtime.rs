@@ -2,14 +2,11 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
-use engine_backend::subsystems::render::RenderFeatureRegistration;
 use helio_component::GroundMaterialNames;
-use helio_pass_voxel_planet::engine::VOXEL_FRAME;
-use helio_pass_voxel_planet::terrain::material;
-use pulsar_settings::project::rendering::SettingsGroupRegistration;
-use pulsar_world_registry::{ScenePayloadRegistration, SceneSubsystemRegistration};
-use voxel_component::runtime::VoxelWorlds;
+use helio_voxel_world::terrain::material;
+use pulsar_world_registry::SceneSubsystemRegistration;
 use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use voxel_component::runtime::VoxelWorlds;
 
 /// Everything the voxel plugin registers for a game.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -18,25 +15,6 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<VoxelTerrainComponent>(ClassSpec::default())
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default());
-
-    // ── Rendering ───────────────────────────────────────────────────────────
-
-    // The voxel feature (the chunk terrain at the G-buffer, its sun, GI
-    // tracer, foliage ground and water terrain), configured from the
-    // project's voxel settings.
-    p.add(RenderFeatureRegistration {
-        origin: p.origin(),
-        features: voxel_component::render_features,
-        configure: voxel_component::configure_renderer,
-    });
-
-    // ── Settings ────────────────────────────────────────────────────────────
-
-    // The project's voxel settings (`project.voxels`).
-    p.add(SettingsGroupRegistration {
-        origin: p.origin(),
-        group: &helio_pass_voxel_planet::settings::VOXELS,
-    });
 
     // ── Materials ───────────────────────────────────────────────────────────
 
@@ -65,22 +43,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         sources: voxel_component::solids::sources,
     });
 
-    // The scene's voxel worlds, handed to the voxel pass every frame.
-    p.add(ScenePayloadRegistration {
-        origin: p.origin(),
-        key: VOXEL_FRAME.key(),
-        publish: voxel_component::runtime::publish_payload,
-        settling: voxel_component::runtime::settling,
-        // Its sun samples rotate over blocks of pixels for TSR to integrate.
-        temporal: true,
-    });
+    #[cfg(feature = "gpu")]
+    crate::rendering::build(p);
 }
 
 #[cfg(test)]
 mod tests {
     use helio_component::GroundMaterialList;
-    use helio_pass_voxel_planet::terrain::material;
+    use helio_voxel_world::terrain::material;
 
+    #[cfg(feature = "gpu")]
     #[test]
     fn registers_its_feature_and_settings() {
         let features =

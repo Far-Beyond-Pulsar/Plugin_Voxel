@@ -21,7 +21,7 @@ pub mod settings;
 pub use feature::{tracer, VoxelFeature, VoxelSettings};
 
 pub use helio_voxel_world::{
-    edit_store, edit_yield, edits, feature_recipe, features, fingerprint, flora, grid, landform,
+    edit_store, edit_yield, edits, feature_recipe, features, fingerprint, flora, frame, grid, landform,
     layers, noise, planet, planet_maps, queries, relief, stamp, terrain, volume, volumes,
 };
 pub use helio_voxel_world::{
