@@ -103,15 +103,7 @@ impl VoxelBody {
     /// Chunk `key` of `level` as the renderer's tree (`None`: air).
     pub fn tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
         let chunk = self.levels.get(level as usize)?.get(&key)?;
-        let mut tree = ChunkTree {
-            root_occ: 0,
-            root_full: 0,
-            z: [CHUNK, 0],
-            mids: [[0; 2]; 64],
-            first: [0; 64],
-            mid_material: [0; 64],
-            leaves: Vec::new(),
-        };
+        let mut tree = ChunkTree::empty();
         if let Chunk::Full(m) = chunk {
             (tree.root_occ, tree.root_full) = (u64::MAX, u64::MAX);
             tree.z = [0, CHUNK];
@@ -233,6 +225,19 @@ fn cell_of_64(bit: usize) -> IVec3 {
 }
 
 impl ChunkTree {
+    /// A chunk of air.
+    pub fn empty() -> Self {
+        Self {
+            root_occ: 0,
+            root_full: 0,
+            z: [CHUNK, 0],
+            mids: [[0; 2]; 64],
+            first: [0; 64],
+            mid_material: [0; 64],
+            leaves: Vec::new(),
+        }
+    }
+
     /// The material of cell `c`, as the shaders find it (0: air).
     pub fn cell(&self, c: IVec3) -> u8 {
         let bit = |v: IVec3| (v.x + 4 * v.y + 16 * v.z) as u32;

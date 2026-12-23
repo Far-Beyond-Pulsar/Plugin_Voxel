@@ -270,6 +270,19 @@ fn material_look(m: u32, axis: u32, sign: u32, at: LookPoint, np: NoiseParams, s
         material_transmitted(row, albedo), shading, scene.swash, 1.0, false);
 }
 
+// The frame's surface (`//!use frame_surface`) of a voxel material's look,
+// lit with unit `normal` (the frame's axes). Materials that let light
+// through are two-sided foliage: the light behind comes through tinted by
+// their colour, their share of it (what lies between the light and the leaf
+// is the light's visibility).
+fn voxel_surface_data(albedo: vec3<f32>, normal: vec3<f32>, roughness: f32, metallic: f32, emissive: vec3<f32>, transmitted: vec3<f32>, ao: f32) -> SurfaceData {
+    let m = clamp(metallic, 0.0, 1.0);
+    var surface = surface_data(albedo, normal, clamp(roughness, 0.04, 1.0), m, emissive);
+    surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, m), vec3<f32>(0.0), vec3<f32>(0.999));
+    surface.ao = ao;
+    return surface_with_transmission(surface, transmitted);
+}
+
 // `a` and share `w` of `b`.
 fn look_mix(a: Look, b: Look, w: f32) -> Look {
     return Look(mix(a.albedo, b.albedo, w), mix(a.roughness, b.roughness, w), mix(a.metallic, b.metallic, w),

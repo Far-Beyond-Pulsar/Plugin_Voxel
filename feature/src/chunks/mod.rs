@@ -1469,29 +1469,6 @@ fn every_setting_reaches_the_configuration() {
     }
 }
 
-struct CachedSceneGroup {
-    version: (u64, u64),
-    shore_fields: Option<wgpu::TextureView>,
-    shore_params: Option<wgpu::Buffer>,
-    materials: wgpu::BindGroup,
-    shore: wgpu::BindGroup,
-}
-
-/// Publishing with the host's scene materials (`scene`; each form's
-/// pipeline is its `DrawPipelines::publish_scene`).
-struct SceneState {
-    layout: wgpu::BindGroupLayout,
-    shore_params_layout: wgpu::BindGroupLayout,
-    /// Entries of the texture table the pipeline was built for.
-    capacity: u32,
-    /// Bound when the frame has no water fields. `state.x` disables swash.
-    _swash_fallback_texture: wgpu::Texture,
-    swash_fallback_view: wgpu::TextureView,
-    swash_fallback_params: wgpu::Buffer,
-    /// The bind group of the inputs' version and bound shore resources.
-    group: std::sync::Mutex<Option<CachedSceneGroup>>,
-}
-
 /// What [`ChunkWorld::sync_edits`] did with a volume's edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditSync {
@@ -1625,7 +1602,7 @@ pub struct ChunkWorld {
     ground_later: Vec<(u64, NodeKey)>,
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
-    scene: Option<SceneState>,
+    scene: Option<scene::SceneState>,
     /// How far each pixel's sky rays walk (metres; `set_sky_reach`).
     sky_reach: Option<f32>,
     /// How surfaces are lit (`set_lighting`).
@@ -2387,46 +2364,7 @@ impl ChunkWorld {
         });
         // The publish textured by the host's scene materials, where the
         // device has texture binding arrays (its pipelines are a form's).
-        let scene = scene::texture_capacity(device).map(|capacity| {
-            let fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Chunk Disabled Water Swash Fields"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 2,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let fallback_view = fallback_texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("Chunk Disabled Water Swash Fields View"),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                base_array_layer: 0,
-                array_layer_count: Some(2),
-                ..Default::default()
-            });
-            let fallback_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Chunk Disabled Water Swash Parameters"),
-                contents: bytemuck::cast_slice(&[0.0f32; 8]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            SceneState {
-                layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("chunk scene materials"),
-                    entries: &scene::layout_entries(capacity),
-                }),
-                shore_params_layout: scene::shore_params_layout(device),
-                capacity,
-                _swash_fallback_texture: fallback_texture,
-                swash_fallback_view: fallback_view,
-                swash_fallback_params: fallback_params,
-                group: std::sync::Mutex::new(None),
-            }
-        });
+        let scene = scene::SceneState::new(device);
 
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -7844,71 +7782,9 @@ impl ChunkWorld {
         &self,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
-        let (s, i) = self
-            .scene
-            .as_ref()
-            .zip(inputs)
-            .filter(|(s, i)| i.texture_views.len() <= s.capacity as usize)?;
-        let mut cached = s.group.lock().unwrap();
-        let cache_hit = cached.as_ref().is_some_and(|entry| {
-            entry.version == i.version
-                && entry.shore_fields.as_ref() == i.water_shore_fields
-                && entry.shore_params.as_ref() == i.water_shore_params
-        });
-        if !cache_hit {
-            let group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk scene materials"),
-                    layout: &s.layout,
-                    entries: &{
-                        let mut entries = vec![wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: i.materials.as_entire_binding(),
-                        }];
-                        scene::table_binding(s.capacity).append_bind_group_entries(
-                            &mut entries,
-                            2,
-                            i.texture_views,
-                            i.sampler,
-                            i.entries,
-                            i.graph_textures,
-                        );
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: scene::SHORE_FIELDS_BINDING,
-                            resource: wgpu::BindingResource::TextureView(
-                                i.water_shore_fields.unwrap_or(&s.swash_fallback_view),
-                            ),
-                        });
-                        entries
-                    },
-                },
-            );
-            let shore_params = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk water shore parameters"),
-                    layout: &s.shore_params_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: i
-                            .water_shore_params
-                            .unwrap_or(&s.swash_fallback_params)
-                            .as_entire_binding(),
-                    }],
-                },
-            );
-            *cached = Some(CachedSceneGroup {
-                version: i.version,
-                shore_fields: i.water_shore_fields.cloned(),
-                shore_params: i.water_shore_params.cloned(),
-                materials: group,
-                shore: shore_params,
-            });
-        }
-        cached
-            .as_ref()
-            .map(|entry| (entry.materials.clone(), entry.shore.clone()))
+        self.scene
+            .as_ref()?
+            .bind(&self.device, &self.gpu_cache, inputs?)
     }
 
     /// [`Self::publish`], textured by the host's scene materials where

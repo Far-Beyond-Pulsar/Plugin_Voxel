@@ -487,6 +487,12 @@ pub fn validation_sources() -> Vec<(String, String)> {
         .field(&grid, 1)
         .expect("Earth terrain");
     let program = crate::terrain::TerrainField::program(&field);
+    let bodies = crate::bodies::draw_source(false);
+    let textured = crate::chunks::scene::scene_source(&bodies, 64);
+    let bodies = [
+        ("voxel bodies".to_owned(), bodies),
+        ("voxel bodies (scene materials)".to_owned(), textured),
+    ];
     Form::ALL
         .into_iter()
         .flat_map(|world| [(world, false), (world, true)])
@@ -510,6 +516,7 @@ pub fn validation_sources() -> Vec<(String, String)> {
                 })
                 .map(move |(label, source)| (format!("{label} ({form})"), source))
         })
+        .chain(bodies)
         .collect()
 }
 

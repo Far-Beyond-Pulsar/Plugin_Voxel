@@ -1501,14 +1501,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
         albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.84), edge_foam * 0.72);
         roughness = mix(roughness, 0.09, max(film, wetness * 0.8));
     }
-    let m = clamp(metallic, 0.0, 1.0);
-    var surface = surface_data(albedo, to_world(normal), clamp(roughness, 0.04, 1.0), m, emissive);
-    surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, m), vec3<f32>(0.0), vec3<f32>(0.999));
-    surface.ao = detail.ao * look.occlusion;
-    // Materials that let light through are two-sided foliage: the light
-    // behind comes through tinted by their colour, their share of it (what
-    // lies between the light and the leaf is the light's visibility).
-    return surface_with_transmission(surface, transmitted);
+    return voxel_surface_data(albedo, to_world(normal), roughness, metallic, emissive, transmitted, detail.ao * look.occlusion);
 }
 
 // `GBufferDepthOutput`: the frame's G-buffer targets and the depth
@@ -3407,10 +3400,7 @@ fn diffuse_surface(f: StreamFace) -> SurfaceData {
     let base = row.base_color.rgb;
     let strength = select(0.0, row.emissive.w, material_emission_lights(row.flags));
     let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * strength;
-    let metallic = clamp(row.roughness_metallic.y, 0.0, 1.0);
-    var surface = surface_data(albedo, to_world(f.shading), clamp(row.roughness_metallic.x, 0.04, 1.0), metallic, emissive);
-    surface.specular_f0 = clamp(mix(vec3<f32>(0.03), albedo, metallic), vec3<f32>(0.0), vec3<f32>(0.999));
-    return surface_with_transmission(surface, material_transmitted(row, albedo));
+    return voxel_surface_data(albedo, to_world(f.shading), row.roughness_metallic.x, row.roughness_metallic.y, emissive, material_transmitted(row, albedo), 1.0);
 }
 
 // Whether `hit` is this tracer's, in this volume.
