@@ -140,6 +140,7 @@ impl Body {
 /// One component's bodies.
 pub(crate) struct Bodies {
     /// Names them to the renderer.
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
     serial: u32,
     list: Vec<Body>,
     /// Which set of bodies these are: physics may still speak of the last.
