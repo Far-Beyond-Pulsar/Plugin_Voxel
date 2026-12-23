@@ -1,0 +1,34 @@
+//! What the voxel plugin registers for a game that draws (and the editor). A
+//! dedicated server is built without it.
+
+use engine_backend::subsystems::render::RenderFeatureRegistration;
+use helio_pass_voxel_planet::engine::VOXEL_FRAME;
+use pulsar_settings::project::rendering::SettingsGroupRegistration;
+use pulsar_world_registry::ScenePayloadRegistration;
+
+pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // The voxel feature (the chunk terrain at the G-buffer, its sun, GI
+    // tracer, foliage ground and water terrain), configured from the
+    // project's voxel settings.
+    p.add(RenderFeatureRegistration {
+        origin: p.origin(),
+        features: voxel_component::render_features,
+        configure: voxel_component::configure_renderer,
+    });
+
+    // The project's voxel settings (`project.voxels`).
+    p.add(SettingsGroupRegistration {
+        origin: p.origin(),
+        group: &helio_pass_voxel_planet::settings::VOXELS,
+    });
+
+    // The scene's voxel worlds, handed to the voxel pass every frame.
+    p.add(ScenePayloadRegistration {
+        origin: p.origin(),
+        key: VOXEL_FRAME.key(),
+        publish: voxel_component::runtime::publish_payload,
+        settling: voxel_component::runtime::settling,
+        // Its sun samples rotate over blocks of pixels for TSR to integrate.
+        temporal: true,
+    });
+}

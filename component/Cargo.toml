@@ -8,6 +8,20 @@ license = "MPL-2.0"
 [lib]
 name = "voxel_component"
 
+[features]
+default = ["gpu"]
+# The rendering half: the rows, the passes and their settings. A dedicated
+# server builds the components without it.
+gpu = [
+    "dep:helio",
+    "dep:helio-feature-api",
+    "dep:helio-pass-voxel-planet",
+    "helio_component/gpu",
+    "pulsar_scenedb/gpu",
+    "pulsar_scene_model/gpu",
+    "engine_backend/render",
+]
+
 [dependencies]
 engine_class_derive = { workspace = true }
 pulsar_reflection = { workspace = true }
@@ -24,13 +38,13 @@ helio_component = { workspace = true }
 # linking the plugin must not pull the editor's features into a game build.
 # A path dependency because the workspace table cannot opt out of default
 # features.
-engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 glam = { workspace = true }
 tracing = { workspace = true }
-helio = { workspace = true }
-helio-feature-api = { workspace = true }
+helio = { workspace = true, optional = true }
+helio-feature-api = { workspace = true, optional = true }
 helio-settings = { workspace = true }
 # The world builder's thread runs on the host's task system.
 helio-tasks = { workspace = true }
@@ -39,7 +53,8 @@ engine_fs = { workspace = true }
 engine_state = { workspace = true }
 # The plugin's api (data formats) and feature crates.
 helio-voxel-data = { workspace = true }
-helio-pass-voxel-planet = { workspace = true }
+helio-voxel-world = { workspace = true }
+helio-pass-voxel-planet = { workspace = true, optional = true }
 
 [lints]
 workspace = true

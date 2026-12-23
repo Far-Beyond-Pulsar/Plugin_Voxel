@@ -39,7 +39,7 @@ pub use features::*;
 /// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 
-use helio_pass_voxel_planet::terrain::material;
+use helio_voxel_world::terrain::material;
 
 /// Who makes edits here, by which a journal tells them from others' made at
 /// once ([`data::EditKey`]): drawn once a process, which nobody shares.
@@ -52,11 +52,13 @@ pub fn author() -> u32 {
 
 /// The voxel feature: the chunk terrain at the G-buffer, its sun, its ray
 /// stream tracer, foliage ground and water terrain.
+#[cfg(feature = "gpu")]
 pub fn render_features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new().with(helio_pass_voxel_planet::VoxelFeature)
 }
 
 /// The feature's settings from the project's voxel settings.
+#[cfg(feature = "gpu")]
 pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     config.with_feature(helio_pass_voxel_planet::VoxelSettings::from_settings(
