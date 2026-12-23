@@ -2065,6 +2065,7 @@ fn create_uv_grid(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -2385,6 +2386,7 @@ impl ChunkWorld {
             format: DEPTH_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }));
         let probe_frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk probe frame"),
@@ -2414,6 +2416,7 @@ impl ChunkWorld {
                 format: wgpu::TextureFormat::Rgba32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let fallback_view = fallback_texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("Chunk Disabled Water Swash Fields View"),

@@ -2405,6 +2405,7 @@ fn terrain_shadows_fall_on_meshes_in_front_of_it() {
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let depth_view = depth.create_view(&Default::default());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -2580,6 +2581,7 @@ fn publish_shows_hits_only_in_front_of_meshes() {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let depth = texture("mesh plane depth", wgpu::TextureFormat::Depth32Float);
@@ -2707,6 +2709,7 @@ fn terrain_behind_meshes_is_not_traced() {
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let depth_view = depth.create_view(&Default::default());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -6134,6 +6137,7 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let gbuffer: Vec<wgpu::Texture> = helio_frame_api::gbuffer::TARGET_FORMATS
@@ -6553,7 +6557,7 @@ fn stream_rays_cost() {
             let index = in_flight.pop_front().unwrap();
             gpu.device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(index),
+                    submission_index: index,
                     timeout: None,
                 })
                 .unwrap();
@@ -8078,6 +8082,7 @@ fn scene_textures(gpu: &Gpu) -> (wgpu::Buffer, Vec<wgpu::TextureView>, wgpu::Sam
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         })
