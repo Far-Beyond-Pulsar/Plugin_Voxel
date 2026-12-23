@@ -1,6 +1,5 @@
 use super::{sun_pages, CopySlot, CopyState, DrawParams, CHUNKS_START, CULL_BYTES, MAX_VOLUMES};
 use glam::{DVec3, Mat4, Vec2, Vec3};
-use rustc_hash::FxHashMap;
 
 /// A sun occlusion trace view's side in texels (`sun_pages::VIEW_PAGES`
 /// pages).
@@ -46,9 +45,6 @@ pub(super) struct SunOcclusion {
     pub(super) empty: wgpu::Buffer,
     /// The pages' planner, on its own thread a frame ahead.
     pub(super) pages: sun_pages::SunPlanner,
-    /// Each volume's placement when last seen (a move changes the
-    /// occluders where it was and is).
-    pub(super) placed: FxHashMap<u16, crate::volume::VolumeTransform>,
     /// The last frame drawn, and the frame since which the residency has
     /// been settled (`ChunkWorld::settled`).
     pub(super) drawn_frame: u64,
@@ -140,7 +136,6 @@ impl SunOcclusion {
                 wgpu::BufferUsages::COPY_SRC,
             ),
             pages: sun_pages::SunPlanner::spawn(voxel),
-            placed: FxHashMap::default(),
             drawn_frame: 0,
             settled_since: None,
         }

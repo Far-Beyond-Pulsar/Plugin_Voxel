@@ -1618,8 +1618,8 @@ pub struct ChunkWorld {
     /// drawn finer, since the last [`ChunkWorld::draw_sun_occlusion`]: the
     /// sun's occlusion pages whose rays cross them are traced again (at
     /// once; in the background).
-    occluder_changes: Vec<[DVec3; 2]>,
-    occluder_refined: Vec<[DVec3; 2]>,
+    occluder_changes: Vec<sun_pages::ChangedBox>,
+    occluder_refined: Vec<sun_pages::ChangedBox>,
     /// CPU time of the last update's occluder boxes (ms; `SunPageStats`).
     occluder_ms: f64,
     ground_later: Vec<(u64, NodeKey)>,
@@ -4663,7 +4663,10 @@ impl ChunkWorld {
                 .chain(finer.iter().map(|k| (k, true)))
             {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
-                    let b = world_box(node_box(&vol.grid, *key), &vol.transform);
+                    let b = sun_pages::ChangedBox {
+                        volume: key.volume,
+                        local: node_box(&vol.grid, *key),
+                    };
                     if refined {
                         self.occluder_refined.push(b);
                     } else {
@@ -6058,10 +6061,10 @@ impl ChunkWorld {
             return;
         }
         let toward = sun.as_dvec3().normalize();
-        let Some(voxel) = self
+        let Some((primary, voxel)) = self
             .primary
             .and_then(|p| self.volumes[usize::from(p)].as_ref())
-            .map(|v| v.grid.voxel_size())
+            .map(|v| (v.index, v.grid.voxel_size()))
         else {
             return;
         };
@@ -6099,26 +6102,22 @@ impl ChunkWorld {
             frame,
             eye,
             sun: toward,
+            volumes: self
+                .volumes
+                .iter()
+                .flatten()
+                .map(|v| sun_pages::Placed {
+                    volume: v.index,
+                    transform: v.transform,
+                    radius: v.bounds,
+                })
+                .collect(),
+            primary,
             settled,
             asked: Vec::new(),
             changes,
             refined,
         };
-        // Volumes moved since: where they were and are now.
-        for vol in self.volumes.iter().flatten() {
-            let last = o.placed.insert(vol.index, vol.transform);
-            if last.is_some_and(|t| t != vol.transform) {
-                match vol.bounds {
-                    Some(r) => {
-                        for t in [last.unwrap(), vol.transform] {
-                            job.changes
-                                .push([t.position - DVec3::splat(r), t.position + DVec3::splat(r)]);
-                        }
-                    }
-                    None => job.changes.push([DVec3::splat(-1e30), DVec3::splat(1e30)]),
-                }
-            }
-        }
         // The pages asked for, back (self-describing header + bitset copied for
         // the planner's thread).
         let hdr_bytes = SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize;
@@ -6165,6 +6164,9 @@ impl ChunkWorld {
             .pages
             .try_take()
             .map_or_else(Default::default, |p| (p.windows, p.rows, Some(p.parts)));
+        let volumes = &self.volumes;
+        o.pages
+            .place(|v| Some(volumes[usize::from(v)].as_ref()?.transform));
         laps[2] = clock.elapsed().as_secs_f64() * 1e3;
         // Room in the ring for every view's every volume.
         let passes = (windows.len() * self.volumes.iter().flatten().count()) as u64;
@@ -6324,7 +6326,7 @@ impl ChunkWorld {
     /// Traces `window`'s pages as an orthographic view along the current
     /// epoch's sun, through each volume it sees a pass (their parameters
     /// from the ring's pass `at` on), and copies them into their physical
-    /// pages; their near plane (world distance along the sun).
+    /// pages; their near plane ([`sun_pages::EpochGrid::depth`]).
     fn trace_occlusion_view(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -6478,7 +6480,7 @@ impl ChunkWorld {
                 page_extent,
             );
         }
-        near
+        e.depth(origin)
     }
 
     /// The sun's occlusion as published (`draw_sun_occlusion`): the atlas,
