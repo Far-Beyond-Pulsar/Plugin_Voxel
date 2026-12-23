@@ -3240,14 +3240,12 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
         out.pair = cell_pair(box.slot, c);
         out.found = true;
         if within <= 0.0 { return out; }
-        // A surface's origin slightly inside a solid cell: its closest
-        // exposed face within `near` (whose neighbour across is air), so the
-        // walk leaves it cleanly (`STEPS`) instead of binding to the wrong
-        // perpendicular axis at a tread and riser's crease. One offset along
-        // a tilted normal can land deeper in thin trunks, branches or steps:
-        // the closest exposed face then, up to half a cell. A cell in rock
-        // has none and stays blocked.
-        var best = 0.51;
+        // A surface's origin inside a solid cell by no more than the bound:
+        // the closest of its faces with air across, so the walk leaves it
+        // cleanly (`STEPS`) instead of binding to the wrong perpendicular
+        // axis at a tread and riser's crease. Deeper, the origin is no
+        // terrain pixel's (a prop's buried in the ground, say): blocked.
+        var best = near;
         for (var axis = 0u; axis < 3u; axis++) {
             for (var up = 0u; up < 2u; up++) {
                 let apart = select(into[axis], 1.0 - into[axis], up == 1u);
@@ -3283,26 +3281,6 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
         if hit.found {
             best = apart;
             out = hit;
-        }
-    }
-    // A surface ray from a natural terrain slope riser can land farther than
-    // `near` inside the adjacent air cell (up to half a cell, symmetric with
-    // the solid-cell fallback above). Guard on a nonzero stored heightfield
-    // slope normal (`leaf_normals`) so edits, walls, overhangs and feature
-    // stamps keep crisp contact shadows without light leaks.
-    if within > 0.0 && !out.found && near < 0.5 {
-        best = 0.5;
-        for (var axis = 0u; axis < 3u; axis++) {
-            let up = into[axis] > 0.5;
-            let apart = min(into[axis], 1.0 - into[axis]);
-            if apart >= best { continue; }
-            var n = c;
-            n[axis] += select(-1, 1, up);
-            if any(n < vec3<i32>(0)) || any(n > vec3<i32>(63)) || !solid_at(box.slot, n) { continue; }
-            let leaf = stored_leaf(box.slot, n);
-            if leaf == NONE || ((leaf_normals[leaf >> 1u] >> ((leaf & 1u) * 16u)) & 0xffffu) == 0u { continue; }
-            best = apart;
-            out = SolidFace(box.slot, chunk_keys[box.slot], n, cell_pair(box.slot, n), true, axis, select(1u, 0u, up));
         }
     }
     return out;

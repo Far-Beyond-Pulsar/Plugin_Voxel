@@ -44,6 +44,7 @@ mod config;
 mod game;
 mod gfx;
 mod input;
+mod lamps;
 mod palette;
 mod player;
 mod strokes;
