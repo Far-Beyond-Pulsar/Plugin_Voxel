@@ -32,15 +32,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, Vec3};
+use helio_voxel_data::VoxelEditJournal;
 use helio_voxel_world::edit_yield::EditYield;
+use helio_voxel_world::fingerprint::grid_fingerprint;
 use helio_voxel_world::frame::{
     PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
-use helio_voxel_world::fingerprint::grid_fingerprint;
 use helio_voxel_world::queries::WorldQueries;
 use helio_voxel_world::terrain::{TerrainAppearance, material};
 use helio_voxel_world::{Brush, Planet, VoxelVolume};
-use helio_voxel_data::VoxelEditJournal;
 use pulsar_scene_model::shown::is_shown;
 use pulsar_scenedb::{Entity, World};
 
@@ -942,8 +942,8 @@ pub fn wait_for_voxel_worlds(world: &mut World, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_voxel_world::{PlanetRecipe, TerrainSource};
     use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+    use helio_voxel_world::{PlanetRecipe, TerrainSource};
 
     fn target(seed: u64) -> WorldTarget {
         WorldTarget {

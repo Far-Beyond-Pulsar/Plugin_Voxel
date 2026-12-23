@@ -16,11 +16,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use glam::DVec3;
+use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
 use helio_voxel_world::frame::PickHit;
 use helio_voxel_world::queries::Resident;
 use helio_voxel_world::terrain::material;
 use helio_voxel_world::{Matter, Planet, RayHit};
-use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
 use pulsar_scenedb::{Entity, World};
 
 use crate::VoxelTerrainComponent;

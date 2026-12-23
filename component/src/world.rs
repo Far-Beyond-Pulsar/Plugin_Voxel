@@ -27,17 +27,17 @@ use helio_voxel_world::queries::{Answer, Query, Resident, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_voxel_world::terrain::material;
 use helio_voxel_world::{
+    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
     grid::{Shape, Surface},
-    terrain, Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
-    VolumeTransform,
+    terrain,
 };
 use pulsar_scenedb::{Entity, World};
 
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 
 use crate::{
-    feature_recipe, VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent,
-    VoxelTerrainLayer, VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape,
+    VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
+    VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
 };
 
 /// Base colour (linear 0..1 sRGB-encoded components, as authored) of material
@@ -110,7 +110,7 @@ pub fn ensure_generator_settings(
     owner: Entity,
     instance: Entity,
 ) -> Result<(), String> {
-    use pulsar_scene_model::{attachments, NewInstance};
+    use pulsar_scene_model::{NewInstance, attachments};
     let Some(terrain) = world.get::<VoxelTerrainComponent>(instance) else {
         return Ok(());
     };

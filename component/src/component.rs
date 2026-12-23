@@ -7,11 +7,11 @@
 
 use crate::VoxelFeatureSpawn;
 use engine_class_derive::{component_events, engine_class};
-use helio_voxel_world::layers::TerrainLayers;
-use helio_voxel_world::volumes;
 use helio_voxel_data::{
     VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VoxelEditJournal,
 };
+use helio_voxel_world::layers::TerrainLayers;
+use helio_voxel_world::volumes;
 
 /// Typed payload for block lifecycle events. Coordinates are the exact
 /// world-space centre of the base cell; `material` is the material present
