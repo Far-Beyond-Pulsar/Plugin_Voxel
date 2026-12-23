@@ -17,7 +17,8 @@
 //! ([`crate::sync`]), asks each terrain's runtime for the world the
 //! terrain describes, turns the edits a build applied into the terrain's
 //! block events, and stamps sculpt samples whose picks were answered
-//! ([`crate::sculpt`]).
+//! ([`crate::sculpt`]). It steps the asteroid fields too
+//! ([`crate::asteroids::field`]).
 //!
 //! What the renderer draws is what the runtimes publish: every frame the
 //! scene's voxel worlds go to the voxel pass as a payload
@@ -775,12 +776,14 @@ impl VoxelWorlds {
             landed |= runtime.receive() | runtime.again();
             queue_events(world, *entity, runtime.counted());
         }
+        landed |= crate::asteroids::field::receive(world);
         #[cfg(feature = "gpu")]
         {
             landed |= self.looks.receive();
         }
         if landed || self.revision != Some(world.revision()) {
             self.want(world);
+            crate::asteroids::field::want(world);
             #[cfg(feature = "gpu")]
             self.looks.step(world);
             self.revision = Some(world.revision());
@@ -794,6 +797,7 @@ impl VoxelWorlds {
         world
             .query::<&VoxelTerrainRuntime>()
             .any(|(_, runtime)| runtime.0.building() || runtime.0.counting())
+            || crate::asteroids::field::settling(world)
     }
 
     /// Give every enabled terrain a runtime and ask it for its world; drop

@@ -271,8 +271,31 @@ fn the_worlds_level_is_earth_with_two_planets_added() {
     add_voxel_world(&mut made, VoxelWorldPreset::Earth).unwrap();
     add_planet(&mut made, VoxelWorldPreset::Moon).unwrap();
     add_planet(&mut made, VoxelWorldPreset::Desert).unwrap();
+    assert!(voxel_component::runtime::wait_for_voxel_worlds(
+        &mut made,
+        std::time::Duration::from_secs(300)
+    ));
     let (level, _) = level("voxel_worlds");
     let (level, made) = (planets(&level), planets(&made));
     assert_eq!(level.len(), 3);
     assert_eq!(level, made);
+}
+
+#[test]
+fn the_asteroids_level_is_a_field_the_camera_looks_at() {
+    use voxel_component::AsteroidFieldComponent;
+    use voxel_component::asteroids::field::Field;
+
+    let (level, camera) = level("voxel_asteroids");
+    let field = level
+        .query::<&AsteroidFieldComponent>()
+        .map(|(entity, _)| entity)
+        .next()
+        .expect("a field");
+    assert_eq!(Field::of(&level, field).expect("made").len(), 500);
+    let away = DVec3::from_array(camera.position).length();
+    assert!(
+        (400.0..700.0).contains(&away),
+        "the camera is {away} m away"
+    );
 }

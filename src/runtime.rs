@@ -4,9 +4,14 @@
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
-use pulsar_world_registry::SceneSubsystemRegistration;
+use pulsar_world_registry::{SceneSubsystemRegistration, System};
+use voxel_component::asteroids::field as asteroids;
 use voxel_component::runtime::VoxelWorlds;
-use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent};
+
+/// Asteroids turn while the game runs, before physics asks where they are.
+const ROCKS: System =
+    System::new("pulsar.voxel.rocks", asteroids::run).before(&["pulsar.physics.step"]);
 
 /// Everything the voxel plugin registers for a game.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -14,7 +19,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     p.components()
         .class::<VoxelTerrainComponent>(ClassSpec::default())
-        .class::<VoxelTerrainLayersComponent>(ClassSpec::default());
+        .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
+        .class::<AsteroidFieldComponent>(ClassSpec {
+            systems: &[ROCKS],
+            ..ClassSpec::default()
+        });
 
     // ── Materials ───────────────────────────────────────────────────────────
 
@@ -64,6 +73,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "voxel.terrain",
         sources: voxel_component::solids::sources,
+    });
+
+    // The rocks of asteroid fields, for physics.
+    p.add(pulsar_solids::loose::LooseRegistration {
+        origin: p.origin(),
+        name: "voxel.rocks",
+        sources: asteroids::loose,
     });
 
     #[cfg(feature = "gpu")]

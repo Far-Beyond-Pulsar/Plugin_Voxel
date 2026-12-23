@@ -1,5 +1,5 @@
-//! What each terrain's ground looks like, kept in step with its material
-//! list ([`crate::materials`]).
+//! What each terrain's ground, and each asteroid field's rocks, look like,
+//! kept in step with their material lists ([`crate::materials`]).
 //!
 //! [`GroundLooks`] (part of [`crate::runtime::VoxelWorlds`]) holds the
 //! instances of the scene materials a terrain's materials show
@@ -23,8 +23,9 @@ use helio_voxel_world::terrain::{TerrainAppearance, material};
 use pulsar_scenedb::{AssetId, Entity, World};
 
 use crate::VoxelTerrainComponent;
+use crate::asteroids::{AsteroidFieldComponent, field::Field, field::fields};
 use crate::materials::{GroundDetail, VoxelMaterial, terrain_appearance};
-use crate::runtime::{GroundLook, runtimes};
+use crate::runtime::{GroundLook, TerrainWorld, runtimes};
 
 /// A loaded material's content: the asset and its version.
 type Content = (AssetId, u64);
@@ -70,6 +71,66 @@ pub(crate) struct GroundLooks {
     means: HashMap<Content, Mean>,
 }
 
+/// Whose materials have a look: a terrain or an asteroid field.
+enum Wearer {
+    Terrain(Arc<TerrainWorld>),
+    Field(Arc<Field>),
+}
+
+impl Wearer {
+    /// What its component says: its materials and how strong their detail is.
+    fn says(&self, world: &World, entity: Entity) -> Option<(Vec<VoxelMaterial>, GroundDetail)> {
+        match self {
+            Self::Terrain(_) => {
+                let terrain = world.get::<VoxelTerrainComponent>(entity)?;
+                Some((terrain.materials.clone(), terrain.ground_detail()))
+            }
+            Self::Field(_) => {
+                let field = world.get::<AsteroidFieldComponent>(entity)?;
+                Some((field.materials.clone(), GroundDetail::default()))
+            }
+        }
+    }
+
+    /// The look its materials change, by its address: a terrain's
+    /// generator's, once its world is built.
+    fn own(&self) -> Option<(usize, TerrainAppearance)> {
+        match self {
+            Self::Terrain(terrain) => {
+                let planet = terrain.world()?;
+                let field = planet.field();
+                let address = std::ptr::from_ref(field).cast::<()>().addr();
+                Some((address, field.appearance()))
+            }
+            Self::Field(_) => Some((0, TerrainAppearance::default())),
+        }
+    }
+
+    fn set_look(&self, look: GroundLook) {
+        match self {
+            Self::Terrain(terrain) => terrain.set_look(look),
+            Self::Field(field) => field.set_look(look),
+        }
+    }
+
+    fn set_look_settling(&self, settling: bool) {
+        match self {
+            Self::Terrain(terrain) => terrain.set_look_settling(settling),
+            Self::Field(field) => field.set_look_settling(settling),
+        }
+    }
+}
+
+/// Everything in the scene that has a look.
+fn wearers(world: &World) -> Vec<(Entity, Wearer)> {
+    let terrains = runtimes(world).into_iter();
+    let fields = fields(world).into_iter();
+    terrains
+        .map(|(entity, terrain)| (entity, Wearer::Terrain(terrain)))
+        .chain(fields.map(|(entity, field)| (entity, Wearer::Field(field))))
+        .collect()
+}
+
 impl GroundLooks {
     /// Take the mean colours that were worked out. Returns whether any was.
     pub(crate) fn receive(&mut self) -> bool {
@@ -94,12 +155,12 @@ impl GroundLooks {
     /// Bring every terrain's instances and look in step with its material
     /// list and the materials loaded.
     pub(crate) fn step(&mut self, world: &mut World) {
-        let runtimes = runtimes(world);
+        let wearers = wearers(world);
         let gone: Vec<Entity> = self
             .held
             .keys()
             .copied()
-            .filter(|entity| !runtimes.iter().any(|(terrain, _)| terrain == entity))
+            .filter(|entity| !wearers.iter().any(|(wearer, _)| wearer == entity))
             .collect();
         for entity in gone {
             for instance in self
@@ -114,11 +175,10 @@ impl GroundLooks {
         }
         let mut used = BTreeSet::new();
         let mut changed = false;
-        for (entity, runtime) in &runtimes {
-            let Some(component) = world.get::<VoxelTerrainComponent>(*entity) else {
+        for (entity, wearer) in &wearers {
+            let Some((materials, detail)) = wearer.says(world, *entity) else {
                 continue;
             };
-            let (materials, detail) = (component.materials.clone(), component.ground_detail());
             let held = self.held.entry(*entity).or_default();
             held.hold(world, &materials);
             let mut working = false;
@@ -145,18 +205,18 @@ impl GroundLooks {
                     }
                 }
             }
-            runtime.set_look_settling(working);
-            let Some(planet) = runtime.world() else {
+            wearer.set_look_settling(working);
+            let Some((field, own)) = wearer.own() else {
                 continue;
             };
             let made = Made {
                 materials,
                 detail,
-                field: std::ptr::from_ref(planet.field()).cast::<()>().addr(),
+                field,
                 shown: held.shown.clone(),
             };
             if held.made.as_ref() != Some(&made) {
-                runtime.set_look(made.look(planet.field().appearance()));
+                wearer.set_look(made.look(own));
                 held.made = Some(made);
                 changed = true;
             }

@@ -45,6 +45,9 @@ draw phases and api crates.
   so bodies, characters, cameras and particles near it take its up, and ground that moves carries what stands on it.
   A level holds any number of worlds; **Add a Planet** in the terrain's panel puts one in the sky of the first, with
   its own gravity and air.
+- **Has asteroid fields**: an `AsteroidFieldComponent` is a ball or a ring of up to 50,000 floating rocks of voxels that
+  turn, share a few dozen shapes and are dug one at a time ([free-form bodies](world/docs/bodies.md)). Physics takes in
+  those near something that moves (`pulsar_solids::loose`).
 - **Its standalone hosts also compose**: `helio-pass-decal` (decals); `helio-pass-volumetric-fog` (fog); `helio-pass-foliage-gbuffer, helio-pass-foliage-place` (foliage); `helio-pass-gi` (gi); `helio-pass-flare, helio-pass-lens` (lens); `helio-light-api, helio-light-host` (lights); `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit` (meshes); `helio-pass-corona` (particles); `helio-pass-portal-cull, helio-pass-portal-instances` (portals); `helio-pass-post-volumes` (post); `helio-pass-sky` (sky); `helio-pass-sprite-batch` (sprites); `helio-pass-water-sim` (water) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 

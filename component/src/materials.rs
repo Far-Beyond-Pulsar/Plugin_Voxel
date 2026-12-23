@@ -396,6 +396,23 @@ pub fn name_of(materials: &[VoxelMaterial], id: u32) -> String {
         )
 }
 
+/// What a cubic metre of material `id` weighs, in kilograms, for the bodies
+/// made of it; a level's own materials are as heavy as rock.
+pub fn density(id: u32) -> f64 {
+    match id {
+        material::GRASS | material::DIRT | material::DRY_GRASS => 1500.0,
+        material::SAND | material::REGOLITH | material::MARE | material::EJECTA => 1600.0,
+        material::SNOW => 300.0,
+        material::WATER => 1000.0,
+        material::GRAVEL | material::CLAY | material::BRICK => 1800.0,
+        material::SANDSTONE => 2300.0,
+        material::BASALT | material::DARK_STONE => 2900.0,
+        material::WOOD | material::PLANKS | material::BIRCH_BARK | material::DRY_WOOD => 700.0,
+        material::LEAVES | material::NEEDLES | material::SAGE => 150.0,
+        _ => 2700.0,
+    }
+}
+
 /// The built-in solid materials: their numbers and names.
 pub fn built_in() -> impl Iterator<Item = (u32, &'static str)> {
     (1..).zip(material::NAMES)

@@ -8,6 +8,9 @@
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
+//! - Asteroid fields ([`asteroids`]): thousands of floating rocks as one
+//!   component, drawn (`helio_pass_voxel_planet::bodies::VOXEL_BODIES`), dug
+//!   and moved by physics.
 //! - The materials a terrain extends the built-in ones with ([`materials`])
 //!   and what its ground looks like with them (`ground_look`).
 //! - Where a terrain is solid, for other plugins ([`solids`]), and how a
@@ -25,6 +28,7 @@
 //! settings, the material names, the scene subsystem, the solids, the gravity and the frame payload,
 //! in one place.
 
+pub mod asteroids;
 pub mod component;
 mod component_runtime;
 pub mod edit_files;
@@ -42,6 +46,7 @@ pub mod solids;
 pub mod sync;
 pub mod world;
 
+pub use asteroids::{AsteroidFieldComponent, AsteroidForm, RockEdit};
 pub use component::*;
 pub use features::*;
 // The rows of the scene materials the ground shows (`ground_look`).

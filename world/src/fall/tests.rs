@@ -1,0 +1,208 @@
+use super::*;
+use crate::feature_recipe::FeatureRecipe;
+use crate::grid::Shape as World;
+use crate::layers::TerrainLayers;
+use crate::{BrushOp, BrushShape, Matter, PlanetRecipe};
+
+/// Flat ground of one-metre cells, solid under y = 0.
+fn flat() -> Planet {
+    Planet::new(PlanetRecipe {
+        shape: World::InfinitePlane,
+        voxel_size_m: 1.0,
+        terrain: TerrainLayers::flat_at(0.0).source(3),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// A box of cells about the middle of the cell at (x, y, z), y up.
+fn cube(at: [i32; 3], radius: f64, height: f64, op: BrushOp) -> Brush {
+    Brush {
+        center: at.map(|v| f64::from(v) + 0.5),
+        radius,
+        shape: BrushShape::Cube,
+        op,
+        material: 5,
+        height,
+    }
+}
+
+/// The y of the first air over the ground at (x, z).
+fn ground(planet: &Planet, x: i32, z: i32) -> i32 {
+    let over = DVec3::new(f64::from(x) + 0.5, 500.0, f64::from(z) + 0.5);
+    planet.surface_point_of(over, 0.0, Matter::Ground).y.round() as i32
+}
+
+/// A slab of 9x9 cells on a post `under` cells tall, on the ground at (x, z).
+fn table(planet: &mut Planet, x: i32, z: i32, under: i32) -> i32 {
+    let y = ground(planet, x, z);
+    for up in 0..under {
+        planet
+            .apply(cube([x, y + up, z], 0.5, 0.5, BrushOp::Add))
+            .unwrap();
+    }
+    planet
+        .apply(cube([x, y + under, z], 4.5, 0.5, BrushOp::Add))
+        .unwrap();
+    y
+}
+
+#[test]
+fn what_hangs_on_nothing_is_loose_and_the_rest_holds() {
+    let mut planet = flat();
+    let y = table(&mut planet, 20, 20, 6);
+    let at = |x: i32, y: i32, z: i32| {
+        let p = DVec3::new(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+        planet.grid().locate(p).0
+    };
+    let slab = at(17, y + 6, 23);
+    assert!(planet.solid(slab));
+    assert_eq!(planet.loose_at(slab, MAX_LOOSE), None, "it stands");
+    // The ground beside it, and air.
+    assert_eq!(planet.loose_at(at(30, y - 1, 30), MAX_LOOSE), None);
+    assert_eq!(planet.loose_at(at(30, y + 9, 30), MAX_LOOSE), None);
+
+    let dig = cube([20, y + 2, 20], 0.5, 0.5, BrushOp::Remove);
+    planet.apply(dig).unwrap();
+    let pieces = planet.loose_after(&dig, MAX_LOOSE);
+    assert_eq!(pieces.len(), 1, "the foot stands");
+    // The slab and the three cells of post under it.
+    assert_eq!(pieces[0].cells, 81 + 3);
+    assert_eq!(planet.loose_at(slab, MAX_LOOSE).as_ref(), Some(&pieces[0]));
+    assert!(planet.solid(pieces[0].cell()));
+    assert!(planet.loose_after(&dig, 83).is_empty(), "too large to fall");
+    assert_eq!(planet.loose_after(&dig, 84), pieces);
+
+    // As a body it is where it was, cell for cell.
+    let (body, place) = planet.loose_body(&pieces[0]);
+    assert_eq!(body.voxels(), 84);
+    for x in 10..30 {
+        for z in 10..30 {
+            for up in 3..9 {
+                let p = DVec3::new(x as f64 + 0.5, (y + up) as f64 + 0.5, z as f64 + 0.5);
+                let cell = planet.grid().locate(p).0;
+                assert_eq!(body.solid(place.to_local(p)), planet.solid(cell), "{p}");
+            }
+        }
+    }
+    let up = place.rotation * DVec3::Y;
+    assert!((up - DVec3::Y).length() < 1.0e-9);
+}
+
+/// A beam on two posts holds until both are cut.
+#[test]
+fn a_bridge_falls_when_its_last_post_goes() {
+    let mut planet = flat();
+    let y = ground(&planet, 0, 0);
+    for x in [0, 40] {
+        for up in 0..5 {
+            planet
+                .apply(cube([x, y + up, 0], 0.5, 0.5, BrushOp::Add))
+                .unwrap();
+        }
+    }
+    for x in 0..=40 {
+        planet
+            .apply(cube([x, y + 5, 0], 0.5, 0.5, BrushOp::Add))
+            .unwrap();
+    }
+    let mut cut = |x: i32| {
+        let dig = cube([x, y, 0], 0.5, 0.5, BrushOp::Remove);
+        planet.apply(dig).unwrap();
+        let pieces = planet.loose_after(&dig, MAX_LOOSE);
+        pieces.iter().map(|piece| piece.cells).collect::<Vec<_>>()
+    };
+    assert!(cut(0).is_empty());
+    assert_eq!(cut(40), [41 + 4 + 4]);
+}
+
+/// The trees of the Earth preset stand; one whose trunk is cut through does
+/// not, and what falls is what stood over the cut.
+#[test]
+fn a_tree_falls_when_its_trunk_is_cut() {
+    let planet = Planet::new(PlanetRecipe {
+        voxel_size_m: 0.1,
+        terrain: TerrainLayers::earth().source(7),
+        features: FeatureRecipe::earth().grow(0.1, 7),
+        ..Default::default()
+    })
+    .unwrap();
+    let grid = *planet.grid();
+    let mut felled = 0;
+    for t in 0..64 {
+        let a = f64::from(t) * 0.37;
+        let way = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
+        let foot = planet.surface_point_of(way * planet.outer_radius(), 0.0, Matter::Ground);
+        let near = grid.locate(foot).0;
+        let trunk = (-60..60)
+            .flat_map(|dj| (-60..60).map(move |di| (near.i + di, near.j + dj)))
+            .map(|(i, j)| Cell::new(near.face, i, j, planet.terrain_top(near.face, i, j) + 12))
+            .find(|&cell| planet.solid(cell) && planet.loose_at(cell, MAX_LOOSE).is_none());
+        let Some(trunk) = trunk else { continue };
+        let mut cut = planet.clone();
+        let dig = Brush {
+            center: grid.cell_center(trunk).to_array(),
+            radius: 1.0,
+            shape: BrushShape::Sphere,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        };
+        cut.apply(dig).unwrap();
+        let started = std::time::Instant::now();
+        let pieces = cut.loose_after(&dig, MAX_LOOSE);
+        let took = started.elapsed();
+        let Some(crown) = pieces.first().filter(|piece| piece.cells > 2000) else {
+            continue;
+        };
+        let started = std::time::Instant::now();
+        let (body, place) = cut.loose_body(crown);
+        println!(
+            "{} cells found in {took:?}, a body in {:?}",
+            crown.cells,
+            started.elapsed()
+        );
+        let off = body.voxels() as f64 / crown.cells as f64;
+        assert!((0.9..1.6).contains(&off), "{off}");
+        // Its cells are over the cut, in the way that is up there.
+        let up = place.rotation * DVec3::Y;
+        assert!(up.dot(foot.normalize()) > 0.9999);
+        felled += 1;
+        if felled == 3 {
+            break;
+        }
+    }
+    assert!(felled > 0, "no tree was found");
+}
+
+/// Bit masks move as cells do.
+#[test]
+fn filling_a_brick_goes_through_faces_only() {
+    let mut solid = [0u64; 8];
+    let mut put = |x: usize, y: usize, z: usize| solid[z] |= 1 << (x + 8 * y);
+    // A way that turns along every axis, and a cell that touches it at an edge.
+    for x in 0..8 {
+        put(x, 0, 0);
+    }
+    for y in 0..8 {
+        put(7, y, 0);
+    }
+    for z in 0..8 {
+        put(7, 7, z);
+    }
+    put(6, 6, 7);
+    let mut from = [0; 8];
+    from[0] = 1;
+    let full = fill(&from, &solid);
+    let count: u32 = full.iter().map(|slice| slice.count_ones()).sum();
+    assert_eq!(count, 8 + 7 + 7);
+    assert_eq!(full[7] >> (6 + 8 * 6) & 1, 0);
+    for axis in 0..3 {
+        for up in [true, false] {
+            let moved = across(&full, axis, up);
+            let back = across(&moved, axis, !up);
+            let side: Mask = std::array::from_fn(|z| full[z] & back[z]);
+            assert_eq!(back, side, "axis {axis}");
+        }
+    }
+}

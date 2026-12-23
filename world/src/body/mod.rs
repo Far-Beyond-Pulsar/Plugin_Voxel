@@ -103,6 +103,12 @@ fn block_at(index: usize) -> IVec3 {
     IVec3::new(i & 7, (i >> 3) & 7, i >> 6)
 }
 
+/// The cells of a cube of `side` cells, from its corner.
+fn boxed(side: i32) -> impl Iterator<Item = IVec3> {
+    (0..side)
+        .flat_map(move |z| (0..side).flat_map(move |y| (0..side).map(move |x| IVec3::new(x, y, z))))
+}
+
 impl Block {
     /// The block whose cell `c` (from its corner) is `f(c)`: 0 is air.
     fn from_fn(mut f: impl FnMut(IVec3) -> u8) -> Self {
@@ -591,6 +597,37 @@ impl VoxelBody {
                 }
             }
         }
+    }
+
+    /// Its solid voxels but those deep inside: every block (8 voxels a side)
+    /// that is not full, or touches one that is not. What collides with it
+    /// meets no other.
+    pub fn shell(&self) -> Vec<IVec3> {
+        let full = |b: IVec3| {
+            let chunk = b.div_euclid(IVec3::splat(BLOCK));
+            match self.levels[0].get(&chunk) {
+                None => false,
+                Some(Chunk::Full(_)) => true,
+                Some(Chunk::Blocks(blocks)) => matches!(blocks[block_index(b)], Block::Full(_)),
+            }
+        };
+        let ways = [IVec3::X, IVec3::Y, IVec3::Z];
+        let deep = |b: IVec3| ways.iter().all(|&way| full(b + way) && full(b - way));
+        let mut cells = Vec::new();
+        self.cubes(|lo, size, _| {
+            if size == 1 {
+                cells.push(lo);
+                return;
+            }
+            let first = lo / BLOCK;
+            for b in boxed(size / BLOCK) {
+                if !deep(first + b) {
+                    let corner = (first + b) * BLOCK;
+                    cells.extend(boxed(BLOCK).map(|c| corner + c));
+                }
+            }
+        });
+        cells
     }
 
     /// Its solid voxels.
