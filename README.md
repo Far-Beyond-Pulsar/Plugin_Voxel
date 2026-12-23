@@ -39,7 +39,8 @@ draw phases and api crates.
 - **Reads other kinds through**: `helio-foliage-api` (foliage); `helio-light-api` (lights); `helio-mats` (materials).
 - **Is solid ground for the engine**: the terrain answers `pulsar_solids` (`voxel.terrain`), caves and edits
   included, so a fluid stands on it without knowing what it is, and a body or a character collides with
-  its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)).
+  its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),
+  and NPCs walk on it, around its trees and rocks.
 - **Its standalone hosts also compose**: `helio-pass-decal` (decals); `helio-pass-volumetric-fog` (fog); `helio-pass-foliage-gbuffer, helio-pass-foliage-place` (foliage); `helio-pass-gi` (gi); `helio-pass-flare, helio-pass-lens` (lens); `helio-light-api, helio-light-host` (lights); `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit` (meshes); `helio-pass-corona` (particles); `helio-pass-portal-cull, helio-pass-portal-instances` (portals); `helio-pass-post-volumes` (post); `helio-pass-sky` (sky); `helio-pass-sprite-batch` (sprites); `helio-pass-water-sim` (water) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 

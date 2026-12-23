@@ -32,15 +32,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, Vec3};
-use helio_pass_voxel_planet::edit_yield::EditYield;
-use helio_pass_voxel_planet::engine::{
+use helio_voxel_data::VoxelEditJournal;
+use helio_voxel_world::edit_yield::EditYield;
+use helio_voxel_world::fingerprint::grid_fingerprint;
+use helio_voxel_world::frame::{
     PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
-use helio_pass_voxel_planet::fingerprint::grid_fingerprint;
-use helio_pass_voxel_planet::queries::WorldQueries;
-use helio_pass_voxel_planet::terrain::{TerrainAppearance, material};
-use helio_pass_voxel_planet::{Brush, Planet, VoxelVolume};
-use helio_voxel_data::VoxelEditJournal;
+use helio_voxel_world::queries::WorldQueries;
+use helio_voxel_world::terrain::{TerrainAppearance, material};
+use helio_voxel_world::{Brush, Planet, VoxelVolume};
 use pulsar_scene_model::shown::is_shown;
 use pulsar_scenedb::{Entity, World};
 
@@ -811,7 +811,7 @@ impl pulsar_scenedb::Subsystem for VoxelWorlds {
         Self::NAME
     }
 
-    fn simulate_a(&mut self, world: &mut World, _witness: &pulsar_scenedb::gpu::SimulateA) {
+    fn simulate_a(&mut self, world: &mut World, _witness: &pulsar_scenedb::phase::SimulateA) {
         self.step(world);
     }
 
@@ -942,8 +942,8 @@ pub fn wait_for_voxel_worlds(world: &mut World, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_pass_voxel_planet::{PlanetRecipe, TerrainSource};
     use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+    use helio_voxel_world::{PlanetRecipe, TerrainSource};
 
     fn target(seed: u64) -> WorldTarget {
         WorldTarget {
