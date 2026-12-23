@@ -20,6 +20,8 @@
 //!   for any voxel size and seed.
 //! * [`volumes`] — the terrain's volumetric shapes: cave networks and
 //!   cliff overhangs (docs/volumes.md).
+//! * [`frame`] — the volumes a scene shows and what their owners ask of the
+//!   drawn world.
 //! * [`volume`] — worlds placed in a scene by f64 transforms, any number
 //!   of them, queried by world positions.
 pub mod edit_store;
@@ -29,6 +31,7 @@ pub mod feature_recipe;
 pub mod features;
 pub mod fingerprint;
 pub mod flora;
+pub mod frame;
 pub mod grid;
 pub mod landform;
 pub mod layers;
@@ -47,7 +50,7 @@ pub mod volumes;
 
 pub use edits::{Brush, BrushOp, BrushShape};
 pub use grid::{Cell, Grid, Surface};
-pub use planet::{BrickCell, Matter, Planet, PlanetRecipe, RayHit, Seen, Walked};
+pub use planet::{BrickCell, Matter, Planet, PlanetRecipe, RayHit, Seen, Standing, Walked};
 pub use terrain::{GeneratorInfo, TerrainField, TerrainGenerator, TerrainProgram, TerrainSource};
 pub use volume::{VolumeTransform, Volumes, VoxelVolume};
 

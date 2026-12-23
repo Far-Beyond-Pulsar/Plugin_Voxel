@@ -299,6 +299,7 @@ id = "direct_pt"
 frames = "shots/shot_00_*.png"
 reference = "voxel_craft_pose0_reference"
 regions = [{ name = "canopy", mask = "voxel_craft_pose0_surfaces", channel = "g", above = 0.01 }, { name = "ground", mask = "voxel_craft_pose0_surfaces", above = 0.002, outside = true }]
+max = { mre = 0.25, "canopy.mre" = 0.2, "ground.mre" = 0.35 }
 
 [[case.metric]]
 type = "image"

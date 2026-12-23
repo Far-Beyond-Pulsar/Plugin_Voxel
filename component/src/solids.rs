@@ -1,23 +1,23 @@
 //! Where a terrain is solid, for plugins that simulate on it
-//! ([`pulsar_solids`]): its ground and edits, features left out, read from
-//! the world its runtime shows.
+//! ([`pulsar_solids`]): its ground and edits, with its features for what
+//! walks there ([`SolidSource::footing`]) and without them for the rest, read
+//! from the world its runtime shows.
 //!
 //! Columns are vertical, so a planet answers them only around its top, where
 //! its own vertical is the world's. Its surface, for what collides with it, it
 //! answers everywhere: a block is a query brick, features included, as the
 //! world's queries hold it ([`WorldQueries::skin`]).
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use glam::DVec3;
-use helio_pass_voxel_planet::edits::BrushOp;
-use helio_pass_voxel_planet::queries::{
-    BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes,
-};
-use helio_pass_voxel_planet::{Grid, Matter, Planet, VolumeTransform};
+use helio_voxel_world::edits::BrushOp;
+use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes};
+use helio_voxel_world::{Cell, Grid, Matter, Planet, Standing, VolumeTransform};
 use pulsar_scenedb::World;
 use pulsar_solids::{
-    Block, BlockId, ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, Surface,
+    Block, BlockId, ChangeLog, ColumnArea, Footing, PlacedSource, Region, SolidColumns,
+    SolidSource, Surface,
 };
 
 use crate::VoxelTerrainComponent;
@@ -85,54 +85,96 @@ impl TerrainSolids {
     }
 }
 
+/// Adds what is solid of `matter` in each column of `area`. False, and
+/// nothing added, where the terrain's vertical is not the world's.
+fn fill(
+    planet: &Planet,
+    transform: VolumeTransform,
+    area: &ColumnArea,
+    matter: Matter,
+    out: &mut SolidColumns,
+) -> bool {
+    let grid = planet.grid();
+    let centre = transform.position;
+    if grid.is_plane() && transform.dir_to_world(DVec3::Y).y < (1.0 - LEAN * LEAN).sqrt() {
+        return false;
+    }
+    let mut cells = Vec::with_capacity(area.len());
+    for (column, [x, z]) in area.centres() {
+        // How far the column is from the vertical through the planet's
+        // centre, squared (0 on a plane, whose layers are flat).
+        let mut aside = 0.0;
+        let mut point = DVec3::new(x, centre.y, z);
+        if !grid.is_plane() {
+            aside = (x - centre.x).powi(2) + (z - centre.z).powi(2);
+            let radius = grid.radius();
+            if aside > (radius * LEAN).powi(2) {
+                return false;
+            }
+            point.y += (radius * radius - aside).sqrt();
+        }
+        let (cell, [i, j, _]) = grid.locate(transform.to_local(point));
+        let edge = f64::from(grid.cells());
+        if grid.is_plane() && !((0.0..edge).contains(&i) && (0.0..edge).contains(&j)) {
+            continue;
+        }
+        cells.push((column, aside, cell));
+    }
+    // The features are listed once for each face the area is on.
+    let mut standing: Vec<(u8, Standing)> = Vec::new();
+    if matter == Matter::All {
+        for (_, _, Cell { face, .. }) in &cells {
+            if standing.iter().any(|(known, _)| known == face) {
+                continue;
+            }
+            let on = || cells.iter().map(|(.., c)| c).filter(|c| c.face == *face);
+            let range = |along: fn(&Cell) -> i32| {
+                let (low, high) = on().fold((i32::MAX, i32::MIN), |(low, high), cell| {
+                    (low.min(along(cell)), high.max(along(cell)))
+                });
+                [low, high + 1]
+            };
+            standing.push((
+                *face,
+                planet.standing(*face, range(|c| c.i), range(|c| c.j)),
+            ));
+        }
+    }
+    let nothing = Standing::default();
+    for (column, aside, cell) in cells {
+        let height = |layer: i32| {
+            let radial = grid.layer_radius(f64::from(layer));
+            centre.y
+                + if grid.is_plane() {
+                    radial
+                } else {
+                    (radial * radial - aside).max(0.0).sqrt()
+                }
+        };
+        let features = standing.iter().find(|(face, _)| *face == cell.face);
+        let features = features.map_or(&nothing, |(_, standing)| standing);
+        for (bottom, top) in planet.solid_runs_with(features, cell.face, cell.i, cell.j) {
+            let bottom = bottom.map_or(f64::NEG_INFINITY, height);
+            out.add(column, bottom, height(top));
+        }
+    }
+    true
+}
+
 impl SolidSource for TerrainSolids {
     fn columns(&self, area: &ColumnArea, out: &mut SolidColumns) -> bool {
         // The world is shared, so edits go on while it is read.
-        let Some((planet, transform)) = self.state().shown.clone() else {
-            return false;
+        let shown = self.state().shown.clone();
+        shown.is_some_and(|(planet, at)| fill(&planet, at, area, Matter::Ground, out))
+    }
+
+    fn footing(&self, area: &ColumnArea, out: &mut SolidColumns) -> Footing {
+        let Some((planet, at)) = self.state().shown.clone() else {
+            return Footing::Loading;
         };
-        let grid = planet.grid();
-        let centre = transform.position;
-        if grid.is_plane() && transform.dir_to_world(DVec3::Y).y < (1.0 - LEAN * LEAN).sqrt() {
-            return false;
-        }
-        for (column, [x, z]) in area.centres() {
-            // How far the column is from the vertical through the planet's
-            // centre, squared (0 on a plane, whose layers are flat).
-            let mut aside = 0.0;
-            let mut point = DVec3::new(x, centre.y, z);
-            if !grid.is_plane() {
-                aside = (x - centre.x).powi(2) + (z - centre.z).powi(2);
-                let radius = grid.radius();
-                if aside > (radius * LEAN).powi(2) {
-                    return false;
-                }
-                point.y += (radius * radius - aside).sqrt();
-            }
-            let local = transform.to_local(point);
-            let (cell, [i, j, _]) = grid.locate(local);
-            let edge = f64::from(grid.cells());
-            if grid.is_plane() && !((0.0..edge).contains(&i) && (0.0..edge).contains(&j)) {
-                continue;
-            }
-            let height = |layer: i32| {
-                let radial = grid.layer_radius(f64::from(layer));
-                centre.y
-                    + if grid.is_plane() {
-                        radial
-                    } else {
-                        (radial * radial - aside).max(0.0).sqrt()
-                    }
-            };
-            for (bottom, top) in planet.solid_runs(cell.face, cell.i, cell.j) {
-                out.add(
-                    column,
-                    bottom.map_or(f64::NEG_INFINITY, height),
-                    height(top),
-                );
-            }
-        }
-        true
+        // Down a planet's side nothing stands on it by the world's vertical.
+        fill(&planet, at, area, Matter::All, out);
+        Footing::Known
     }
 
     fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
@@ -148,11 +190,8 @@ impl SolidSource for TerrainSolids {
             (region.min + region.max) * 0.5,
             (region.max - region.min) * 0.5,
         );
-        let found = helio_pass_voxel_planet::queries::region(
-            &planet,
-            transform.to_local(centre),
-            half.length(),
-        );
+        let found =
+            helio_voxel_world::queries::region(&planet, transform.to_local(centre), half.length());
         for key in found {
             let bounds = brick_bounds(grid, key, transform);
             if bounds.meets(region) {
@@ -211,27 +250,39 @@ fn brick_bounds(grid: &Grid, key: BrickKey, transform: VolumeTransform) -> Regio
     Region { min, max }
 }
 
+/// Shows no world: a terrain that has no runtime yet.
+static UNKNOWN: LazyLock<Arc<TerrainSolids>> = LazyLock::new(Arc::default);
+
 /// The scene's enabled terrains (`SolidsRegistration::sources`). One whose
-/// first world is still being built is there, and does not know yet.
+/// first world is still being built is there, and does not know yet; one
+/// whose world cannot be built is not.
 pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
     for (entity, terrain) in world.query::<&VoxelTerrainComponent>() {
         if !terrain.enabled || !pulsar_scene_model::attachments::is_enabled(world, entity) {
             continue;
         }
-        let Some(runtime) = VoxelTerrainRuntime::of(world, entity) else {
-            continue;
+        let source = match VoxelTerrainRuntime::of(world, entity) {
+            Some(runtime) => {
+                let planet = runtime.world();
+                if planet.is_none() && runtime.error().is_some() {
+                    continue;
+                }
+                if let (Some(planet), Ok(transform)) =
+                    (planet, crate::world::terrain_transform(world, entity))
+                {
+                    runtime
+                        .solids()
+                        .show(&planet, transform, runtime.shared_queries());
+                }
+                runtime.solids().clone()
+            }
+            // Its runtime comes with the scene's next step.
+            None if crate::world::is_generated(terrain) => UNKNOWN.clone(),
+            None => continue,
         };
-        if let (Some(planet), Ok(transform)) = (
-            runtime.world(),
-            crate::world::terrain_transform(world, entity),
-        ) {
-            runtime
-                .solids()
-                .show(&planet, transform, runtime.shared_queries());
-        }
         out.push(PlacedSource {
             id: entity.bits(),
-            source: runtime.solids().clone(),
+            source,
         });
     }
 }
@@ -240,8 +291,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
 mod tests {
     use super::*;
     use glam::DQuat;
-    use helio_pass_voxel_planet::PlanetRecipe;
-    use helio_pass_voxel_planet::edits::{Brush, BrushShape};
+    use helio_voxel_world::PlanetRecipe;
+    use helio_voxel_world::edits::{Brush, BrushShape};
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
@@ -288,10 +339,7 @@ mod tests {
         let surface = |x: f64, z: f64| {
             let above = DVec3::new(x, planet.max_terrain_height() + 10.0, z);
             above.y
-                - planet.ground_height_of(
-                    place.to_local(above),
-                    helio_pass_voxel_planet::Matter::Ground,
-                )
+                - planet.ground_height_of(place.to_local(above), helio_voxel_world::Matter::Ground)
         };
         let solids = TerrainSolids::default();
         assert!(
@@ -335,6 +383,47 @@ mod tests {
             ..area
         };
         assert!(floors(&solids, far).is_none());
+    }
+
+    /// What stands on the ground is footing, and not the ground's own.
+    #[test]
+    fn trees_are_footing_and_not_ground() {
+        let recipe = PlanetRecipe::default();
+        let woods = serde_json::from_value(serde_json::json!([{
+            "growths": [{ "form": "Tree" }], "spacing_m": 8.0, "density": 1.0
+        }]));
+        let woods: helio_voxel_world::feature_recipe::FeatureRecipe = woods.unwrap();
+        let features = woods.grow(recipe.voxel_size_m, 7);
+        let planet = Arc::new(Planet::new(PlanetRecipe { features, ..recipe }).unwrap());
+        let solids = TerrainSolids::default();
+        let area = ColumnArea {
+            min: [-16.0; 2],
+            cell: 0.25,
+            size: [128; 2],
+        };
+        let mut out = SolidColumns::default();
+        assert_eq!(solids.footing(&area, &mut out), Footing::Loading);
+        let place = VolumeTransform::from_position(DVec3::Y * -planet.grid().radius());
+        solids.show(&planet, place, None);
+        assert_eq!(solids.footing(&area, &mut out), Footing::Known);
+        let mut footing = Vec::new();
+        out.open(area.len(), |spans| footing.push(spans.to_vec()));
+        let ground = floors(&solids, area).unwrap();
+        let top = |spans: &Vec<[f64; 2]>| spans.last().unwrap()[0];
+        let higher = ground.iter().zip(&footing).filter(|(ground, footing)| {
+            assert!(top(footing) >= top(ground));
+            top(footing) > top(ground) + 1.0
+        });
+        let trees = higher.count();
+        assert!(trees > 100, "{trees} columns under trees");
+        // Down the planet's side it is known that nothing stands on it.
+        let aside = ColumnArea {
+            min: [planet.grid().radius() * 0.1, 0.0],
+            ..area
+        };
+        let mut out = SolidColumns::default();
+        assert_eq!(solids.footing(&aside, &mut out), Footing::Known);
+        out.open(aside.len(), |spans| assert!(spans.is_empty()));
     }
 
     /// An edit, and its undo, name where they were; a move names everything.

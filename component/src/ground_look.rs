@@ -10,7 +10,7 @@
 //! bounced light and the grass on it show, so they match the texture near
 //! the camera. Until a scene material and its mean are there (or if it does
 //! not load), its faces are drawn in the material's own colours. The
-//! result, a [`GroundLook`], goes to the renderer with the terrain's frame.
+//! result, a [`crate::runtime::GroundLook`], goes to the renderer with the terrain's frame.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, mpsc};
@@ -18,21 +18,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use helio_component::asset_component::{asset_source, declared_asset_id};
 use helio_mats::asset::{MATERIAL_ASSET_KIND, MaterialAsset, ResolvedMaterial};
 use helio_mats::instance::{MaterialInstanceComponent, MaterialSource, acquire, release, row_of};
-use helio_pass_voxel_planet::engine::{MaterialFace, MaterialTextures, NO_MATERIAL_ROW};
-use helio_pass_voxel_planet::terrain::{TerrainAppearance, material};
+use helio_voxel_world::frame::{MaterialFace, MaterialTextures, NO_MATERIAL_ROW};
+use helio_voxel_world::terrain::{TerrainAppearance, material};
 use pulsar_scenedb::{AssetId, Entity, World};
 
 use crate::VoxelTerrainComponent;
 use crate::materials::{GroundDetail, VoxelMaterial, terrain_appearance};
-use crate::runtime::TerrainWorld;
-
-/// How a terrain's ground is drawn.
-#[derive(Clone, Default)]
-pub struct GroundLook {
-    /// None: the terrain generator's own look.
-    pub appearance: Option<Arc<TerrainAppearance>>,
-    pub textures: Arc<[MaterialTextures]>,
-}
+use crate::runtime::{GroundLook, runtimes};
 
 /// A loaded material's content: the asset and its version.
 type Content = (AssetId, u64);
@@ -101,7 +93,8 @@ impl GroundLooks {
 
     /// Bring every terrain's instances and look in step with its material
     /// list and the materials loaded.
-    pub(crate) fn step(&mut self, world: &mut World, runtimes: &[(Entity, Arc<TerrainWorld>)]) {
+    pub(crate) fn step(&mut self, world: &mut World) {
+        let runtimes = runtimes(world);
         let gone: Vec<Entity> = self
             .held
             .keys()
@@ -121,7 +114,7 @@ impl GroundLooks {
         }
         let mut used = BTreeSet::new();
         let mut changed = false;
-        for (entity, runtime) in runtimes {
+        for (entity, runtime) in &runtimes {
             let Some(component) = world.get::<VoxelTerrainComponent>(*entity) else {
                 continue;
             };

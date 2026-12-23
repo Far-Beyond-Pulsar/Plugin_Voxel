@@ -9,6 +9,15 @@ description = "Voxel Worlds (`pulsar.voxel`): the plugin's root crate, the one p
 autoexamples = false
 
 [features]
+default = ["gpu"]
+# What draws the plugin's components. A dedicated server builds the plugin
+# without it: the components are there, with nothing to show them.
+gpu = [
+    "dep:helio-pass-voxel-planet",
+    "voxel_component/gpu",
+    "helio_component/gpu",
+    "engine_backend/render",
+]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
@@ -16,7 +25,7 @@ dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_ed
 # interaction, the save hook, the generator follow-up, the terrain's camera
 # framing) and the crates they need. A game links the root without it, so it
 # takes no editor dependency.
-editor = ["dep:voxel_editor", "dep:ui_level_editor", "dep:ui_common"]
+editor = ["gpu", "dep:voxel_editor", "dep:ui_level_editor", "dep:ui_common"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -24,12 +33,13 @@ plugin_editor_api = { workspace = true, optional = true }
 # The plugin gate and the builder its registrations go through.
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
-voxel_component = { workspace = true }
+voxel_component = { path = "component", default-features = false }
 voxel_editor = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
-helio-pass-voxel-planet = { workspace = true }
+helio-voxel-world = { workspace = true }
+helio-pass-voxel-planet = { workspace = true, optional = true }
 # The engine seams the plugin registers into.
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_world_registry = { workspace = true }
 pulsar_class = { workspace = true }

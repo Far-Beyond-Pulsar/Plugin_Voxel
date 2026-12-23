@@ -32,19 +32,20 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, Vec3};
-use helio_pass_voxel_planet::edit_yield::EditYield;
-use helio_pass_voxel_planet::engine::{
-    PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
-};
-use helio_pass_voxel_planet::fingerprint::grid_fingerprint;
-use helio_pass_voxel_planet::queries::WorldQueries;
-use helio_pass_voxel_planet::terrain::material;
-use helio_pass_voxel_planet::{Brush, Planet, VoxelVolume};
 use helio_voxel_data::VoxelEditJournal;
+use helio_voxel_world::edit_yield::EditYield;
+use helio_voxel_world::fingerprint::grid_fingerprint;
+use helio_voxel_world::frame::{
+    MaterialTextures, PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
+};
+use helio_voxel_world::queries::WorldQueries;
+use helio_voxel_world::terrain::{TerrainAppearance, material};
+use helio_voxel_world::{Brush, Planet, VoxelVolume};
 use pulsar_scene_model::shown::is_shown;
 use pulsar_scenedb::{Entity, World};
 
-use crate::ground_look::{GroundLook, GroundLooks};
+#[cfg(feature = "gpu")]
+use crate::ground_look::GroundLooks;
 use crate::sync::VoxelWorldSync;
 use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
@@ -194,7 +195,7 @@ pub struct TerrainWorld {
     /// What the edits of the worlds shown changed, in order, as each count
     /// ends.
     counts: Mutex<VecDeque<mpsc::Receiver<Vec<EditYield>>>>,
-    /// How the ground is drawn ([`crate::ground_look`]), and whether some of
+    /// How the ground is drawn (`crate::ground_look`), and whether some of
     /// it is still being worked out.
     look: Mutex<GroundLook>,
     look_settling: std::sync::atomic::AtomicBool,
@@ -289,10 +290,12 @@ impl TerrainWorld {
         lock(&self.look).clone()
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn set_look(&self, look: GroundLook) {
         *lock(&self.look) = look;
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn set_look_settling(&self, settling: bool) {
         self.look_settling
             .store(settling, std::sync::atomic::Ordering::Relaxed);
@@ -726,12 +729,29 @@ fn queue_events(world: &mut World, entity: Entity, yields: Vec<EditYield>) {
     keep(&mut component.pending_block_material_changed, changed);
 }
 
+/// How a terrain's ground is drawn.
+#[derive(Clone, Default)]
+pub struct GroundLook {
+    /// None: the terrain generator's own look.
+    pub appearance: Option<Arc<TerrainAppearance>>,
+    pub textures: Arc<[MaterialTextures]>,
+}
+
+/// Every terrain's runtime.
+pub(crate) fn runtimes(world: &World) -> Vec<(Entity, Arc<TerrainWorld>)> {
+    world
+        .query::<&VoxelTerrainRuntime>()
+        .map(|(entity, runtime)| (entity, runtime.0.clone()))
+        .collect()
+}
+
 /// The scene subsystem that steps every voxel terrain's runtime
 /// ([`Self::step`]); hosts install it into each scene they step
 /// (`pulsar_world_registry::install_scene_subsystems`).
 #[derive(Default)]
 pub struct VoxelWorlds {
     sync: Option<VoxelWorldSync>,
+    #[cfg(feature = "gpu")]
     looks: GroundLooks,
     /// The scene revision the terrains were last read at.
     revision: Option<u64>,
@@ -749,18 +769,20 @@ impl VoxelWorlds {
         self.sync
             .get_or_insert_with(|| VoxelWorldSync::new(world))
             .poll(world);
-        let runtimes: Vec<(Entity, Arc<TerrainWorld>)> = world
-            .query::<&VoxelTerrainRuntime>()
-            .map(|(entity, runtime)| (entity, runtime.0.clone()))
-            .collect();
+        let runtimes = runtimes(world);
         let mut landed = false;
         for (entity, runtime) in &runtimes {
             landed |= runtime.receive() | runtime.again();
             queue_events(world, *entity, runtime.counted());
         }
-        if landed | self.looks.receive() || self.revision != Some(world.revision()) {
-            let runtimes = self.want(world);
-            self.looks.step(world, &runtimes);
+        #[cfg(feature = "gpu")]
+        {
+            landed |= self.looks.receive();
+        }
+        if landed || self.revision != Some(world.revision()) {
+            self.want(world);
+            #[cfg(feature = "gpu")]
+            self.looks.step(world);
             self.revision = Some(world.revision());
         }
         // Sculpt samples whose picks came back stamp, in order.
@@ -775,9 +797,8 @@ impl VoxelWorlds {
     }
 
     /// Give every enabled terrain a runtime and ask it for its world; drop
-    /// the runtimes of terrains that are gone or disabled. Returns every
-    /// terrain's runtime.
-    fn want(&self, world: &mut World) -> Vec<(Entity, Arc<TerrainWorld>)> {
+    /// the runtimes of terrains that are gone or disabled.
+    fn want(&self, world: &mut World) {
         let terrains: Vec<(Entity, Result<WorldTarget, String>)> = world
             .query::<&VoxelTerrainComponent>()
             .filter(|(entity, c)| {
@@ -795,7 +816,6 @@ impl VoxelWorlds {
         for entity in orphans {
             world.remove::<VoxelTerrainRuntime>(entity);
         }
-        let mut runtimes = Vec::with_capacity(terrains.len());
         for (entity, target) in terrains {
             let runtime = match VoxelTerrainRuntime::of(world, entity) {
                 Some(runtime) => runtime,
@@ -809,9 +829,7 @@ impl VoxelWorlds {
                 Ok(target) => runtime.want(target),
                 Err(error) => runtime.reject(error),
             }
-            runtimes.push((entity, runtime));
         }
-        runtimes
     }
 }
 
@@ -820,7 +838,7 @@ impl pulsar_scenedb::Subsystem for VoxelWorlds {
         Self::NAME
     }
 
-    fn simulate_a(&mut self, world: &mut World, _witness: &pulsar_scenedb::gpu::SimulateA) {
+    fn simulate_a(&mut self, world: &mut World, _witness: &pulsar_scenedb::phase::SimulateA) {
         self.step(world);
     }
 
@@ -948,8 +966,8 @@ pub fn wait_for_voxel_worlds(world: &mut World, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_pass_voxel_planet::{PlanetRecipe, TerrainSource};
     use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+    use helio_voxel_world::{PlanetRecipe, TerrainSource};
 
     fn target(seed: u64) -> WorldTarget {
         WorldTarget {

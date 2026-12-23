@@ -9,7 +9,7 @@
 //! its detail settings, which multiply the generator's own: a saved table
 //! becomes entries for the materials that differ from the built-in ones.
 
-use helio_pass_voxel_planet::terrain::{MaterialAppearance, TerrainAppearance, material};
+use helio_voxel_world::terrain::{MaterialAppearance, TerrainAppearance, material};
 use serde_json::{Map, Value};
 
 use crate::VoxelMaterial;

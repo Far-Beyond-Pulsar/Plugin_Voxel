@@ -9,7 +9,7 @@
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
 //! - The materials a terrain extends the built-in ones with ([`materials`])
-//!   and what its ground looks like with them ([`ground_look`]).
+//!   and what its ground looks like with them (`ground_look`).
 //! - Where a terrain is solid, for other plugins ([`solids`]).
 //! - File formats: the edit journal (in the component) and its file beside
 //!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
@@ -28,7 +28,8 @@ pub mod component;
 mod component_runtime;
 pub mod edit_files;
 pub mod features;
-pub mod ground_look;
+#[cfg(feature = "gpu")]
+mod ground_look;
 pub mod materials;
 pub mod others;
 pub mod presets;
@@ -41,13 +42,14 @@ pub mod world;
 
 pub use component::*;
 pub use features::*;
-// The rows of the scene materials the ground shows ([`ground_look`]).
+// The rows of the scene materials the ground shows (`ground_look`).
+#[cfg(feature = "gpu")]
 pub use helio_mats::instance::register_columns;
 /// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
 
-use helio_pass_voxel_planet::terrain::material;
+use helio_voxel_world::terrain::material;
 
 /// Who makes edits here, by which a journal tells them from others' made at
 /// once ([`data::EditKey`]): drawn once a process, which nobody shares.
@@ -60,11 +62,13 @@ pub fn author() -> u32 {
 
 /// The voxel feature: the chunk terrain at the G-buffer, its sun, its ray
 /// stream tracer, foliage ground and water terrain.
+#[cfg(feature = "gpu")]
 pub fn render_features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new().with(helio_pass_voxel_planet::VoxelFeature)
 }
 
 /// The feature's settings from the project's voxel settings.
+#[cfg(feature = "gpu")]
 pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     config.with_feature(helio_pass_voxel_planet::VoxelSettings::from_settings(

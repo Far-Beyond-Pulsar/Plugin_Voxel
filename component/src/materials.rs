@@ -2,7 +2,7 @@
 //! list a level extends the built-in ones with, and restyles them by.
 //!
 //! Every material of a voxel world is a number
-//! (`helio_pass_voxel_planet::terrain::material`): the built-in ones have
+//! (`helio_voxel_world::terrain::material`): the built-in ones have
 //! names and looks every world shares, a level's own take the free numbers
 //! after them. An entry gives its number the scene materials its faces show
 //! (top, sides, bottom), a tile size, and for a number of its own, or when
@@ -13,16 +13,14 @@
 //!
 //! [`terrain_appearance`] is the look they describe over the generator's
 //! own; which scene materials are drawn, and their mean colours, are kept
-//! by [`crate::ground_look`].
+//! by `crate::ground_look`.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use engine_class_derive::engine_class;
 use helio_component::components::reflected_list::ReflectedListItem;
-use helio_pass_voxel_planet::terrain::{
-    MATERIALS, MaterialAppearance, TerrainAppearance, material,
-};
+use helio_voxel_world::terrain::{MATERIALS, MaterialAppearance, TerrainAppearance, material};
 
 /// A terrain material: its number, a built-in one or one the terrain's list
 /// adds. Saved as the built-in name (`"Grass"`) or the number (`"40"`).
@@ -415,6 +413,7 @@ pub fn own_names() -> Vec<(u32, String)> {
     names.iter().map(|(id, name)| (*id, name.clone())).collect()
 }
 
+#[cfg(feature = "gpu")]
 pub(crate) fn set_own_names<'a>(lists: impl Iterator<Item = &'a [VoxelMaterial]>) {
     let names = lists
         .flatten()

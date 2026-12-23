@@ -2,7 +2,7 @@
 //! (`VoxelTerrainComponent::features`): spawns of the engine's flora
 //! (trees, bushes, shrubs, cacti, boulders, craters), each with its rules of
 //! where it grows. Their serialized form is
-//! `helio_pass_voxel_planet::feature_recipe::FeatureRecipe`'s, field for
+//! `helio_voxel_world::feature_recipe::FeatureRecipe`'s, field for
 //! field: a level saves the recipe, the world grows it with its seed and
 //! voxel size ([`feature_recipe`]).
 //!
@@ -12,8 +12,8 @@
 
 use engine_class_derive::engine_class;
 use helio_component::GroundMaterialList;
-use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
-use helio_pass_voxel_planet::terrain::material;
+use helio_voxel_world::feature_recipe::FeatureRecipe;
+use helio_voxel_world::terrain::material;
 
 /// What a growth grows (`feature_recipe::Form`).
 #[derive(
@@ -297,7 +297,7 @@ impl PartialEq for VoxelFeatureSpawn {
 impl helio_component::components::reflected_list::ReflectedListItem for VoxelFeatureSpawn {
     const CLASS_NAME: &'static str = "VoxelFeatureSpawn";
     const NOUN: &'static str = "spawn";
-    const MAX_ITEMS: usize = helio_pass_voxel_planet::features::MAX_SPAWNS;
+    const MAX_ITEMS: usize = helio_voxel_world::features::MAX_SPAWNS;
 
     fn title(&self, index: usize) -> String {
         let name = if self.name.is_empty() {
@@ -347,7 +347,7 @@ pub fn feature_spawns(recipe: &FeatureRecipe) -> Vec<VoxelFeatureSpawn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_pass_voxel_planet::feature_recipe::{Growth, SpawnRecipe};
+    use helio_voxel_world::feature_recipe::{Growth, SpawnRecipe};
 
     /// The inspector's spawns are the engine's recipe, field for field:
     /// every preset round-trips, and the defaults agree.

@@ -8,17 +8,17 @@
 use crate::VoxelFeatureSpawn;
 use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
 use engine_class_derive::{component_events, engine_class};
-use helio_pass_voxel_planet::layers::TerrainLayers;
-use helio_pass_voxel_planet::terrain::material;
-use helio_pass_voxel_planet::volumes;
 use helio_voxel_data::{
     VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VoxelEditJournal,
 };
+use helio_voxel_world::layers::TerrainLayers;
+use helio_voxel_world::terrain::material;
+use helio_voxel_world::volumes;
 
 /// Typed payload for block lifecycle events. Coordinates are the exact
 /// world-space centre of the base cell; `material` is the material present
 /// when the event occurred (before a break, or after a placement). An edit
-/// changing more than `helio_pass_voxel_planet::edit_yield::EXACT_CELLS`
+/// changing more than `helio_voxel_world::edit_yield::EXACT_CELLS`
 /// cells reports regions instead: `count` cells of that material around a
 /// brick's centre (1 for a single block).
 #[engine_class(no_register)]
@@ -511,7 +511,7 @@ impl Clone for VoxelTerrainComponent {
     }
 }
 
-/// What a terrain layer adds (`helio_pass_voxel_planet::layers::LayerKind`).
+/// What a terrain layer adds (`helio_voxel_world::layers::LayerKind`).
 #[derive(
     Clone,
     Copy,
@@ -607,7 +607,7 @@ pub enum VoxelMaterialStyle {
 }
 
 /// Where a material rule holds on river beds
-/// (`helio_pass_voxel_planet::layers::RiverBed`).
+/// (`helio_voxel_world::layers::RiverBed`).
 #[derive(
     Clone,
     Copy,
@@ -816,7 +816,7 @@ impl VoxelTerrainLayer {
     /// table, `layers::Layer::new`): what the inspector shows when a layer
     /// is added or changes kind.
     pub fn new(kind: VoxelLayerKind) -> Self {
-        use helio_pass_voxel_planet::layers::{Layer, LayerKind};
+        use helio_voxel_world::layers::{Layer, LayerKind};
         serde_json::to_value(kind)
             .and_then(serde_json::from_value::<LayerKind>)
             .and_then(|kind| serde_json::to_value(Layer::new(kind)))
@@ -1078,7 +1078,7 @@ impl VoxelCaves {
     }
 }
 
-/// A world's climate (`helio_pass_voxel_planet::layers::Climate`):
+/// A world's climate (`helio_voxel_world::layers::Climate`):
 /// temperature from latitude and height, moisture from the rain belts, the
 /// way to the sea and rain shadows; baked over the whole planet with Maps,
 /// else Latitude's everywhere.
@@ -1154,7 +1154,7 @@ impl VoxelClimate {
     /// The generator's climate as the component holds it. Field by field:
     /// a serde round trip would build `Self::default()` (`#[serde(default)]`),
     /// which is this.
-    fn from_generator(c: helio_pass_voxel_planet::layers::Climate) -> Self {
+    fn from_generator(c: helio_voxel_world::layers::Climate) -> Self {
         Self {
             maps: c.maps,
             pole: c.pole.map(|v| v as f32),
@@ -1172,11 +1172,11 @@ impl VoxelClimate {
     }
     /// Earth's: warm tropics, frozen poles, oceans, rain belts.
     pub fn earth() -> Self {
-        Self::from_generator(helio_pass_voxel_planet::layers::Climate::earth())
+        Self::from_generator(helio_voxel_world::layers::Climate::earth())
     }
     /// `latitude_deg`'s climate everywhere, unbaked.
     pub fn uniform(latitude_deg: f64, wetness: f64) -> Self {
-        Self::from_generator(helio_pass_voxel_planet::layers::Climate::uniform(
+        Self::from_generator(helio_voxel_world::layers::Climate::uniform(
             latitude_deg,
             wetness,
         ))
@@ -1706,7 +1706,7 @@ mod tests {
         for name in VoxelTerrainStack::PRESETS {
             assert!(VoxelTerrainStack::preset(name).is_some(), "{name}");
         }
-        use helio_pass_voxel_planet::layers::Climate;
+        use helio_voxel_world::layers::Climate;
         for generator in [Climate::earth(), Climate::uniform(25.0, 0.2)] {
             let c = VoxelClimate::from_generator(generator.clone());
             assert_eq!(
@@ -1721,7 +1721,7 @@ mod tests {
             assert_eq!(c.pole, generator.pole.map(|v| v as f32));
         }
         // The component's presets are the generator's, exactly.
-        use helio_pass_voxel_planet::layers::TerrainLayers;
+        use helio_voxel_world::layers::TerrainLayers;
         for (component, generator) in [
             (VoxelTerrainStack::earth(), TerrainLayers::earth()),
             (VoxelTerrainStack::moon(), TerrainLayers::moon()),
