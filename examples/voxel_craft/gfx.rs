@@ -6,6 +6,7 @@ use crate::common::{
     directional_light, flush_scene_db, new_scene_db_with_gpu_mirror, scene_db_handle,
     set_camera_postprocess, spawn_light, update_light, SceneRays,
 };
+use crate::lamps::Lamps;
 use crate::palette;
 use crate::player::avatar::Avatar;
 use glam::{DMat4, DVec3, Vec3};
@@ -39,6 +40,8 @@ pub struct Gfx {
     pub renderer: Renderer,
     pub scene: SceneDb,
     pub avatar: Avatar,
+    /// Lamps and crates on the terrain (`VOXEL_CRAFT_LAMPS`).
+    lamps: Option<Lamps>,
     /// The scene's meshes (the character, what it holds) for ray queries:
     /// the GI probes trace them as they trace the terrain.
     rays: SceneRays,
@@ -588,6 +591,7 @@ impl Gfx {
             renderer,
             scene,
             avatar,
+            lamps: Lamps::from_env(),
             rays,
             feet,
             appearance,
@@ -738,6 +742,15 @@ impl Gfx {
             view.time,
             hand,
         );
+        if let Some(lamps) = &mut self.lamps {
+            lamps.pose(
+                &mut self.scene.world,
+                &mut self.renderer,
+                planet,
+                view.player,
+                origin,
+            );
+        }
         // The feet move the grass only when they move (a write marks the row
         // changed even when equal: see `update_light`).
         if let Some(mut feet) = self
