@@ -1366,7 +1366,9 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     var natural = !SMOOTH;
     for (var c = 0u; c < 16u && natural; c++) {
         let height = tile_columns[tile_at(tile.slot, i32(lx * 4u + (c & 3u)), i32(ly * 4u + (c >> 2u)))].x;
-        if height == OUTSIDE { natural = false; break; }
+        // Past the grid face's side (a coarse level's last leaves reach over
+        // it), nothing stands: the leaf's slope is that of its other columns.
+        if height == OUTSIDE { continue; }
         let hf = clamp((div_floor(height, world.grid.y) >> tile.level) - base, 0, 64);
         if tops[c] != hf && !(hf == 64 && tops[c] == 64) { natural = false; }
     }
@@ -1376,20 +1378,38 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
         let x1 = min(i32(lx * 4u) + 4, 63);
         let y0 = max(i32(ly * 4u) - 1, 0);
         let y1 = min(i32(ly * 4u) + 4, 63);
+        // Along each axis, the mean over the rows whose two ends are on the
+        // face, the far end drawn in to the last column that is.
         var g = vec2<f32>(0.0);
-        var valid = true;
+        var rows = vec2<f32>(0.0);
         for (var r = 0u; r < 4u; r++) {
             let row = i32(ly * 4u + r);
             let col = i32(lx * 4u + r);
             let hx0 = tile_columns[tile_at(tile.slot, x0, row)].x;
-            let hx1 = tile_columns[tile_at(tile.slot, x1, row)].x;
             let hy0 = tile_columns[tile_at(tile.slot, col, y0)].x;
-            let hy1 = tile_columns[tile_at(tile.slot, col, y1)].x;
-            if hx0 == OUTSIDE || hx1 == OUTSIDE || hy0 == OUTSIDE || hy1 == OUTSIDE { valid = false; }
-            g += vec2<f32>(f32(hx1 - hx0) / f32(x1 - x0), f32(hy1 - hy0) / f32(y1 - y0));
+            var hx1 = OUTSIDE;
+            var hy1 = OUTSIDE;
+            var x = x1;
+            var y = y1;
+            for (; x > x0; x--) {
+                hx1 = tile_columns[tile_at(tile.slot, x, row)].x;
+                if hx1 != OUTSIDE { break; }
+            }
+            for (; y > y0; y--) {
+                hy1 = tile_columns[tile_at(tile.slot, col, y)].x;
+                if hy1 != OUTSIDE { break; }
+            }
+            if hx0 != OUTSIDE && hx1 != OUTSIDE {
+                g.x += f32(hx1 - hx0) / f32(x - x0);
+                rows.x += 1.0;
+            }
+            if hy0 != OUTSIDE && hy1 != OUTSIDE {
+                g.y += f32(hy1 - hy0) / f32(y - y0);
+                rows.y += 1.0;
+            }
         }
-        if valid {
-            g = g / (4.0 * cell_mm);
+        if rows.x > 0.0 && rows.y > 0.0 {
+            g = g / (rows * cell_mm);
             ground = encode_slope(g.x) | (encode_slope(g.y) << 8u);
         }
     }

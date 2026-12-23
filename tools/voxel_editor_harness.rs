@@ -22,8 +22,9 @@
 //! - `view:<height m>:<pitch deg>[:<yaw deg>]`: the camera that high above
 //!   the ground below the level's camera, settled, captured
 //!   (`view_<n>.png`).
-//! - `fly:<metres>:<seconds>`: fly forward that far at the camera's height,
-//!   capturing every second (`fly_<n>_<t>.png`), then settle and capture.
+//! - `fly:<metres>:<seconds>[:<frames>]`: fly forward that far at the
+//!   camera's height, capturing every second or every that many frames
+//!   (`fly_<n>_<t>.png`), then settle and capture.
 //! - `drag:<op>:<radius m>:<frames>[:<material>[:<tool>]]`: a left-button
 //!   drag stroke across the view through the editor's pointer queue (op:
 //!   dig, build, paint; tool: stamp, flatten, smooth), then release, settle
@@ -757,6 +758,7 @@ fn main() {
             }
             "fly" => {
                 let (metres, seconds) = (number(1, 200.0), number(2, 4.0));
+                let every = number(3, 60.0).max(1.0) as usize;
                 let camera = h.camera();
                 let frames = (seconds * 60.0) as usize;
                 let start = glam::DVec3::from_array(camera.position);
@@ -776,8 +778,8 @@ fn main() {
                     if let Some(ms) = h.frame() {
                         times.push(ms);
                     }
-                    if f % 60 == 30 {
-                        h.capture(&format!("fly_{n}_{}", f / 60));
+                    if f % every == every / 2 {
+                        h.capture(&format!("fly_{n}_{}", f / every));
                     }
                 }
                 h.report(&format!("fly {metres} m in {seconds} s"), &times);
