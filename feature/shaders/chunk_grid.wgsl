@@ -317,18 +317,6 @@ fn cell_exit(key: vec4<i32>, c: vec3<i32>, org: vec3<f32>, dir: vec3<f32>) -> f3
     return grid_exit(grid_ray(key.x & 7, org, dir), lo, lo + vec3<i32>(1 << level), 0.0).t + 0.01 * cell_size(i32(level));
 }
 
-// A cell's axes: the grid's derivatives at its centre (m0..m2: metres of
-// the volume's frame a cell along each index) and their inverse's rows
-// (i0..i2: cells a metre), which take cell-space normals out.
-struct CellAxes {
-    m0: vec3<f32>,
-    m1: vec3<f32>,
-    m2: vec3<f32>,
-    i0: vec3<f32>,
-    i1: vec3<f32>,
-    i2: vec3<f32>,
-}
-
 // The axes of cell `cell` of chunk `slot`.
 fn cell_axes(slot: u32, cell: vec3<i32>) -> CellAxes {
     let key = chunk_keys[slot];

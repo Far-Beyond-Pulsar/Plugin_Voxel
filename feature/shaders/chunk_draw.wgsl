@@ -124,94 +124,8 @@ struct ChunkBox {
     box: vec4<f32>,
 }
 
-struct ChunkMeta {
-    root_occ: vec2<u32>,
-    root_full: vec2<u32>,
-    z: vec2<i32>,
-    leaves: u32,
-    pages: u32,
-    // A plane over every solid cell: z = top.z + top.x x + top.y y.
-    top: vec4<f32>,
-}
-
 @group(0) @binding(0) var<uniform> params: DrawParams;
 @group(0) @binding(1) var<storage, read> statics: array<ChunkStatic>;
-@group(0) @binding(2) var<storage, read> chunk_meta: array<ChunkMeta>;
-@group(0) @binding(3) var<storage, read> mids: array<vec4<u32>>;
-@group(0) @binding(4) var<storage, read> mid_leaves: array<u32>;
-@group(0) @binding(5) var<storage, read> leaves: array<vec2<u32>>;
-@group(0) @binding(6) var<storage, read> leaf_materials: array<u32>;
-// Each slot's leaf pages (`LEAF_PAGES`, `chunk_generate.wgsl`): a chunk's
-// leaves in mid order, 64 to a page.
-@group(0) @binding(14) var<storage, read> leaf_pages: array<u32>;
-// Each stored leaf's ground normal (`chunk_build_main`): two slope bytes
-// (x | y << 8, by angle), 0 where none.
-@group(0) @binding(15) var<storage, read> leaf_normals: array<u32>;
-// Each leaf page's two detail pages (NONE: none), 1024 words a page. A block
-// world's first holds per-voxel materials where edits set them
-// (`chunk_generate.wgsl`), 16 words a leaf by its place in the page, word
-// x + 4 y its column's cells (byte z); 0: the leaf's pair decides. A smooth
-// world's hold its leaves' samples (`smooth_words`).
-@group(0) @binding(16) var<storage, read> detail_pages: array<u32>;
-@group(0) @binding(17) var<storage, read> detail_cells: array<u32>;
-@group(0) @binding(18) var<storage, read> slot_details: array<u32>;
-const LEAF_PAGES: u32 = 64u;
-
-// Leaf `index` of chunk `slot` (in its mids' order) in the leaf storage.
-fn leaf_at_page(slot: u32, index: u32) -> u32 {
-    return (leaf_pages[slot * LEAF_PAGES + (index >> 6u)] << 6u) | (index & 63u);
-}
-// The terrain's materials (`engine::material_table`): each voxel material
-// id's material, an ordinary material row (the materials' `GpuMaterial`,
-// `//!use material_row`: its base colour, roughness, emission and, for
-// two-sided foliage, the light it lets through); what its top, side and
-// bottom faces show of the scene's materials (`chunks::scene`) and their
-// mean colours, which everything that shades the terrain without its
-// textures reads, so it all agrees with them; and how the voxel terrain
-// varies it over the land (the voxel's own: tints of the face's colour by
-// world-space patches, and the voxels' pigment and edges, `detail`).
-const MATERIAL_SLOTS: u32 = 128u; // terrain::MATERIALS
-struct VoxelFace {
-    colour: vec3<f32>, // linear, its texture's mean where it has one
-    row: u32, // of the scene's materials (MATERIAL_NO_TEXTURE: none)
-}
-struct VoxelFaces {
-    face: array<VoxelFace, 3>, // top, side, bottom (`face_of`)
-    tile_m: f32, // the side of a texture in the world (0: one voxel)
-}
-struct VoxelVariation {
-    tints: array<vec4<f32>, 3>, // dry/middle/lush tints of a face's colour; tints[f].w 1: face f varies
-}
-struct VoxelMaterials {
-    rows: array<GpuMaterial, MATERIAL_SLOTS>,
-    faces: array<VoxelFaces, MATERIAL_SLOTS>,
-    variation: array<VoxelVariation, MATERIAL_SLOTS>,
-    detail: vec4<f32>, // patch contrast, pigment contrast, edge darkening, step softness
-}
-@group(0) @binding(7) var<uniform> voxel_materials: VoxelMaterials;
-
-// Material `m`'s slot of the table.
-fn material_slot(m: u32) -> u32 {
-    return min(m, MATERIAL_SLOTS - 1u);
-}
-
-// Voxel material `m`'s material row.
-fn slot_material(m: u32) -> GpuMaterial {
-    return voxel_materials.rows[material_slot(m)];
-}
-
-// Which of a material's faces (`VoxelFaces`) face `axis` (2: the radial
-// one) of sign `sign` shows: 0 the top, 1 a side, 2 the bottom.
-fn face_of(axis: u32, sign: u32) -> u32 {
-    if axis != 2u { return 1u; }
-    return select(2u, 0u, sign == 1u);
-}
-
-// The mean colour of face `face` of material `m`.
-fn face_colour(m: u32, face: u32) -> vec3<f32> {
-    return voxel_materials.faces[material_slot(m)].face[face].colour;
-}
-@group(0) @binding(8) var<storage, read> mid_materials: array<u32>;
 // Open addressing (`drawn.rs`): the drawn nodes of the octree's cut and
 // their ancestors, key (face | level << 8, cx, cy, cz) then (slot or -1,
 // state, kind | content lo << 8, content hi): whether a pixel shows it
@@ -234,8 +148,6 @@ COUNTERS
 // the count costs every walk's loops registers.
 override STEP_HEAT: bool = false;
 var<private> heat: u32;
-
-const NONE: u32 = 0xffffffffu;
 
 // ---- Volumes ----
 // Every placed world draws by its own passes (`DrawParams::volume`), in its
@@ -550,41 +462,6 @@ const SEED_REACH: f32 = 1.0 / 16.0;
 @group(1) @binding(3) var out_distance: texture_storage_2d<r32float, read_write>;
 @group(1) @binding(6) var out_exits: texture_storage_2d<r32float, read_write>;
 
-fn bit64(m: vec2<u32>, b: u32) -> bool {
-    return ((select(m.x, m.y, b >= 32u) >> (b & 31u)) & 1u) != 0u;
-}
-
-fn rank64(m: vec2<u32>, b: u32) -> u32 {
-    if b < 32u { return countOneBits(m.x & ((1u << b) - 1u)); }
-    return countOneBits(m.x) + countOneBits(m.y & ((1u << (b - 32u)) - 1u));
-}
-
-struct Hit {
-    t: f32,
-    cell: vec3<i32>,
-    axis: u32,
-    hit: bool,
-    // The hit cell's material pair (`shown_material` picks one).
-    material: u32,
-    // Whether the ray moved up the axis it entered by.
-    positive: bool,
-}
-
-// Whether cell `c` of chunk `slot` is solid (outside the chunk: no).
-fn solid_at(slot: u32, c: vec3<i32>) -> bool {
-    if any(c < vec3<i32>(0)) || any(c > vec3<i32>(63)) { return false; }
-    let root = chunk_meta[slot];
-    let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
-    if !bit64(root.root_occ, m) { return false; }
-    if bit64(root.root_full, m) { return true; }
-    let node = mids[slot * 64u + m];
-    let l = u32(((c.x >> 2u) & 3) + (((c.y >> 2u) & 3) << 2u) + (((c.z >> 2u) & 3) << 4u));
-    if !bit64(node.xy, l) { return false; }
-    if bit64(node.zw, l) { return true; }
-    let index = mid_leaves[slot * 64u + m] + rank64(node.xy & ~node.zw, l);
-    return bit64(leaves[leaf_at_page(slot, index)], u32((c.x & 3) + ((c.y & 3) << 2u) + ((c.z & 3) << 4u)));
-}
-
 // The heightfield's normal stored with cell `c`'s leaf (chunk `slot`,
 // axes `f`), in the world: the exact slope where the leaf holds natural
 // tops; zero where none (an edit, an overhang, a cell under the surface).
@@ -606,104 +483,6 @@ fn leaf_ground(slot: u32, c: vec3<i32>, f: CellAxes) -> vec3<f32> {
     let length2 = dot(n, n);
     if !(length2 > 1e-12) { return vec3<f32>(0.0); }
     return n * inverseSqrt(length2);
-}
-
-// The leaf storage index of the stored leaf holding cell `c` of chunk
-// `slot` (NONE: the leaf is empty, full or past the chunk).
-fn stored_leaf(slot: u32, c: vec3<i32>) -> u32 {
-    if any(c < vec3<i32>(0)) || any(c > vec3<i32>(63)) { return NONE; }
-    let root = chunk_meta[slot];
-    let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
-    if !bit64(root.root_occ, m) || bit64(root.root_full, m) { return NONE; }
-    let node = mids[slot * 64u + m];
-    let l = u32(((c.x >> 2u) & 3) + (((c.y >> 2u) & 3) << 2u) + (((c.z >> 2u) & 3) << 4u));
-    if !bit64(node.xy, l) || bit64(node.zw, l) { return NONE; }
-    return leaf_at_page(slot, mid_leaves[slot * 64u + m] + rank64(node.xy & ~node.zw, l));
-}
-
-// The material pair of stored leaf `index`.
-fn leaf_pair(index: u32) -> u32 {
-    return (leaf_materials[index >> 1u] >> ((index & 1u) * 16u)) & 0xffffu;
-}
-
-// Cell `c`'s own material where edits set it (`detail_pages`), else 0.
-// Leaves holding such cells are always stored.
-fn cell_detail(slot: u32, c: vec3<i32>) -> u32 {
-    if slot_details[slot] == 0u { return 0u; }
-    let index = stored_leaf(slot, c);
-    if index == NONE { return 0u; }
-    return leaf_detail(index, c);
-}
-
-// Cell `c`'s own material in stored leaf `index` (0: none).
-fn leaf_detail(index: u32, c: vec3<i32>) -> u32 {
-    let page = detail_pages[(index >> 6u) * 2u];
-    if page == NONE { return 0u; }
-    let word = detail_cells[page * 1024u + (index & 63u) * 16u + u32((c.x & 3) + ((c.y & 3) << 2u))];
-    return (word >> (u32(c.z & 3) * 8u)) & 0xffu;
-}
-
-// ---- Smooth ground ----
-// A smooth world's stored leaf holds its 5x5x5 samples (`chunk_smooth.wgsl`:
-// a byte each, 32 words a leaf, half a leaf page a detail page): the
-// distance in bits 0..7 and which of the leaf's two materials in bit 7. A
-// cell of the leaf is solid (`solid_at`) where any of its corners is, and
-// the ground in it is where their blend is over zero (`smooth.wgsl`).
-
-// The first word of stored leaf `index`'s samples.
-fn smooth_words(index: u32) -> u32 {
-    return detail_pages[(index >> 6u) * 2u + ((index >> 5u) & 1u)] * 1024u + (index & 31u) * 32u;
-}
-
-// Four corners of a cell (`SmoothCell`'s order) from sample `at` of the
-// leaf at `words`, a byte each.
-fn smooth_bytes(words: u32, at: u32) -> vec4<u32> {
-    let n = vec4<u32>(at, at + 1u, at + 5u, at + 6u);
-    let w = words + (n >> vec4<u32>(2u));
-    let v = vec4<u32>(detail_cells[w.x], detail_cells[w.y], detail_cells[w.z], detail_cells[w.w]);
-    return (v >> ((n & vec4<u32>(3u)) * 8u)) & vec4<u32>(0xffu);
-}
-
-fn smooth_first(c: vec3<i32>) -> u32 {
-    let at = vec3<u32>(c) & vec3<u32>(3u);
-    return at.x + 5u * at.y + 25u * at.z;
-}
-
-fn smooth_distances(bytes: vec4<u32>) -> vec4<f32> {
-    return vec4<f32>((bytes & vec4<u32>(0x7fu)) * 2u) - 127.0;
-}
-
-// The corner distances of cell `c` in stored leaf `index`.
-fn smooth_cell(index: u32, c: vec3<i32>) -> SmoothCell {
-    let words = smooth_words(index);
-    let at = smooth_first(c);
-    return SmoothCell(smooth_distances(smooth_bytes(words, at)), smooth_distances(smooth_bytes(words, at + 25u)));
-}
-
-// The materials of the ground at point `p` of cell `c` (its own [0, 1]
-// coordinates) in stored leaf `index`: the one most of it has, the other,
-// and the other's share (0 to a half): the blend of its solid corners'.
-struct SmoothLook {
-    material: u32,
-    other: u32,
-    share: f32,
-}
-
-fn smooth_look(index: u32, c: vec3<i32>, p: vec3<f32>) -> SmoothLook {
-    let words = smooth_words(index);
-    let at = smooth_first(c);
-    let lo = smooth_bytes(words, at);
-    let hi = smooth_bytes(words, at + 25u);
-    let pair = detail_cells[words + 31u];
-    let none = vec4<f32>(0.0);
-    let one = vec4<f32>(1.0);
-    let solid = SmoothCell(select(none, one, (lo & vec4<u32>(0x40u)) != vec4<u32>(0u)), select(none, one, (hi & vec4<u32>(0x40u)) != vec4<u32>(0u)));
-    let second = SmoothCell(select(none, solid.lo, lo >= vec4<u32>(0x80u)), select(none, solid.hi, hi >= vec4<u32>(0x80u)));
-    let share = smooth_blend(second, p) / max(smooth_blend(solid, p), 1e-4);
-    let a = (pair >> 8u) & 0xffu;
-    let b = (pair >> 16u) & 0xffu;
-    if share > 0.5 { return SmoothLook(b, a, 1.0 - share); }
-    return SmoothLook(a, b, share);
 }
 
 // How deep in the ground point `o` of chunk `slot` (its cells) lies, by the
@@ -768,14 +547,6 @@ fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellA
     return smooth_outward(g, f);
 }
 
-// The face of its cell the ground of gradient `g` faces most: its axis, and
-// whether it is the lower side (a ray crossing into it rises along it).
-fn smooth_axis(g: vec3<f32>) -> vec2<u32> {
-    let a = abs(g);
-    let axis = select(select(2u, 1u, a.y > a.z), 0u, a.x > a.y && a.x > a.z);
-    return vec2<u32>(axis, u32(g[axis] > 0.0));
-}
-
 // A hit cell's material from its leaf's (or mid's) two (`pair`: what a
 // walk's hit carries): the surface's with air above it, the subsurface's
 // under other cells. A ray entering by the top face (`from_above`) came
@@ -814,99 +585,6 @@ fn solid_in(e: u32, c: vec3<i32>) -> bool {
     let kind = entry_kind(v);
     if kind == KIND_SOLID { return true; }
     return v.x >= 0 && solid_at(bitcast<u32>(v.x), c);
-}
-
-// Where a ray crossing cell `c` of stored leaf `index` from `a` to `b` (the
-// cell's own coordinates) meets the ground: the share of the way (over 1:
-// it passes), and the face the ground there stands for (`smooth_axis`), the
-// one it entered by (`axis`, `positive`) where it was in the ground already:
-// a side of coarser or finer ground beside.
-struct SmoothHit {
-    share: f32,
-    axis: u32,
-    positive: bool,
-}
-
-fn smooth_enter(index: u32, c: vec3<i32>, a: vec3<f32>, b: vec3<f32>, axis: u32, positive: bool) -> SmoothHit {
-    let cell = smooth_cell(index, c);
-    let from_a = clamp(a, vec3<f32>(0.0), vec3<f32>(1.0));
-    let to_b = clamp(b, vec3<f32>(0.0), vec3<f32>(1.0));
-    let share = smooth_cross(cell, from_a, to_b);
-    if share <= 0.0 || share > 1.0 { return SmoothHit(share, axis, positive); }
-    let face = smooth_axis(smooth_gradient(cell, mix(from_a, to_b, share)));
-    return SmoothHit(share, face.x, face.y == 1u);
-}
-
-// The first solid cell of chunk `slot` along o + t d from t0 to t1, entering
-// through face `axis`; cells [0, 64) across, layers z.
-fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u32, z: vec2<i32>, counted: bool) -> Hit {
-    let root = chunk_meta[slot];
-    // Along an axis it does not move on, a ray never reaches a side.
-    let way = select(d, vec3<f32>(1e-30), d == vec3<f32>(0.0));
-    let inv = 1.0 / way;
-    let o_inv = o * inv;
-    let positive = way > vec3<f32>(0.0);
-    var t = t0;
-    var axis = axis0;
-    var c = clamp(vec3<i32>(floor(o + d * t)), vec3<i32>(0, 0, z.x), vec3<i32>(63, 63, z.y - 1));
-    // The mid node and leaf last read: steps inside them read nothing.
-    var node_at = NONE;
-    var node = vec4<u32>(0u);
-    var first_leaf = 0u;
-    var leaf_at = NONE;
-    var stored = 0u;
-    var leaf = vec2<u32>(0u);
-    for (var n = 0u; n < 512u; n++) {
-        WCOUNT(1)
-        let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
-        var size = 16;
-        if bit64(root.root_occ, m) {
-            if bit64(root.root_full, m) { return Hit(t, c, axis, true, mid_materials[slot * 64u + m] & 0xffffu, positive[axis]); }
-            if m != node_at {
-                node = mids[slot * 64u + m];
-                first_leaf = mid_leaves[slot * 64u + m];
-                node_at = m;
-            }
-            let l = u32(((c.x >> 2u) & 3) + (((c.y >> 2u) & 3) << 2u) + (((c.z >> 2u) & 3) << 4u));
-            size = 4;
-            if bit64(node.xy, l) {
-                if bit64(node.zw, l) { return Hit(t, c, axis, true, mid_materials[slot * 64u + m] & 0xffffu, positive[axis]); }
-                let index = first_leaf + rank64(node.xy & ~node.zw, l);
-                if index != leaf_at {
-                    stored = leaf_at_page(slot, index);
-                    leaf = leaves[stored];
-                    leaf_at = index;
-                }
-                size = 1;
-                if bit64(leaf, u32((c.x & 3) + ((c.y & 3) << 2u) + ((c.z & 3) << 4u))) {
-                    if !SMOOTH {
-                        return Hit(t, c, axis, true, (leaf_materials[stored >> 1u] >> ((stored & 1u) * 16u)) & 0xffffu, positive[axis]);
-                    }
-                    let sides = fma(vec3<f32>(c) + select(vec3<f32>(0.0), vec3<f32>(1.0), positive), inv, -o_inv);
-                    let leave = max(min(min(sides.x, min(sides.y, sides.z)), t1), t);
-                    let from_point = o - vec3<f32>(c);
-                    let h = smooth_enter(stored, c, from_point + d * t, from_point + d * leave, axis, positive[axis]);
-                    if h.share <= 1.0 { return Hit(mix(t, leave, h.share), c, h.axis, true, 0u, h.positive); }
-                }
-            }
-        }
-        // Leave the empty cube of `size` cells holding c.
-        let b = c & vec3<i32>(~(size - 1));
-        let bound = vec3<f32>(b) + select(vec3<f32>(0.0), vec3<f32>(f32(size)), positive);
-        let tt = fma(bound, inv, -o_inv);
-        let tn = min(tt.x, min(tt.y, tt.z));
-        if tn >= t1 { break; }
-        axis = select(select(2u, 1u, tt.y <= tt.z), 0u, tt.x <= tt.y && tt.x <= tt.z);
-        t = max(tn, t);
-        // A cell steps to its neighbour; a cube lands where the ray leaves it.
-        if size != 1 {
-            c = clamp(vec3<i32>(floor(o + d * t)), b, b + vec3<i32>(size - 1));
-        }
-        let step = select(b - vec3<i32>(1), b + vec3<i32>(size), positive);
-        if axis == 0u { c.x = step.x; } else if axis == 1u { c.y = step.y; } else { c.z = step.z; }
-        if any(c < vec3<i32>(0, 0, z.x)) || any(c > vec3<i32>(63, 63, z.y - 1)) { break; }
-    }
-    return Hit(t1, c, axis, false, 0u, false);
 }
 
 // The normal of the ground hit at eye-relative `position` on face `axis`
@@ -1514,11 +1192,9 @@ fn exits_open() -> @location(0) f32 {
 
 // ---- Appearance ----
 
-// Visibility of the voxel mosaic (each cell's own hue and brightness) for a
-// cell `projected` pixels wide: kept down to about half a pixel; TSR
-// averages what is smaller.
-fn mosaic_weight(projected: f32) -> f32 {
-    return smoothstep(0.35, 0.7, projected);
+// A voxel's side (m), for `chunk_look.wgsl`.
+fn voxel_side() -> f32 {
+    return params.planet.y;
 }
 
 // How far a cell of chunk key `key` spanning `projected` pixels is coarser
@@ -1538,52 +1214,12 @@ fn pixel_width(q: vec2<u32>, size: vec2<u32>, t: f32) -> f32 {
     return t * length(pixel_ray(q + vec2<u32>(1u, 0u), size) - pixel_ray(q, size));
 }
 
-// The colour of face `face` of material `m` varied by its patches (409 m and 25.6 m), clumps
-// (6.4 m and 1.6 m, fading below a few pixels) and voxels (`blade`, in
-// [-0.5, 0.5], by `voxel`), at domain point `p` for a pixel `pixel` m wide.
-fn material_albedo(m: u32, face: u32, p: vec3<i32>, blade: f32, pixel: f32, voxel: f32) -> vec3<f32> {
-    let base = face_colour(m, face);
-    let variation = voxel_materials.variation[material_slot(m)];
-    if variation.tints[face].w <= 0.0 { return base; }
-    let broad = f32(noise(p, 15u, 0x3c6ef372u)) / f32(NOISE_ONE);
-    let patches = f32(noise(p, 11u, 0xa54ff53au)) / f32(NOISE_ONE) * clamp((12.8 - pixel) / 6.4, 0.0, 1.0);
-    var clumps = 0.0;
-    if pixel < 3.2 {
-        clumps += 0.35 * f32(noise(p, 9u, 0x510e527fu)) / f32(NOISE_ONE) * clamp((3.2 - pixel) / 1.6, 0.0, 1.0);
-    }
-    if pixel < 0.8 {
-        clumps += 0.3 * f32(noise(p, 7u, 0x9b05688cu)) / f32(NOISE_ONE) * clamp((0.8 - pixel) / 0.4, 0.0, 1.0);
-    }
-    let t = clamp(0.52 + voxel_materials.detail.x * (0.7 * broad + 0.16 * patches + clumps) + voxel_materials.detail.y * blade * voxel, 0.0, 1.0);
-    let dry = base * variation.tints[0].rgb;
-    let middle = base * variation.tints[1].rgb;
-    let lush = base * variation.tints[2].rgb;
-    return select(mix(middle, lush, t * 2.0 - 1.0), mix(dry, middle, t * 2.0), t < 0.5);
-}
-
-fn corner_ao(side1: bool, side2: bool, corner: bool) -> f32 {
-    if side1 && side2 { return 0.0; }
-    return 3.0 - f32(u32(side1) + u32(side2) + u32(corner));
-}
-
 // Whether cell `c` (in chunk `slot`'s cells, possibly past them: then in
 // the drawn chunk of its level there) is solid.
 fn solid_near(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) { return solid_at(slot, c); }
     let at = key.yzw * 64 + c;
     return solid_in(find_entry(vec4<i32>(key.x, at >> vec3<u32>(6u))), at & vec3<i32>(63));
-}
-
-struct SurfaceDetail {
-    ao: f32,
-    bevel: vec2<f32>,
-}
-
-struct NoiseParams {
-    p: vec3<i32>,
-    mosaic: f32,
-    pigment: f32,
-    hue: f32,
 }
 
 fn voxel_noise_params(at: LookPoint, c: CellAxes) -> NoiseParams {
@@ -1647,61 +1283,6 @@ fn leaf_neighbor_mat(
     return select(0u, material_slot(shown), shown != 0u);
 }
 
-// Close-up corner ambient occlusion, edge darkening, and exposed convex micro-bevel
-// for voxels resolved to several pixels on screen.
-fn surface_detail(
-    slot: u32,
-    key: vec4<i32>,
-    cell: vec3<i32>,
-    axis: u32,
-    sign: u32,
-    local: vec3<f32>,
-    pixel_m: f32,
-    projected: f32,
-    smooth_ground: f32,
-) -> SurfaceDetail {
-    if SMOOTH { return SurfaceDetail(1.0, vec2<f32>(0.0)); }
-    let voxel_px = params.planet.y / max(pixel_m, 1e-6);
-    let ao_weight = smoothstep(1.0, 3.0, voxel_px) * smoothstep(0.75, 1.25, projected) * smooth_ground;
-    if ao_weight <= 0.0 {
-        return SurfaceDetail(1.0, vec2<f32>(0.0));
-    }
-    let out_dir = select(-1, 1, sign == 1u);
-    let along = vec3<i32>(select(0, out_dir, axis == 0u), select(0, out_dir, axis == 1u), select(0, out_dir, axis == 2u));
-    let du = vec3<i32>(select(1, 0, axis == 0u), select(0, 1, axis == 0u), 0);
-    let dv = vec3<i32>(0, select(0, 1, axis == 2u), select(1, 0, axis == 2u));
-    let f = cell + along;
-    let s0 = solid_near(slot, key, f - du);
-    let s1 = solid_near(slot, key, f + du);
-    let s2 = solid_near(slot, key, f - dv);
-    let s3 = solid_near(slot, key, f + dv);
-    let c00 = corner_ao(s0, s2, solid_near(slot, key, f - du - dv));
-    let c10 = corner_ao(s1, s2, solid_near(slot, key, f + du - dv));
-    let c01 = corner_ao(s0, s3, solid_near(slot, key, f - du + dv));
-    let c11 = corner_ao(s1, s3, solid_near(slot, key, f + du + dv));
-    let in_cell = clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
-    let uv = vec2<f32>(dot(in_cell, vec3<f32>(du)), dot(in_cell, vec3<f32>(dv)));
-    let a = mix(mix(c00, c10, uv.x), mix(c01, c11, uv.x), uv.y) / 3.0;
-    var ao = mix(1.0, mix(0.42, 1.0, a), ao_weight);
-    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let fade = clamp((projected - 3.0) / 6.0, 0.0, 1.0);
-    ao *= 1.0 - voxel_materials.detail.z * fade * ao_weight * (1.0 - smoothstep(0.0, 0.12, edge));
-    var bevel = vec2<f32>(0.0);
-    if projected > 3.0 && edge < 0.10 {
-        // Expose-bevel only on outer 10% border when both front and side neighbor cells are open air.
-        let ex_u0 = uv.x < 0.10 && !s0 && !solid_near(slot, key, cell - du);
-        let ex_u1 = uv.x > 0.90 && !s1 && !solid_near(slot, key, cell + du);
-        let ex_v0 = uv.y < 0.10 && !s2 && !solid_near(slot, key, cell - dv);
-        let ex_v1 = uv.y > 0.90 && !s3 && !solid_near(slot, key, cell + dv);
-        let bu = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.x)), ex_u0)
-               + select(0.0, 1.0 - smoothstep(0.0, 0.10, 1.0 - uv.x), ex_u1);
-        let bv = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.y)), ex_v0)
-               + select(0.0, 1.0 - smoothstep(0.0, 0.10, 1.0 - uv.y), ex_v1);
-        bevel = vec2<f32>(bu, bv) * (0.25 * fade * ao_weight);
-    }
-    return SurfaceDetail(ao, bevel);
-}
-
 // Renderer-wide debug mode (`params.debug.x` & 0xff): 32 the voxel trace's
 // cost, 34 the levels drawn, 35 the levels over the left half.
 fn debug_mode() -> u32 {
@@ -1761,144 +1342,22 @@ fn voxel_in_cell(cell: vec3<i32>, o: vec3<f32>) -> vec3<f32> {
     return clamp(o - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// A voxel material's surface from the host's scene materials (`chunks::scene`:
-// textures through Helio's material table); `valid` is false where the host
-// maps none, or draws without them.
-struct VoxelSceneSurface {
-    // Its base colour texture over the texture's own mean: what it adds to
-    // the face's colour (`VoxelFace`).
-    relief: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    emissive: vec3<f32>,
-    // In the face's texture frame (x along u, y against v, z out).
-    normal: vec3<f32>,
-    occlusion: f32,
-    swash: vec3<f32>,
-    // How high the ground stands there, 0 to 1 (`height_share`): the base
-    // colour texture's alpha, 1 in a texture without heights.
-    height: f32,
-    valid: bool,
-}
-
-SCENE_MATERIALS
-
-// Shading normal `n` bent by texture normal `t` (in the face's texture
-// frame: `voxel_scene_surface`) on a face along `axis` of a cell of axes `c`:
-// the texture's u and up directions there (cell axes, as `voxel_scene_surface`
-// lays textures on faces), made perpendicular to `n`.
-fn textured_normal(n: vec3<f32>, t: vec3<f32>, c: CellAxes, axis: u32) -> vec3<f32> {
-    if t.z >= 0.9999 { return n; }
-    // u, and up the texture (against v): x and -y on a top or bottom; y or
-    // x and up (z) on the sides.
-    var u = c.m0;
-    var up = -c.m1;
-    if axis == 0u {
-        u = c.m1;
-        up = c.m2;
-    } else if axis == 1u {
-        up = c.m2;
-    }
-    let tu = normalize(u - n * dot(n, u));
-    var tv = cross(n, tu);
-    tv *= select(-1.0, 1.0, dot(tv, up) >= 0.0);
-    return normalize(tu * t.x + tv * t.y + n * t.z);
-}
-
-// What a material looks like on a face: the host's scene material there
-// (`voxel_scene_surface`), else the voxel material's own colour, varied.
-struct Look {
-    albedo: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    occlusion: f32,
-    emissive: vec3<f32>,
-    transmitted: vec3<f32>,
-    normal: vec3<f32>,
-    swash: vec3<f32>,
-    // `VoxelSceneSurface::height`.
-    height: f32,
-    // Whether the scene's material gave it (it differs by the face).
-    textured: bool,
-}
-
-// Where a look is taken: cell `cell` of its chunk, the point in the chunk's
-// cells (`local`) and in the cell, eye-relative `position`, seen by a
-// footprint `pixel_m` wide.
-struct LookPoint {
-    cell: vec3<i32>,
-    level: u32,
-    base_cell: vec3<i32>,
-    in_cell: vec3<f32>,
-    local: vec3<f32>,
-    position: vec3<f32>,
-    world_xz: vec2<f32>,
-    pixel_m: f32,
-    slant: f32,
-    projected: f32,
-    smooth_ground: f32,
-}
-
-fn material_look(m: u32, axis: u32, sign: u32, at: LookPoint, shading: vec3<f32>, c: CellAxes) -> Look {
-    let face = face_of(axis, sign);
-    let scene = voxel_scene_surface(m, face, axis, at.level, at.base_cell, at.in_cell, at.pixel_m, at.slant, at.world_xz);
-    let row = slot_material(m);
-    let np = voxel_noise_params(at, c);
-    if scene.valid {
-        // The texture's relief over the face's colour as everything else has
-        // it (its patches over the land; the voxels' pigment is the
-        // texture's job): past the last mip they are the same colour.
-        let textured = min(material_albedo(m, face, np.p, 0.0, at.pixel_m, 0.0) * scene.relief, vec3<f32>(1.0));
-        return Look(textured, scene.roughness, scene.metallic, scene.occlusion, scene.emissive,
-            material_transmitted(row, textured), textured_normal(shading, scene.normal, c, axis), scene.swash, scene.height, true);
-    }
-    let albedo = material_albedo(m, face, np.p, np.hue, at.pixel_m, np.mosaic) * np.pigment;
-    let base = row.base_color.rgb;
-    let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
-    return Look(albedo, row.roughness_metallic.x, clamp(row.roughness_metallic.y, 0.0, 1.0), 1.0, emissive,
-        material_transmitted(row, albedo), shading, scene.swash, 1.0, false);
-}
-
-// `a` and share `w` of `b`.
-fn look_mix(a: Look, b: Look, w: f32) -> Look {
-    return Look(mix(a.albedo, b.albedo, w), mix(a.roughness, b.roughness, w), mix(a.metallic, b.metallic, w),
-        mix(a.occlusion, b.occlusion, w), mix(a.emissive, b.emissive, w), mix(a.transmitted, b.transmitted, w),
-        normalize(mix(a.normal, b.normal, w)), mix(a.swash, b.swash, w), mix(a.height, b.height, w), a.textured || b.textured);
-}
-
-// How deep two materials' textures reach into each other where they meet,
-// as a share of their height.
-const HEIGHT_BLEND: f32 = 0.25;
-
-// Share `w` of a material of height `b` over one of height `a` (0 to 1,
-// `VoxelSceneSurface`): the higher ground of the two shows, stones standing
-// out of the sand around them. Without heights (1), `w`.
-fn height_share(a: f32, b: f32, w: f32) -> f32 {
-    if a >= 1.0 && b >= 1.0 { return w; }
-    let ha = a + 1.0 - w;
-    let hb = b + w;
-    let floor_height = max(ha, hb) - HEIGHT_BLEND;
-    let wa = max(ha - floor_height, 0.0);
-    let wb = max(hb - floor_height, 0.0);
-    return wb / (wa + wb);
-}
-
 // Material `m` on smooth ground of normal `shading`: its textures laid
 // along each cell axis the ground faces, blended by how much it does.
-fn draped_look(m: u32, at: LookPoint, shading: vec3<f32>, c: CellAxes) -> Look {
+fn draped_look(m: u32, at: LookPoint, np: NoiseParams, shading: vec3<f32>, c: CellAxes) -> Look {
     let along = vec3<f32>(dot(normalize(c.m0), shading), dot(normalize(c.m1), shading), dot(normalize(c.m2), shading));
     // Nothing of an axis past 60 degrees from it, where its textures stretch
     // to twice their length.
     var share = max(abs(along) - 0.5, vec3<f32>(0.0));
     share *= share;
     let first = smooth_axis(along).x;
-    var look = material_look(m, first, u32(along[first] > 0.0), at, shading, c);
+    var look = material_look(m, first, u32(along[first] > 0.0), at, np, shading, c);
     if !look.textured { return look; }
     var sum = share[first];
     for (var axis = 0u; axis < 3u; axis++) {
         if axis == first || share[axis] <= 0.02 * share[first] { continue; }
         sum += share[axis];
-        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, shading, c), share[axis] / sum);
+        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, np, shading, c), share[axis] / sum);
     }
     return look;
 }
@@ -1929,6 +1388,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
     let at = LookPoint(cell, u32(key_level(key.x)) & 31u, key.yzw * 64 + cell, voxel_in_cell(cell, local), local, position,
         to_world(position).xz, pixel_m, slant, projected, smooth_ground);
+    let np = voxel_noise_params(at, c);
     var look: Look;
     if SMOOTH {
         var other = base_mat;
@@ -1940,13 +1400,13 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
             other = material_slot(mixed.other);
             share = mixed.share;
         }
-        look = draped_look(base_mat, at, shading, c);
+        look = draped_look(base_mat, at, np, shading, c);
         if share > 0.01 && other != base_mat {
-            let over = draped_look(other, at, shading, c);
+            let over = draped_look(other, at, np, shading, c);
             look = look_mix(look, over, height_share(look.height, over.height, share));
         }
     } else {
-        look = material_look(base_mat, axis, sign, at, shading, c);
+        look = material_look(base_mat, axis, sign, at, np, shading, c);
     }
     var albedo = look.albedo;
     var roughness = look.roughness;

@@ -49,11 +49,11 @@ pub fn texture_capacity(device: &wgpu::Device) -> Option<u32> {
         .then_some(binding.max_textures as u32)
 }
 
-/// The lines of chunk_draw.wgsl the scene materials replace: no scene surface,
+/// The lines of chunk_look.wgsl the scene materials replace: no scene surface,
 /// and no demand to note for one (`scene_demand`: a block of 4 and no sweep).
 pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), 1.0, false);\n}\nfn voxel_scene_demand(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {}\nfn voxel_demand_block() -> u32 { return 4u; }";
 
-/// chunk_draw.wgsl with the scene materials spliced in for a texture table
+/// The draw source with the scene materials spliced in for a texture table
 /// of `capacity` entries, their texture demand note (`texture_demand.wgsl`:
 /// only `scene_demand` calls it) and Helio's specular anti-aliasing, which
 /// they shade normal maps with.
@@ -204,12 +204,12 @@ mod tests {
     }
 
     #[test]
-    fn scene_source_replaces_chunk_draw_stub() {
-        let draw = include_str!("../../shaders/chunk_draw.wgsl").replace("\r\n", "\n");
+    fn scene_source_replaces_the_stub() {
+        let draw = include_str!("../../shaders/chunk_look.wgsl").replace("\r\n", "\n");
         let stub = super::STUB;
         assert!(
             draw.contains("SCENE_MATERIALS"),
-            "chunk_draw.wgsl must contain SCENE_MATERIALS placeholder"
+            "chunk_look.wgsl must contain SCENE_MATERIALS placeholder"
         );
         let with_stub = draw.replace("SCENE_MATERIALS", stub);
         assert!(with_stub.contains(stub));
