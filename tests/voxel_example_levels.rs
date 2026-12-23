@@ -299,3 +299,47 @@ fn the_asteroids_level_is_a_field_the_camera_looks_at() {
         "the camera is {away} m away"
     );
 }
+
+/// Each stands until its post is dug, and then all it held up falls.
+#[test]
+fn what_stands_on_a_post_in_the_falling_level_falls_with_it() {
+    use helio_voxel_world::{Brush, BrushOp, BrushShape};
+
+    let (level, _) = level("voxel_falling");
+    let (terrain, component) = level
+        .query::<&VoxelTerrainComponent>()
+        .next()
+        .expect("a terrain");
+    let planet = voxel_component::world::terrain_world(&level, terrain).unwrap();
+    let dig = |center: [f64; 3], radius: f64| Brush {
+        center,
+        radius,
+        shape: BrushShape::Cube,
+        op: BrushOp::Remove,
+        material: 0,
+        height: 0.0,
+    };
+    let volume = |metres: f64| (metres / component.voxel_size.powi(3)) as u64;
+    // A cube of 4 m, the tree's crown and a ball of 3 m, on one post each.
+    for (post, holds) in [
+        ([-10.0, 2.5, -26.0], volume(64.0)),
+        ([8.0, 2.0, -17.0], volume(20.0)),
+        ([-22.0, 1.0, -22.0], volume(14.0)),
+    ] {
+        let near = dig([post[0], post[1], post[2] - 0.9], 0.4);
+        assert!(planet.loose_after(&near, 1 << 18).is_empty(), "{post:?}");
+        let mut dug = (*planet).clone();
+        let dig = dig(post, 0.6);
+        dug.apply(dig).unwrap();
+        let pieces = dug.loose_after(&dig, component.largest_piece.into());
+        assert_eq!(pieces.len(), 1, "{post:?}");
+        assert!(pieces[0].cells > holds, "{post:?}: {}", pieces[0].cells);
+    }
+    // The bridge is held by its other end.
+    let mut dug = (*planet).clone();
+    for (x, falls) in [(0.0, false), (14.0, true)] {
+        let dig = dig([x, 2.0, -26.0], 0.6);
+        dug.apply(dig).unwrap();
+        assert_eq!(!dug.loose_after(&dig, 1 << 18).is_empty(), falls, "{x}");
+    }
+}
