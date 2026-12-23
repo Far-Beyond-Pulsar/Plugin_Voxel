@@ -41,6 +41,7 @@ use helio_pass_voxel_planet::queries::WorldQueries;
 use helio_pass_voxel_planet::terrain::{TerrainAppearance, material};
 use helio_pass_voxel_planet::{Brush, Planet, VoxelVolume};
 use helio_voxel_data::VoxelEditJournal;
+use pulsar_scene_model::shown::is_shown;
 use pulsar_scenedb::{Entity, World};
 
 use crate::sync::VoxelWorldSync;
@@ -184,7 +185,7 @@ pub struct TerrainWorld {
     requests: BuildTx,
     results: Mutex<mpsc::Receiver<Landed>>,
     /// Brick queries over the world shown, made with the first world built.
-    queries: OnceLock<WorldQueries>,
+    queries: OnceLock<Arc<WorldQueries>>,
     /// What the drawn world is asked, and its inbox.
     asked: Mutex<Asked>,
     answers: Arc<VolumeAnswers>,
@@ -416,6 +417,11 @@ impl TerrainWorld {
     /// Brick queries over the world shown (exact cells and ray walks near
     /// a focus, answered by worker threads); `None` before the first world.
     pub fn queries(&self) -> Option<&WorldQueries> {
+        self.shared_queries().map(Arc::as_ref)
+    }
+
+    /// [`Self::queries`], for whoever keeps them.
+    pub(crate) fn shared_queries(&self) -> Option<&Arc<WorldQueries>> {
         self.queries.get()
     }
 
@@ -497,9 +503,8 @@ impl TerrainWorld {
                     match self.queries.get() {
                         Some(queries) => queries.publish(world.planet.clone()),
                         None => {
-                            let _ = self
-                                .queries
-                                .set(WorldQueries::new(world.planet.clone(), QUERY_THREADS));
+                            let queries = WorldQueries::new(world.planet.clone(), QUERY_THREADS);
+                            let _ = self.queries.set(Arc::new(queries));
                         }
                     }
                     state.shown = Some(Arc::new(world));
@@ -820,7 +825,7 @@ impl pulsar_scenedb::Subsystem for VoxelWorlds {
 }
 
 /// The scene's voxel worlds as the voxel pass draws them
-/// ([`helio_pass_voxel_planet::engine::VOXEL_FRAME`]): every enabled, visible terrain with a built world,
+/// ([`helio_pass_voxel_planet::engine::VOXEL_FRAME`]): every enabled, shown terrain with a built world,
 /// its look and its requests, and the direction towards the scene's sun.
 /// `None` when it has none.
 fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<PlanetFrame>> {
@@ -830,10 +835,7 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
             continue;
         }
         let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-        if world
-            .get::<pulsar_scene_model::Visibility>(owner)
-            .is_some_and(|v| !v.visible)
-        {
+        if !is_shown(world, owner) {
             continue;
         }
         let Some(runtime) = VoxelTerrainRuntime::of(world, entity) else {
@@ -881,15 +883,12 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
 /// Direction towards the scene's directional light, which the deferred
 /// lighting multiplies by the terrain's traced visibility: the opposite of
 /// the direction it travels, its owner's rotation of -Y. The light must be
-/// lit the way the scene join lights it: enabled, and its owner visible.
+/// lit the way the scene join lights it: enabled, and its owner shown.
 pub fn scene_sun(world: &World) -> Option<Vec3> {
     // The level's suns by name (`crate::others`): voxel links no light type.
     let owner = crate::others::suns(world).into_iter().find_map(|sun| {
         let owner = pulsar_scene_model::attachments::owner_of(world, sun)?;
-        world
-            .get::<pulsar_scene_model::Visibility>(owner)
-            .is_none_or(|visibility| visibility.visible)
-            .then_some(owner)
+        is_shown(world, owner).then_some(owner)
     })?;
     let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)?;
     let rotation = glam::Quat::from_euler(
