@@ -5,8 +5,8 @@ use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
 use pulsar_world_registry::SceneSubsystemRegistration;
-use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
 use voxel_component::runtime::VoxelWorlds;
+use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
 /// Everything the voxel plugin registers for a game.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -62,11 +62,9 @@ mod tests {
             "features: {:?}",
             features.ids()
         );
-        assert!(
-            pulsar_settings::project::rendering::groups()
-                .iter()
-                .any(|group| std::ptr::eq(*group, &helio_pass_voxel_planet::settings::VOXELS))
-        );
+        assert!(pulsar_settings::project::rendering::groups()
+            .iter()
+            .any(|group| std::ptr::eq(*group, &helio_pass_voxel_planet::settings::VOXELS)));
     }
 
     /// The plugin names the terrain's materials for every ground-material
@@ -89,10 +87,9 @@ mod tests {
             .into_iter()
             .filter(|summary| summary.origin == pulsar_plugins::origin!())
             .collect();
-        assert!(
-            ours.iter()
-                .any(|summary| summary.category == "component.class")
-        );
+        assert!(ours
+            .iter()
+            .any(|summary| summary.category == "component.class"));
         for summary in &ours {
             assert_eq!(
                 pulsar_plugins::plugin_of(summary.origin).map(|plugin| plugin.id.as_str()),
