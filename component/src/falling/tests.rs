@@ -7,7 +7,6 @@ use pulsar_scene_model::{NewInstance, Transform, attachments};
 use pulsar_scenedb::replication::SharedChangeTracker;
 
 use super::*;
-use crate::VoxelTerrainLayersComponent;
 use crate::runtime::{VoxelTerrainRuntime, VoxelWorlds};
 use helio_voxel_world::terrain::material::STONE;
 
@@ -28,17 +27,25 @@ fn cube(center: [f64; 3], radius: f64, op: VoxelBrushOp) -> VoxelBrushEdit {
     }
 }
 
-/// A block of stone 2 m wide, from 3 m to 5 m, on a stem of 1 m, on ground
-/// that is level at 2 m.
+/// The ground is the generator's own, whose top is between these heights here.
+const GROUND: [f64; 2] = [-3.0, 2.0];
+
+/// Cubes of `radius` from in the ground up to `top`, on one another.
+fn stem(at: [f64; 2], radius: f64, top: f64) -> impl Iterator<Item = VoxelBrushEdit> {
+    let count = ((top - GROUND[0]) / (2.0 * radius)).ceil() as i32;
+    (0..count).map(move |n| {
+        let y = top - radius - f64::from(n) * 2.0 * radius;
+        cube([at[0], y, at[1]], radius, VoxelBrushOp::Add)
+    })
+}
+
+/// A block of stone 2 m wide, from 3 m to 5 m, on a stem of 1 m.
 fn block() -> VoxelTerrainComponent {
     let mut terrain = VoxelTerrainComponent::plane(256.0);
     terrain.voxel_size = 0.25;
     terrain.edits.extend(
         0,
-        [
-            cube([0.0, 2.5, 0.0], 0.5, VoxelBrushOp::Add),
-            cube([0.0, 4.0, 0.0], 1.0, VoxelBrushOp::Add),
-        ],
+        stem([0.0, 0.0], 0.5, 3.0).chain([cube([0.0, 4.0, 0.0], 1.0, VoxelBrushOp::Add)]),
     );
     terrain
 }
@@ -53,12 +60,8 @@ impl Scene {
         world.attach_change_tracker(SharedChangeTracker::new());
         let object = world.spawn();
         world.insert(object, Transform::default());
-        let mut spawn = |class: &str| {
-            attachments::spawn_instance(&mut world, object, NewInstance::new(class)).unwrap()
-        };
-        let layers = spawn("VoxelTerrainLayersComponent");
-        let terrain = spawn("VoxelTerrainComponent");
-        world.insert(layers, VoxelTerrainLayersComponent::flat(2.0));
+        let instance = NewInstance::new("VoxelTerrainComponent");
+        let terrain = attachments::spawn_instance(&mut world, object, instance).unwrap();
         world.insert(terrain, component);
         let mut scene = Self {
             world,
@@ -256,7 +259,10 @@ fn a_piece_breaks_where_it_is_dug_and_comes_back_with_the_level() {
     let places = |scene: &Scene| {
         let state = scene.fallen();
         let state = state.state();
-        let mut places: Vec<_> = state.there().filter_map(|n| state.bodies.origin(n)).collect();
+        let mut places: Vec<_> = state
+            .there()
+            .filter_map(|n| state.bodies.origin(n))
+            .collect();
         places.sort_by(|a, b| a.position.y.total_cmp(&b.position.y));
         places
     };
@@ -270,28 +276,23 @@ fn a_piece_breaks_where_it_is_dug_and_comes_back_with_the_level() {
 fn what_is_small_drops_and_is_gone_and_only_so_many_pieces_stay() {
     let mut terrain = block();
     // Crumbs of a voxel on stalks of one, and a row of small blocks on stems.
-    let ground = 2.0 + 0.125;
+    let crumb = GROUND[1] + 0.625;
     for n in 0..4 {
         let x = 6.0 + f64::from(n) * 2.0;
-        for up in 0..3 {
-            let at = [x + 0.125, ground + f64::from(up) * 0.25, 0.125];
-            terrain.edits.push(0, cube(at, 0.1, VoxelBrushOp::Add));
-        }
-        terrain
-            .edits
-            .push(0, cube([x, 3.0, 6.0], 0.5, VoxelBrushOp::Add));
-        terrain
-            .edits
-            .push(0, cube([x, 2.25, 6.0], 0.25, VoxelBrushOp::Add));
+        let stalk = stem([x + 0.125, 0.125], 0.125, crumb + 0.125);
+        terrain.edits.extend(0, stalk);
+        terrain.edits.extend(0, stem([x, 6.0], 0.25, 2.5));
+        let small = cube([x, 3.0, 6.0], 0.5, VoxelBrushOp::Add);
+        terrain.edits.push(0, small);
     }
     terrain.most_pieces = 3;
     let mut scene = Scene::new(terrain);
     scene.play();
     for n in 0..4 {
         let x = 6.0 + f64::from(n) * 2.0;
-        scene.dig([x + 0.125, ground + 0.25, 0.125], 0.1);
+        scene.dig([x + 0.125, crumb - 0.25, 0.125], 0.1);
         assert_eq!(scene.fallen().state().shards.len(), 1, "crumb {n}");
-        assert!(!scene.solid([x + 0.125, ground + 0.5, 0.125]));
+        assert!(!scene.solid([x + 0.125, crumb, 0.125]));
         for _ in 0..95 {
             scene.frame();
         }
