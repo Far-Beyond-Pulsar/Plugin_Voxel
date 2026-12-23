@@ -30,6 +30,11 @@ An edit is in the queries a few milliseconds after it is made; until then a
 block answers that it is loading and the old surface stays. A body never
 moves into ground that has not been read yet: the simulation waits for it.
 
+Navigation asks `footing` instead: the solid runs of each column with what
+grows and lies on the ground (`Planet::solid_runs_with`, whose `Standing` lists
+an area's features once). It reads the world itself, so it needs no resident
+bricks and answers right after an edit.
+
 Tests: `src/skin.rs` (rays against the triangles and the world, on a face and
 over a cube edge), `component/src/solids.rs` (a turned and moved planet, before
 and after a dig), and Pulsar-Native's `plugins/installed/tests/voxel_physics.rs`
