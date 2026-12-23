@@ -7,6 +7,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use engine_fs::virtual_fs;
 use helio_component::asset_component::load_asset_now;
 use helio_mats::asset::{MATERIAL_ASSET_KIND, MaterialPayload, SurfaceValues};
 use materials_plugin as _;
@@ -122,7 +123,9 @@ fn the_pinned_images_into_a_project() {
     let images = folder("VOXEL_GROUND_TEXTURES");
     let files = FILES
         .iter()
-        .map(|file| std::fs::read(images.join(file.url.rsplit('/').next().unwrap())).unwrap())
+        .map(|file| {
+            virtual_fs::read_file(&images.join(file.url.rsplit('/').next().unwrap())).unwrap()
+        })
         .collect();
     install(&folder("VOXEL_GROUND_PROJECT"), files);
 }
