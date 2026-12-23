@@ -1,6 +1,6 @@
 //! Searchable terrain-material palette. Selection and tool activation are explicit.
 
-use super::super::state::{MATERIALS, VoxelSculptDomain, VoxelSculptMode as Mode};
+use super::super::state::{VoxelSculptDomain, VoxelSculptMode as Mode, terrain_materials};
 use super::panel::VoxelSculptPanel;
 use gpui::*;
 use rust_i18n::t;
@@ -11,26 +11,27 @@ use ui::{
     input::TextInput,
     v_flex,
 };
+use voxel_component::VoxelMaterial;
+use voxel_component::materials::{name_of, offered};
+use voxel_component::world::material;
 
-pub(super) fn material_label(id: u32) -> String {
-    let Some(name) = voxel_component::world::material::NAMES.get(id.saturating_sub(1) as usize)
-    else {
-        return String::new();
-    };
+/// What material `id` is called on a terrain with the list `materials`: a
+/// built-in one in the editor's language, one of its own by its name there.
+pub(super) fn material_label(materials: &[VoxelMaterial], id: u32) -> String {
+    let name = name_of(materials, id);
+    if id >= material::COUNT {
+        return name;
+    }
     let key = format!("LevelEditor.VoxelPanel.{name}");
     let label = t!(key.as_str()).to_string();
     // Untranslated: the engine's own name.
-    if label == key {
-        name.to_string()
-    } else {
-        label
-    }
+    if label == key { name } else { label }
 }
 
-/// The material's base colour in the engine's built-in appearance.
-/// Lighting and procedural texture variation are intentionally absent in these chips.
-pub(super) fn material_color(id: u32) -> Hsla {
-    let [r, g, b] = voxel_component::world::material_colour(id)
+/// The material's base colour on that terrain.
+/// Lighting, textures and patches are intentionally absent in these chips.
+pub(super) fn material_color(materials: &[VoxelMaterial], id: u32) -> Hsla {
+    let [r, g, b] = voxel_component::world::material_colour(materials, id)
         .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
     rgb((r << 16) | (g << 8) | b).into()
 }
@@ -42,6 +43,7 @@ impl VoxelSculptPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let materials = terrain_materials(&self.state.read());
         let favorite = brush.is_favorite(brush.material);
         let favorite_button = Button::new("voxel_favorite_material")
             .label(
@@ -77,7 +79,7 @@ impl VoxelSculptPanel {
                         div()
                             .size(px(42.))
                             .rounded(px(4.))
-                            .bg(material_color(brush.material)),
+                            .bg(material_color(&materials, brush.material)),
                     )
                     .child(
                         v_flex()
@@ -86,7 +88,7 @@ impl VoxelSculptPanel {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(material_label(brush.material)),
+                                    .child(material_label(&materials, brush.material)),
                             )
                             .child(
                                 div()
@@ -138,9 +140,9 @@ impl VoxelSculptPanel {
             .to_lowercase();
         let mut palette = h_flex().w_full().flex_wrap().gap_1();
         let mut count = 0;
-        for id in MATERIALS {
-            let label = material_label(id);
-            let engine_name = voxel_component::world::material::NAMES[(id - 1) as usize];
+        for id in offered(&materials) {
+            let label = material_label(&materials, id);
+            let engine_name = name_of(&materials, id);
             let favorite = brush.is_favorite(id);
             if self.favorites_only && !favorite {
                 continue;
@@ -175,7 +177,7 @@ impl VoxelSculptPanel {
                             .w_full()
                             .h(px(26.))
                             .rounded(px(3.))
-                            .bg(material_color(id)),
+                            .bg(material_color(&materials, id)),
                     )
                     .child(
                         div()

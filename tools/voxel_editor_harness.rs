@@ -75,6 +75,7 @@ use fog_plugin as _;
 use foliage_plugin as _;
 use gi_plugin as _;
 use lights_plugin as _;
+use materials_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
 

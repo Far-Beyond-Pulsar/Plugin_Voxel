@@ -4728,7 +4728,7 @@ fn sun_rays_against_cpu(
         detail: [0.3, 0.4, 0.08, 0.0],
         ..Default::default()
     };
-    world.chunks.set_appearance(VolumeId(0), &appearance);
+    world.chunks.set_appearance(VolumeId(0), &appearance, &[]);
     world.chunks.set_sun_angular_radius(0.0);
     let hits = world.settle(gpu, planet, view);
     let low = 10f64.to_radians();
@@ -5260,7 +5260,7 @@ fn terrain_traces_stream_rays() {
     appearance.materials[material::BRICK as usize].emission = 3.0;
     appearance.materials[material::BRICK as usize].transmission = 0.4;
     let mut world = ray_world(gpu, &planet);
-    world.chunks.set_appearance(VolumeId(0), &appearance);
+    world.chunks.set_appearance(VolumeId(0), &appearance, &[]);
     world.settle(gpu, &planet, &view);
     // Helio's frame origin is snapped near the eye, not at it.
     let frame = eye + DVec3::new(3.75, -1.5, 2.25);
@@ -5826,7 +5826,7 @@ fn rays_pass_coarse_cells_that_let_light_through() {
     for m in appearance.materials.iter_mut() {
         m.transmission = 0.5;
     }
-    world.chunks.set_appearance(VolumeId(0), &appearance);
+    world.chunks.set_appearance(VolumeId(0), &appearance, &[]);
     world.settle(gpu, &planet, &view);
     let (hits, _) =
         common::trace_stream(gpu, &world.chunks, RayClass::Nearest, frame, &rays, None, 0);
@@ -6115,7 +6115,7 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
     appearance.materials[material::BRICK as usize].emission = 3.0;
     appearance.materials[material::BRICK as usize].transmission = 0.4;
     let mut world = ray_world(gpu, &planet);
-    world.chunks.set_appearance(VolumeId(0), &appearance);
+    world.chunks.set_appearance(VolumeId(0), &appearance, &[]);
     let hits = world.settle(gpu, &planet, &view);
     let [w, h] = view.size;
     let texture = |format: wgpu::TextureFormat| {
@@ -7919,7 +7919,7 @@ fn a_rebuilt_pass_keeps_the_world_unless_its_capacity_changed() {
 /// (unclamped: a texture too coarse says so with a negative level).
 #[test]
 fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_them() {
-    use helio_pass_voxel_planet::chunks::scene::{SceneMaterialInputs, VoxelMaterialMap, SLOTS};
+    use helio_pass_voxel_planet::chunks::scene::SceneMaterialInputs;
 
     const BIAS: i64 = 16;
     const UNSEEN: u32 = u32::MAX;
@@ -7941,11 +7941,11 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
 
     let (materials, views, sampler) = scene_textures(gpu);
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
-    let mut map = VoxelMaterialMap::default();
-    for material in 0..SLOTS as u32 {
-        map.set(material, 0, 0, 0, 0.0);
-    }
-    world.chunks.set_material_map(&map);
+    world.chunks.set_appearance(
+        VolumeId(0),
+        &planet.field().appearance(),
+        &every_material_shows(0),
+    );
     let entries = helio_mats::create_identity_entries(&gpu.device, view_refs.len().max(1));
     let graph_textures = helio_mats::create_empty_graph_textures(&gpu.device);
     let inputs = || SceneMaterialInputs {
@@ -8002,7 +8002,7 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
             Some(inputs()),
         );
         gpu.queue.submit([encoder.finish()]);
-        assert!(recorded, "a settled world with a material map records");
+        assert!(recorded, "a settled world showing scene materials records");
     }
     let words = read_words(gpu, &demand);
 
@@ -8032,6 +8032,19 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
     );
     assert_eq!(words[0], UNSEEN, "the fallback slot is no face's texture");
     assert_eq!(words[2], UNSEEN, "a loaded texture no face uses is unseen");
+}
+
+/// Every voxel material's faces showing scene material row `row`, a texture a
+/// voxel.
+fn every_material_shows(row: u32) -> Vec<helio_pass_voxel_planet::engine::MaterialTextures> {
+    use helio_pass_voxel_planet::engine::{MaterialFace, MaterialTextures, MATERIALS};
+    (0..MATERIALS as u32)
+        .map(|material| MaterialTextures {
+            material,
+            faces: [MaterialFace { row, colour: None }; 3],
+            tile_m: 0.0,
+        })
+        .collect()
 }
 
 /// The scene's materials of the texture demand tests: one row whose base colour
@@ -8096,7 +8109,7 @@ fn scene_textures(gpu: &Gpu) -> (wgpu::Buffer, Vec<wgpu::TextureView>, wgpu::Sam
 #[test]
 #[ignore = "a measurement"]
 fn scene_demand_cost() {
-    use helio_pass_voxel_planet::chunks::scene::{SceneMaterialInputs, VoxelMaterialMap, SLOTS};
+    use helio_pass_voxel_planet::chunks::scene::SceneMaterialInputs;
 
     let Some(gpu) = common::bindless_gpu() else {
         return;
@@ -8138,11 +8151,11 @@ fn scene_demand_cost() {
     for size in [[320u32, 180], [480, 270], [640, 360]] {
         let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
         let mut world = World::new(gpu, &planet);
-        let mut map = VoxelMaterialMap::default();
-        for material in 0..SLOTS as u32 {
-            map.set(material, 0, 0, 0, 0.0);
-        }
-        world.chunks.set_material_map(&map);
+        world.chunks.set_appearance(
+            VolumeId(0),
+            &planet.field().appearance(),
+            &every_material_shows(0),
+        );
         world.settle(gpu, &planet, &view);
         let entries = helio_mats::create_identity_entries(&gpu.device, view_refs.len().max(1));
         let graph_textures = helio_mats::create_empty_graph_textures(&gpu.device);

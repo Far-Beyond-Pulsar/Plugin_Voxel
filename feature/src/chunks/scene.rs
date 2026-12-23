@@ -1,52 +1,17 @@
 //! Voxel materials drawn with the host's scene materials.
 //!
-//! A host that owns Helio's material table (scene `MaterialRow` rows
-//! and the descriptor-indexed texture table) maps each voxel material id to
-//! scene material rows, one for the top, side and bottom faces. The publish
-//! stage then textures the terrain with those materials instead of the
-//! flat appearance table's colours, so voxel terrain shades like any other
-//! Helio surface (and graph-compiled materials flow through the same rows).
+//! Each voxel material's top, side and bottom may show a row of Helio's
+//! material table (scene `MaterialRow` rows and the descriptor-indexed
+//! texture table), which its volume names
+//! ([`crate::engine::MaterialTextures`], published with the volume). The
+//! publish stage then textures the terrain with those materials over the
+//! faces' mean colours, so voxel terrain shades like any other Helio
+//! surface (and graph-compiled materials flow through the same rows), and
+//! what shades it without textures (global illumination, foliage's ground,
+//! the far ground) agrees with it.
 //!
-//! Only on devices with texture binding arrays: elsewhere the map is
-//! ignored and the flat appearance is drawn.
-
-use bytemuck::{Pod, Zeroable};
-
-/// Voxel material slots (`engine::MATERIALS`).
-pub const SLOTS: usize = crate::terrain::MATERIALS;
-
-/// No scene material: the flat appearance colour.
-pub const NO_MATERIAL: u32 = u32::MAX;
-
-/// Which scene material rows each voxel material shows on its faces, and
-/// how large its textures are in the world.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct VoxelMaterialMap {
-    /// Per voxel material: scene material rows of its top, side and bottom
-    /// faces (`NO_MATERIAL`: flat), and the side of a texture in the world
-    /// (metres, f32 bits; 0: one voxel).
-    pub faces: [[u32; 4]; SLOTS],
-}
-
-impl Default for VoxelMaterialMap {
-    fn default() -> Self {
-        Self {
-            faces: [[NO_MATERIAL; 4]; SLOTS],
-        }
-    }
-}
-
-impl VoxelMaterialMap {
-    /// Voxel material `material` shows scene material rows `top`, `side`
-    /// and `bottom`, a texture spanning `tile_m` metres (to the nearest
-    /// whole number of voxels; 0: one voxel, a block's face). Textures run
-    /// on across voxels, so a world of small voxels shows its surfaces at
-    /// their size, not a texture a voxel.
-    pub fn set(&mut self, material: u32, top: u32, side: u32, bottom: u32, tile_m: f32) {
-        self.faces[material as usize % SLOTS] = [top, side, bottom, tile_m.max(0.0).to_bits()];
-    }
-}
+//! Only on devices with texture binding arrays: elsewhere the faces' mean
+//! colours are drawn.
 
 /// A frame's scene material resources, borrowed from the host's context.
 #[derive(Clone, Copy)]
@@ -73,11 +38,6 @@ pub struct SceneMaterialInputs<'a> {
     pub version: (u64, u64),
 }
 
-/// How a host reads this frame's scene materials from its pass context.
-pub type SceneMaterialSource = Box<
-    dyn for<'b> Fn(&helio_core::PassContext<'b>) -> Option<SceneMaterialInputs<'b>> + Send + Sync,
->;
-
 /// Texture table entries a device's binding arrays hold (the materials'
 /// table, `helio_mats::MaterialBindingConfig`), or none where it has no
 /// descriptor indexing.
@@ -91,7 +51,7 @@ pub fn texture_capacity(device: &wgpu::Device) -> Option<u32> {
 
 /// The lines of chunk_draw.wgsl the scene materials replace: no scene surface,
 /// and no demand to note for one (`scene_demand`: a block of 4 and no sweep).
-pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), false);\n}\nfn voxel_scene_demand(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {}\nfn voxel_demand_block() -> u32 { return 4u; }";
+pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), 1.0, false);\n}\nfn voxel_scene_demand(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {}\nfn voxel_demand_block() -> u32 { return 4u; }";
 
 /// chunk_draw.wgsl with the scene materials spliced in for a texture table
 /// of `capacity` entries, their texture demand note (`texture_demand.wgsl`:
@@ -136,7 +96,7 @@ pub(crate) fn layout_entries(capacity: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
         },
         count: None,
     };
-    let mut entries = vec![storage(0), storage(1)];
+    let mut entries = vec![storage(1)];
     table_binding(capacity).append_layout_entries(&mut entries, 2, stages);
     entries.push(wgpu::BindGroupLayoutEntry {
         binding: SHORE_FIELDS_BINDING,
@@ -205,28 +165,24 @@ pub(crate) fn shore_params_layout(device: &wgpu::Device) -> wgpu::BindGroupLayou
     })
 }
 
-/// The frame's scene materials as Helio publishes them (the `materials`
-/// rows and the descriptor-indexed texture table), for
-/// [`ChunkPass::set_scene_materials`](super::pass::ChunkPass::set_scene_materials):
-/// voxel terrain textured by the same `MaterialRow`s as meshes.
-pub fn helio_scene_materials() -> SceneMaterialSource {
-    Box::new(|ctx| {
-        let textures = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())?;
-        let materials = ctx.scene_buffers.get(helio_mats::MATERIALS.key())?;
-        let water_shore_fields = ctx.registry.texture_binding("water_shore_fields");
-        let water_shore_params = ctx.registry.buffer_binding("water_shore_params");
-        Some(SceneMaterialInputs {
-            materials: &materials.buffer,
-            texture_views: textures.texture_views,
-            sampler: textures.sampler,
-            entries: textures.entries,
-            graph_textures: textures.graph_textures,
-            water_shore_fields,
-            water_shore_params,
-            version: (textures.version, materials.epoch),
-        })
+/// The frame's scene materials as the materials publish them (the
+/// `materials` rows and the descriptor-indexed texture table): voxel terrain
+/// is textured by the same `MaterialRow`s as meshes. None in a frame
+/// without the table.
+pub fn scene_materials<'a>(ctx: &helio_core::PassContext<'a>) -> Option<SceneMaterialInputs<'a>> {
+    let textures = ctx
+        .registry
+        .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())?;
+    let materials = ctx.scene_buffers.get(helio_mats::MATERIALS.key())?;
+    Some(SceneMaterialInputs {
+        materials: &materials.buffer,
+        texture_views: textures.texture_views,
+        sampler: textures.sampler,
+        entries: textures.entries,
+        graph_textures: textures.graph_textures,
+        water_shore_fields: ctx.registry.texture_binding("water_shore_fields"),
+        water_shore_params: ctx.registry.buffer_binding("water_shore_params"),
+        version: (textures.version, materials.epoch),
     })
 }
 

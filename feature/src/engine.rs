@@ -51,7 +51,10 @@ impl PlanetFrame {
 pub struct VolumeFrame {
     pub volume: VoxelVolume,
     /// The owner's art settings (none: the terrain generator's own).
-    pub appearance: Option<TerrainAppearance>,
+    pub appearance: Option<Arc<TerrainAppearance>>,
+    /// The scene materials its voxel materials show (one entry a material
+    /// that shows any).
+    pub textures: Arc<[MaterialTextures]>,
     /// What the owner asks of the drawn world, and where the answers go.
     pub requests: VolumeRequests,
 }
@@ -61,6 +64,7 @@ impl VolumeFrame {
         Self {
             volume,
             appearance: None,
+            textures: Arc::default(),
             requests: VolumeRequests::default(),
         }
     }
@@ -137,9 +141,67 @@ impl VolumeAnswers {
 
 pub use crate::terrain::{MaterialAppearance, TerrainAppearance, MATERIALS};
 
+/// No scene material: the voxel material's own colour.
+pub const NO_MATERIAL_ROW: u32 = helio_mats::GpuMaterial::NO_TEXTURE;
+
+/// What one face of a voxel material shows of the scene's materials.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialFace {
+    /// Its row of the materials' table ([`NO_MATERIAL_ROW`]: none).
+    pub row: u32,
+    /// Its mean colour (linear): the terrain's colour wherever its textures
+    /// are not read. None: the voxel material's own.
+    pub colour: Option<[f32; 3]>,
+}
+
+/// The scene materials a voxel material shows, on devices with texture
+/// binding arrays (`chunks::scene`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialTextures {
+    /// The voxel material.
+    pub material: u32,
+    /// Its top, side and bottom faces. A face showing the top's row is of
+    /// the same ground: it varies over the land with it.
+    pub faces: [MaterialFace; 3],
+    /// The side of a texture in the world (metres, to the nearest whole
+    /// number of voxels; 0: one voxel, a block's face). Textures run on
+    /// across voxels, so a world of small voxels shows its surfaces at
+    /// their size, not a texture a voxel.
+    pub tile_m: f32,
+}
+
+/// `VoxelFaces` of chunk_draw.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct FacesGpu {
+    /// Top, side, bottom: linear colour, material row bits.
+    face: [FaceGpu; 3],
+    tile_m: f32,
+    _pad: [f32; 3],
+}
+
+/// `VoxelFace` of chunk_draw.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct FaceGpu {
+    colour: [f32; 3],
+    row: u32,
+}
+
+/// `VoxelMaterials` of chunk_draw.wgsl: a volume's materials
+/// ([`material_table`]).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ChunkMaterials {
+    rows: [helio_mats::MaterialRow; MATERIALS],
+    faces: [FacesGpu; MATERIALS],
+    variation: [VariationGpu; MATERIALS],
+    detail: [f32; 4],
+}
+
 /// `VoxelVariation` of chunk_draw.wgsl: how the voxel terrain varies a
-/// material over the land (its dry, middle and lush patch tints of the
-/// material's base colour; `tints[0][3]` 1: it varies).
+/// material over the land (dry, middle and lush patch tints of its faces'
+/// colours; `tints[f][3]` 1: face f varies).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct VariationGpu {
@@ -149,15 +211,13 @@ pub(crate) struct VariationGpu {
 /// The voxel materials of `appearance`: each id's material as an ordinary
 /// material row (the materials' [`helio_mats::MaterialRow`]: linear base
 /// colour, roughness, emission as the colour times its strength, and two-
-/// sided foliage for a material that lets light through), the voxel's own
-/// variation of it (patch tints) and its detail weights. sRGB is public, so colours convert once, not per pixel.
+/// sided foliage for a material that lets light through), what its faces
+/// show (`textures`), the voxel's own variation of it (patch tints) and its
+/// detail weights. sRGB is public, so colours convert once, not per pixel.
 pub(crate) fn material_table(
     appearance: &TerrainAppearance,
-) -> (
-    [helio_mats::MaterialRow; MATERIALS],
-    [VariationGpu; MATERIALS],
-    [f32; 4],
-) {
+    textures: &[MaterialTextures],
+) -> Box<ChunkMaterials> {
     let clean = |v: f32| {
         if v.is_finite() {
             v.clamp(0.0, 1.0)
@@ -194,29 +254,57 @@ pub(crate) fn material_table(
             row
         }
     });
+    let shown = |id: usize| textures.iter().find(|t| t.material as usize == id);
+    let faces = std::array::from_fn(|id| {
+        let m = &appearance.materials[id];
+        let own = linear([m.colour[0], m.colour[1], m.colour[2]]);
+        let shown = shown(id);
+        FacesGpu {
+            face: std::array::from_fn(|f| match shown.map(|t| t.faces[f]) {
+                Some(face) => FaceGpu {
+                    colour: face.colour.map_or(own, |c| c.map(clean)),
+                    row: face.row,
+                },
+                None => FaceGpu {
+                    colour: own,
+                    row: NO_MATERIAL_ROW,
+                },
+            }),
+            tile_m: shown.map_or(0.0, |t| t.tile_m.max(0.0)),
+            _pad: [0.0; 3],
+        }
+    });
     let variation = std::array::from_fn(|id| {
         let m = &appearance.materials[id];
         let base = linear([m.colour[0], m.colour[1], m.colour[2]]);
-        let mut tints = [[0.0; 4]; 3];
-        if let Some(patches) = m.patches {
-            // A patch colour as a tint of the base colour (a channel the
-            // base lacks stays black).
-            tints = patches.map(|patch| {
-                let patch = linear(patch);
-                let tint = |c: usize| {
-                    if base[c] > 0.0 {
-                        patch[c] / base[c]
-                    } else {
-                        0.0
-                    }
-                };
-                [tint(0), tint(1), tint(2), 0.0]
-            });
-            tints[0][3] = 1.0;
+        let Some(patches) = m.patches else {
+            return VariationGpu::default();
+        };
+        // A patch colour as a tint of the material's colour (a channel the
+        // colour lacks stays black).
+        let mut tints = patches.map(|patch| {
+            let patch = linear(patch);
+            let tint = |c: usize| {
+                if base[c] > 0.0 {
+                    patch[c] / base[c]
+                } else {
+                    0.0
+                }
+            };
+            [tint(0), tint(1), tint(2), 0.0]
+        });
+        for (f, tint) in tints.iter_mut().enumerate() {
+            let same = shown(id).is_none_or(|t| t.faces[f].row == t.faces[0].row);
+            tint[3] = f32::from(u8::from(same));
         }
         VariationGpu { tints }
     });
-    (rows, variation, appearance.detail.map(clean))
+    Box::new(ChunkMaterials {
+        rows,
+        faces,
+        variation,
+        detail: appearance.detail.map(clean),
+    })
 }
 
 /// `World` of world.wgsl: the grid mapping.
@@ -1456,10 +1544,50 @@ mod wide_tests {
         appearance.materials[1].metallic = 0.75;
         appearance.materials[2].metallic = 2.5;
         appearance.materials[3].metallic = f32::NAN;
-        let (rows, _, _) = super::material_table(&appearance);
+        let rows = super::material_table(&appearance, &[]).rows;
         assert_eq!(rows[0].roughness_metallic[1], 0.0);
         assert_eq!(rows[1].roughness_metallic[1], 0.75);
         assert_eq!(rows[2].roughness_metallic[1], 1.0);
         assert_eq!(rows[3].roughness_metallic[1], 0.0);
+    }
+
+    /// A face with a mean colour of its own shows it, one without the
+    /// material's; the patches vary the top and the faces of its ground.
+    #[test]
+    fn faces_take_their_textures_mean_and_vary_with_their_own_ground() {
+        use super::{MaterialFace, MaterialTextures, NO_MATERIAL_ROW};
+        use crate::terrain::material::{GRASS, SNOW};
+        let appearance = crate::terrain::TerrainAppearance::default();
+        let turf = MaterialFace {
+            row: 7,
+            colour: Some([0.1, 0.2, 0.05]),
+        };
+        let soil = MaterialFace {
+            row: 8,
+            colour: None,
+        };
+        let table = super::material_table(
+            &appearance,
+            &[MaterialTextures {
+                material: GRASS,
+                faces: [turf, soil, turf],
+                tile_m: 2.0,
+            }],
+        );
+        let grass = &table.faces[GRASS as usize];
+        assert_eq!(grass.face.map(|f| f.row), [7, 8, 7]);
+        assert_eq!(grass.face[0].colour, [0.1, 0.2, 0.05]);
+        assert_eq!(
+            grass.face[1].colour[..],
+            table.rows[GRASS as usize].base_color[..3]
+        );
+        assert_eq!(grass.tile_m, 2.0);
+        assert_eq!(
+            table.variation[GRASS as usize].tints.map(|t| t[3]),
+            [1.0, 0.0, 1.0]
+        );
+        let snow = &table.faces[SNOW as usize];
+        assert_eq!(snow.face.map(|f| f.row), [NO_MATERIAL_ROW; 3]);
+        assert_eq!(table.variation[SNOW as usize].tints[0][3], 0.0);
     }
 }

@@ -45,7 +45,7 @@ pub struct Gfx {
     /// The player's feet pressing the meadow (a `FoliageInteractorComponent` row).
     feet: Entity,
     /// The blocks' look, published with the world each frame.
-    appearance: TerrainAppearance,
+    appearance: Arc<TerrainAppearance>,
     sun_light: Entity,
     /// The renderer's world origin of the last frame.
     pub origin: DVec3,
@@ -448,7 +448,7 @@ impl Gfx {
 
         // The planet pass draws the world's latest snapshot, published each
         // frame (`VOXEL_FRAME`).
-        let appearance = palette.appearance;
+        let appearance = Arc::new(palette.appearance);
         let terrain = helio_pass_voxel_planet::VoxelSettings {
             residency: chunk_config(render_size[1]),
             ..Default::default()
@@ -699,7 +699,7 @@ impl Gfx {
         let render_eye = eye;
         let sun = view.sun.normalize();
         let mut frame = PlanetFrame::single(planet.clone(), sun.as_vec3());
-        frame.volumes[0].appearance = Some(self.appearance);
+        frame.volumes[0].appearance = Some(self.appearance.clone());
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         // The sun's light follows the sky.

@@ -1,7 +1,7 @@
 //! What the voxel plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
-use engine_backend::scene::{ClassSpec, ComponentsBuilder};
+use engine_backend::scene::{ClassRows, ClassSpec, ComponentsBuilder};
 use engine_backend::subsystems::render::RenderFeatureRegistration;
 use helio_component::GroundMaterialNames;
 use helio_pass_voxel_planet::engine::VOXEL_FRAME;
@@ -16,7 +16,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Component classes ───────────────────────────────────────────────────
 
     p.components()
-        .class::<VoxelTerrainComponent>(ClassSpec::default())
+        .class::<VoxelTerrainComponent>(ClassSpec {
+            // The scene materials the ground shows: the scene's shared
+            // instances, whose rows every kind that takes them registers.
+            gpu: Some(ClassRows {
+                name: "voxel.ground_materials",
+                register_columns: voxel_component::register_columns,
+                derivation: None,
+            }),
+            ..ClassSpec::default()
+        })
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default());
 
     // ── Rendering ───────────────────────────────────────────────────────────
@@ -46,6 +55,22 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: voxel_component::material_name,
         id: material::from_name,
+    });
+
+    // ── Level records ───────────────────────────────────────────────────────
+
+    // A terrain's look was a JSON text: it is its material list now.
+    p.add(pulsar_class::records::RecordMigrationRegistration {
+        origin: p.origin(),
+        name: "voxel.appearance_to_materials",
+        description: voxel_component::records::APPEARANCE_MOVED,
+        entries: Some(voxel_component::records::move_appearance),
+        from_props: None,
+        stale_props: &[],
+        retired_fields: &[(
+            "VoxelTerrainComponent",
+            voxel_component::records::APPEARANCE,
+        )],
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────

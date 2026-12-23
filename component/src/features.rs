@@ -77,10 +77,10 @@ pub struct VoxelFeatureGrowth {
     #[property]
     pub species: VoxelTreeSpecies,
     /// Wood, leaves, body or rim (see the form).
-    #[property(min = 0.0, max = 31.0, step = 1.0)]
+    #[property(min = 0.0, max = 127.0, step = 1.0)]
     pub material: u32,
     /// Leaves, another rock or thrown rocks (see the form; 0: none).
-    #[property(min = 0.0, max = 31.0, step = 1.0, label = "Second material")]
+    #[property(min = 0.0, max = 127.0, step = 1.0, label = "Second material")]
     pub second_material: u32,
     /// A boulder's size or a crater's diameter, a range.
     #[property(min = 0.01, max = 1000.0, step = 0.05, label = "Min size (m)")]

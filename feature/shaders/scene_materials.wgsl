@@ -4,13 +4,8 @@
 // publish pipeline's group 2 (`chunks::scene`). Spliced over the stub
 // `voxel_scene_surface` of chunk_draw.wgsl when the device has binding arrays.
 
-// Per voxel material: the scene material rows of its top, side and bottom
-// faces (x, y, z; MATERIAL_NO_TEXTURE: none).
-struct SceneMap {
-    faces: array<vec4<u32>, 32>,
-}
-
-@group(2) @binding(0) var<storage, read> scene_map: SceneMap;
+// Which rows a voxel material's faces show is the volume's own
+// (`VoxelFaces`, chunk_draw.wgsl).
 @group(2) @binding(1) var<storage, read> scene_materials: array<GpuMaterial>;
 //!declare scene_texture_table(2, 2)
 //!use scene_texture_table
@@ -139,16 +134,13 @@ struct SceneFace {
     tile_px: f32,
 }
 
-fn voxel_scene_face(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) -> SceneFace {
-    let faces = scene_map.faces[min(m, 31u)];
-    var row = faces.y;
-    if axis == 2u {
-        row = select(faces.z, faces.x, sign == 1u);
-    }
+fn voxel_scene_face(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) -> SceneFace {
+    let row = voxel_materials.faces[material_slot(m)].face[face].row;
     if row == MATERIAL_NO_TEXTURE || row >= arrayLength(&scene_materials) {
         return SceneFace(MATERIAL_NO_TEXTURE, vec2<f32>(0.0), 0.0);
     }
-    let tile = max(i32(round(bitcast<f32>(faces.w) / params.planet.y)), 1);
+    let tile_m = voxel_materials.faces[material_slot(m)].tile_m;
+    let tile = max(i32(round(tile_m / params.planet.y)), 1);
     let span = f32(1u << min(level, 15u));
     let base = cell << vec3<u32>(min(level, 15u));
     // u along the face's first index, v down its second (down a side).
@@ -166,10 +158,9 @@ fn voxel_scene_face(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, i
     return SceneFace(row, uv, tile_px);
 }
 
-// Material `m`'s surface on a face of cell `cell` (its index at `level`) of
-// `level` (`axis` 2 is the radial one: a top face is its sign 1, a bottom
-// its sign 0). `in_cell` is the hit's place in the cell. A texture spans
-// the material's tile (`SceneMap`, whole base cells; one by default) and
+// Material `m`'s surface on face `face` (`face_of`, along `axis`) of cell
+// `cell` (its index at `level`) of `level`. `in_cell` is the hit's place in the cell. A texture spans
+// the material's tile (`VoxelFaces`, whole base cells; one by default) and
 // runs on across cells and levels, so surfaces keep their size at any voxel
 // size and distance; the mip level follows its texels' size in pixels
 // (filtered, never derivative based, which would break across cells). The
@@ -179,21 +170,25 @@ fn voxel_scene_face(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, i
 // the cosine of the view's angle to it): the normals under the whole
 // footprint widen the roughness (specular anti-aliasing,
 // `normal_map_roughness`).
-fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {
-    let swash = select(vec3<f32>(0.0), swash_at(world_xz_from_eye), axis == 2u && sign == 1u);
-    let none = VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, swash, false);
-    let face = voxel_scene_face(m, axis, sign, level, cell, in_cell, pixel_m);
-    if face.row == MATERIAL_NO_TEXTURE {
+fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {
+    let swash = select(vec3<f32>(0.0), swash_at(world_xz_from_eye), face == 0u);
+    let none = VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, swash, 1.0, false);
+    let shown = voxel_scene_face(m, face, axis, level, cell, in_cell, pixel_m);
+    if shown.row == MATERIAL_NO_TEXTURE {
         return none;
     }
-    let material = scene_materials[face.row];
-    let uv = face.uv;
-    let tile_px = face.tile_px;
-    var colour = material.base_color.rgb;
+    let material = scene_materials[shown.row];
+    let uv = shown.uv;
+    let tile_px = shown.tile_px;
+    var relief = vec3<f32>(1.0);
     var texel = vec3<f32>(1.0);
+    var height = 1.0;
     if scene_texture_valid(material.tex_base_color) {
-        texel = scene_sample(material.tex_base_color, uv, tile_px).rgb;
-        colour *= texel;
+        let sampled = scene_sample(material.tex_base_color, uv, tile_px);
+        texel = sampled.rgb;
+        height = sampled.a;
+        // Its last mip is its mean (`VoxelFace::colour` holds the same).
+        relief = texel / max(scene_texture_read_level(material.tex_base_color, uv, 16.0).rgb, vec3<f32>(0.002));
     }
     var roughness = material.roughness_metallic.x;
     var metallic = clamp(material.roughness_metallic.y, 0.0, 1.0);
@@ -220,7 +215,7 @@ fn voxel_scene_surface(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>
         let spread = scene_texture_read_level(slot, uv, footprint).a;
         roughness = normal_map_roughness(roughness, spread, 1.0);
     }
-    return VoxelSceneSurface(colour, roughness, metallic, material.emissive.rgb * material.emissive.w * texel, normal, occlusion, swash, true);
+    return VoxelSceneSurface(relief, roughness, metallic, material.emissive.rgb * material.emissive.w * texel, normal, occlusion, swash, height, true);
 }
 
 // The mip level whose texels are a pixel wide, for texture `slot` spanning
@@ -244,19 +239,19 @@ fn scene_sample(slot: u32, uv: vec2<f32>, tile_px: f32) -> vec4<f32> {
 // rebuilds), unclamped so a texture too coarse for its footprint says so (a
 // negative level). The normal map's spread read (`footprint`, coarser than
 // its sample) says nothing more.
-fn voxel_scene_demand(m: u32, axis: u32, sign: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {
-    let face = voxel_scene_face(m, axis, sign, level, cell, in_cell, pixel_m);
-    if face.row == MATERIAL_NO_TEXTURE {
+fn voxel_scene_demand(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {
+    let shown = voxel_scene_face(m, face, axis, level, cell, in_cell, pixel_m);
+    if shown.row == MATERIAL_NO_TEXTURE {
         return;
     }
-    let material = scene_materials[face.row];
-    scene_note(material.tex_base_color, face.tile_px);
-    scene_note(material.tex_roughness, face.tile_px);
+    let material = scene_materials[shown.row];
+    scene_note(material.tex_base_color, shown.tile_px);
+    scene_note(material.tex_roughness, shown.tile_px);
     if material.tex_occlusion != material.tex_roughness {
-        scene_note(material.tex_occlusion, face.tile_px);
+        scene_note(material.tex_occlusion, shown.tile_px);
     }
     if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u {
-        scene_note(material.tex_normal, face.tile_px);
+        scene_note(material.tex_normal, shown.tile_px);
     }
 }
 

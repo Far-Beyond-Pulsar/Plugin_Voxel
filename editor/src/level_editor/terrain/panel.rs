@@ -7,14 +7,14 @@
 //!
 //! The section collapse state is view-local.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use engine_backend::scene::{SceneWorldExt, attachments};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use rust_i18n::t;
 use ui::{
-    ActiveTheme, Icon, IconName, Sizable,
+    ActiveTheme, Disableable as _, Icon, IconName, Sizable,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -23,6 +23,9 @@ use voxel_component::{VoxelTerrainComponent, VoxelWorldShape};
 
 use ui_level_editor::commands::{SceneCommand, execute_command};
 use ui_level_editor::extend::panel_kit::{SharedState, collapsible_header};
+use ui_level_editor::extend::{InstallStarterContent, Phase, job};
+
+use crate::ground_textures;
 
 /// One voxel terrain as the World tab shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,12 +64,24 @@ impl TerrainRow {
 struct Signature {
     terrains: Vec<TerrainRow>,
     selected: Option<String>,
+    /// The ground textures' materials the terrains show.
+    textures: BTreeSet<String>,
+    /// How far adding those to the project is, if that was started.
+    adding: Option<Phase>,
 }
 
 impl Signature {
     fn of(state: &SharedState) -> Self {
         let st = state.read();
         let world = st.scene.world();
+        let mut textures = BTreeSet::new();
+        for (_, terrain) in world.query::<&VoxelTerrainComponent>() {
+            for path in terrain.materials.iter().flat_map(|m| m.face_textures()) {
+                if ground_textures::is_of_pack(path) && !textures.contains(path) {
+                    textures.insert(path.to_owned());
+                }
+            }
+        }
         let mut terrains: Vec<TerrainRow> = world
             .query::<&VoxelTerrainComponent>()
             .filter_map(|(instance, terrain)| {
@@ -90,6 +105,8 @@ impl Signature {
         Self {
             terrains,
             selected: world.selected_id(),
+            textures,
+            adding: job(ground_textures::PACK).map(|job| job.phase()),
         }
     }
 }
@@ -124,6 +141,8 @@ pub struct TerrainPanel {
     state: SharedState,
     focus_handle: FocusHandle,
     last_signature: Signature,
+    /// Whether the terrains show ground textures the project lacks.
+    lacks_textures: bool,
     pump_started: bool,
     collapsed: HashSet<&'static str>,
 }
@@ -134,6 +153,7 @@ impl TerrainPanel {
         Self {
             state,
             focus_handle: cx.focus_handle(),
+            lacks_textures: ground_textures::any_missing(&last_signature.textures),
             last_signature,
             pump_started: false,
             collapsed: HashSet::new(),
@@ -148,10 +168,65 @@ impl TerrainPanel {
         ui_level_editor::extend::spawn_frame_pump(&cx.entity(), window, |this, _window, cx| {
             let signature = Signature::of(&this.state);
             if signature != this.last_signature {
-                this.last_signature = signature;
+                this.take(signature);
                 cx.notify();
             }
         });
+    }
+
+    /// Draw `signature` from here on. The project's files are looked at only
+    /// when what the terrains show, or the state of adding it, changed.
+    fn take(&mut self, signature: Signature) {
+        let last = &self.last_signature;
+        if signature.textures != last.textures || signature.adding != last.adding {
+            self.lacks_textures = ground_textures::any_missing(&signature.textures);
+        }
+        self.last_signature = signature;
+    }
+
+    /// The offer to add the ground textures to the project, and how far that
+    /// is.
+    fn render_textures(
+        &self,
+        signature: &Signature,
+        theme: &ui::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let running = signature.adding.as_ref().filter(|phase| phase.running());
+        let label = match running {
+            Some(phase) => phase.describe(),
+            None => t!("LevelEditor.TerrainPanel.AddTextures").to_string(),
+        };
+        v_flex()
+            .w_full()
+            .pt_1()
+            .gap_1()
+            .child(
+                Button::new("terrain_add_textures")
+                    .icon(IconName::Download)
+                    .label(label)
+                    .small()
+                    .w_full()
+                    .disabled(running.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        window.dispatch_action(
+                            Box::new(InstallStarterContent {
+                                id: ground_textures::PACK.to_owned(),
+                            }),
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                div().text_xs().text_color(theme.muted_foreground).child(
+                    t!(
+                        "LevelEditor.TerrainPanel.AddTexturesHint",
+                        megabytes => ground_textures::DOWNLOAD_MB
+                    )
+                    .to_string(),
+                ),
+            )
     }
 
     fn toggle_section(&mut self, id: &'static str) {
@@ -193,7 +268,7 @@ impl Render for TerrainPanel {
         let _t = gpui::render_stats::scope("terrain panel: render");
 
         self.start_pump(window, cx);
-        self.last_signature = Signature::of(&self.state);
+        self.take(Signature::of(&self.state));
         let signature = self.last_signature.clone();
         let theme = cx.theme().clone();
 
@@ -417,6 +492,9 @@ impl TerrainPanel {
             ))
             .when(!self.collapsed.contains("world_terrains"), |el| {
                 el.child(terrains)
+                    .when(self.lacks_textures, |el| {
+                        el.child(self.render_textures(signature, theme, cx))
+                    })
                     .when(!signature.terrains.is_empty(), |el| {
                         el.child(div().pt_1().child(sculpt)).child(
                             div()

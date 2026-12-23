@@ -337,7 +337,7 @@ fn brush_commit(
         return Ok(None);
     };
     let material = material::ID & request.material;
-    if request.op != VoxelBrushOp::Remove && !(1..material::COUNT).contains(&material) {
+    if request.op != VoxelBrushOp::Remove && !material::is_solid(material) {
         return Err(format!(
             "material {} is not a solid terrain material",
             request.material

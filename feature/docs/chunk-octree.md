@@ -595,10 +595,40 @@ the publish's own depth test once read a depth surface that a copy read
 correctly the moment before, let every hit through and left the depth
 garbage for whole runs (black grass on Earth, 2026-10-22).
 
-With a host's scene materials (`scene.rs`, `shaders/scene_materials.wgsl`,
-devices with texture binding arrays), each voxel material's top, side and
-bottom faces use Helio material rows and textures instead of the flat
-appearance colours.
+### Materials' looks and textures
+
+A voxel material is a number (0 to 127: `terrain::MATERIALS`; 0 is air) with
+a look and, on a host with a scene material table, textures:
+
+- **The look** (`TerrainAppearance`, the volume's appearance table): colour,
+  roughness, metalness, dry to lush patches, light let through, glow. The
+  first `material::COUNT` numbers are built in (the generator names them);
+  the rest are free for a world's own. A world hands its table with its
+  frame (`VolumeFrame::appearance`; none: the generator's).
+- **The textures** (`VolumeFrame::textures`, one `MaterialTextures` a
+  textured material): for its top, sides and bottom a row of the scene's
+  material table and the texture's mean colour, and the metres one repeat
+  covers. They are per volume, in the volume's own table buffer
+  (`VoxelFaces`), so two worlds may show a number differently; the rows and
+  the bindless texture table are the scene's (`scene.rs`,
+  `shaders/scene_materials.wgsl`; devices with texture binding arrays).
+
+**One colour near, far and in bounced light.** A face's colour is the look's
+(or the texture's mean, when the material takes its colour from it), times
+the look's patches and clumps, times the texture's *relief*: its texel over
+its last mip. The relief's mean is 1, so what reads no texture (rays' cheap
+hits, the far leaves, the grass standing on the ground) shows the mean of
+what the camera sees near.
+
+**Blended by height.** The base colour's alpha is the texture's height.
+Where smooth ground goes over from one material to another, the higher one
+shows first (`height_share`), so grit fills the gaps between stones first. A
+material without a texture is as high as its share, which is the plain blend.
+
+**Sizes.** A texture is laid along the face's cell axes in whole base cells,
+so it runs on across cells and levels; its mip follows the tile's size on
+screen, never a derivative. The same mip is noted for the host's texture
+residency (`scene_demand`).
 
 ## Ray streams
 
