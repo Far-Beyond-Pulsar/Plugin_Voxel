@@ -51,6 +51,8 @@
 //!   planet's centre (an editor session's `eye` from its logs).
 //! - `down:<metres>`: move the camera that far down the local vertical (into
 //!   a pit just dug: no lift to the generated ground), settled, captured.
+//! - `sun:<degrees a second>`: in later frames the level's sun turns about
+//!   the world's Y at that rate (a frame is 1/60 s of it).
 //! - `profile:<seconds>`: the view held (the camera nudged a millimetre
 //!   every other frame, so the editor keeps rendering): the graph's GPU
 //!   time, and by pass.
@@ -142,6 +144,8 @@ struct Harness {
     /// The `still` step: a settled view goes idle, so a view that does not
     /// is not captured.
     still: bool,
+    /// Degrees the sun turns a frame (the `sun` step).
+    sun_turn: f32,
     /// Submitted frames not yet done on the GPU.
     in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -158,6 +162,13 @@ impl Harness {
         if self.still {
             while helio_core::compile::in_flight() > 0 {
                 std::thread::yield_now();
+            }
+        }
+        if self.sun_turn != 0.0 {
+            let mut scene = self.scene.write();
+            let owner = voxel_component::runtime::scene_sun_owner(&scene.world);
+            if let Some(mut t) = owner.and_then(|sun| scene.world.get_mut::<pulsar_scene_model::Transform>(sun)) {
+                t.get_mut().rotation[1] += self.sun_turn;
             }
         }
         let started = Instant::now();
@@ -693,6 +704,7 @@ fn main() {
         step: "start".into(),
         frame: 0,
         still,
+        sun_turn: 0.0,
         in_flight: Default::default(),
     };
     writeln!(h.csv, "frame,step,ms,rendered,phases").ok();
@@ -843,6 +855,10 @@ fn main() {
                 let mode = number(1, 0.0) as u32;
                 h.renderer.editor_mailbox().set_viewport_debug_mode(mode);
                 println!("HARNESS debug view {mode}");
+            }
+            "sun" => {
+                h.sun_turn = number(1, 0.0) as f32 / 60.0;
+                println!("HARNESS sun turns {} degrees a second", h.sun_turn * 60.0);
             }
             "grid" => {
                 h.renderer

@@ -941,11 +941,7 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
 /// the direction it travels, its owner's rotation of -Y. The light must be
 /// lit the way the scene join lights it: enabled, and its owner shown.
 pub fn scene_sun(world: &World) -> Option<Vec3> {
-    // The level's suns by name (`crate::others`): voxel links no light type.
-    let owner = crate::others::suns(world).into_iter().find_map(|sun| {
-        let owner = pulsar_scene_model::attachments::owner_of(world, sun)?;
-        is_shown(world, owner).then_some(owner)
-    })?;
+    let owner = scene_sun_owner(world)?;
     let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)?;
     let rotation = glam::Quat::from_euler(
         glam::EulerRot::YXZ,
@@ -954,6 +950,15 @@ pub fn scene_sun(world: &World) -> Option<Vec3> {
         transform.rotation[2].to_radians(),
     );
     (rotation * Vec3::Y).try_normalize()
+}
+
+/// The object whose light is the scene's sun ([`scene_sun`]).
+pub fn scene_sun_owner(world: &World) -> Option<Entity> {
+    // The level's suns by name (`crate::others`): voxel links no light type.
+    crate::others::suns(world).into_iter().find_map(|sun| {
+        let owner = pulsar_scene_model::attachments::owner_of(world, sun)?;
+        is_shown(world, owner).then_some(owner)
+    })
 }
 
 /// The scene's voxel worlds as the frame payload under
