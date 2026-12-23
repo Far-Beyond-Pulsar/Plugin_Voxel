@@ -8,21 +8,25 @@
 //! terrain (layers, features, look), sky and clouds, sun, haze, ground cover
 //! and wind, the post-process look, and the camera over the ground.
 //!
-//! A level holds one sky, one wind and one directional light
-//! ([`level_rules`](engine_backend::scene::level_rules)). The world's sky, haze, wind and
-//! ground cover replace the level's; its sun and post-process look update the
-//! level's directional light and unbound post-process volume in place; its
-//! terrain replaces a voxel terrain of the level on that terrain's own
-//! object. Objects left with nothing on them are removed.
+//! The world takes over the level: its sky, haze, wind and ground cover
+//! replace the level's; its sun and post-process look update the level's
+//! directional light and unbound post-process volume in place; its terrain
+//! replaces a voxel terrain of the level on that terrain's own object.
+//! Objects left with nothing on them are removed.
+//!
+//! [`add_planet`] adds a preset's planet to the worlds a level has instead:
+//! its ground, gravity and air on an object of its own, out in the sky of the
+//! first world. The level's sun, stars, wind, haze and look stay.
 
 use engine_backend::scene::{
     EditorCamera, Name, ObjectType, RuntimeLevel, SceneWorldExt, SpawnObject, Transform, Visibility,
 };
+use glam::DVec3;
 use pulsar_scene_model::{NewInstance, attachments};
 use pulsar_scenedb::{Entity, World};
 
 use crate::others::{self, ATMOSPHERE, FOLIAGE, GLOBAL_FOG, POST_VOLUME, WIND};
-use crate::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use crate::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelWorldShape};
 
 /// A ready-made voxel world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,6 +52,13 @@ impl VoxelWorldPreset {
             Self::Desert => "voxel_desert",
             Self::Blocks => "voxel_blocks",
         }
+    }
+
+    /// The presets that are planets ([`add_planet`]).
+    pub fn planets() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|preset| *preset != Self::Blocks)
     }
 
     /// The example's level file.
@@ -77,7 +88,7 @@ impl VoxelWorldPreset {
     }
 }
 
-/// What [`add_voxel_world`] did.
+/// What [`add_voxel_world`] or [`add_planet`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoxelWorldSetup {
     /// The terrain's object.
@@ -86,7 +97,8 @@ pub struct VoxelWorldSetup {
     pub added: Vec<String>,
     /// Existing objects it changed or removed.
     pub changed: Vec<String>,
-    /// The world's camera over its ground.
+    /// The world's camera over its ground (`None` for a planet added to a
+    /// level: its camera stays).
     pub camera: Option<EditorCamera>,
 }
 
@@ -117,9 +129,7 @@ impl Plan {
         replaced.extend(
             others::instances_of(world, FOLIAGE)
                 .into_iter()
-                .filter(|foliage| {
-                    others::variant(world, *foliage, FOLIAGE, "kind") == Some("Block")
-                }),
+                .filter(|foliage| is_ground_cover(world, *foliage)),
         );
         if let Some(owner) = terrain_owner {
             replaced.extend(
@@ -159,6 +169,11 @@ impl Plan {
         objects.dedup();
         objects
     }
+}
+
+/// Whether an instance is ground cover of a voxel world.
+fn is_ground_cover(world: &World, foliage: Entity) -> bool {
+    others::variant(world, foliage, FOLIAGE, "kind") == Some("Block")
 }
 
 /// Whether a post-process volume is a level's look: enabled and unbound.
@@ -254,7 +269,7 @@ pub fn add_voxel_world(
         let owner = match plan.terrain_owner.filter(|_| has_terrain) {
             Some(owner) => owner,
             None => {
-                let owner = copy_object(source, object, world)?;
+                let owner = copy_object(source, object, world, |_| {})?;
                 added.extend(world.stable_id_of(owner).map(str::to_string));
                 owner
             }
@@ -301,10 +316,144 @@ pub fn add_voxel_world(
     })
 }
 
+/// How wide a new planet looks from the first world, as the sine of half its
+/// angle: some twelve degrees, two dozen moons.
+const PLANET_LOOKS: f64 = 0.105;
+
+/// How high over the first world's horizon a new planet stands (radians), and
+/// how far around it each next one is from the last (the golden angle, so no
+/// two stand in line).
+const PLANET_HEIGHT: f64 = 0.6;
+const PLANET_TURN: f64 = 2.399_963;
+
+/// Where a planet of `radius` goes in `world`: in the sky over the top of the
+/// first voxel world (where its camera starts), clear of the pull of every
+/// planet there is and they of its own.
+fn planet_place(world: &World, radius: f64, reach: f64) -> [f64; 3] {
+    let mut worlds: Vec<(String, DVec3, f64, f64)> =
+        attachments::enabled_components::<VoxelTerrainComponent>(world)
+            .into_iter()
+            .filter_map(|(instance, owner, terrain)| {
+                let (at, scale) = crate::world::owner_transform(world, instance).ok()?;
+                let id = world.stable_id_of(owner)?.to_string();
+                let radius = match terrain.shape {
+                    VoxelWorldShape::Sphere => terrain.planet_radius * scale,
+                    VoxelWorldShape::Plane | VoxelWorldShape::InfinitePlane => 0.0,
+                };
+                let reach = radius * terrain.gravity_reach;
+                Some((id, at.position, radius, reach))
+            })
+            .collect();
+    worlds.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some((_, first, ground, _)) = worlds.first() else {
+        return [0.0; 3];
+    };
+    let from = *first + DVec3::Y * *ground;
+    let turn = PLANET_TURN * (worlds.len() - 1) as f64;
+    let level = DVec3::new(-turn.sin(), 0.0, -turn.cos());
+    let way = level * PLANET_HEIGHT.cos() + DVec3::Y * PLANET_HEIGHT.sin();
+    let mut away = radius / PLANET_LOOKS;
+    let clear = |away: f64| {
+        let at = from + way * away;
+        worlds
+            .iter()
+            .all(|(_, other, _, pull)| at.distance(*other) >= pull + reach)
+    };
+    // Far enough for any reach a level gives a planet (1.1^256).
+    for _ in 0..256 {
+        if clear(away) {
+            break;
+        }
+        away *= 1.1;
+    }
+    // Whole metres: its voxels lie on the grid they are generated on.
+    (from + way * away).round().to_array()
+}
+
+/// Add `preset`'s planet to the worlds of the level in `world` (see the
+/// module doc), as an object of its own. A level that has no ground cover
+/// gets the planet's, which grows on every ground made of what it grows on.
+pub fn add_planet(world: &mut World, preset: VoxelWorldPreset) -> Result<VoxelWorldSetup, String> {
+    let template = preset.template()?;
+    let scene = template.scene();
+    let scene = scene.read();
+    let source = &scene.world;
+    let (instance, terrain) = source
+        .query::<&VoxelTerrainComponent>()
+        .next()
+        .ok_or_else(|| format!("{} level has no voxel terrain", preset.example()))?;
+    if terrain.shape != VoxelWorldShape::Sphere {
+        return Err(format!("{} is not a planet", preset.example()));
+    }
+    let planet = attachments::owner_of(source, instance).ok_or("its terrain is on no object")?;
+    let (radius, reach) = (
+        terrain.planet_radius,
+        terrain.planet_radius * terrain.gravity_reach,
+    );
+    let position = planet_place(world, radius, reach);
+    let has_sky = !others::instances_of(world, ATMOSPHERE).is_empty();
+    let has_cover = others::instances_of(world, FOLIAGE)
+        .into_iter()
+        .any(|foliage| is_ground_cover(world, foliage));
+
+    let owner = copy_object(source, planet, world, |object| {
+        object.name = format!("{preset:?}");
+        object.transform.position = position;
+    })?;
+    for instance in attachments::instances(source, planet) {
+        let class = attachments::meta(source, instance).map(|meta| meta.class_name.as_str());
+        // One each to a level.
+        if matches!(class, Some(WIND | GLOBAL_FOG)) {
+            continue;
+        }
+        copy_instance(source, instance, world, owner)?;
+        if class == Some(ATMOSPHERE) && has_sky {
+            // The stars are the level's.
+            for night in ["night_sky_enabled", "sky_texture_enabled"] {
+                pulsar_world_registry::set_component_property(
+                    world,
+                    owner,
+                    ATMOSPHERE,
+                    0,
+                    night,
+                    serde_json::json!(false),
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    let mut added = object_ids(world, &[owner]);
+    for object in source.children_of(None) {
+        let cover: Vec<Entity> = attachments::instances(source, object)
+            .into_iter()
+            .filter(|instance| is_ground_cover(source, *instance))
+            .collect();
+        if has_cover || cover.is_empty() {
+            continue;
+        }
+        let meadow = copy_object(source, object, world, |_| {})?;
+        for instance in cover {
+            copy_instance(source, instance, world, meadow)?;
+        }
+        added.extend(object_ids(world, &[meadow]));
+    }
+    Ok(VoxelWorldSetup {
+        terrain: added[0].clone(),
+        added,
+        changed: Vec::new(),
+        camera: None,
+    })
+}
+
 /// A copy of `source`'s top-level `object` (name, transform, type,
-/// visibility; no components) in `world`.
-fn copy_object(source: &World, object: Entity, world: &mut World) -> Result<Entity, String> {
-    let spec = SpawnObject {
+/// visibility; no components) in `world`, as `change` makes it.
+fn copy_object(
+    source: &World,
+    object: Entity,
+    world: &mut World,
+    change: impl FnOnce(&mut SpawnObject),
+) -> Result<Entity, String> {
+    let mut spec = SpawnObject {
         stable_id: None,
         name: source
             .get::<Name>(object)
@@ -324,6 +473,7 @@ fn copy_object(source: &World, object: Entity, world: &mut World) -> Result<Enti
             .cloned()
             .unwrap_or(ObjectType::Empty),
     };
+    change(&mut spec);
     world.spawn_object(spec).map_err(|error| error.to_string())
 }
 

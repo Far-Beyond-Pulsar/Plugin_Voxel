@@ -67,13 +67,15 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
 - **Lighting across volumes.** Any ray can walk any volume from where it
   enters it (`enter_volume`: a sphere's ceiling ball, a plane's band
   between its edges; the walk finds its cell there: see
-  [Ray streams](#ray-streams)). Each volume that can matter adds a pass in its own
-  pipelines (`ChunkWorld::cross_volumes`): its sun shadow on the others'
-  hits and the meshes, ANDed in, over the rectangle the shadow can fall in
-  (`shadow_cross`; pixels the sun's occlusion pages lit are left: every
-  volume is traced into them); foliage's probes, where it stands on the ground
-  found or holds it (`ground_probe_cross`). Single-volume worlds run and
-  build none of them.
+  [Ray streams](#ray-streams)). The sun's pages hold every volume, so one
+  volume's shadow on the others' ground and on the meshes is read with its
+  own. Foliage's probes, where it stands on the ground found or holds it, add
+  a pass a volume in its own pipelines (`ChunkWorld::cross_volumes`,
+  `ground_probe_cross`). Single-volume worlds run and build none of them.
+- **The sun's pages belong to one volume**, the one the eye was nearest when
+  their epoch began (`sun_pages::EpochGrid`): a planet that moves or spins
+  carries them, and its spin is to them a turning sun. Every volume is traced
+  into them, so one that moves over it is traced again where it was and is.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see

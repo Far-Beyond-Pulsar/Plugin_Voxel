@@ -2,7 +2,8 @@
 //! terrain, sky, sun, haze, ground cover, wind and look, taking over the
 //! level's own. One undo step (a plugin command,
 //! `ui_level_editor::extend::ExtensionCommand`); selects the terrain and
-//! moves the camera over its ground.
+//! moves the camera over its ground. [`AddPlanet`] adds a planet to the
+//! worlds there are instead.
 
 use pulsar_scenedb::World;
 use ui_level_editor::LevelEditorState;
@@ -53,5 +54,41 @@ impl ExtensionCommand for AddVoxelWorld {
 
     fn describe(&self) -> String {
         format!("AddVoxelWorld({:?})", self.preset)
+    }
+}
+
+/// Adding a ready-made planet beside the level's worlds
+/// (`voxel_component::presets::add_planet`): one undo step; selects it and
+/// leaves the camera where it is, which has it in its sky.
+pub struct AddPlanet {
+    pub preset: VoxelWorldPreset,
+}
+
+impl ExtensionCommand for AddPlanet {
+    fn label(&self) -> String {
+        rust_i18n::t!("LevelEditor.Undo.AddPlanet").to_string()
+    }
+
+    fn scope(&self, _: &World) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn apply(self: Box<Self>, state: &mut LevelEditorState) -> CommandResult {
+        let setup = voxel_component::presets::add_planet(&mut state.scene.world_mut(), self.preset);
+        let setup = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
+                tracing::error!("Could not add the planet: {error}");
+                return CommandResult::noop("The planet could not be added");
+            }
+        };
+        state.scene.select_object(Some(setup.terrain));
+        state.scene.pending_selection_sync = true;
+        state.scene.bump_revision(true);
+        CommandResult::ok(setup.added)
+    }
+
+    fn describe(&self) -> String {
+        format!("AddPlanet({:?})", self.preset)
     }
 }

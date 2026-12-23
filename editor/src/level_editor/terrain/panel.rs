@@ -23,8 +23,9 @@ use voxel_component::{VoxelTerrainComponent, VoxelWorldShape};
 
 use ui_level_editor::commands::{SceneCommand, execute_command};
 use ui_level_editor::extend::panel_kit::{SharedState, collapsible_header};
-use ui_level_editor::extend::{InstallStarterContent, Phase, job};
+use ui_level_editor::extend::{ExtensionCommand, InstallStarterContent, Phase, job};
 
+use super::super::add_world::{AddPlanet, AddVoxelWorld};
 use crate::ground_textures;
 
 /// One voxel terrain as the World tab shows it.
@@ -314,6 +315,57 @@ impl Render for TerrainPanel {
 impl TerrainPanel {
     // ── World ───────────────────────────────────────────────────────────
 
+    /// A preset as a row to click, which runs the command `make` makes.
+    fn preset_row<C: ExtensionCommand + 'static>(
+        &self,
+        theme: &ui::Theme,
+        action: &'static str,
+        preset: VoxelWorldPreset,
+        make: impl Fn() -> Box<C> + 'static,
+    ) -> impl IntoElement {
+        let (icon, name_key, description_key) = preset_entry(preset);
+        let state = self.state.clone();
+        let hover_bg = theme.muted.opacity(0.22);
+        h_flex()
+            .id(SharedString::from(format!("{action}_{preset:?}")))
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(theme.border.opacity(0.5))
+            .bg(theme.muted.opacity(0.08))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(move |_, _, _| {
+                let command = SceneCommand::Extension(make());
+                let result = execute_command(&mut state.write(), command);
+                if !result.changed {
+                    tracing::warn!("{action} {preset:?}: {}", result.no_op_reason);
+                }
+            })
+            .child(Icon::new(icon).text_color(theme.primary))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!(name_key).to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t!(description_key).to_string()),
+                    ),
+            )
+    }
+
     fn render_world(
         &self,
         signature: &Signature,
@@ -322,54 +374,18 @@ impl TerrainPanel {
     ) -> impl IntoElement {
         let mut presets = v_flex().w_full().gap_1();
         for preset in VoxelWorldPreset::ALL {
-            let (icon, name_key, description_key) = preset_entry(preset);
-            let state = self.state.clone();
-            let hover_bg = theme.muted.opacity(0.22);
-            presets = presets.child(
-                h_flex()
-                    .id(SharedString::from(format!("terrain_create_{preset:?}")))
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(theme.border.opacity(0.5))
-                    .bg(theme.muted.opacity(0.08))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg))
-                    .on_click(move |_, _, _| {
-                        let mut st = state.write();
-                        let result = execute_command(
-                            &mut st,
-                            SceneCommand::Extension(Box::new(
-                                super::super::add_world::AddVoxelWorld { preset },
-                            )),
-                        );
-                        if !result.changed {
-                            tracing::warn!("Create voxel terrain: {}", result.no_op_reason);
-                        }
-                    })
-                    .child(Icon::new(icon).text_color(theme.primary))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t!(name_key).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t!(description_key).to_string()),
-                            ),
-                    ),
-            );
+            presets = presets.child(self.preset_row(theme, "terrain_create", preset, move || {
+                Box::new(AddVoxelWorld { preset })
+            }));
+        }
+        let mut planets = v_flex().w_full().gap_1();
+        for preset in VoxelWorldPreset::planets() {
+            planets = planets.child(self.preset_row(
+                theme,
+                "terrain_add_planet",
+                preset,
+                move || Box::new(AddPlanet { preset }),
+            ));
         }
         let create_hint = if signature.terrains.is_empty() {
             t!("LevelEditor.TerrainPanel.CreateHint")
@@ -483,6 +499,24 @@ impl TerrainPanel {
                         .text_color(theme.muted_foreground)
                         .child(create_hint.to_string()),
                 )
+            })
+            // Beside a world there is; the first one is created above.
+            .when(!signature.terrains.is_empty(), |el| {
+                el.child(self.header(
+                    theme,
+                    cx,
+                    "world_planets",
+                    "LevelEditor.TerrainPanel.Section.AddPlanet",
+                ))
+                .when(!self.collapsed.contains("world_planets"), |el| {
+                    el.child(planets).child(
+                        div()
+                            .pt_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t!("LevelEditor.TerrainPanel.AddPlanetHint").to_string()),
+                    )
+                })
             })
             .child(self.header(
                 theme,

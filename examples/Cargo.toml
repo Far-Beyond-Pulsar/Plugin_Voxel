@@ -55,6 +55,7 @@ helio-pass-tsr = { workspace = true }
 helio-pass-volumetric-fog = { workspace = true, features = ["host-rows"] }
 helio-pass-water-sim = { workspace = true, features = ["host-rows"] }
 pulsar_scenedb = { workspace = true }
+pulsar_gravity = { workspace = true }
 scenedb-inspector-agent = { workspace = true }
 profiling = { workspace = true }
 glam = { workspace = true }

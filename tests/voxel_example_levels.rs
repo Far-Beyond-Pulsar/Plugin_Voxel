@@ -10,22 +10,24 @@ use voxel_plugin as _;
 // The kinds a voxel world composes register through their roots.
 use fog_plugin as _;
 use foliage_plugin as _;
+use lights_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
 
 use std::path::Path;
 
-use engine_backend::scene::EditorCamera;
+use engine_backend::scene::{EditorCamera, Name};
 use fog_component::GlobalFogComponent;
 use foliage_component::{FoliageComponent, FoliageSourceRow, WindComponent};
 use glam::DVec3;
 use helio_pass_foliage_place::GpuFoliageType;
 use helio_pass_voxel_planet::layers::TerrainLayers;
 use post_component::PostProcessVolumeComponent;
+use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 use sky_component::AtmosphereComponent;
-use voxel_component::presets::VoxelWorldPreset;
-use voxel_component::{VoxelTerrainComponent, VoxelWorldShape};
+use voxel_component::presets::{VoxelWorldPreset, add_planet, add_voxel_world};
+use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelWorldShape};
 
 #[allow(dead_code)]
 #[path = "../examples/voxel_flight/worlds.rs"]
@@ -230,4 +232,47 @@ fn the_presets_are_the_examples() {
         examples,
         ["voxel_planet", "voxel_moon", "voxel_desert", "voxel_blocks"]
     );
+}
+
+/// The level of several worlds is the Earth one with the Moon and the Desert
+/// added to it, as the editor adds them.
+#[test]
+fn the_worlds_level_is_earth_with_two_planets_added() {
+    /// The planets' names, places, grounds and airs, in order of their names.
+    fn planets(world: &World) -> Vec<(String, [f64; 3], String, String)> {
+        let mut planets: Vec<_> = world
+            .query::<&VoxelTerrainComponent>()
+            .map(|(instance, terrain)| {
+                let owner = attachments::owner_of(world, instance).expect("on an object");
+                let layers = world
+                    .query::<&VoxelTerrainLayersComponent>()
+                    .find(|(layers, _)| attachments::owner_of(world, *layers) == Some(owner))
+                    .map(|(_, layers)| format!("{layers:?}"));
+                let air = world
+                    .query::<&AtmosphereComponent>()
+                    .find(|(air, _)| attachments::owner_of(world, *air) == Some(owner))
+                    .map(|(_, air)| format!("{air:?}"));
+                (
+                    world.get::<Name>(owner).expect("named").0.clone(),
+                    voxel_component::world::owner_transform(world, instance)
+                        .unwrap()
+                        .0
+                        .position
+                        .to_array(),
+                    format!("{terrain:?} {layers:?}"),
+                    air.expect("its own air"),
+                )
+            })
+            .collect();
+        planets.sort_by(|a, b| a.0.cmp(&b.0));
+        planets
+    }
+    let mut made = World::new();
+    add_voxel_world(&mut made, VoxelWorldPreset::Earth).unwrap();
+    add_planet(&mut made, VoxelWorldPreset::Moon).unwrap();
+    add_planet(&mut made, VoxelWorldPreset::Desert).unwrap();
+    let (level, _) = level("voxel_worlds");
+    let (level, made) = (planets(&level), planets(&made));
+    assert_eq!(level.len(), 3);
+    assert_eq!(level, made);
 }

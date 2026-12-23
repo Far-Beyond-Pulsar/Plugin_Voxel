@@ -19,7 +19,9 @@ use lights_component::LightComponent;
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::World;
 use sky_component::AtmosphereComponent;
-use voxel_component::presets::{VoxelWorldPreset, add_voxel_world, object_ids, objects_changed_by};
+use voxel_component::presets::{
+    VoxelWorldPreset, add_planet, add_voxel_world, object_ids, objects_changed_by,
+};
 use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
 fn level_of(world: &World) -> Vec<(String, Vec<String>)> {
@@ -141,4 +143,89 @@ fn a_reused_terrain_object_keeps_its_place() {
         setup.camera.unwrap().position[0],
         example.position[0] + 100.0
     );
+}
+
+/// Planets are added beside the first world: each its own object with its own
+/// ground, air and pull, clear of the others' and in the first one's sky; the
+/// level's sun, stars, wind, haze and look stay as they are.
+#[test]
+fn planets_are_added_beside_the_first_world() {
+    let mut world = World::new();
+    let earth = add_voxel_world(&mut world, VoxelWorldPreset::Earth).unwrap();
+    let before = level_of(&world);
+    let mut planets = vec![earth.terrain];
+    for preset in [
+        VoxelWorldPreset::Moon,
+        VoxelWorldPreset::Desert,
+        VoxelWorldPreset::Moon,
+    ] {
+        let setup = add_planet(&mut world, preset).unwrap();
+        assert!(
+            setup.changed.is_empty() && setup.camera.is_none(),
+            "{setup:?}"
+        );
+        assert_eq!(
+            setup.added,
+            [setup.terrain.clone()],
+            "nothing but the planet"
+        );
+        planets.push(setup.terrain);
+    }
+    let after = level_of(&world);
+    assert!(before.iter().all(|object| after.contains(object)));
+    assert_eq!(after.len(), before.len() + 3);
+    assert_eq!(sky_component::ground_skies(&world).len(), 0);
+    assert_eq!(foliage_component::winds(&world).len(), 1);
+    assert_eq!(lights_component::directional_lights(&world).len(), 1);
+    let nights = world
+        .query::<&AtmosphereComponent>()
+        .filter(|(_, sky)| sky.night_sky_enabled)
+        .count();
+    assert_eq!(nights, 1, "one night sky");
+
+    let wells = planet_wells(&world);
+    assert_eq!(wells.len(), planets.len());
+    let of = |id: &String| {
+        let object = world.entity_for(id).unwrap();
+        *wells.iter().find(|well| well.object == object).unwrap()
+    };
+    let home = of(&planets[0]);
+    let camera = home.centre + glam::DVec3::Y * home.radius;
+    for (i, id) in planets.iter().enumerate() {
+        let well = of(id);
+        for other in &planets[..i] {
+            let other = of(other);
+            let apart = well.centre.distance(other.centre);
+            assert!(apart >= well.reach + other.reach, "{id}: {apart} m apart");
+        }
+        if i > 0 {
+            let seen = well.centre - camera;
+            let height = (seen.normalize().y).asin();
+            let half = (well.radius / seen.length()).asin();
+            assert!(height - half > 0.2, "{id} stands over the horizon");
+            assert!(half > 0.02, "{id} is wider than the moon: {half}");
+        }
+    }
+}
+
+/// How every planet of the voxel worlds pulls.
+fn planet_wells(world: &World) -> Vec<pulsar_gravity::Well> {
+    let mut wells = Vec::new();
+    voxel_component::gravity::wells(world, &mut wells);
+    wells
+}
+
+/// A world that is no planet is not one more of them, and the first planet
+/// with a meadow brings it to a level that has none.
+#[test]
+fn a_planet_brings_what_the_level_lacks() {
+    let mut world = World::new();
+    assert!(add_planet(&mut world, VoxelWorldPreset::Blocks).is_err());
+    assert_eq!(world.children_of(None).len(), 0);
+    add_voxel_world(&mut world, VoxelWorldPreset::Moon).unwrap();
+    let earth = add_planet(&mut world, VoxelWorldPreset::Earth).unwrap();
+    assert_eq!(earth.added.len(), 2, "the planet and its meadow");
+    assert!(world.query::<&FoliageComponent>().count() > 0);
+    let more = add_planet(&mut world, VoxelWorldPreset::Earth).unwrap();
+    assert_eq!(more.added.len(), 1);
 }

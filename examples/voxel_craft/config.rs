@@ -20,7 +20,7 @@ pub const WALK_SPEED: f64 = 4.3;
 pub const SPRINT_SPEED: f64 = 6.6;
 pub const FLY_SPEED: f64 = 14.0;
 pub const FLY_FAST_SPEED: f64 = 60.0;
-/// Gravity (m/s^2) and the jump's launch speed (about 1.3 m high).
+/// The planet's pull at its ground (m/s^2) and the jump's launch speed (about 1.3 m high).
 pub const GRAVITY: f64 = 30.0;
 pub const JUMP_SPEED: f64 = 8.8;
 /// The player's collision box: width and height (m), and the eye above feet.
