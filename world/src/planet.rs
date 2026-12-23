@@ -401,6 +401,53 @@ pub enum Matter {
     Ground,
 }
 
+/// The features around some columns ([`Planet::standing`]), in the order in
+/// which they are placed: where two meet, the last decides.
+#[derive(Clone, Debug, Default)]
+pub struct Standing(Vec<Placement>);
+
+impl Standing {
+    /// What they make of base column `(i, j)`: from a layer up, `None` where
+    /// they leave the terrain, `Some(None)` air.
+    fn column(
+        &self,
+        features: &CompiledFeatures,
+        face: u8,
+        i: i32,
+        j: i32,
+    ) -> (i32, Vec<Option<Option<u32>>>) {
+        let over: Vec<_> = self
+            .0
+            .iter()
+            .filter(|p| p.face == face)
+            .filter_map(|p| {
+                let stamp = &features.stamps[p.stamp as usize];
+                let at = |k: i32| p.local([i - p.i, k - p.k, j - p.j]);
+                let [x, _, z] = at(p.k);
+                let inside = |v: i32, axis: usize| {
+                    (stamp.lo[axis]..stamp.lo[axis] + stamp.size[axis]).contains(&v)
+                };
+                let first = p.k + stamp.lo[1];
+                (inside(x, 0) && inside(z, 2)).then_some((stamp, at, first..first + stamp.size[1]))
+            })
+            .collect();
+        let first = over.iter().map(|(.., layers)| layers.start).min();
+        let end = over.iter().map(|(.., layers)| layers.end).max();
+        let (Some(first), Some(end)) = (first, end) else {
+            return (0, Vec::new());
+        };
+        let mut made = vec![None; (end - first) as usize];
+        for (stamp, at, layers) in over {
+            for k in layers {
+                if let Some(v) = stamp.at(at(k)) {
+                    made[(k - first) as usize] = Some(v);
+                }
+            }
+        }
+        (first, made)
+    }
+}
+
 pub struct Planet {
     /// Shared by copies (with features, hundreds of kilobytes).
     recipe: Arc<PlanetRecipe>,
@@ -1234,12 +1281,37 @@ impl Planet {
         k: i32,
         matter: Matter,
     ) -> (i32, u32) {
-        let c = self.ray_column(column, level, face, i, j);
-        let features = match matter {
+        let features = || self.features_of(matter, level, face, i, j, k);
+        self.distance_given(column, level, face, i, j, k, features)
+    }
+    /// What the features of `matter` make of a level cell.
+    fn features_of(
+        &self,
+        matter: Matter,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+    ) -> Option<Option<u32>> {
+        match matter {
             Matter::All => self.features_at(level, face, i, j, k),
             Matter::Ground => None,
-        };
-        let natural = features
+        }
+    }
+    /// [`Self::distance_in`] where `features` says what they make of the cell.
+    fn distance_given(
+        &self,
+        column: &mut Option<RayColumn>,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        features: impl FnOnce() -> Option<Option<u32>>,
+    ) -> (i32, u32) {
+        let c = self.ray_column(column, level, face, i, j);
+        let natural = features()
             .map(featured)
             .unwrap_or_else(|| (self.column_distance(&c.volume, face, i, j, k, level), 0));
         self.edited_distance(c, k, natural)
@@ -1425,8 +1497,22 @@ impl Planet {
         k: i32,
         matter: Matter,
     ) -> u32 {
+        let features = || self.features_of(matter, level, face, i, j, k);
+        self.kind_given(column, level, face, i, j, k, features)
+    }
+    /// [`Self::kind_at`] where `features` says what they make of the cell.
+    fn kind_given(
+        &self,
+        column: &mut Option<RayColumn>,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        features: impl FnOnce() -> Option<Option<u32>>,
+    ) -> u32 {
         if self.grid.is_smooth() {
-            let (distance, _) = self.distance_in(column, level, face, i, j, k, matter);
+            let (distance, _) = self.distance_given(column, level, face, i, j, k, features);
             return u32::from(distance > 0);
         }
         let c = self.ray_column(column, level, face, i, j);
@@ -1449,10 +1535,8 @@ impl Planet {
         if let Some(kind) = decided(&c.large) {
             return kind;
         }
-        if matter == Matter::All {
-            if let Some(v) = self.features_at(level, face, i, j, k) {
-                return u32::from(v.is_some());
-            }
+        if let Some(v) = features() {
+            return u32::from(v.is_some());
         }
         self.column_kind(&c.volume, face, i, j, k, level)
     }
@@ -1529,8 +1613,49 @@ impl Planet {
     /// no bottom (`None`). Only the layers the volume or an edit can change
     /// are sampled, so a column costs its caves and edits, not its height.
     pub fn solid_runs(&self, face: u8, i: i32, j: i32) -> Vec<(Option<i32>, i32)> {
+        self.solid_runs_with(&Standing::default(), face, i, j)
+    }
+    /// The features that may stand over base columns `[i0, i1)` x `[j0, j1)`
+    /// of `face`, listed once for [`Self::solid_runs_with`].
+    pub fn standing(&self, face: u8, i: [i32; 2], j: [i32; 2]) -> Standing {
+        if self.features.is_empty() {
+            return Standing::default();
+        }
+        let top = |f: u8, i: i32, j: i32| {
+            let height = self.column_height(f, i, j, 0);
+            features::ground(&self.grid, &*self.field, f, i, j, 0, height)
+        };
+        let mut cache = ShardedPlacements(&self.placements);
+        let mut features =
+            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache);
+        let spawns = 0..features.features.spawns.len();
+        Standing(
+            spawns
+                .flat_map(|s| features.placements_near(s, face, i, j))
+                .collect(),
+        )
+    }
+    /// [`Self::solid_runs`] with the features of `standing`, which has to
+    /// have been listed around the column: what a body meets in it
+    /// (`Matter::All`).
+    pub fn solid_runs_with(
+        &self,
+        standing: &Standing,
+        face: u8,
+        i: i32,
+        j: i32,
+    ) -> Vec<(Option<i32>, i32)> {
         let volume = self.volume_column(face, i, j, 0);
         let mut sampled = vec![(volume.top - volume.below, volume.top + volume.above)];
+        // What the features make of the layers from `first` up.
+        let (first, featured) = standing.column(&self.features, face, i, j);
+        if !featured.is_empty() {
+            sampled.push((first, first + featured.len() as i32));
+        }
+        let features = |k: i32| {
+            let layer = usize::try_from(k - first).ok()?;
+            *featured.get(layer)?
+        };
         for brush in self
             .large_brushes(face, i, j, None, 0)
             .iter()
@@ -1564,7 +1689,7 @@ impl Planet {
                 solid(done, natural);
             }
             for k in low..high {
-                if self.kind_in(&mut column, Cell::new(face, i, j, k), Matter::Ground) == 1 {
+                if self.kind_given(&mut column, 0, face, i, j, k, || features(k)) == 1 {
                     solid(Some(k), k + 1);
                 }
             }
@@ -2487,11 +2612,16 @@ mod tests {
                 surface,
                 ..PlanetRecipe::default()
             };
-            runs_are_the_solid_cells(Planet::new(recipe).unwrap());
+            runs_are_the_solid_cells(Planet::new(recipe.clone()).unwrap(), Matter::Ground);
+            // A forest, dug into as the ground is.
+            let features =
+                crate::feature_recipe::FeatureRecipe::earth().grow(recipe.voxel_size_m, 7);
+            let forest = Planet::new(PlanetRecipe { features, ..recipe }).unwrap();
+            runs_are_the_solid_cells(forest, Matter::All);
         }
     }
 
-    fn runs_are_the_solid_cells(mut planet: Planet) {
+    fn runs_are_the_solid_cells(mut planet: Planet, matter: Matter) {
         let (voxel, face) = (planet.grid().voxel_size(), 2u8);
         let middle = planet.grid().cells() / 2;
         let top = planet.generated_top(face, middle, middle, 0);
@@ -2534,16 +2664,22 @@ mod tests {
                 .unwrap();
         }
         let mut split = 0;
+        let near = |v: i32| [v - 30, v + 31];
+        let (standing, layers) = match matter {
+            Matter::Ground => (Standing::default(), 400),
+            Matter::All => (planet.standing(face, near(middle), near(middle)), 150),
+        };
+        assert_eq!(standing.0.is_empty(), matter == Matter::Ground);
         for (di, dj) in (0..400).map(|n| (n % 20 * 3 - 30, n / 20 * 3 - 30)) {
             let (i, j) = (middle + di, middle + dj);
-            let runs = planet.solid_runs(face, i, j);
+            let runs = planet.solid_runs_with(&standing, face, i, j);
             split += usize::from(runs.len() > 1);
             assert!(runs.windows(2).all(|w| Some(w[0].1) < w[1].0), "{runs:?}");
-            for k in top - 400..top + 400 {
+            for k in top - layers..top + layers {
                 let in_run = runs
                     .iter()
                     .any(|&(low, high)| low.is_none_or(|low| low <= k) && k < high);
-                let solid = planet.solid_of(Cell::new(face, i, j, k), Matter::Ground);
+                let solid = planet.solid_of(Cell::new(face, i, j, k), matter);
                 assert_eq!(
                     in_run, solid,
                     "column {i} {j}, layer {k}, top {top}: {runs:?}"

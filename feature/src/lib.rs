@@ -26,6 +26,6 @@ pub use helio_voxel_world::{
 };
 pub use helio_voxel_world::{
     BrickCell, Brush, BrushOp, BrushShape, Cell, GeneratorInfo, Grid, Matter, Planet, PlanetRecipe,
-    RayHit, TerrainField, TerrainGenerator, TerrainProgram, TerrainSource, VolumeTransform,
-    Volumes, VoxelVolume, Walked,
+    RayHit, Standing, TerrainField, TerrainGenerator, TerrainProgram, TerrainSource,
+    VolumeTransform, Volumes, VoxelVolume, Walked,
 };
