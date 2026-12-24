@@ -5322,6 +5322,13 @@ impl ChunkWorld {
         u32::MAX
     }
 
+    /// How many pixels the drawn cut lets a cell cover: what the settings ask
+    /// for (`PlanConfig::lod_pixels`), times what the chunk budget makes of it.
+    fn cell_pixels(&self) -> f64 {
+        let asked = self.plan_sent.map_or(1.0, |plan| plan.lod_pixels);
+        (asked * self.plan_made.2).max(1.0)
+    }
+
     /// The draw parameters of view `v` (in the world frame), in volume
     /// `vol`'s frame when given (placed by its transform now, and by `prev`
     /// at the view's last frame: its points' motion), else in the world's
@@ -5449,7 +5456,7 @@ impl ChunkWorld {
                     Some(g) if v.ortho.is_none() => self.eye_chunk(g, eye),
                     _ => u32::MAX,
                 },
-                ((self.config.plan.lod_pixels * self.plan_made.2.max(1.0)) as f32).to_bits(),
+                (self.cell_pixels() as f32).to_bits(),
             ],
             // A camera's pixels' sky rays (`set_sky_reach`).
             sky: [
