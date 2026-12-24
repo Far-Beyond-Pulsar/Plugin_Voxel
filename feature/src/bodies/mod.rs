@@ -203,8 +203,9 @@ struct Layouts {
 struct BodyWorld {
     device: wgpu::Device,
     layouts: Arc<Layouts>,
-    /// The programs' module, made by the first that compiles.
-    module: Arc<std::sync::OnceLock<wgpu::ShaderModule>>,
+    /// The programs' modules, each made by the first that compiles: without the
+    /// scene materials' textures, and with them.
+    modules: [Arc<std::sync::OnceLock<wgpu::ShaderModule>>; 2],
     scene: Option<scene::SceneState>,
     cache: GpuCache,
     view: helio_core::ViewDescription,
@@ -297,7 +298,7 @@ impl BodyWorld {
         Self {
             device: device.clone(),
             layouts: Arc::new(Layouts::new(device)),
-            module: Arc::default(),
+            modules: Default::default(),
             scene: scene::SceneState::new(device),
             cache: GpuCache::new(),
             view,
@@ -574,12 +575,11 @@ impl BodyWorld {
         if self.programs.contains_key(&program) {
             return;
         }
-        let module = self.module.clone();
+        // Only what shows the scene's textures names their groups.
+        let scene = self.scene.as_ref().filter(|_| program.textured());
+        let module = self.modules[usize::from(scene.is_some())].clone();
         let layouts = self.layouts.clone();
-        let scene = self
-            .scene
-            .as_ref()
-            .map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
+        let scene = scene.map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
         let view = self.view;
         let label = format!("voxel bodies {program:?}");
         self.programs.insert(
@@ -634,6 +634,11 @@ impl BodyWorld {
 type SceneLayouts = (wgpu::BindGroupLayout, wgpu::BindGroupLayout, u32);
 
 impl Program {
+    /// Whether it shows the scene materials' textures (groups 2 and 3).
+    fn textured(self) -> bool {
+        matches!(self, Self::Draw | Self::SurfaceFull)
+    }
+
     fn build(
         self,
         device: &wgpu::Device,
@@ -642,16 +647,15 @@ impl Program {
         scene: Option<&SceneLayouts>,
         view: helio_core::ViewDescription,
     ) -> Pipelines {
-        let textured = scene.filter(|_| matches!(self, Self::Draw | Self::SurfaceFull));
         let layout = |stream: Option<&wgpu::BindGroupLayout>| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("voxel bodies"),
                 bind_group_layouts: &[
                     Some(&layouts.bodies),
                     stream,
-                    textured.map(|s| &s.0),
-                    textured.map(|s| &s.1),
-                ][..if textured.is_some() { 4 } else { 2 }],
+                    scene.map(|s| &s.0),
+                    scene.map(|s| &s.1),
+                ][..if scene.is_some() { 4 } else { 2 }],
                 immediate_size: 0,
             })
         };

@@ -21,6 +21,11 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
+    gpu_with(wgpu::Features::empty())
+}
+
+/// A device with `extra` too, where the adapter has all of it.
+fn gpu_with(extra: wgpu::Features) -> Option<Gpu> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: voxel bodies");
@@ -28,7 +33,7 @@ fn gpu() -> Option<Gpu> {
     };
     let limits = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: adapter.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST,
+        required_features: adapter.features() & (extra | wgpu::Features::SHADER_EARLY_DEPTH_TEST),
         required_limits: wgpu::Limits {
             max_buffer_size: limits.max_buffer_size.min(u32::MAX as u64),
             ..limits
@@ -291,6 +296,32 @@ fn pixels_show_the_voxels_their_rays_meet() {
 /// The ray streams meet the voxels the CPU's rays do, from outside, from
 /// between the bodies and from under their ground; an occlusion ray is
 /// stopped exactly where one is met.
+/// With the scene's texture table, as in a level: what lights a probe or a
+/// diffuse bounce binds no texture, so its program may not name the table.
+#[test]
+fn every_program_compiles_beside_the_scenes_textures() {
+    let Some(gpu) = gpu_with(helio_core::TEXTURE_BINDING_ARRAYS) else {
+        return;
+    };
+    let mut bodies = BodyWorld::new(&gpu.device, helio_core::ViewDescription::default());
+    if bodies.scene.is_none() {
+        eprintln!("GPU_VALIDATION_SKIPPED: no binding arrays");
+        return;
+    }
+    for program in [
+        Program::Draw,
+        Program::Nearest,
+        Program::Occlusion,
+        Program::SurfaceDiffuse,
+        Program::SurfaceFull,
+    ] {
+        bodies.want(program);
+        if let Err(error) = bodies.programs[&program].wait() {
+            panic!("{program:?}: {error}");
+        }
+    }
+}
+
 #[test]
 fn rays_meet_the_voxels() {
     use helio_frame_api::rays::stream::{SceneHit, SceneRay, SceneSurface, StreamHeader, MASK_ALL};
