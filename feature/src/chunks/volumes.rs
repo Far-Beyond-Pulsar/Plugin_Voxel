@@ -325,6 +325,16 @@ impl DrawLayouts {
         ]
     }
 
+    /// What the camera's rays met, where a pixel's own ray starts
+    /// (chunk_draw.wgsl `pixel_side`).
+    fn picture_entry() -> wgpu::BindGroupLayoutEntry {
+        texture_entry(
+            7,
+            wgpu::TextureSampleType::Uint,
+            wgpu::ShaderStages::COMPUTE,
+        )
+    }
+
     pub(crate) fn rays_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let c = wgpu::ShaderStages::COMPUTE;
         let read = |binding| storage(binding, true, c);
@@ -338,6 +348,7 @@ impl DrawLayouts {
             write(73),
             write(74),
             read(75),
+            Self::picture_entry(),
         ]
     }
 
@@ -355,6 +366,7 @@ impl DrawLayouts {
             super::sun_occlusion_maps_entry(63),
             read(65),
             write(66),
+            Self::picture_entry(),
         ]
     }
 

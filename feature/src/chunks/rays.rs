@@ -32,7 +32,8 @@
 //!   (`paged_occlusion`), and one whose walk ends short of its reach without
 //!   a hit takes them past where it stopped (`far_occlusion`). A ray that
 //!   says it leaves a surface its consumer cannot name (a pixel's,
-//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face,
+//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face
+//!   (`pixel_side`: the one the camera's ray met, else a search),
 //!   passes the steps it is lit across with their share of the light
 //!   (`steps_start`, `steps_share`); off the terrain (a mesh's pixel) the
 //!   pages answer it at their finest texels past a walked band, as the
@@ -346,6 +347,9 @@ pub struct RayCut {
     /// stream's, the surfaces'.
     pub(super) layouts: [wgpu::BindGroupLayout; 3],
     pub(super) eye: wgpu::Buffer,
+    /// What the camera's rays met in that draw, a pixel each
+    /// (`Targets::visibility`): where a pixel's own ray starts.
+    pub(super) picture: wgpu::TextureView,
     /// The sun's occlusion pages, which answer occlusion rays along the sun
     /// past their first texels (chunk_draw.wgsl `paged_occlusion`).
     pub(super) sun: SunPages,
@@ -616,6 +620,10 @@ impl StreamTracer {
     ) -> wgpu::BindGroup {
         let starts =
             (self.class == RayClass::Nearest && !surface).then(|| self.starts(device, stream.rays));
+        let picture = wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(&cut.picture),
+        };
         let mut entries = vec![
             entry(67, stream.header),
             entry(68, stream.rays),
@@ -634,6 +642,7 @@ impl StreamTracer {
                     entry(73, starts),
                     entry(74, runs),
                     entry(75, stream.origins.unwrap_or(&self.no_origins)),
+                    picture,
                 ]);
                 0
             }
@@ -646,6 +655,7 @@ impl StreamTracer {
                     },
                     entry(65, &cut.sun.pages),
                     entry(66, &cut.sun.requests),
+                    picture,
                 ]);
                 1
             }

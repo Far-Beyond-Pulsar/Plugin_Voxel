@@ -5882,6 +5882,7 @@ impl ChunkWorld {
             .sun_occlusion
             .as_ref()
             .expect("a camera draw has the sun's occlusion pages");
+        let targets = self.targets.as_ref().expect("a camera draw has targets");
         self.ray_cut = Some(std::sync::Arc::new(rays::RayCut {
             volumes,
             pipelines: self.ray_pipelines.clone(),
@@ -5891,6 +5892,7 @@ impl ChunkWorld {
                 self.layouts.ray_surfaces.clone(),
             ],
             eye: self.ray_eye.clone(),
+            picture: self.gpu_cache.view(&targets.visibility),
             sun: rays::SunPages {
                 frame: o.frame.clone(),
                 atlas: o.atlas_view.clone(),

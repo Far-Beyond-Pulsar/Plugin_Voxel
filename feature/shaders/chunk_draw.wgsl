@@ -2914,6 +2914,35 @@ fn stream_side(org: vec3<f32>, r: i32, within: f32, bare: f32) -> StreamSide {
     return own;
 }
 
+// Where the picture shows eye-relative `org`, a pixel's own point: the side of
+// a switch between levels that pixel shows, and the face its camera ray met
+// (`hit_visibility`), if `org` lies on it. The camera's walk has found it
+// already, so a ray that leaves a pixel need not search for it
+// (`on_solid_face`), and it starts on the side its pixel shows. None found
+// where a mesh, a shaped or smooth cell or another volume is shown there, and
+// off the screen.
+fn pixel_side(org: vec3<f32>, within: f32, bare: f32) -> StreamSide {
+    let none = StreamSide(0, no_face());
+    let clip = params.view_proj * vec4<f32>(org, 1.0);
+    let size = vec2<f32>(textureDimensions(hit_visibility));
+    let at = (clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5) * size;
+    if SMOOTH || !(clip.w > 0.0) || !all(at >= vec2<f32>(0.0)) || !all(at < size) { return none; }
+    let q = vec2<u32>(at);
+    let v = textureLoad(hit_visibility, q, 0).xy;
+    if v.x == NONE || !ours(v.x) { return none; }
+    let cell = vec3<i32>(vec3<u32>(v.y, v.y >> 6u, v.y >> 12u) & vec3<u32>(63u));
+    if SHAPES && shape_at(v.x, cell) != 0u { return none; }
+    let axis = (v.y >> 18u) & 3u;
+    let sign = (v.y >> 20u) & 1u;
+    let key = chunk_keys[v.x];
+    let near = near_face(cell_size(key_level(key.x)), within, bare);
+    var o = cell_point(key, org) - vec3<f32>(cell);
+    let apart = abs(o[axis] - f32(sign));
+    o[axis] = 0.5;
+    if apart > near || any(o < vec3<f32>(-ON_FACE)) || any(o > vec3<f32>(1.0 + ON_FACE)) { return none; }
+    return StreamSide(fade_dither(q), SolidFace(v.x, key, cell, 0u, true, axis, sign, false));
+}
+
 // Whether a surface's origin is on `face`: a cell's side with air across, not
 // in the solid.
 fn on_side(face: SolidFace) -> bool {
@@ -2925,8 +2954,9 @@ fn on_side(face: SolidFace) -> bool {
 // ray of no width there): how far off a solid face an origin is on
 // it, for a ray that says it leaves a surface (`ray_occlusion`): such a ray
 // from the terrain's own face is walked from its origin and keeps the face
-// (STEPS), not taken as starting inside it.
-fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart {
+// (STEPS), not taken as starting inside it. `pixel`: the origin is a pixel's
+// own point (`pixel_side`).
+fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32, pixel: bool) -> RayStart {
     var out = start_missed();
     let org = stream_origin(ray);
     let dir = to_local(ray.dir);
@@ -2938,7 +2968,9 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
     // is passed, the walk starting where the ray leaves it (THROUGH).
     if start == 0.0 {
         let bare = 0.5 * scene_surface_offset(ray.origin, 0.0);
-        let side = stream_side(org, r, within, bare);
+        var side = StreamSide(r, no_face());
+        if pixel { side = pixel_side(org, within, bare); }
+        if !side.face.found { side = stream_side(org, r, within, bare); }
         r = side.r;
         var face = side.face;
         // A smooth cell is found by its samples; whether the origin is on or
@@ -3058,7 +3090,7 @@ fn ray_enter_runs(@builtin(global_invocation_id) id: vec3<u32>) {
         // No first ray: the others place themselves.
         s.what.x = START_RAYS;
     } else if stream_sees(ray) {
-        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), stream_within(ray, origin));
+        s = stream_enter(first, ray, scene_hit_reach(ray, stream_hits[first]), stream_within(ray, origin), origin == SCENE_ORIGIN_SURFACE);
         if s.what.x != START_MISS && bitcast<f32>(s.at.x) > 0.0 && (s.at.w & STEPS) == 0u { s.what.x = START_RAYS; }
     }
     run_starts[row] = s;
@@ -3078,7 +3110,7 @@ fn ray_enter_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     let ray = stream_rays[row];
     let origin = select(0u, stream_origins[row], row < arrayLength(&stream_origins));
     var s = start_missed();
-    if stream_sees(ray) { s = stream_enter(row, ray, scene_hit_reach(ray, stream_hits[row]), stream_within(ray, origin)); }
+    if stream_sees(ray) { s = stream_enter(row, ray, scene_hit_reach(ray, stream_hits[row]), stream_within(ray, origin), origin == SCENE_ORIGIN_SURFACE); }
     ray_starts[row] = s;
 }
 
@@ -3349,7 +3381,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     // everything but the steps that face's normal stands for (`steps_start`).
     let pixel = scene_hit_origin(row) == SCENE_ORIGIN_SURFACE;
     let surface = pixel || scene_hit_tracer(row) == ray_frame.tracer.x;
-    var start = stream_enter(i, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface));
+    var start = stream_enter(i, ray, ray.t_max, select(0.0, 2.0 * scene_surface_offset(ray.origin, width), surface), pixel);
     // A ray from a cell that lets light through starts past it, one from
     // its own steps past them: the pages answer from there too.
     let walks = start.what.x == START_WALK;
