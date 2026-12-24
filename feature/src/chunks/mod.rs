@@ -2230,10 +2230,7 @@ struct BasePipelines {
 impl BasePipelines {
     fn new(device: &wgpu::Device, layouts: &[wgpu::BindGroupLayout; 3]) -> Self {
         let compute = |label: &str, source: &str, layout: &wgpu::BindGroupLayout, entry: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+            let module = helio_core::shader::module(device, label, source);
             helio_core::shader::create_compute_pipeline(
                 device,
                 wgpu::ComputePipelineDescriptor {
