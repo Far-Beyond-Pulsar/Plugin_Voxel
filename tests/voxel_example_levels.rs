@@ -376,7 +376,12 @@ fn the_asteroids_level_is_a_field_the_camera_looks_at() {
 fn players_start_on_the_ground() {
     /// The middle of the shipped player over what it stands on.
     const STANDING: f64 = 0.92;
-    for name in ["voxel_building", "voxel_falling", "voxel_sea", "voxel_worlds"] {
+    for name in [
+        "voxel_building",
+        "voxel_falling",
+        "voxel_sea",
+        "voxel_worlds",
+    ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../../assets/examples/{name}/scene/default.level"
         ));
