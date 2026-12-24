@@ -217,6 +217,39 @@ fn a_block_falls_when_its_stem_is_dug_and_holds_again_when_that_is_undone() {
     assert!(scene.terrain().fallen.is_empty());
 }
 
+/// What draws a piece hears of its shape before it is out of the ground, and
+/// of a game that may drop some from its first frame.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_piece_is_told_of_before_it_falls() {
+    let mut scene = Scene::new(block());
+    let frame = |scene: &Scene| {
+        let payload = crate::bodies::publish_payload(&scene.world, &mut Vec::new())?;
+        Some(payload.downcast_ref::<BodiesFrame>().unwrap().clone())
+    };
+    assert!(
+        frame(&scene).is_none(),
+        "nothing falls before the game runs"
+    );
+    scene.frame();
+    let first = frame(&scene).expect("the game runs");
+    assert!(first.expects && first.bodies.is_empty());
+    let dig = cube(STEM, 0.6, VoxelBrushOp::Remove);
+    append_edits(&mut scene.world, scene.terrain, vec![dig]).unwrap();
+    let mut before = first;
+    scene.until("the block never fell", |scene| {
+        scene.frame();
+        let now = frame(scene).unwrap();
+        if let [block] = &now.bodies[..] {
+            let told = before.coming.iter();
+            assert_eq!(told.filter(|s| Arc::ptr_eq(s, &block.shape)).count(), 1);
+            return true;
+        }
+        before = now;
+        false
+    });
+}
+
 #[test]
 fn a_piece_breaks_where_it_is_dug_and_comes_back_with_the_level() {
     let mut scene = Scene::new(block());

@@ -645,7 +645,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedLoose>) {
 }
 
 /// The scene's bodies as the frame payload under
-/// `helio_pass_voxel_planet::bodies::VOXEL_BODIES`. None when it has none.
+/// `helio_pass_voxel_planet::bodies::VOXEL_BODIES`. None when it has none and
+/// none may come.
 #[cfg(feature = "gpu")]
 pub fn publish_payload(
     world: &World,
@@ -669,6 +670,5 @@ pub fn publish_payload(
             terrain.fallen().publish(frame, terrain.look(), space);
         });
     }
-    let any = !frame.bodies.is_empty();
-    any.then(|| Arc::new(frame) as Arc<dyn std::any::Any + Send + Sync>)
+    (!frame.is_empty()).then(|| Arc::new(frame) as Arc<dyn std::any::Any + Send + Sync>)
 }

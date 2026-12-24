@@ -941,6 +941,8 @@ fn main() {
                     EventHub::new(),
                     Instant::now(),
                 ));
+                // The game has begun: what is dug from here on is dug in it.
+                h.frame();
                 println!("HARNESS plays");
             }
             "dig" => {

@@ -72,6 +72,18 @@ pub struct BodiesFrame {
     /// Whose materials the bodies show ([`BodyInstance::look`]).
     pub looks: Vec<BodyLook>,
     pub bodies: Vec<BodyInstance>,
+    /// Bodies may come at any moment (the game runs, and its ground breaks):
+    /// what draws them gets ready, so the first is seen when it comes.
+    pub expects: bool,
+    /// The shapes of those about to come.
+    pub coming: Vec<Arc<VoxelBody>>,
+}
+
+impl BodiesFrame {
+    /// Whether there is nothing to draw, nor to get ready for.
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && !self.expects
+    }
 }
 
 /// How bodies look: as [`VolumeFrame`]'s fields of these names.

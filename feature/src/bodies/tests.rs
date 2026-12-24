@@ -107,6 +107,7 @@ fn rocks() -> BodiesFrame {
             at(2, &whole, [14.0, 3.0, -58.0], [2.0, -0.7, 0.9], 1.3),
             at(3, &other, [2.0, -9.0, -34.0], [0.0, 0.2, 3.0], 0.8),
         ],
+        ..BodiesFrame::default()
     }
 }
 

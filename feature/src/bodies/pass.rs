@@ -121,7 +121,7 @@ impl RenderPass for BodiesPass {
         let frame = ctx
             .scene_buffers
             .payload(&VOXEL_BODIES)
-            .filter(|f| !f.bodies.is_empty());
+            .filter(|f| !f.is_empty());
         let Some(frame) = frame else {
             shared.world = None;
             return Ok(());

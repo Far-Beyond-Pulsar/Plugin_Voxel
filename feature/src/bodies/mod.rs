@@ -17,7 +17,11 @@
 //!   field of rocks costs its few shapes, and a dug rock the chunks it was
 //!   dug in. A body whose new cells are not up yet shows the ones it had.
 //!
-//! A scene without bodies compiles, holds and records nothing.
+//! * A scene whose bodies may come at any moment says so, and names the
+//!   shapes of those about to ([`BodiesFrame::coming`]): their chunks and the
+//!   programs are there when they come, or a tree would be gone until then.
+//!
+//! A scene without either compiles, holds and records nothing.
 
 mod bvh;
 mod pass;
@@ -319,11 +323,12 @@ impl BodyWorld {
     /// they look and which of them `view` sees.
     fn update(&mut self, queue: &wgpu::Queue, frame: &BodiesFrame, view: &View<'_>, all: bool) {
         // The shapes shown: each body's, and the one it had until its new
-        // one is up.
+        // one is up. And those about to come.
         let shapes = frame.bodies.iter().flat_map(|b| {
             let before = self.seen.get(&b.id).map(|s| &s.shape);
             [Some(&b.shape), before].into_iter().flatten()
         });
+        let shapes = shapes.chain(&frame.coming);
         self.storage
             .sync(&self.device, queue, shapes, view.frame, all);
         self.sync_looks(&frame.looks);

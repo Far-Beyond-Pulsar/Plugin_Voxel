@@ -671,6 +671,13 @@ impl Fallen {
         let state = self.state();
         state.bodies.publish(frame, look.clone(), space);
         state.shards.publish(frame, look, space);
+        // While the game runs any dig may drop one, and those found are out
+        // of the ground as soon as the world without them is there.
+        frame.expects |= state.rules.on && state.seen.is_some();
+        let found = state.found.iter().flat_map(|(_, found)| &found.pieces);
+        frame
+            .coming
+            .extend(found.map(|fell| fell.shape.body.clone()));
     }
 }
 
