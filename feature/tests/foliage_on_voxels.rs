@@ -41,6 +41,11 @@ struct Harness {
     renderer: helio::Renderer,
     scene: pulsar_scenedb::SceneDb,
     view: wgpu::TextureView,
+    /// The foliage types, and whether every frame writes their rows again
+    /// as they are: what a game's moving objects do to rows joined from
+    /// them.
+    types: Vec<pulsar_scenedb::Entity>,
+    rewrites: bool,
 }
 
 /// A blade as placed: its type and its root in world (planet) coordinates.
@@ -90,6 +95,7 @@ impl Harness {
             scene
                 .world
                 .attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
+            let mut types = Vec::new();
             // Grass on grass, and a type keyed to sand (never seen on grass).
             for (ground, density) in [(material::GRASS, 8.0), (material::SAND, 8.0)] {
                 let mut t = GpuFoliageType {
@@ -109,6 +115,7 @@ impl Harness {
                     e,
                     FoliageTypeComponent::from(helio_pass_foliage_place::FoliageTypeRow::from(t)),
                 );
+                types.push(e);
             }
             let mut config = RendererConfig::new(SIZE[0], SIZE[1], wgpu::TextureFormat::Rgba8Unorm);
             config
@@ -163,6 +170,8 @@ impl Harness {
                 renderer,
                 scene,
                 view,
+                types,
+                rewrites: false,
             })
         })
     }
@@ -183,6 +192,10 @@ impl Harness {
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         for _ in 0..frames {
+            for &e in self.types.iter().filter(|_| self.rewrites) {
+                let row = *self.scene.world.get::<FoliageTypeComponent>(e).unwrap();
+                self.scene.world.insert(e, row);
+            }
             self.scene.world.flush_gpu_mirror(&self.queue);
             self.renderer.render(&camera, &self.view).unwrap();
             self.device
@@ -442,6 +455,16 @@ fn foliage_grows_on_the_voxel_ground() {
     assert!(
         sorted(again) == sorted(blades.clone()),
         "blades changed under a still camera"
+    );
+    // The same types written again every frame: the grass stays. (In a game
+    // it was placed anew each frame, and none was ever there.)
+    h.rewrites = true;
+    h.run(&shared, eye, forward, 20);
+    h.rewrites = false;
+    let (written, _) = h.blades(eye);
+    assert!(
+        sorted(written) == sorted(blades.clone()),
+        "blades went when their types were written again"
     );
     // Placed again against the same ground: the same tufts (in any order),
     // each blade within a step of its packed height. That is a 16-bit float

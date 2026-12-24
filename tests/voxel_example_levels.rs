@@ -369,6 +369,77 @@ fn the_asteroids_level_is_a_field_the_camera_looks_at() {
     );
 }
 
+/// A player begins standing: its middle (what `player_start` places) is where
+/// a standing player's is, with a step to spare over what the ground carries.
+/// Dropped from higher up, it falls through the level's first seconds.
+#[test]
+fn players_start_on_the_ground() {
+    /// The middle of the shipped player over what it stands on.
+    const STANDING: f64 = 0.92;
+    for name in ["voxel_building", "voxel_falling", "voxel_sea", "voxel_worlds"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../assets/examples/{name}/scene/default.level"
+        ));
+        let text = std::fs::read_to_string(path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let start: [f64; 3] =
+            serde_json::from_value(file["world_settings"]["player_start"].clone()).unwrap();
+        let (level, _) = level(name);
+        let start = DVec3::from_array(start);
+        let over = level
+            .query::<&VoxelTerrainComponent>()
+            .map(|(entity, _)| {
+                let planet = voxel_component::world::terrain_world(&level, entity).unwrap();
+                let at = voxel_component::world::terrain_transform(&level, entity).unwrap();
+                planet.ground_height_of(at.to_local(start), helio_voxel_world::Matter::Ground)
+            })
+            .fold(f64::MAX, f64::min);
+        println!("{name}: {over}");
+        assert!(
+            (STANDING..STANDING + 0.5).contains(&over),
+            "{name}: the player starts {over} m over the ground"
+        );
+    }
+}
+
+/// From where the sea level's player starts, the way to the raft is a beach: no
+/// ledge on it is higher than the player steps up.
+#[test]
+fn the_sea_levels_player_walks_to_the_raft() {
+    /// The shipped player's `step_height`.
+    const STEP: f64 = 0.35;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../assets/examples/voxel_sea/scene/default.level");
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let place = |value: &serde_json::Value| {
+        DVec3::from_array(serde_json::from_value(value.clone()).unwrap())
+    };
+    let start = place(&file["world_settings"]["player_start"]);
+    let objects = file["objects"].as_array().unwrap();
+    let raft = objects.iter().find(|o| o["id"] == "raft").unwrap();
+    let raft = place(&raft["transform"]["position"]);
+    let (level, _) = level("voxel_sea");
+    let (terrain, _) = level.query::<&VoxelTerrainComponent>().next().unwrap();
+    let planet = voxel_component::world::terrain_world(&level, terrain).unwrap();
+    let mut before: Option<f64> = None;
+    // A twentieth of a metre a step, over ground lower than any 10 m up.
+    let steps = (start.distance(raft) * 20.0) as u32;
+    for i in 0..steps {
+        let at = start.lerp(raft, f64::from(i) / f64::from(steps));
+        let high = at.normalize() * (1000.0 + 10.0);
+        let ground = 10.0 - planet.ground_height_of(high, helio_voxel_world::Matter::All);
+        if let Some(before) = before {
+            assert!(
+                ground - before <= STEP,
+                "a ledge of {} m at {at}",
+                ground - before
+            );
+        }
+        before = Some(ground);
+    }
+}
+
 /// Each stands until its post is dug, and then all it held up falls.
 #[test]
 fn what_stands_on_a_post_in_the_falling_level_falls_with_it() {
