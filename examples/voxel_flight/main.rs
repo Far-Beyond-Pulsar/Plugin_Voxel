@@ -421,7 +421,7 @@ impl Flight {
         };
         let near = (self
             .planet
-            .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+            .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
             .metres
             * 0.25)
             .clamp(0.05, 50_000.0) as f32;
@@ -1049,7 +1049,7 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
     };
     let near = (flight
         .planet
-        .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+        .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
         .metres
         * 0.25)
         .clamp(0.05, 50_000.0) as f32;
@@ -1362,7 +1362,7 @@ fn chunk_dig(
     let forward = forward.normalize();
     let near = (flight
         .planet
-        .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+        .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
         .metres
         * 0.25)
         .clamp(0.05, 50_000.0) as f32;
@@ -2846,7 +2846,7 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         };
         let near = (flight
             .planet
-            .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+            .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
             .metres
             * 0.25)
             .clamp(0.05, 50_000.0) as f32;
@@ -2931,7 +2931,7 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         if n % 60 == 0 {
             eprintln!(
                 "CHUNKFLY {mode} t {t:5.1} alt {:9.1} coarse {:.3} requests {:5} generated {:3} drawn {:6} resident {:6} evicted {:4} slots {} leaves {}",
-                flight.planet.eye_clearance(eye, helio_voxel_world::eye::Made::Wait).metres,
+                flight.planet.eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait).metres,
                 stats.coarse_share,
                 stats.requests,
                 stats.generated_chunks,

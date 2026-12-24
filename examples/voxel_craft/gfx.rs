@@ -827,7 +827,7 @@ impl Gfx {
             up
         };
         let near = (planet
-            .eye_clearance(render_eye, helio_voxel_world::eye::Made::Wait)
+            .eye_clearance(render_eye, helio_pass_voxel_planet::eye::Made::Wait)
             .metres
             * 0.25)
             .clamp(0.05, 50_000.0) as f32;
