@@ -364,7 +364,7 @@ fn the_asteroids_level_is_a_field_the_camera_looks_at() {
     assert_eq!(Field::of(&level, field).expect("made").len(), 500);
     let away = DVec3::from_array(camera.position).length();
     assert!(
-        (400.0..700.0).contains(&away),
+        (200.0..400.0).contains(&away),
         "the camera is {away} m away"
     );
 }
