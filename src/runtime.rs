@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(list.0, [material::GRASS, material::DARK_STONE, 63]);
         assert_eq!(list.text(), "Grass, DarkStone, 63");
         assert_eq!(GroundMaterialList::parse(&list.text()).unwrap(), list);
-        assert!(GroundMaterialList::parse("Grass, Lava").is_err());
+        assert!(GroundMaterialList::parse("Grass, Cheese").is_err());
         assert_eq!(GroundMaterialList::parse(" ").unwrap().0, Vec::<u32>::new());
     }
 
