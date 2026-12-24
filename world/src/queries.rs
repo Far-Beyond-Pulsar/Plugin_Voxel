@@ -37,6 +37,7 @@
 //!   part of an edit either.
 
 use crate::edits::{apply_depths, meets, Brush, BrushOp, Cube, FaceBrush, Meets};
+use crate::eye::Made;
 use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
 use crate::planet::{within, Matter, Planet, RayHit, Seen, Walked};
 use crate::shape::BlockShape;
@@ -466,8 +467,10 @@ pub enum Query {
         clearance: f64,
         matter: Matter,
     },
-    /// Distance to the nearest possible solid cell (`Planet::air_clearance`).
-    Clearance { at: DVec3 },
+    /// Height over the ground and clearance of an eye (`Planet::eye_height`,
+    /// `Planet::eye_clearance`), making the ground they need: what a frame
+    /// that found it not made asks for.
+    Eye { at: DVec3 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -475,7 +478,7 @@ pub enum Answer {
     Ray(Option<RayHit>),
     Height(f64),
     Surface(DVec3),
-    Clearance(f64),
+    Eye { height: f64, clearance: f64 },
 }
 
 impl Query {
@@ -493,7 +496,10 @@ impl Query {
                 clearance,
                 matter,
             } => Answer::Surface(planet.surface_point_of(at, clearance, matter)),
-            Query::Clearance { at } => Answer::Clearance(planet.air_clearance(at)),
+            Query::Eye { at } => Answer::Eye {
+                height: planet.eye_height(at, Matter::Ground, Made::Wait).metres,
+                clearance: planet.eye_clearance(at, Made::Wait).metres,
+            },
         }
     }
 }

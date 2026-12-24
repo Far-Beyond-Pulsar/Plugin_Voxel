@@ -395,11 +395,12 @@ const RAY_VOLUME_FIRST: u32 = 32;
 const RAY_VOLUME_PAGES_SHIFT: u32 = 16;
 const RAY_PAGES_MIXED: u32 = 0x1ff;
 
-/// A planet-centred position as a high and a low f32 part.
+/// A planet-centred position as a high and a low f32 part. The high part's `w`
+/// is 1.0, unknown to the compiler: `less_eye`'s guard (chunk_draw.wgsl).
 fn split(v: DVec3) -> ([f32; 4], [f32; 4]) {
     let hi = v.as_vec3();
     let lo = (v - hi.as_dvec3()).as_vec3();
-    (hi.extend(0.0).to_array(), lo.extend(0.0).to_array())
+    (hi.extend(1.0).to_array(), lo.extend(0.0).to_array())
 }
 
 #[repr(C)]
@@ -7500,8 +7501,9 @@ impl ChunkWorld {
     /// centre (overhangs included), the same segments below that. Features taller than
     /// that start the walk in them: no ground under a tree's trunk or in a building.
     ///
-    /// Whether the queries were answered: not while the pipelines compile or before
-    /// the primary volume's cut is drawn, when `hits` is left as it was and the asker
+    /// Whether the queries were answered: not while the pipelines compile, before
+    /// the primary volume's cut is drawn, or while the terrain under a tile is being
+    /// made (a frame does not make it), when `hits` is left as it was and the asker
     /// asks again (`helio_foliage_api::GroundLink::answer` is for answered batches).
     #[allow(clippy::too_many_arguments)]
     #[must_use]
@@ -7528,7 +7530,7 @@ impl ChunkWorld {
         else {
             return false;
         };
-        let vol = self.volumes[usize::from(primary)].as_ref().unwrap();
+        let vol = self.volumes[usize::from(primary)].as_mut().unwrap();
         let (grid, transform) = (vol.grid, vol.transform);
         let queries_in_all = tiles
             .iter()
@@ -7537,6 +7539,7 @@ impl ChunkWorld {
             .max()
             .unwrap_or(0);
         let margin = planet.overhang_height() + PROBE_MARGIN_M;
+        let mut waiting = false;
         let places: Vec<[f32; 2]> = tiles
             .iter()
             .take(PROBE_TILES)
@@ -7552,6 +7555,10 @@ impl ChunkWorld {
                     .into_iter()
                     .map(|(u, v)| {
                         let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
+                        if !vol.regions.is_made(planet, cell) {
+                            waiting = true;
+                            return f64::NEG_INFINITY;
+                        }
                         // The natural column's top, not `column_top_bound`: the probe
                         // walks from the first drawn chunk under its start, and a
                         // bound tens of metres over the ground (the field's cheap
@@ -7569,6 +7576,9 @@ impl ChunkWorld {
                 ]
             })
             .collect();
+        if waiting {
+            return false;
+        }
         if places.is_empty() || queries_in_all == 0 {
             return true;
         }

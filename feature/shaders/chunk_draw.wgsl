@@ -138,10 +138,20 @@ struct ChunkBox {
 // This frame's boxes: chunk slots, those holding the eye first.
 @group(0) @binding(12) var<storage, read> draw_list: array<u32>;
 
+// A split position less the eye: the high parts' difference, which is exact near
+// the eye, and the low parts'. Each is kept through the eye's `w` (1.0, unknown
+// to the compiler): a compiler reassociating the sum adds a position's own parts
+// first and rounds the low one away, half a metre on a planet (DirectX's does:
+// ground in bands of its own shadow; so does NVIDIA's for Vulkan elsewhere).
+fn less_eye(hi: vec3<f32>, lo: vec3<f32>, eye_hi: vec4<f32>, eye_lo: vec3<f32>) -> vec3<f32> {
+    let one = eye_hi.w;
+    return (hi - eye_hi.xyz) * one + (lo - eye_lo) * one;
+}
+
 // Chunk `slot`'s raster box from the eye.
 fn chunk_box(slot: u32) -> ChunkBox {
     let s = statics[slot];
-    let origin = (s.origin_hi.xyz - params.eye_hi.xyz) + (s.origin_lo.xyz - params.eye_lo.xyz);
+    let origin = less_eye(s.origin_hi.xyz, s.origin_lo.xyz, params.eye_hi, params.eye_lo.xyz);
     return ChunkBox(mat3x3<f32>(s.m0.xyz, s.m1.xyz, s.m2.xyz), origin, s.box);
 }
 COUNTERS
@@ -2563,10 +2573,14 @@ fn stream_sees(ray: SceneRay) -> bool {
     return ray.t_max > 0.0 && (scene_ray_mask(ray) & mask) != 0u && scene_ray_sees_space(ray, space);
 }
 
+// The frame's origin from the eye, in the world's axes.
+fn ray_offset() -> vec3<f32> {
+    return less_eye(ray_frame.origin_hi.xyz, ray_frame.origin_lo.xyz, ray_eye.hi, ray_eye.lo.xyz);
+}
+
 // Ray `ray`'s origin eye-relative in the volume's frame.
 fn stream_origin(ray: SceneRay) -> vec3<f32> {
-    let offset = (ray_frame.origin_hi.xyz - ray_eye.hi.xyz) + (ray_frame.origin_lo.xyz - ray_eye.lo.xyz);
-    return to_local(ray.origin + offset);
+    return to_local(ray.origin + ray_offset());
 }
 
 // A terrain hit (`scene_nearest`): in the payload of `a` the walk's hit pair
@@ -3382,7 +3396,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = stream_hits[i];
     if !stream_sees(ray) || row.t > 0.0 { return; }
     // The origin camera-relative in the world's axes (the pages').
-    let p = ray.origin + (ray_frame.origin_hi.xyz - ray_eye.hi.xyz) + (ray_frame.origin_lo.xyz - ray_eye.lo.xyz);
+    let p = ray.origin + ray_offset();
     let width = scene_ray_width(ray);
     // A ray that names the surface it leaves: a pixel's (a surface its
     // consumer cannot name), or a hit of this tracer's. Found on the

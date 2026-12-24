@@ -136,19 +136,21 @@ impl<V> Cache<V> {
             limit,
         }
     }
-    fn get(&self, key: TileKey, make: impl FnOnce() -> V) -> Arc<V> {
+    /// The value, if it is kept and made.
+    fn made(&self, key: TileKey) -> Option<Arc<V>> {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = entries.get(&key).and_then(|e| {
-            // (Written only as tiles come: readers share the line.)
-            let now = self.clock.load(Relaxed);
-            if e.used.load(Relaxed) != now {
-                e.used.store(now, Relaxed);
-            }
-            e.value.get()
-        }) {
-            return value.clone();
+        let e = entries.get(&key)?;
+        // (Written only as tiles come: readers share the line.)
+        let now = self.clock.load(Relaxed);
+        if e.used.load(Relaxed) != now {
+            e.used.store(now, Relaxed);
         }
-        drop(entries);
+        e.value.get().cloned()
+    }
+    fn get(&self, key: TileKey, make: impl FnOnce() -> V) -> Arc<V> {
+        if let Some(value) = self.made(key) {
+            return value;
+        }
         let cell = {
             let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
             let now = self.clock.fetch_add(1, Relaxed) + 1;
@@ -1281,6 +1283,36 @@ fn lattice_at(c: i32, level: u32) -> (i32, u32) {
     (texel, (at.wrapping_mul(n) & 0x7fff_ffff) >> 15)
 }
 
+/// The tile of `level` holding the point's own texel.
+fn tile_of(o: On, level: u32) -> TileKey {
+    let ((x, fx), (y, fy)) = (lattice_at(o.u, level), lattice_at(o.v, level));
+    TileKey {
+        level: level as u8,
+        face: o.face as u8,
+        x: (x + (fx >> 15) as i32) >> 7,
+        y: (y + (fy >> 15) as i32) >> 7,
+    }
+}
+
+/// The faces across the edges `own` lies near, whose tiles are mixed in, and
+/// their weights ([`weight_q8`]; 0: none).
+fn faces_beside(half: i32, p: IVec3, own: On, level: u32) -> [(u32, i32); 2] {
+    let mut near = [(0u32, 0i32); 2];
+    if half > 0 {
+        return near;
+    }
+    let [_, a, b] = FACE_BASIS[own.face as usize].map(IVec3::from_array);
+    for (near, (c, axis)) in near.iter_mut().zip([(own.u, a), (own.v, b)]) {
+        let other = On { u: c, v: 0, ..own };
+        if inside_q16(other, level) >= BLEND << 16 {
+            continue;
+        }
+        let f = crate::planet_maps::face_of_normal(if c > 0 { axis } else { -axis });
+        *near = (f, weight_q8(inside_q16(on_face(half, p, f), level)));
+    }
+    near
+}
+
 /// Six times the cubic B-spline's weights (Q16) and its derivative's at `t`
 /// (Q16): both sum exactly (to 6 and 0).
 fn spline_q16(t: u32) -> ([i32; 4], [i32; 4]) {
@@ -1341,15 +1373,9 @@ impl Relief {
     /// The sixteen words of a tile's texels (`plane` 0) or their nodes (1).
     fn sixteen(&self, o: On, level: u32, plane: usize) -> ([u32; 16], [i32; 2], [u32; 2]) {
         let ((x, fx), (y, fy)) = (lattice_at(o.u, level), lattice_at(o.v, level));
-        // The tile holding the point's own texel.
-        let (cx, cy) = ((x + (fx >> 15) as i32) >> 7, (y + (fy >> 15) as i32) >> 7);
-        let words = self.words(TileKey {
-            level: level as u8,
-            face: o.face as u8,
-            x: cx,
-            y: cy,
-        });
-        let at = (y - 1 - cy * TILE + RING) * SIDE + x - 1 - cx * TILE + RING;
+        let key = tile_of(o, level);
+        let words = self.words(key);
+        let at = (y - 1 - key.y * TILE + RING) * SIDE + x - 1 - key.x * TILE + RING;
         (
             std::array::from_fn(|k| {
                 words[plane * TILE_WORDS + (at + (k as i32 >> 2) * SIDE + (k as i32 & 3)) as usize]
@@ -1393,6 +1419,18 @@ impl Relief {
         }
     }
 
+    /// Whether [`Self::sample`] of the same point finds its tiles made.
+    pub fn is_made(&self, header: &[[i32; 4]; MAP_HEADER], p: IVec3, level: u32) -> bool {
+        let tile_level = Reads { header }.level(level);
+        let half = header[2][0];
+        let own = on_face(half, p, if half > 0 { 0 } else { face_of(p) });
+        let made = |o: On| self.packed.made(tile_of(o, tile_level)).is_some();
+        made(own)
+            && faces_beside(half, p, own, tile_level)
+                .into_iter()
+                .all(|(f, w)| w == 0 || made(on_face(half, p, f)))
+    }
+
     /// The ground at domain point `p` for a column of reference level
     /// `level` (`relief_ground` in WGSL).
     pub fn sample(&self, header: &[[i32; 4]; MAP_HEADER], p: IVec3, level: u32) -> Ground {
@@ -1408,19 +1446,8 @@ impl Relief {
         let mut slope = along(half, own, g.slope);
         if half <= 0 && inside < BLEND << 16 {
             let first = g;
-            let mut total = weight_q8(inside);
-            let mut near = [(0u32, 0i32); 2];
-            let [_, a, b] = FACE_BASIS[face as usize].map(IVec3::from_array);
-            for (k, (c, axis)) in [(own.u, a), (own.v, b)].into_iter().enumerate() {
-                let other = On { u: c, v: 0, ..own };
-                if inside_q16(other, tile_level) >= BLEND << 16 {
-                    continue;
-                }
-                let f = crate::planet_maps::face_of_normal(if c > 0 { axis } else { -axis });
-                let w = weight_q8(inside_q16(on_face(half, p, f), tile_level));
-                near[k] = (f, w);
-                total += w;
-            }
+            let near = faces_beside(half, p, own, tile_level);
+            let total = weight_q8(inside) + near[0].1 + near[1].1;
             for (f, w) in near {
                 if w == 0 {
                     continue;

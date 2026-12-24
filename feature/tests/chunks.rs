@@ -4621,7 +4621,11 @@ fn moon_pole_rays_end_on_chunks() {
     );
     // The camera's near plane as hosts set it (a quarter of the height
     // over the ground).
-    view.near = (planet.air_clearance(view.eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    view.near = (planet
+        .eye_clearance(view.eye, helio_voxel_world::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     eprintln!("near plane {:.2} m", view.near);
     // The view settles with ~37k chunks resident (past TEST_CAPACITY's).
     let mut world = World::with_capacity(
@@ -4997,7 +5001,11 @@ fn sun_rays_from_walls_on_chunk_sides_match_cpu_rays() {
     }
     let eye = corner + up * 2.0 - row_i * 1.2 - row_j * 1.6;
     let forward = (corner + row_i * 0.6 - eye).normalize().as_vec3();
-    let near = (planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    let near = (planet
+        .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     // The hits themselves first: the CPU's cells.
     matches_exactly(
         gpu,

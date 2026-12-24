@@ -307,6 +307,13 @@ pub trait TerrainField: Send + Sync + 'static {
     /// A field may share work between neighbouring columns of a level
     /// (the two-rate field's nodes): it is a column's, not a point's.
     fn height(&self, column: Column) -> i32;
+    /// Whether [`Self::height`] of `column` answers at once. False where the
+    /// field first has to make something that takes a frame or more (the
+    /// tile of worn ground a column lies on, [`crate::relief`]): who must not
+    /// wait takes a coarser level, and has a worker ask for this one.
+    fn is_made(&self, _column: Column) -> bool {
+        true
+    }
     /// A height at least `column`'s, cheaper where the field can leave out
     /// terms that only lower it (a landform's streams): what bounds want
     /// without the exact surface.

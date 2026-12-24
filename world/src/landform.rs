@@ -1919,6 +1919,18 @@ impl TerrainField for LandformField {
         )
         .0
     }
+    fn is_made(&self, column: Column) -> bool {
+        self.relief.as_ref().is_none_or(|relief| {
+            let p = self
+                .grid
+                .domain_point(column.face, column.i, column.j, column.level);
+            relief.is_made(
+                &self.constants.maps,
+                p,
+                column.level + self.grid.level_offset(),
+            )
+        })
+    }
     fn ground_material(
         &self,
         p: IVec3,

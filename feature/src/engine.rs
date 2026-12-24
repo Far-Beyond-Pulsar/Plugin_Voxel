@@ -385,6 +385,25 @@ impl RegionPool {
         }
     }
 
+    /// Whether `planet`'s ground over base cell `cell` answers at once.
+    /// Otherwise its regions are being made off the frame. (Regions on the
+    /// GPU that the planet no longer keeps are not made for this pool again:
+    /// those few it makes when asked.)
+    pub(crate) fn is_made(&mut self, planet: &crate::Planet, cell: crate::grid::Cell) -> bool {
+        let column = crate::terrain::Column {
+            face: cell.face,
+            i: cell.i,
+            j: cell.j,
+            level: 0,
+        };
+        if planet.field().is_made(column) {
+            return true;
+        }
+        let keys = self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
+        self.request(&keys);
+        self.resident(&keys)
+    }
+
     /// Have region `key` made off the frame ([`crate::region_makers`]),
     /// unless it is being made.
     fn make(&mut self, key: [u32; 2]) {

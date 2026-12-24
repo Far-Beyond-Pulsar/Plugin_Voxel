@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use glam::{DQuat, DVec3};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
+use helio_voxel_world::eye::{EyeAnswer, Made};
 use helio_voxel_world::queries::{Answer, Query, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_voxel_world::terrain::material;
@@ -755,7 +756,9 @@ impl VoxelTerrainComponent {
 impl VoxelTerrainComponent {
     /// Height of the point above the ground directly below it, in metres
     /// (negative inside it). The ground is the terrain and its edits;
-    /// features such as trees stand on it.
+    /// features such as trees stand on it. Exact up to the height of the
+    /// highest ground, off by a sixteenth of itself at most over that. A
+    /// place nobody was near can take a second the first time.
     #[world_method(pure, category = "Voxel|Ground")]
     fn ground_altitude(
         world: &World,
@@ -766,7 +769,23 @@ impl VoxelTerrainComponent {
     ) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
         let transform = terrain_transform(world, entity)?;
-        Ok(planet.ground_height_of(transform.to_local(position(x, y, z)?), Matter::Ground))
+        let p = transform.to_local(position(x, y, z)?);
+        // Over the highest ground its share of the distance will do: exact
+        // ground would be made for every place passed over.
+        if planet.grid().radial(p) > planet.outer_radius() {
+            return Ok(planet.eye_height(p, Matter::Ground, Made::Wait).metres);
+        }
+        Ok(planet.ground_height_of(p, Matter::Ground))
+    }
+
+    /// [`Self::ground_altitude`] for a camera, which must not wait: off by a
+    /// sixteenth of itself at most, or by more for the moment that ground
+    /// nobody was near is being made.
+    #[world_method(pure, category = "Voxel|Ground")]
+    fn eye_altitude(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
+        let (planet, p) = eye_at(world, entity, x, y, z)?;
+        let seen = planet.eye_height(p, Matter::Ground, Made::Now);
+        Ok(eye_answer(world, entity, p, seen))
     }
 
     /// The local vertical at the point (a planet's radial, a plane's +Y):
@@ -790,14 +809,18 @@ impl VoxelTerrainComponent {
 
     /// How far the point must rise along the local vertical to stand just
     /// above the ground when it is inside it (0 in air: tunnels and caves
-    /// dug into it are air).
+    /// dug into it are air). 0 too while the ground there is being made.
     #[world_method(pure, category = "Voxel|Ground")]
     fn ground_lift(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
-        let planet = terrain_world(world, entity)?;
-        let transform = terrain_transform(world, entity)?;
-        let p = transform.to_local(position(x, y, z)?);
+        let (planet, p) = eye_at(world, entity, x, y, z)?;
         let grid = planet.grid();
         if grid.radial(p) > planet.outer_radius() {
+            return Ok(0.0);
+        }
+        if !planet.is_ground_made(p) {
+            // Air around it needs no exact ground, and asks for none.
+            let seen = planet.eye_clearance(p, Made::Now);
+            eye_answer(world, entity, p, seen);
             return Ok(0.0);
         }
         if !planet.solid_point(p, Matter::Ground) {
@@ -812,12 +835,9 @@ impl VoxelTerrainComponent {
     /// the camera from the ground to orbit without clipping the terrain.
     #[world_method(pure, category = "Voxel|Ground")]
     fn clip_near(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
-        let planet = terrain_world(world, entity)?;
-        let transform = terrain_transform(world, entity)?;
-        Ok(
-            (planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
-                .clamp(0.05, 50_000.0),
-        )
+        let (planet, p) = eye_at(world, entity, x, y, z)?;
+        let seen = planet.eye_clearance(p, Made::Now);
+        Ok((eye_answer(world, entity, p, seen) * 0.25).clamp(0.05, 50_000.0))
     }
 
     /// The farthest a camera at the point may need to see, in metres: the
@@ -828,6 +848,35 @@ impl VoxelTerrainComponent {
         let transform = terrain_transform(world, entity)?;
         Ok(transform.to_local(position(x, y, z)?).length() + 40_000_000.0)
     }
+}
+
+/// The world shown of the terrain `entity`, and a point in its frame.
+fn eye_at(
+    world: &World,
+    entity: Entity,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Result<(Arc<Planet>, DVec3), String> {
+    let planet = terrain_world(world, entity)?;
+    let transform = terrain_transform(world, entity)?;
+    Ok((planet, transform.to_local(position(x, y, z)?)))
+}
+
+/// What an eye at `p` was answered. Where finer ground waits to be made, the
+/// world's workers make it, for a later frame.
+fn eye_answer(world: &World, entity: Entity, p: DVec3, seen: EyeAnswer) -> f64 {
+    /// Its watch among the world's queries: the latest eye that waits.
+    const EYE: u64 = u64::MAX;
+    if seen.waiting {
+        if let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
+            .as_ref()
+            .and_then(|runtime| runtime.queries())
+        {
+            queries.watch(EYE, Query::Eye { at: p });
+        }
+    }
+    seen.metres
 }
 
 /// The world-space local vertical of the terrain `entity` at a point.

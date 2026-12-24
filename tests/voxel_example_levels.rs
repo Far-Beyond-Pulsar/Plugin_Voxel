@@ -385,7 +385,7 @@ fn players_start_on_the_ground() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../../assets/examples/{name}/scene/default.level"
         ));
-        let text = std::fs::read_to_string(path).unwrap();
+        let text = engine_fs::virtual_fs::read_to_string(&path).unwrap();
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
         let start: [f64; 3] =
             serde_json::from_value(file["world_settings"]["player_start"].clone()).unwrap();
@@ -416,7 +416,7 @@ fn the_sea_levels_player_walks_to_the_raft() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../assets/examples/voxel_sea/scene/default.level");
     let file: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        serde_json::from_str(&engine_fs::virtual_fs::read_to_string(&path).unwrap()).unwrap();
     let place = |value: &serde_json::Value| {
         DVec3::from_array(serde_json::from_value(value.clone()).unwrap())
     };

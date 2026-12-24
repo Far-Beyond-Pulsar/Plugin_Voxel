@@ -419,7 +419,12 @@ impl Flight {
         } else {
             up
         };
-        let near = (self.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+        let near = (self
+            .planet
+            .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+            .metres
+            * 0.25)
+            .clamp(0.05, 50_000.0) as f32;
         let aspect = self.size[0] as f32 / self.size[1] as f32;
         let camera = Camera::perspective_look_to(
             eye,
@@ -1042,7 +1047,12 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
     } else {
         up
     };
-    let near = (flight.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    let near = (flight
+        .planet
+        .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     let camera = Camera::perspective_look_at(
         Vec3::ZERO,
         forward,
@@ -1350,7 +1360,12 @@ fn chunk_dig(
     chunk_settle(flight, &mut world, eye, forward, &mut frame);
     let up = up_for(eye);
     let forward = forward.normalize();
-    let near = (flight.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    let near = (flight
+        .planet
+        .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     let camera = Camera::perspective_look_at(
         Vec3::ZERO,
         forward,
@@ -2829,7 +2844,12 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         } else {
             up_dir
         };
-        let near = (flight.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+        let near = (flight
+            .planet
+            .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+            .metres
+            * 0.25)
+            .clamp(0.05, 50_000.0) as f32;
         let camera = Camera::perspective_look_at(
             Vec3::ZERO,
             forward,
@@ -2911,7 +2931,7 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         if n % 60 == 0 {
             eprintln!(
                 "CHUNKFLY {mode} t {t:5.1} alt {:9.1} coarse {:.3} requests {:5} generated {:3} drawn {:6} resident {:6} evicted {:4} slots {} leaves {}",
-                flight.planet.air_clearance(eye),
+                flight.planet.eye_clearance(eye, helio_voxel_world::eye::Made::Wait).metres,
                 stats.coarse_share,
                 stats.requests,
                 stats.generated_chunks,

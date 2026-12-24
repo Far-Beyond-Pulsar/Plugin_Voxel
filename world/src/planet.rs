@@ -811,7 +811,7 @@ impl Planet {
         }
     }
     /// Layers features stand over the ground at most.
-    fn features_above(&self) -> i32 {
+    pub(crate) fn features_above(&self) -> i32 {
         self.features_above_of(Matter::All)
     }
     /// [`Self::features_above`] of `matter`: none when features pass.
@@ -2605,64 +2605,9 @@ impl Planet {
         }
         k
     }
-    /// How far the nearest solid cell is from `eye`: to the ground under it
-    /// and beside it (a cliff, the slope it flies along), to features' most
-    /// height over that ground and to additions; 0 under any of them. The
-    /// ground beside it is sampled ([`Self::ground_beside`]), so this sizes a
-    /// near plane or a step with a margin; it does not prove a place empty.
-    pub fn air_clearance(&self, eye: DVec3) -> f64 {
-        let r = self.grid.radial(eye);
-        let above_outer = r - self.outer_radius();
-        if above_outer > 0.0 {
-            return above_outer;
-        }
-        let (cell, _) = self.grid.locate(eye);
-        let top = self.column_top(cell.face, cell.i, cell.j, 0);
-        let ground = (f64::from(cell.k - top - self.features_above()) * self.grid.voxel_size()
-            - self.overhang_height())
-        .max(0.0);
-        let ground = self.ground_beside(eye, ground);
-        // Additions stand above the generated ground: a near plane a
-        // quarter of the height over it clipped a wall built beside the eye.
-        self.addition_clearance(eye, cell, ground)
-    }
-    /// `limit`, or less where the ground around `eye` comes nearer than the
-    /// ground under it: columns in rings around it, each ring half as wide
-    /// again as the last and turned against it, out to the nearest found.
-    fn ground_beside(&self, eye: DVec3, limit: f64) -> f64 {
-        const DIRECTIONS: u32 = 12;
-        let g = &self.grid;
-        let up = g.up(eye);
-        let a = up.any_orthonormal_vector();
-        let b = up.cross(a);
-        let height = g.height(eye);
-        let over = f64::from(self.features_above()) * g.voxel_size() + self.overhang_height();
-        let mut nearest = limit;
-        let mut distance = 2.0 * g.voxel_size();
-        let mut turn = 0.0f64;
-        while distance < nearest {
-            for n in 0..DIRECTIONS {
-                let angle = turn + f64::from(n) * std::f64::consts::TAU / f64::from(DIRECTIONS);
-                let (sin, cos) = angle.sin_cos();
-                let at = eye + (a * cos + b * sin) * distance;
-                let (cell, _) = g.locate(at);
-                if g.is_plane() && !(0..g.cells()).contains(&cell.i.max(cell.j)) {
-                    continue;
-                }
-                let top = f64::from(self.column_top(cell.face, cell.i, cell.j, 0));
-                // On a planet the ground falls away under the tangent.
-                let drop = g.height(at) - height;
-                let under = height + drop - top * g.voxel_size() - over;
-                nearest = nearest.min(distance.hypot(under.max(0.0)));
-            }
-            distance *= 1.5;
-            turn += 2.399_963;
-        }
-        nearest
-    }
     /// `limit`, or less where an addition (an Add brush or a baked solid
     /// cell) may lie within `limit` of `eye`, conservatively.
-    fn addition_clearance(&self, eye: DVec3, cell: Cell, limit: f64) -> f64 {
+    pub(crate) fn addition_clearance(&self, eye: DVec3, cell: Cell, limit: f64) -> f64 {
         let g = &self.grid;
         if limit <= 0.0 || self.edit_top < g.radial(eye) - limit {
             return limit;
@@ -2784,7 +2729,7 @@ impl Planet {
     /// vertical: the surface as edited over open terrain, the floor of the
     /// hollow below the eye in the air of a pit, tunnel or cave, and
     /// additions standing above either (negative when buried in solid
-    /// rock). Unlike [`Self::air_clearance`] this is not a bound on the
+    /// rock). Unlike [`Self::eye_clearance`] this is not a bound on the
     /// distance to all terrain: it is the altitude a camera or vehicle
     /// moves by.
     ///
@@ -3309,7 +3254,10 @@ mod tests {
                     "{dir} {h}: {measured}"
                 );
                 // A conservative clearance never exceeds it.
-                assert!(p.air_clearance(eye) <= measured + p.grid().voxel_size());
+                assert!(
+                    p.eye_clearance(eye, crate::eye::Made::Wait).metres
+                        <= measured + p.grid().voxel_size()
+                );
             }
         }
     }
@@ -3409,12 +3357,12 @@ mod tests {
     /// edited: inside a dig, over its floor; additions count only where
     /// they are.
     #[test]
-    fn air_clearance_counts_additions() {
+    fn eye_clearance_counts_additions() {
         let mut p = heightfield(PlanetRecipe::default());
         let g = *p.grid();
         let up = DVec3::new(-0.3, 1.0, 0.4).normalize();
         let eye = p.surface_point(up, 40.0);
-        assert!(p.air_clearance(eye) > 30.0);
+        assert!(p.eye_clearance(eye, crate::eye::Made::Wait).metres > 30.0);
         let side = up.any_orthonormal_vector();
         let wall = eye + side * 8.0;
         p.apply(Brush {
@@ -3426,7 +3374,7 @@ mod tests {
             height: 0.0,
         })
         .unwrap();
-        let near = p.air_clearance(eye);
+        let near = p.eye_clearance(eye, crate::eye::Made::Wait).metres;
         assert!(near <= 2.0 + 1e-9, "a ball 2 m away: {near} m");
         // Sealed into the store, small additions still count.
         let mut q = heightfield(PlanetRecipe::default());
@@ -3443,7 +3391,7 @@ mod tests {
             .unwrap();
         }
         assert!(q.edits().sealed_len() > 0);
-        let near = q.air_clearance(eye);
+        let near = q.eye_clearance(eye, crate::eye::Made::Wait).metres;
         assert!(near <= 8.0, "a sealed column 8 m away: {near} m");
         let _ = g;
     }
@@ -3451,7 +3399,7 @@ mod tests {
     /// Beside a slope the ground comes nearer than the ground below: the
     /// clearance is no more than the distance to a solid cell up the slope.
     #[test]
-    fn air_clearance_sees_the_ground_beside_it() {
+    fn eye_clearance_sees_the_ground_beside_it() {
         let p = Planet::new(PlanetRecipe {
             radius_m: 1_737_000.0,
             terrain: crate::layers::TerrainLayers::moon().source(7),
@@ -3475,7 +3423,8 @@ mod tests {
             }
             steep += 1;
             let eye = foot + up * (g.height(beside) - g.height(foot));
-            worst = worst.max(p.air_clearance(eye) / eye.distance(beside));
+            worst = worst
+                .max(p.eye_clearance(eye, crate::eye::Made::Wait).metres / eye.distance(beside));
         }
         assert!(steep >= 5, "{steep} steep places");
         assert!(
