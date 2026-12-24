@@ -244,8 +244,9 @@ frame of `ChunkPass`:
 4. **Light.** Sun shadows are walks toward the sun from quarter-resolution
    samples with a compacted fallback for hits no sample serves; local
    lights' shadows are walks to each light of a pixel's light tile, shared
-   the same way; sky visibility is four short rays per 4x4 block. All use
-   the same walk. A denoiser accumulates each term along the hits' motion
+   the same way; sky visibility is four short rays per 4x4 block, cast only
+   where the frame's indirect diffuse does not resolve occlusion at the
+   pixel. All use the same walk. A denoiser accumulates each term along the hits' motion
    (reprojected, rejected across disocclusions, clamped to the frame's
    samples, restarted where it lags) and filters it by its variance
    within a surface: `directional_visibility`, the gbuffer's sky and

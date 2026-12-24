@@ -112,7 +112,8 @@ impl Feature for VoxelFeature {
                                 build.env.frame.internal_height,
                             ],
                             view,
-                        );
+                        )
+                        .with_sky_reach(indirect_occlusion::distance(build.env));
                         build.graph.add_pass(Box::new(pass));
                         return Ok(());
                     }
@@ -142,8 +143,8 @@ impl Feature for VoxelFeature {
                         }
                     }
                     // The pixels' sky rays stop where the frame's indirect
-                    // diffuse resolves the sky's occlusion (none: their own
-                    // reach).
+                    // diffuse resolves the sky's occlusion, or are not cast
+                    // where it does so at the pixel (none: their own reach).
                     pass.set_sky_reach(indirect_occlusion::distance(build.env));
                     pass.set_ray_link(build.env.shared(SharedRayLink::default).0.clone());
                     build

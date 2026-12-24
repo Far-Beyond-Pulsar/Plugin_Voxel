@@ -55,7 +55,8 @@ struct DrawParams {
     cut: vec4<u32>,
     // x: how far the sky rays reach (m): the distance at which the frame's
     // indirect diffuse resolves occlusion (helio_frame_api's
-    // `lighting::indirect_occlusion`; 0, none: `lighting.y` cells); y: the sun's angular
+    // `lighting::indirect_occlusion`; 0, none: `lighting.y` cells; below 0:
+    // it resolves it at the pixel, no sky rays are cast); y: the sun's angular
     // radius (radians); z: the cosine of the atmosphere's, where a host's
     // atmosphere gives one (copied from its frame on the GPU; else 0).
     sky: vec4<f32>,
@@ -1551,10 +1552,11 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
     // ray's `Full` surface takes it at the ray's footprint), lit with the
     // shading pass's normal (in the volume's frame: the cell's axes).
     var surface = voxel_surface(v.x, cell, axis, sign, material, position, normalize(position), to_local(shading.xyz), pixel_width(vec2<u32>(pixel.xy), size, t));
-    // And the sky's share (the screen's samples, denoised): union of local
-    // voxel/material AO and sky visibility so concave 1-voxel terrace risers
-    // are not double-darkened by overlapping occluders at the same scale.
-    surface.ao = min(surface.ao, textureLoad(hit_sky, p, 0).r);
+    // And the sky's share where the screen casts sky rays (its samples,
+    // denoised): union of local voxel/material AO and sky visibility so
+    // concave 1-voxel terrace risers are not double-darkened by overlapping
+    // occluders at the same scale.
+    if params.sky.x >= 0.0 { surface.ao = min(surface.ao, textureLoad(hit_sky, p, 0).r); }
     // Diagnostics: the colour, and what the face lets through with it.
     var debug_albedo = vec3<f32>(-1.0);
     if debug_mode() == 32u {
@@ -1943,10 +1945,13 @@ fn shade_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let t = textureLoad(hit_distance, p, 0).r;
-    let at_hit = pixel_ray(id.xy, size) * t;
-    let reach = max(4.0 * cell_size(key_level(chunk_keys[v.x].x)), 8.0 * pixel_width(id.xy, size, t));
     let f = hit_face(v, vec3<f32>(0.0), id.xy, size, t);
-    textureStore(out_normal, p, vec4<f32>(to_world(f.shading), sky_at(p, at_hit, reach, size)));
+    var sky = 1.0;
+    if params.sky.x >= 0.0 {
+        let reach = max(4.0 * cell_size(key_level(chunk_keys[v.x].x)), 8.0 * pixel_width(id.xy, size, t));
+        sky = sky_at(p, pixel_ray(id.xy, size) * t, reach, size);
+    }
+    textureStore(out_normal, p, vec4<f32>(to_world(f.shading), sky));
 }
 
 // ---- 4b. Sky occlusion denoising ----

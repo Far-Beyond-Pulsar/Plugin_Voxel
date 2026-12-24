@@ -551,6 +551,21 @@ struct ViewInput {
     /// Eye-relative world clip plane `[nx, ny, nz, d_eye]`; zero `xyz` disables clipping.
     clip_plane: [f32; 4],
     space: Option<u32>,
+    /// The sky rays a camera's pixels cast, in `DrawParams::sky`'s x: how
+    /// far (metres; 0: the lighting's own reach), or [`NO_SKY_RAYS`].
+    sky_reach: f32,
+}
+
+/// `DrawParams::sky`'s x for a view that casts no sky rays: an orthographic
+/// one, or one whose frame's indirect diffuse resolves occlusion at the
+/// pixel ([`ChunkWorld::own_sky_reach`]).
+const NO_SKY_RAYS: f32 = -1.0;
+
+impl ViewInput {
+    /// Whether the view's pixels cast sky rays of their own, denoised.
+    fn own_sky(&self) -> bool {
+        self.sky_reach >= 0.0
+    }
 }
 
 /// Convert a frame-space clip plane `(n_world, d_frame)` (`dot(n, p) + d >= 0`
@@ -1584,6 +1599,8 @@ pub struct ChunkWorld {
     uv_grid_sampler: wgpu::Sampler,
     /// The scene depth of a draw given none: no meshes (1x1, cleared).
     no_scene_depth: wgpu::TextureView,
+    /// Bound where a view casts no sky rays (never read there).
+    no_sky: wgpu::TextureView,
     /// Foliage ground probes (`chunks::ground`): the probe frame and the
     /// asked tiles' places.
     probe_frame: wgpu::Buffer,
@@ -2336,21 +2353,25 @@ impl ChunkWorld {
         });
         let layouts = volumes::DrawLayouts::new(device);
         let (uv_grid_view, uv_grid_sampler) = create_uv_grid(device, queue);
+        let texel = |label: &str, format: wgpu::TextureFormat| {
+            view(&device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }))
+        };
         // Zeroed: the reversed depth's far, no mesh anywhere.
-        let no_scene_depth = view(&device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("chunk no scene depth"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
+        let no_scene_depth = texel("chunk no scene depth", DEPTH_FORMAT);
+        let no_sky = texel("chunk no sky", wgpu::TextureFormat::R32Float);
         let probe_frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk probe frame"),
             size: std::mem::size_of::<ground::ProbeFrame>() as u64,
@@ -2467,6 +2488,7 @@ impl ChunkWorld {
             uv_grid_view,
             uv_grid_sampler,
             no_scene_depth,
+            no_sky,
             probe_frame,
             probe_tiles,
             ground_changes: Vec::new(),
@@ -5458,13 +5480,7 @@ impl ChunkWorld {
                 },
                 (self.cell_pixels() as f32).to_bits(),
             ],
-            // A camera's pixels' sky rays (`set_sky_reach`).
-            sky: [
-                self.sky_reach.filter(|_| v.ortho.is_none()).unwrap_or(0.0),
-                self.sun_angular_radius,
-                0.0,
-                0.0,
-            ],
+            sky: [v.sky_reach, self.sun_angular_radius, 0.0, 0.0],
             ortho: ortho.map_or([0.0; 4], |(dir, offset)| dir.extend(offset).to_array()),
             history: [
                 v.jitter[0].x - v.jitter[1].x,
@@ -6376,6 +6392,7 @@ impl ChunkWorld {
             mirrored: false,
             clip_plane: [0.0; 4],
             space: None,
+            sky_reach: NO_SKY_RAYS,
         };
         let rects: Vec<[u32; 4]> = window
             .pages
@@ -6905,8 +6922,6 @@ impl ChunkWorld {
             capture.last_groups.clear();
             return;
         }
-        capture.targets.denoised[0] += 1;
-
         let drawn = self.drawn_set.list.len() as u32;
         let input = ViewInput {
             frame: view.frame,
@@ -6922,7 +6937,11 @@ impl ChunkWorld {
             mirrored: view.mirrored,
             clip_plane: eye_relative_clip_plane(view.clip_plane, view.eye_frame),
             space: view.space,
+            sky_reach: self.own_sky_reach(view.sky_reach),
         };
+        if capture.targets.sync_sky(&self.device, input.own_sky(), 0) {
+            capture.gpu_cache.clear();
+        }
 
         let mut prev = Vec::with_capacity(self.volumes.len());
         let mut moved = false;
@@ -7068,24 +7087,15 @@ impl ChunkWorld {
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
         let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: sky & normals");
-        let (distance, visibility, normal, sky) = (
+        let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
             cache.view(&targets.normal),
-            cache.view(&targets.sky_samples),
         );
-        let sky_group = cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk sky samples"),
-                layout: &self.layouts.sky_sample,
-                entries: &[
-                    view_entry(4, &distance),
-                    view_entry(7, &visibility),
-                    view_entry(15, &sky),
-                ],
-            },
-        );
+        let sky = targets
+            .sky
+            .as_ref()
+            .map_or_else(|| self.no_sky.clone(), |sky| cache.view(&sky.samples));
         let shade_normals_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -7107,7 +7117,19 @@ impl ChunkWorld {
                 end_of_pass_write_index: Some(QUERIES * ring + index),
             })
         };
-        {
+        if targets.sky.is_some() {
+            let sky_group = cache.bind_group(
+                &self.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("chunk sky samples"),
+                    layout: &self.layouts.sky_sample,
+                    entries: &[
+                        view_entry(4, &distance),
+                        view_entry(7, &visibility),
+                        view_entry(15, &sky),
+                    ],
+                },
+            );
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("chunk sky samples"),
                 timestamp_writes: None,
@@ -7223,15 +7245,13 @@ impl ChunkWorld {
                 .map_or(1.0, |v| v.grid.voxel_size());
             self.sun_occlusion = Some(SunOcclusion::new(&self.device, voxel));
         }
+        let eye_index = eye_index.min(1);
+        let sky_reach = self.own_sky_reach(self.sky_reach);
         let targets = self.targets.as_mut().unwrap();
-        if targets.sync_plain_colour(&self.device, self.plain_colour) {
+        let recoloured = targets.sync_plain_colour(&self.device, self.plain_colour);
+        if targets.sync_sky(&self.device, sky_reach >= 0.0, eye_index) || recoloured {
             self.gpu_cache.clear();
         }
-        let eye_index = eye_index.min(1);
-        if eye_index == 1 {
-            targets.ensure_right_history(&self.device);
-        }
-        targets.denoised[eye_index] += 1;
         if self.timing_now.is_none() {
             self.claim_timing(frame);
         }
@@ -7253,6 +7273,7 @@ impl ChunkWorld {
             mirrored: false,
             clip_plane: [0.0; 4],
             space,
+            sky_reach,
         };
         let (moved, prev) = self.volume_motions(encoder, &input, eye_index);
         let timing_ring = self
@@ -7655,31 +7676,36 @@ impl ChunkWorld {
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
-        let eye_index = eye_index.min(1);
-        let (now, last) = (
-            (targets.denoised[eye_index] & 1) as usize,
-            (!targets.denoised[eye_index] & 1) as usize,
-        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk sky denoise"),
+            timestamp_writes: timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
+                query_set: set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(QUERIES * ring + 11),
+            }),
+        });
+        // No sky rays, nothing to denoise (the pass still writes its time:
+        // every query of a frame is resolved).
+        let Some(sky) = &targets.sky else {
+            return;
+        };
+        let kept = sky.eyes[eye_index.min(1)]
+            .as_ref()
+            .expect("the drawn eye's history (Targets::sync_sky)");
+        let now = (kept.frames & 1) as usize;
+        let last = 1 - now;
         let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
             cache.view(&targets.normal),
         );
-        let (history_pair, geometry_pair) = if eye_index == 1 {
-            (
-                targets.right_history.as_ref().unwrap(),
-                targets.right_geometry.as_ref().unwrap(),
-            )
-        } else {
-            (&targets.history, &targets.geometry)
-        };
         let (history, history_last, geometry, geometry_last) = (
-            &history_pair[now],
-            &history_pair[last],
-            &geometry_pair[now],
-            &geometry_pair[last],
+            &kept.terms[now],
+            &kept.terms[last],
+            &kept.geometry[now],
+            &kept.geometry[last],
         );
-        let filtered = &targets.filtered;
+        let filtered = &sky.filtered;
         let temporal = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -7735,18 +7761,10 @@ impl ChunkWorld {
                     entry(46, &filtered[0]),
                     entry(47, geometry),
                     view_entry(2, &cache.view(&targets.colour)),
-                    view_entry(49, &cache.view(&targets.sky)),
+                    view_entry(49, &cache.view(&sky.visibility)),
                 ],
             },
         );
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("chunk sky denoise"),
-            timestamp_writes: timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
-                query_set: set,
-                beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(QUERIES * ring + 11),
-            }),
-        });
         // 16x16 pixels a workgroup.
         pass.set_bind_group(0, group, &[]);
         for (pipeline, bind) in [
@@ -7779,6 +7797,26 @@ impl ChunkWorld {
     /// none: [`LightingConfig::sky_range_cells`]).
     pub fn set_sky_reach(&mut self, reach: Option<f32>) {
         self.sky_reach = reach;
+    }
+
+    /// The sky rays a view's pixels cast (`ViewInput::sky_reach`) in a frame
+    /// whose indirect diffuse resolves occlusion from `reach` metres. One
+    /// that resolves it nearer than half the smallest voxel (GI's rays from
+    /// the pixels themselves) leaves nothing a cube could add, so the
+    /// terrain casts none and denoises none: what is nearest to a face, its
+    /// corners, `voxel_surface` holds without noise. The plain-colour
+    /// preview is lit by nothing else and keeps them.
+    fn own_sky_reach(&self, reach: Option<f32>) -> f32 {
+        let voxel = self
+            .volumes
+            .iter()
+            .flatten()
+            .map(|v| v.grid.voxel_size() as f32)
+            .fold(f32::INFINITY, f32::min);
+        match reach {
+            Some(reach) if !self.plain_colour && reach < 0.5 * voxel => NO_SKY_RAYS,
+            reach => reach.unwrap_or(0.0),
+        }
     }
 
     /// How surfaces are lit from the next draw on.
@@ -7926,6 +7964,10 @@ impl ChunkWorld {
         depth: &wgpu::TextureView,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) {
+        let sky = targets
+            .sky
+            .as_ref()
+            .map_or_else(|| self.no_sky.clone(), |sky| cache.view(&sky.visibility));
         let resolve_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -7948,7 +7990,7 @@ impl ChunkWorld {
                         binding: 14,
                         resource: wgpu::BindingResource::TextureView(&cache.view(&targets.normal)),
                     },
-                    view_entry(28, &cache.view(&targets.sky)),
+                    view_entry(28, &sky),
                     view_entry(25, &self.uv_grid_view),
                     wgpu::BindGroupEntry {
                         binding: 26,

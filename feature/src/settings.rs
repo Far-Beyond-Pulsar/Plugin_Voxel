@@ -93,7 +93,9 @@ pub static VOXELS: Group = Group {
             ],
             "4",
             "Rays a sky occlusion sample casts each frame (one sample a 4x4 pixel block): more \
-             rays are less noisy and cost more",
+             rays are less noisy and cost more. The terrain casts them only where global \
+             illumination is off or set to its probes alone; with rays from every pixel it \
+             already holds this occlusion",
         ),
         number(
             "sky_range_cells",

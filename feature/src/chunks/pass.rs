@@ -794,6 +794,8 @@ pub struct VoxelCapturePass {
     view: helio_core::ViewDescription,
     state: CaptureState,
     last_jitter: Vec2,
+    /// How far each pixel's sky rays walk ([`Self::with_sky_reach`]).
+    sky_reach: Option<f32>,
 }
 
 impl VoxelCapturePass {
@@ -802,7 +804,15 @@ impl VoxelCapturePass {
             view,
             state: CaptureState::new(device, size),
             last_jitter: Vec2::ZERO,
+            sky_reach: None,
         }
+    }
+
+    /// How far each pixel's sky rays walk, by this view's own indirect
+    /// diffuse ([`ChunkPass::set_sky_reach`]).
+    pub fn with_sky_reach(mut self, reach: Option<f32>) -> Self {
+        self.sky_reach = reach;
+        self
     }
 }
 
@@ -909,6 +919,7 @@ impl RenderPass for VoxelCapturePass {
                 mirrored: self.view.mirrored,
                 clip_plane: camera.clip_plane,
                 space: camera.coordinate_space(),
+                sky_reach: self.sky_reach,
                 scene_depth: Some(ctx.depth),
             },
         );

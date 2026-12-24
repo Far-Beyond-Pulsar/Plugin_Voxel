@@ -1570,6 +1570,7 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
                 mirrored: true,
                 clip_plane,
                 space: None,
+                sky_reach: None,
                 scene_depth: None,
             },
         );
@@ -1634,6 +1635,7 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
                 mirrored: true,
                 clip_plane,
                 space: Some(99),
+                sky_reach: None,
                 scene_depth: None,
             },
         );
@@ -1645,7 +1647,7 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
         empty_dists.iter().all(|&d| d <= 0.0),
         "empty space capture should have zero hits"
     );
-    assert_eq!(empty_capture.sky_texture().size().width, cam.size[0]);
+    assert_eq!(empty_capture.distance_texture().size().width, cam.size[0]);
 }
 
 /// A volume added as another goes, while plans and readbacks of the one gone

@@ -3008,7 +3008,8 @@ fn read_rgba16(gpu: &Gpu, texture: &wgpu::Texture, channel: usize) -> Vec<f32> {
 /// The sky's visibility as the gbuffer takes it, and the walks' own
 /// (each pixel's block's sample).
 fn read_sky_visibility(gpu: &Gpu, world: &World) -> Vec<f32> {
-    read_f32(gpu, &world.chunks.targets().expect("drawn").sky, 1, 0)
+    let sky = world.chunks.targets().expect("drawn").sky.as_ref();
+    read_f32(gpu, &sky.expect("sky rays").visibility, 1, 0)
 }
 
 fn read_sky_samples(gpu: &Gpu, world: &World) -> Vec<f32> {
@@ -3111,6 +3112,30 @@ fn shadowed_ground() -> (Planet, View, Vec3) {
         })
         .unwrap();
     (planet, view, sun.as_vec3())
+}
+
+/// The screen casts sky rays, and holds what denoises them, only where the
+/// frame's indirect diffuse leaves the terrain occlusion to add: none where
+/// it resolves occlusion at the pixel (GI's gather offers millimetres), its
+/// own where it resolves it past a voxel (the probes) or there is none.
+#[test]
+fn sky_rays_are_cast_only_where_the_indirect_diffuse_needs_them() {
+    let Some(gpu) = gpu() else { return };
+    let (planet, view, _) = shadowed_ground();
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    let mut casts = |plain: bool, reach: Option<f32>| {
+        world.chunks.set_plain_colour(plain);
+        world.chunks.set_sky_reach(reach);
+        world.frame(gpu, &planet, &view, None);
+        world.chunks.targets().expect("drawn").sky.is_some()
+    };
+    assert!(casts(true, None));
+    assert!(casts(false, None));
+    assert!(!casts(false, Some(0.002)));
+    assert!(casts(false, Some(2.0)));
+    // The plain-colour preview is lit by nothing else.
+    assert!(casts(true, Some(0.002)));
 }
 
 /// The sky's visibility as the gbuffer takes it (denoised), against the

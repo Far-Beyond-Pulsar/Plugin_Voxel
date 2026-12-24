@@ -739,7 +739,7 @@ offers that to its graph (`stream::offer`).
   scene materials, the shore's swash, emission; not metallic; a
   dielectric's reflectance; a material that lets light through a thin
   two-sided surface letting its share through, tinted by its colour). The
-  publish multiplies in the screen's sky samples; a hit has none. Two of
+  publish takes in the screen's sky samples where it casts them; a hit has none. Two of
   the publish's inputs moved to the surface, where a hit has them too: a
   natural step lights with its own stored slope before the slope a
   neighbouring shading sample lends (the lent one is its own cell's, a few
@@ -807,10 +807,17 @@ offers that to its graph (`stream::offer`).
   (`ChunkWorld::probe_ground` says): while the pipelines compile or before
   the primary volume's cut is drawn the batch stays unanswered and
   placement asks again, rather than placing tiles from hits nothing wrote.
-- **The pixels' sky rays** stop at the frame's
-  `lighting::indirect_occlusion` distance (GI: twice its finest probe
+- **The pixels' sky rays** stop at the graph's
+  `lighting::indirect_occlusion` distance (GI's probes: twice their finest
   spacing), read when the chunk node builds; without one, at
-  `SKY_RANGE_CELLS` cells.
+  `SKY_RANGE_CELLS` cells. Where the indirect diffuse resolves occlusion
+  nearer than half a voxel (GI's gather, whose rays leave the pixels
+  themselves) the screen casts none: no samples, no denoiser, none of its
+  48 bytes a pixel (`Targets::sky`), and the gbuffer's occlusion is the
+  corners' and the materials' (`voxel_surface`), which has no noise. GI
+  divides a traced surface's own occlusion out of its light anyway, so what
+  the rays added there was their grain. A capture view follows its own
+  graph's distance.
 - **Every volume**: a dispatch a volume with drawn chunks, the stream's
   indirect groups each; a ray that misses a volume's ceiling ball costs it
   the test. Masks: a volume that has moved is `MASK_MOVABLE`, else
