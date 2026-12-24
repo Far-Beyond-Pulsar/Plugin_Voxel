@@ -45,10 +45,7 @@ impl GenPipelines {
         smooth: bool,
         gen_layout: &wgpu::PipelineLayout,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("chunk generation"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = helio_core::shader::module(device, "chunk generation", source);
         let compute = |entry: &str| {
             helio_core::shader::create_compute_pipeline(
                 device,
@@ -691,10 +688,7 @@ impl DrawPipelines {
         source: &str,
         scene: Option<&(wgpu::BindGroupLayout, u32, wgpu::BindGroupLayout)>,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("chunk draw"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = helio_core::shader::module(device, "chunk draw", source);
         let layout = |second: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -862,10 +856,11 @@ impl DrawPipelines {
         let publish_scene = kernels.add(|| {
             scene.map(|(textures, capacity, shore_params)| {
                 let capacity = *capacity;
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("chunk draw (scene materials)"),
-                    source: wgpu::ShaderSource::Wgsl(scene::scene_source(source, capacity).into()),
-                });
+                let module = helio_core::shader::module(
+                    device,
+                    "chunk draw (scene materials)",
+                    &scene::scene_source(source, capacity),
+                );
                 let pipeline_layout =
                     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: None,
