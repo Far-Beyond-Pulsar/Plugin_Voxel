@@ -303,11 +303,15 @@ pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<
 /// counted from what it baked (`Planet::edit_yield`): cell by cell for a
 /// small edit, by region past `edit_yield::EXACT_CELLS` cells, so a
 /// planet-scale blast costs what a small one does.
+///
+/// In a multiplayer game the server edits, and its players are told
+/// ([`crate::online`]): on a player's machine this is an error.
 pub fn append_edits(
     world: &mut World,
     entity: Entity,
     edits: Vec<VoxelBrushEdit>,
 ) -> Result<(), String> {
+    crate::online::may_edit(world)?;
     let component = world
         .get::<VoxelTerrainComponent>(entity)
         .ok_or("the entity has no voxel terrain")?;
@@ -332,19 +336,35 @@ pub fn append_edits(
     if edits.is_empty() {
         return Ok(());
     }
+    change_edits(world, entity, |journal| {
+        let first = journal.len();
+        journal.extend(crate::author(), edits);
+        Ok(first)
+    })
+}
+
+/// Change a terrain's journal by `change`, which returns the number of the
+/// first edit that is another than before.
+pub(crate) fn change_edits(
+    world: &mut World,
+    entity: Entity,
+    change: impl FnOnce(&mut VoxelEditJournal) -> Result<usize, String>,
+) -> Result<(), String> {
+    let mut component = world
+        .get_mut::<VoxelTerrainComponent>(entity)
+        .ok_or("the entity has no voxel terrain")?;
+    let first = change(&mut component.edits)?;
+    component.source_revision = component.source_revision.wrapping_add(1);
+    let new: Vec<Brush> = component.edits.iter_from(first).map(planet_brush).collect();
+    drop(component);
     // Brick walks (sculpt samples near the last stamp) see the edits at
     // once, before the world built with them lands.
     if let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
         .as_deref()
         .and_then(crate::runtime::TerrainWorld::queries)
     {
-        queries.edit(&edits.iter().map(planet_brush).collect::<Vec<_>>());
+        queries.edit(&new);
     }
-    let mut component = world
-        .get_mut::<VoxelTerrainComponent>(entity)
-        .ok_or("the entity has no voxel terrain")?;
-    component.edits.extend(crate::author(), edits);
-    component.source_revision = component.source_revision.wrapping_add(1);
     Ok(())
 }
 

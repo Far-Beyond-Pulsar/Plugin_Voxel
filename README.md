@@ -55,6 +55,18 @@ draw phases and api crates.
 - **Its standalone hosts also compose**: `helio-pass-decal` (decals); `helio-pass-volumetric-fog` (fog); `helio-pass-foliage-gbuffer, helio-pass-foliage-place` (foliage); `helio-pass-gi` (gi); `helio-pass-flare, helio-pass-lens` (lens); `helio-light-api, helio-light-host` (lights); `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit` (meshes); `helio-pass-corona` (particles); `helio-pass-portal-cull, helio-pass-portal-instances` (portals); `helio-pass-post-volumes` (post); `helio-pass-sky` (sky); `helio-pass-sprite-batch` (sprites); `helio-pass-water-sim` (water) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 
+## Digging in a multiplayer game
+
+The server digs and builds, and every player sees it, whoever joins late too: a terrain's edits and an asteroid field's
+are logs `pulsar_game::net` sends piece by piece (`component/src/online.rs`). On a player's machine `set_block`,
+`fill_sphere`, `dig_rocks` and the like return an error. To let a player dig, give their character an event that runs on
+the server and dig in it. The server takes that event only from the player whose character it is, at most 60 calls a
+second, but what is in it is theirs to say, so check it there: how far the point is from the character, how large the
+hole is, and how long ago the last one was. Block events fire on every machine; give drops on the server.
+
+Not built: guessing a player's own dig before the server answers (it shows after the way there and back), worlds in
+zones (the server says so once in its log), and rocks that physics pushed (each machine moves its own).
+
 ## Building and testing
 
 Like [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics), this plugin's crates are members

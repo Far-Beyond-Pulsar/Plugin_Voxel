@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::brush::VoxelBrushEdit;
 use crate::edit_file::{self, Filed};
 
+mod pieces;
+
+pub use pieces::MAX_PIECE_BYTES;
+
 /// Edits per shared chunk of a [`VoxelEditJournal`].
 const JOURNAL_CHUNK: usize = 1024;
 

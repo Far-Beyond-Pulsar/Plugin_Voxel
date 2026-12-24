@@ -61,6 +61,9 @@ struct Built {
     rocks: Vec<Placed>,
 }
 
+/// Seconds the rocks of a player may turn behind the server's.
+const LATE: f64 = 0.25;
+
 #[derive(Default)]
 struct State {
     /// What is being built, and where it comes.
@@ -71,6 +74,9 @@ struct State {
     /// The rocks' shapes as the field made them.
     natural: Vec<Arc<Shape>>,
     edits: Vec<RockEdit>,
+    /// Since when the rocks turn, in the bodies' time; `None`: since they
+    /// were built.
+    began: Option<f64>,
     #[cfg(feature = "gpu")]
     look: GroundLook,
     #[cfg(feature = "gpu")]
@@ -88,10 +94,10 @@ impl State {
     fn take(&mut self, built: Built) {
         let shape = |placed: &Placed| built.shapes[placed.shape].clone();
         self.natural = built.rocks.iter().map(shape).collect();
-        let now = self.bodies.now;
+        let since = *self.began.get_or_insert(self.bodies.now);
         let rocks = built.rocks.iter().map(|placed| {
             let motion = Motion {
-                since: now,
+                since,
                 centre: placed.position,
                 rotation: placed.rotation,
                 velocity: DVec3::ZERO,
@@ -170,6 +176,37 @@ impl Field {
         world
             .get::<AsteroidFieldRuntime>(entity)
             .map(|runtime| runtime.0.clone())
+    }
+
+    /// [`Self::of`], made when the scene has not stepped yet.
+    pub(crate) fn on(world: &mut World, entity: Entity) -> Arc<Self> {
+        Self::of(world, entity).unwrap_or_else(|| {
+            let field = Arc::new(Self::default());
+            world.insert(entity, AsteroidFieldRuntime(field.clone()));
+            field
+        })
+    }
+
+    /// For how long its rocks turn, once they are built.
+    pub(crate) fn age(&self) -> Option<f64> {
+        let state = self.state();
+        state.layout.as_ref()?;
+        Some(state.bodies.now - state.began?)
+    }
+
+    /// Its rocks have been turning for `age` seconds.
+    pub(crate) fn turn_since(&self, age: f64) {
+        let state = &mut *self.state();
+        if state.layout.is_some()
+            && let Some(began) = state.began
+        {
+            let late = age - (state.bodies.now - began);
+            if late.abs() > LATE {
+                state.bodies.advance(late);
+            }
+        } else {
+            state.began = Some(state.bodies.now - age);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -408,11 +445,7 @@ pub(crate) fn want(world: &mut World) {
         world.remove::<AsteroidFieldRuntime>(entity);
     }
     for (entity, object, component, at, scale) in enabled {
-        let field = Field::of(world, entity).unwrap_or_else(|| {
-            let field = Arc::new(Field::default());
-            world.insert(entity, AsteroidFieldRuntime(field.clone()));
-            field
-        });
+        let field = Field::on(world, entity);
         field.follow(&component, component.layout(scale), object, at);
     }
 }

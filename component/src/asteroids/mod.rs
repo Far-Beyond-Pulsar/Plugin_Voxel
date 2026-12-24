@@ -287,6 +287,7 @@ fn edit(
     if !(radius > 0.0 && radius <= 1000.0) {
         return Err("the radius is from 0 to 1000 metres".into());
     }
+    crate::online::may_edit(world)?;
     if material != material::AIR && !material::is_solid(material) {
         return Err(format!("unknown voxel material {material}"));
     }

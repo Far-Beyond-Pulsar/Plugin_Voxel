@@ -580,8 +580,10 @@ impl Fallen {
 
     /// The game went on by `seconds` over a terrain with the edits `edits`,
     /// which shows `shown`: the edits that take out what hangs on nothing.
+    /// `decides`: what falls is decided here, and not by a server.
     fn step(
         &self,
+        decides: bool,
         edits: &VoxelEditJournal,
         shown: Option<&Arc<BuiltWorld>>,
         seconds: f64,
@@ -601,7 +603,7 @@ impl Fallen {
                     continue;
                 }
                 state.dig_pieces(&dig, shown);
-                if state.rules.on {
+                if state.rules.on && decides {
                     state.digs.push((key, dig));
                 }
             }
@@ -797,7 +799,8 @@ fn step(
         return;
     };
     let fallen = terrain.fallen();
-    let fells = fallen.step(&now, terrain.shown().as_ref(), seconds, gravity);
+    let decides = pulsar_class::replication::has_authority(world);
+    let fells = fallen.step(decides, &now, terrain.shown().as_ref(), seconds, gravity);
     if !fells.is_empty() {
         if let Err(error) = append_edits(world, entity, fells) {
             tracing::warn!("what a dig left hanging stays there: {error}");

@@ -13,6 +13,8 @@
 //!   and moved by physics.
 //! - What falls when a dig leaves it hanging ([`falling`]), which are bodies
 //!   as an asteroid field's rocks are ([`bodies`]).
+//! - How the players of a multiplayer game hear what the server dug
+//!   ([`online`]).
 //! - The materials a terrain extends the built-in ones with ([`materials`])
 //!   and what its ground looks like with them (`ground_look`).
 //! - Where a terrain is solid, for other plugins ([`solids`]), and how a
@@ -27,7 +29,7 @@
 //!
 //! This crate registers nothing itself: the plugin's root crate
 //! (`voxel_plugin`) submits the component classes, the feature, its
-//! settings, the material names, the scene subsystem, the solids, the gravity and the frame payload,
+//! settings, the material names, the scene subsystem, the solids, the gravity, the logs players are told of and the frame payload,
 //! in one place.
 
 pub mod asteroids;
@@ -41,6 +43,7 @@ pub mod gravity;
 #[cfg(feature = "gpu")]
 mod ground_look;
 pub mod materials;
+pub mod online;
 pub mod others;
 pub mod presets;
 pub mod records;

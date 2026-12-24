@@ -4,9 +4,11 @@
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
+use pulsar_class::replication::ReplicatedLogRegistration;
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
 use voxel_component::falling;
+use voxel_component::online;
 use voxel_component::runtime::VoxelWorlds;
 use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
@@ -88,6 +90,22 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "voxel.bodies",
         sources: voxel_component::bodies::sources,
+    });
+
+    // ── Multiplayer ─────────────────────────────────────────────────────────
+
+    // What the server dug and built, for its players.
+    p.add(ReplicatedLogRegistration {
+        origin: p.origin(),
+        class: "VoxelTerrainComponent",
+        news: online::terrain::news,
+        hear: online::terrain::hear,
+    });
+    p.add(ReplicatedLogRegistration {
+        origin: p.origin(),
+        class: "AsteroidFieldComponent",
+        news: online::rocks::news,
+        hear: online::rocks::hear,
     });
 
     #[cfg(feature = "gpu")]
