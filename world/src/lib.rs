@@ -46,6 +46,7 @@ pub mod planet_maps;
 pub mod queries;
 pub mod relief;
 mod ridge_envelope;
+pub mod shape;
 pub mod skin;
 mod skyline;
 pub mod smooth;

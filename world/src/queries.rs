@@ -38,7 +38,8 @@
 
 use crate::edits::{apply_depths, meets, Brush, BrushOp, Cube, FaceBrush, Meets};
 use crate::grid::{Cell, Grid, VolumeMap, VolumePoints, BRICK};
-use crate::planet::{Matter, Planet, RayHit, Seen, Walked};
+use crate::planet::{within, Matter, Planet, RayHit, Seen, Walked};
+use crate::shape::BlockShape;
 use crate::skin::{self, Samples, Skin};
 use crate::smooth::{self, Corners, FAR};
 use crate::terrain::material;
@@ -967,10 +968,14 @@ impl WorldQueries {
     /// Whether point `p` (the world's own frame) is in solid `matter`: in a
     /// solid block, or under a smooth world's surface.
     pub fn solid_point(&self, p: DVec3, matter: Matter) -> Resident<bool> {
-        let grid = *self.planet().grid();
+        let planet = self.planet();
+        let grid = planet.grid();
         let (cell, at) = grid.locate(p);
         if !grid.is_smooth() {
-            return self.solid(cell, matter);
+            return self.read(cell, |brick, index| {
+                let shape = planet.shapes().of(brick.raw_material(index));
+                brick.solid(index, matter) && shape.holds(within(cell, at))
+            });
         }
         let mut corners: Corners = [0; 8];
         let mut pending = false;
@@ -1014,8 +1019,9 @@ impl WorldQueries {
     /// The surface of `matter` in brick `key` ([`crate::skin`]), `None` where
     /// it has none: what a body collides with.
     pub fn skin(&self, key: BrickKey, matter: Matter) -> Resident<Option<Skin>> {
-        let grid = *self.planet().grid();
-        let first = IVec3::from_array(key.origin());
+        let planet = self.planet();
+        let (grid, shapes) = (*planet.grid(), planet.shapes());
+        let (first, face) = (IVec3::from_array(key.origin()), key.face);
         let cell = |at: IVec3| {
             let [i, j, k] = (first + at).to_array();
             let cell = Cell::new(key.face, i, j, k);
@@ -1046,8 +1052,14 @@ impl WorldQueries {
                     }
                     last = Some((key, brick));
                 }
-                let brick = last?.1?;
-                Some(brick.distance(BrickKey::index(cell), matter))
+                let (brick, index) = (last?.1?, BrickKey::index(cell));
+                let mut shape = shapes.of(brick.raw_material(index));
+                // Across a face's edge the axes turn: a shape there is left
+                // open to this brick, which closes its own side.
+                if cell.face != face && !shape.is_cube() {
+                    shape = BlockShape::NONE;
+                }
+                Some((brick.distance(index, matter), shape))
             })
         };
         match samples {
@@ -1087,17 +1099,21 @@ impl WorldQueries {
                 last = Some((key, brick.clone()));
             }
             let (_, brick) = last.as_ref().expect("set above");
-            Some(brick.distance(BrickKey::index(cell), matter))
+            let index = BrickKey::index(cell);
+            Some((brick.distance(index, matter), brick.raw_material(index)))
         };
         let smooth = planet.grid().is_smooth();
         let walked = planet.walk_cells(origin, direction, max, |cell, _| {
             if !smooth {
-                let solid = read(cell)? > 0;
-                return Some(if solid { Seen::Solid } else { Seen::Clear });
+                let (distance, material) = read(cell)?;
+                return Some(match distance > 0 {
+                    true => Seen::block(planet.shapes().of(material)),
+                    false => Seen::Clear,
+                });
             }
             let mut corners = [0; 8];
             for (corner, sample) in corners.iter_mut().zip(smooth::corner_cells(cell)) {
-                *corner = read(sample)?;
+                *corner = read(sample)?.0;
             }
             Some(Seen::of(corners))
         });
@@ -1490,7 +1506,7 @@ pub fn region(planet: &Planet, center: DVec3, radius: f64) -> FxHashSet<BrickKey
 /// those appended or undone. `None` when it is not that (another world, a
 /// history rebuilt, brushes since sealed).
 pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
-    if old.recipe_fingerprint() != new.recipe_fingerprint() {
+    if old.recipe_fingerprint() != new.recipe_fingerprint() || old.shapes() != new.shapes() {
         return None;
     }
     let (a, b) = (old.edits(), new.edits());
@@ -1507,11 +1523,16 @@ pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
 /// one world has and the other does not. `None` when it is not known: another
 /// world, or a history that parted too long ago.
 pub fn changed_places(old: &Planet, new: &Planet) -> Option<Vec<(DVec3, f64)>> {
+    if old.shapes() != new.shapes() {
+        return None;
+    }
     let grid = new.grid();
     let ball = |brush: Brush| {
         // A box brush reaches its corners.
         let reach = brush.radius * 3f64.sqrt() + brush.height + grid.voxel_size();
-        (brush.op != BrushOp::Paint).then_some((DVec3::from_array(brush.center), reach))
+        // Paint changes a block's form where its materials have one.
+        let changes = brush.op != BrushOp::Paint || !new.shapes().all_cubes();
+        changes.then_some((DVec3::from_array(brush.center), reach))
     };
     if let Some(brushes) = changed_brushes(old, new) {
         return Some(brushes.into_iter().filter_map(ball).collect());

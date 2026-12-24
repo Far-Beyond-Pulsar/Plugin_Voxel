@@ -84,6 +84,9 @@ fn solid_near(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     return beside != NONE && solid_at(beside, at & vec3<i32>(63));
 }
 
+// A body's blocks are cubes.
+fn base_cells(slot: u32) -> bool { return false; }
+
 // The chunk at `key` of a level (NONE: air).
 fn body_chunk(level: BodyLevel, key: vec3<i32>) -> u32 {
     let at = key - level.lo;

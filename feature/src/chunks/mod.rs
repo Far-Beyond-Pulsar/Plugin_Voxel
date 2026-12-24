@@ -2141,7 +2141,7 @@ fn draw_source(form: Form, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -3196,9 +3196,22 @@ impl ChunkWorld {
     /// levels), within the budget. Edits the change log cannot bridge
     /// (another history, or one past the changes it keeps) regenerate the
     /// volume's resident nodes in place ([`Self::resync_edits`]):
-    /// [`EditSync::Resynced`]. None when there is no such volume.
+    /// [`EditSync::Resynced`]. None when there is no such volume, or its
+    /// blocks took their first shape that is no cube, or lost the last
+    /// (another form's pipelines draw it: to be added again).
     pub fn sync_edits(&mut self, id: VolumeId, planet: &Planet) -> Option<EditSync> {
         let mut vol = self.take_volume(id.0)?;
+        if vol.grid.is_shaped() != planet.grid().is_shaped() {
+            self.put_volume(vol);
+            return None;
+        }
+        if vol.shapes != *planet.shapes() {
+            vol.shapes = planet.shapes().clone();
+            let at = std::mem::offset_of!(crate::engine::ChunkMaterials, shapes);
+            let shapes = vol.shapes.packed();
+            self.queue
+                .write_buffer(&vol.materials, at as u64, bytemuck::bytes_of(&shapes));
+        }
         let sync = self.sync_volume_edits(&mut vol, planet);
         self.put_volume(vol);
         Some(sync)
@@ -4895,7 +4908,7 @@ impl ChunkWorld {
             ),
             level: node.level,
             entered: Some(2 * axis + u32::from(!down)),
-            material: (cell >> 21) & 31,
+            material: (cell >> 21) & 127,
         })
     }
 
@@ -7592,7 +7605,11 @@ impl ChunkWorld {
         self.queue.write_buffer(
             &vol.materials,
             0,
-            bytemuck::bytes_of(&*crate::engine::material_table(appearance, textures)),
+            bytemuck::bytes_of(&*crate::engine::material_table(
+                appearance,
+                textures,
+                &vol.shapes,
+            )),
         );
     }
 

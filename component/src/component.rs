@@ -7,6 +7,7 @@
 
 use crate::VoxelFeatureSpawn;
 use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
+use crate::shapes::VoxelBlockShape;
 use engine_class_derive::{component_events, engine_class};
 use helio_voxel_data::{
     VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VoxelEditJournal,
@@ -409,6 +410,12 @@ pub struct VoxelTerrainComponent {
     #[serde(default)]
     #[property(category = "Materials")]
     pub materials: Vec<VoxelMaterial>,
+    /// The blocks that are no cubes ([`VoxelBlockShape`]): which number is
+    /// what shape of what material. The sculpt tool and scripts add what
+    /// they place. Blocks worlds only.
+    #[serde(default)]
+    #[property(category = "Materials")]
+    pub block_shapes: Vec<VoxelBlockShape>,
     /// How strongly colours vary in patches over the land (1: the
     /// generator's own).
     #[serde(default = "one")]
@@ -497,6 +504,7 @@ impl Default for VoxelTerrainComponent {
             air_tint: default_air_tint(),
             air_haze: default_air_scale(),
             materials: Vec::new(),
+            block_shapes: Vec::new(),
             patch_contrast: 1.0,
             voxel_contrast: 1.0,
             edge_darkening: 1.0,
@@ -581,6 +589,7 @@ impl Clone for VoxelTerrainComponent {
             air_tint: self.air_tint,
             air_haze: self.air_haze,
             materials: self.materials.clone(),
+            block_shapes: self.block_shapes.clone(),
             patch_contrast: self.patch_contrast,
             voxel_contrast: self.voxel_contrast,
             edge_darkening: self.edge_darkening,

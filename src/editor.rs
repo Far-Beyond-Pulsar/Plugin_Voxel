@@ -13,6 +13,7 @@ use voxel_editor::{ground_textures, level_editor};
 ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureSpawn);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureGrowth);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelMaterial);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelBlockShape);
 
 /// Everything the voxel plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {

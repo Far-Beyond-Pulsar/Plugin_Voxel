@@ -5,6 +5,7 @@
 //! pipelines, built for each world form a volume brings.
 
 use super::*;
+use crate::shape::BlockShapes;
 use crate::volume::VolumeTransform;
 
 /// A volume of a [`ChunkWorld`]: its index, the `volume` of its node keys
@@ -169,6 +170,8 @@ pub(super) struct Volume {
     /// The volume layer's constants (`crate::volumes::VolumeConstants`).
     pub volumes: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    /// Its materials' blocks, as `materials` has them.
+    pub shapes: BlockShapes,
     /// Whether its materials show any of the scene's (`set_appearance`).
     pub textured: bool,
     pub views: VolumeViews,
@@ -1167,7 +1170,8 @@ impl ChunkWorld {
             .0,
         );
         let (brushes, brush_capacity) = brush_buffer(&device, &queue, &view.faces);
-        let materials = crate::engine::material_table(&planet.field().appearance(), &[]);
+        let materials =
+            crate::engine::material_table(&planet.field().appearance(), &[], planet.shapes());
         let params = |label: &str| {
             buffer(
                 label,
@@ -1263,6 +1267,7 @@ impl ChunkWorld {
                 contents: bytemuck::bytes_of(&*materials),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
+            shapes: planet.shapes().clone(),
             textured: false,
             views: VolumeViews {
                 camera: params("chunk draw params"),

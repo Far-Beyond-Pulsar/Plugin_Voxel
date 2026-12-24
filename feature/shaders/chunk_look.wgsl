@@ -31,6 +31,7 @@ struct VoxelMaterials {
     faces: array<VoxelFaces, MATERIAL_SLOTS>,
     variation: array<VoxelVariation, MATERIAL_SLOTS>,
     detail: vec4<f32>, // patch contrast, pigment contrast, edge darkening, step softness
+    shapes: array<vec4<u32>, 8>, // each material's block (`BlockShapes::packed`), a byte: its half cells, 0 a cube
 }
 @group(0) @binding(7) var<uniform> voxel_materials: VoxelMaterials;
 
@@ -86,6 +87,13 @@ fn material_albedo(m: u32, face: u32, p: vec3<i32>, blade: f32, pixel: f32, voxe
     return select(mix(middle, lush, t * 2.0 - 1.0), mix(dry, middle, t * 2.0), t < 0.5);
 }
 
+// Whether cell `c` (`solid_near`) is a whole block: another shape shades
+// what is beside it by its own form, which the rays find.
+fn cube_near(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
+    if !solid_near(slot, key, c) { return false; }
+    return !SHAPES || shape_at(slot, c) == 0u;
+}
+
 struct SurfaceDetail {
     ao: f32,
     bevel: vec2<f32>,
@@ -106,6 +114,8 @@ fn surface_detail(
 ) -> SurfaceDetail {
     if SMOOTH { return SurfaceDetail(1.0, vec2<f32>(0.0)); }
     let voxel_px = voxel_side() / max(pixel_m, 1e-6);
+    // A shaped block's own sides are no sides of its cell.
+    if SHAPES && shape_at(slot, cell) != 0u { return SurfaceDetail(1.0, vec2<f32>(0.0)); }
     let ao_weight = smoothstep(1.0, 3.0, voxel_px) * smoothstep(0.75, 1.25, projected) * smooth_ground;
     if ao_weight <= 0.0 {
         return SurfaceDetail(1.0, vec2<f32>(0.0));
@@ -115,14 +125,14 @@ fn surface_detail(
     let du = vec3<i32>(select(1, 0, axis == 0u), select(0, 1, axis == 0u), 0);
     let dv = vec3<i32>(0, select(0, 1, axis == 2u), select(1, 0, axis == 2u));
     let f = cell + along;
-    let s0 = solid_near(slot, key, f - du);
-    let s1 = solid_near(slot, key, f + du);
-    let s2 = solid_near(slot, key, f - dv);
-    let s3 = solid_near(slot, key, f + dv);
-    let c00 = corner_ao(s0, s2, solid_near(slot, key, f - du - dv));
-    let c10 = corner_ao(s1, s2, solid_near(slot, key, f + du - dv));
-    let c01 = corner_ao(s0, s3, solid_near(slot, key, f - du + dv));
-    let c11 = corner_ao(s1, s3, solid_near(slot, key, f + du + dv));
+    let s0 = cube_near(slot, key, f - du);
+    let s1 = cube_near(slot, key, f + du);
+    let s2 = cube_near(slot, key, f - dv);
+    let s3 = cube_near(slot, key, f + dv);
+    let c00 = corner_ao(s0, s2, cube_near(slot, key, f - du - dv));
+    let c10 = corner_ao(s1, s2, cube_near(slot, key, f + du - dv));
+    let c01 = corner_ao(s0, s3, cube_near(slot, key, f - du + dv));
+    let c11 = corner_ao(s1, s3, cube_near(slot, key, f + du + dv));
     let in_cell = clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
     let uv = vec2<f32>(dot(in_cell, vec3<f32>(du)), dot(in_cell, vec3<f32>(dv)));
     let a = mix(mix(c00, c10, uv.x), mix(c01, c11, uv.x), uv.y) / 3.0;
@@ -133,10 +143,10 @@ fn surface_detail(
     var bevel = vec2<f32>(0.0);
     if projected > 3.0 && edge < 0.10 {
         // Expose-bevel only on outer 10% border when both front and side neighbor cells are open air.
-        let ex_u0 = uv.x < 0.10 && !s0 && !solid_near(slot, key, cell - du);
-        let ex_u1 = uv.x > 0.90 && !s1 && !solid_near(slot, key, cell + du);
-        let ex_v0 = uv.y < 0.10 && !s2 && !solid_near(slot, key, cell - dv);
-        let ex_v1 = uv.y > 0.90 && !s3 && !solid_near(slot, key, cell + dv);
+        let ex_u0 = uv.x < 0.10 && !s0 && !cube_near(slot, key, cell - du);
+        let ex_u1 = uv.x > 0.90 && !s1 && !cube_near(slot, key, cell + du);
+        let ex_v0 = uv.y < 0.10 && !s2 && !cube_near(slot, key, cell - dv);
+        let ex_v1 = uv.y > 0.90 && !s3 && !cube_near(slot, key, cell + dv);
         let bu = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.x)), ex_u0)
                + select(0.0, 1.0 - smoothstep(0.0, 0.10, 1.0 - uv.x), ex_u1);
         let bv = select(0.0, -(1.0 - smoothstep(0.0, 0.10, uv.y)), ex_v0)

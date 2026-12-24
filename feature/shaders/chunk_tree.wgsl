@@ -114,6 +114,59 @@ fn leaf_detail(index: u32, c: vec3<i32>) -> u32 {
     return (word >> (u32(c.z & 3) * 8u)) & 0xffu;
 }
 
+// ---- Blocks of other shapes than a cube ----
+// A material's block may fill only some of its cell's 2x2x2 half cells
+// (`helio_voxel_world::shape`): a bit each, x + 2 y + 4 z. Only edits give a
+// cell such a material, so its leaf is stored with its cells' own.
+
+// The shape of material `m`'s blocks (0: a cube).
+fn shape_of(m: u32) -> u32 {
+    let at = min(m, 127u);
+    return (voxel_materials.shapes[at >> 4u][(at >> 2u) & 3u] >> ((at & 3u) * 8u)) & 0xffu;
+}
+
+// The shape of solid cell `c` of chunk `slot` (0: a cube, a coarser level's
+// always: it stands for many).
+fn shape_at(slot: u32, c: vec3<i32>) -> u32 {
+    if !SHAPES || !base_cells(slot) { return 0u; }
+    return shape_of(cell_detail(slot, c));
+}
+
+// Whether solid cell `c` of chunk `slot` is filled at `at`, its own [0, 1]
+// coordinates (one of a neighbour's sides: that side's cells).
+fn filled_at(slot: u32, c: vec3<i32>, at: vec3<f32>) -> bool {
+    if !SHAPES { return true; }
+    let shape = shape_at(slot, c);
+    return shape == 0u || shape_has(shape, vec3<u32>(at >= vec3<f32>(0.5)));
+}
+
+fn shape_has(shape: u32, half_cell: vec3<u32>) -> bool {
+    return ((shape >> (half_cell.x + 2u * half_cell.y + 4u * half_cell.z)) & 1u) != 0u;
+}
+
+// Where a ray crossing a cell from `a` to `b` (its own coordinates) enters
+// what `shape` fills of it (`BlockShape::enter`): the share of the way (over
+// 1: it passes), and the face it goes in by, `axis` and `positive` where it
+// starts inside.
+fn shape_enter(shape: u32, a: vec3<f32>, b: vec3<f32>, axis: u32, positive: bool) -> CellHit {
+    let middle = vec3<f32>(0.5);
+    let to_upper = b >= middle;
+    let from_upper = (a > middle) | ((a == middle) & to_upper);
+    var half_cell = vec3<u32>(from_upper);
+    if shape_has(shape, half_cell) { return CellHit(0.0, axis, positive); }
+    let crosses = from_upper != to_upper;
+    var at = select(vec3<f32>(2.0), (middle - a) / select(vec3<f32>(1.0), b - a, crosses), crosses);
+    for (var n = 0u; n < 3u; n++) {
+        let next = select(select(2u, 1u, at.y <= at.z), 0u, at.x <= at.y && at.x <= at.z);
+        let share = at[next];
+        if share > 1.0 { break; }
+        at[next] = 2.0;
+        half_cell[next] ^= 1u;
+        if shape_has(shape, half_cell) { return CellHit(share, next, to_upper[next]); }
+    }
+    return CellHit(2.0, axis, positive);
+}
+
 // ---- Smooth ground ----
 // A smooth world's stored leaf holds its 5x5x5 samples (`chunk_smooth.wgsl`:
 // a byte each, 32 words a leaf, half a leaf page a detail page): the
@@ -190,20 +243,20 @@ fn smooth_axis(g: vec3<f32>) -> vec2<u32> {
 // it passes), and the face the ground there stands for (`smooth_axis`), the
 // one it entered by (`axis`, `positive`) where it was in the ground already:
 // a side of coarser or finer ground beside.
-struct SmoothHit {
+struct CellHit {
     share: f32,
     axis: u32,
     positive: bool,
 }
 
-fn smooth_enter(index: u32, c: vec3<i32>, a: vec3<f32>, b: vec3<f32>, axis: u32, positive: bool) -> SmoothHit {
+fn smooth_enter(index: u32, c: vec3<i32>, a: vec3<f32>, b: vec3<f32>, axis: u32, positive: bool) -> CellHit {
     let cell = smooth_cell(index, c);
     let from_a = clamp(a, vec3<f32>(0.0), vec3<f32>(1.0));
     let to_b = clamp(b, vec3<f32>(0.0), vec3<f32>(1.0));
     let share = smooth_cross(cell, from_a, to_b);
-    if share <= 0.0 || share > 1.0 { return SmoothHit(share, axis, positive); }
+    if share <= 0.0 || share > 1.0 { return CellHit(share, axis, positive); }
     let face = smooth_axis(smooth_gradient(cell, mix(from_a, to_b, share)));
-    return SmoothHit(share, face.x, face.y == 1u);
+    return CellHit(share, face.x, face.y == 1u);
 }
 
 // ---- The walk ----
@@ -227,6 +280,7 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
     var leaf_at = NONE;
     var stored = 0u;
     var leaf = vec2<u32>(0u);
+    let base = SHAPES && base_cells(slot);
     for (var n = 0u; n < 512u; n++) {
         WCOUNT(1)
         let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
@@ -250,14 +304,24 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
                 }
                 size = 1;
                 if bit64(leaf, u32((c.x & 3) + ((c.y & 3) << 2u) + ((c.z & 3) << 4u))) {
-                    if !SMOOTH {
+                    let shape = select(0u, shape_of(leaf_detail(stored, c)), SHAPES && base);
+                    if !SMOOTH && shape == 0u {
                         return Hit(t, c, axis, true, (leaf_materials[stored >> 1u] >> ((stored & 1u) * 16u)) & 0xffffu, positive[axis]);
                     }
                     let sides = fma(vec3<f32>(c) + select(vec3<f32>(0.0), vec3<f32>(1.0), positive), inv, -o_inv);
                     let leave = max(min(min(sides.x, min(sides.y, sides.z)), t1), t);
                     let from_point = o - vec3<f32>(c);
-                    let h = smooth_enter(stored, c, from_point + d * t, from_point + d * leave, axis, positive[axis]);
-                    if h.share <= 1.0 { return Hit(mix(t, leave, h.share), c, h.axis, true, 0u, h.positive); }
+                    var h: CellHit;
+                    if SHAPES {
+                        let inside = vec3<f32>(1.0);
+                        h = shape_enter(shape, clamp(from_point + d * t, vec3<f32>(0.0), inside), clamp(from_point + d * leave, vec3<f32>(0.0), inside), axis, positive[axis]);
+                    } else {
+                        h = smooth_enter(stored, c, from_point + d * t, from_point + d * leave, axis, positive[axis]);
+                    }
+                    if h.share <= 1.0 {
+                        let pair = select(0u, (leaf_materials[stored >> 1u] >> ((stored & 1u) * 16u)) & 0xffffu, SHAPES);
+                        return Hit(mix(t, leave, h.share), c, h.axis, true, pair, h.positive);
+                    }
                 }
             }
         }

@@ -10,6 +10,7 @@ use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
 use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
@@ -1066,6 +1067,67 @@ fn box_brushes_render_exactly() {
     let eye = ground + up * 4.0 - side * 5.0 + up.cross(side) * 3.0;
     let forward = ((ground + side * 6.0) - eye).normalize().as_vec3();
     matches_exactly(&gpu, &planet, View::new(eye, forward, [320, 180]), 1000);
+}
+
+/// Heaps of slabs, stairs and posts, turned each way, seen from outside and
+/// from between them, on a planet and a plane.
+#[test]
+fn shaped_blocks_render_exactly() {
+    let Some(gpu) = gpu() else { return };
+    let plane = PlanetRecipe {
+        shape: Shape::Plane,
+        voxel_size_m: 0.5,
+        ..PlanetRecipe::default()
+    };
+    for recipe in [PlanetRecipe::default(), plane] {
+        let mut planet = Planet::new(recipe).unwrap();
+        let voxel = planet.grid().voxel_size();
+        let dir = match planet.grid().is_plane() {
+            true => DVec3::new(20.0, 0.0, 30.0),
+            false => land(&planet, 1, 0.52, 0.48),
+        };
+        let up = planet.grid().up(dir);
+        let side = up.any_orthonormal_vector();
+        let ground = planet.surface_point(dir, 0.0);
+        let forms = [
+            BlockShape::SLAB,
+            BlockShape::SLAB.flipped(),
+            BlockShape::STAIRS,
+            BlockShape::STAIRS.turned(1),
+            BlockShape::STAIRS.turned(2).flipped(),
+            BlockShape::CORNER_STAIRS.turned(3),
+            BlockShape::POST,
+            BlockShape::PANEL.turned(1),
+        ];
+        planet.set_shapes(BlockShapes::new((100..).zip(forms)));
+        for n in 0..24u32 {
+            let along = side * f64::from(n % 6) + up.cross(side) * f64::from(n / 6);
+            planet
+                .apply(Brush {
+                    center: (ground + along * voxel * 5.0 + up * voxel).to_array(),
+                    radius: voxel * (1.2 + 0.3 * f64::from(n % 4)),
+                    shape: BrushShape::Sphere,
+                    op: BrushOp::Add,
+                    material: 100 + n % forms.len() as u32,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        let mut world = World::new(&gpu, &planet);
+        let middle = ground + (side * 12.0 + up.cross(side) * 7.0) * voxel;
+        for eye in [
+            ground - side * voxel * 14.0 + up * voxel * 12.0,
+            middle + up * voxel * 2.2,
+        ] {
+            let look = (middle + up * voxel - eye + side * voxel * 6.0).normalize();
+            let view = View::new(eye, look.as_vec3(), [320, 180]);
+            let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+            assert!(compared > 1000, "{compared} pixels compared");
+            // A ray through the corner between two half cells may round to
+            // either side of it.
+            assert!(mismatched * 2000 <= compared, "{mismatched}/{compared}");
+        }
+    }
 }
 
 /// Destruction to any depth: at the bottom of a 600 m shaft, and 300 m up

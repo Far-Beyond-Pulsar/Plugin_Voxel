@@ -130,16 +130,22 @@ fn fill(
         if grid.is_plane() && !((0.0..edge).contains(&i) && (0.0..edge).contains(&j)) {
             continue;
         }
-        cells.push((column, aside, cell));
+        let at = [i - f64::from(cell.i), j - f64::from(cell.j)];
+        cells.push((column, aside, cell, at));
     }
     // The features are listed once for each face the area is on.
     let mut standing: Vec<(u8, Standing)> = Vec::new();
     if matter == Matter::All {
-        for (_, _, Cell { face, .. }) in &cells {
+        for (_, _, Cell { face, .. }, _) in &cells {
             if standing.iter().any(|(known, _)| known == face) {
                 continue;
             }
-            let on = || cells.iter().map(|(.., c)| c).filter(|c| c.face == *face);
+            let on = || {
+                cells
+                    .iter()
+                    .map(|(_, _, c, _)| c)
+                    .filter(|c| c.face == *face)
+            };
             let range = |along: fn(&Cell) -> i32| {
                 let (low, high) = on().fold((i32::MAX, i32::MIN), |(low, high), cell| {
                     (low.min(along(cell)), high.max(along(cell)))
@@ -153,9 +159,10 @@ fn fill(
         }
     }
     let nothing = Standing::default();
-    for (column, aside, cell) in cells {
+    for (column, aside, cell, at) in cells {
+        // Of a half layer.
         let height = |layer: i32| {
-            let radial = grid.layer_radius(f64::from(layer));
+            let radial = grid.layer_radius(f64::from(layer) * 0.5);
             centre.y
                 + if grid.is_plane() {
                     radial
@@ -165,7 +172,7 @@ fn fill(
         };
         let features = standing.iter().find(|(face, _)| *face == cell.face);
         let features = features.map_or(&nothing, |(_, standing)| standing);
-        for (bottom, top) in planet.solid_runs_with(features, cell.face, cell.i, cell.j) {
+        for (bottom, top) in planet.solid_halves_with(features, cell, at) {
             let bottom = bottom.map_or(f64::NEG_INFINITY, height);
             out.add(column, bottom, height(top));
         }

@@ -1,10 +1,10 @@
 //! Voxel sculpt tool settings. They persist across tool switches.
 
 use engine_backend::scene::SceneWorldExt;
-use voxel_component::VoxelMaterial;
 use voxel_component::data::{VoxelBrushOp, VoxelBrushShape};
 use voxel_component::sculpt::{VoxelBrushRequest, VoxelBrushTool};
 use voxel_component::world::material;
+use voxel_component::{VoxelBlockForm, VoxelMaterial};
 
 /// What a click does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub struct VoxelSculptDomain {
     pub radius_m: f32,
     /// Terrain material id used to build and paint.
     pub material: u32,
+    /// The form of the blocks it builds and paints (none: whole ones).
+    pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block per click.
     pub single_block: bool,
     /// Material palette favorites, retained across mode switches in this editor.
@@ -39,6 +41,7 @@ impl Default for VoxelSculptDomain {
             shape: VoxelBrushShape::Sphere,
             radius_m: 1.5,
             material: 15,
+            form: None,
             single_block: false,
             favorite_materials: 0,
         }
@@ -80,6 +83,7 @@ impl VoxelSculptDomain {
             shape: self.shape,
             radius: self.radius_m,
             material: self.material,
+            form: self.form,
             single_block: self.single_block,
             tool: match mode {
                 VoxelSculptMode::Flatten => VoxelBrushTool::Flatten,
@@ -298,6 +302,9 @@ mod tests {
         assert_eq!(sculpt.request(true).op, VoxelBrushOp::Add);
         sculpt.mode = VoxelSculptMode::Paint;
         assert_eq!(sculpt.request(true).op, VoxelBrushOp::Paint);
+        assert_eq!(sculpt.request(false).form, None);
+        sculpt.form = Some(VoxelBlockForm::Stairs);
+        assert_eq!(sculpt.request(false).form, sculpt.form);
         sculpt.mode = VoxelSculptMode::Flatten;
         assert_eq!(sculpt.request(false).tool, VoxelBrushTool::Flatten);
         sculpt.mode = VoxelSculptMode::Smooth;

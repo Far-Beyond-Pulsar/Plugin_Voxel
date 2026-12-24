@@ -25,7 +25,8 @@ pub use feature::{tracer, VoxelFeature, VoxelSettings};
 
 pub use helio_voxel_world::{
     body, edit_store, edit_yield, edits, feature_recipe, features, fingerprint, flora, frame, grid,
-    landform, layers, noise, planet, planet_maps, queries, relief, stamp, terrain, volume, volumes,
+    landform, layers, noise, planet, planet_maps, queries, relief, shape, stamp, terrain, volume,
+    volumes,
 };
 pub use helio_voxel_world::{
     BrickCell, Brush, BrushOp, BrushShape, Cell, GeneratorInfo, Grid, Matter, Planet, PlanetRecipe,

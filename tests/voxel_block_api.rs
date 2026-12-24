@@ -682,3 +682,90 @@ fn rays_asked_off_the_thread_answer_as_rays_walked_at_once() {
     assert!(after > before, "{before} -> {after}");
     assert_eq!(asked(&mut world, 3.5), after);
 }
+
+fn set_shape(
+    world: &mut World,
+    entity: Entity,
+    p: [f64; 3],
+    form: &str,
+    toward: DVec3,
+    upside_down: bool,
+) -> Result<(), String> {
+    let args: Vec<Box<dyn Any>> = vec![
+        Box::new(p[0]),
+        Box::new(p[1]),
+        Box::new(p[2]),
+        Box::new(material::BRICK),
+        Box::new(form.to_owned()),
+        Box::new(toward.x),
+        Box::new(toward.y),
+        Box::new(toward.z),
+        Box::new(upside_down),
+    ];
+    call(world, entity, "set_block_shape", args).map(drop)
+}
+
+/// Slabs and stairs placed by a script: rays stop at what they fill, their
+/// high side is where they were told to face, each form takes one number, and
+/// the world follows without being built again.
+#[test]
+fn scripts_place_slabs_and_stairs() {
+    let (mut world, entity) = flat_world();
+    settle(&mut world);
+    let ground = 10.0 - down(&mut world, entity, 0.5);
+    let voxel = terrain_world(&world, entity).unwrap().grid().voxel_size();
+    let y = ground + voxel * 0.5;
+    let before = terrain_world(&world, entity).unwrap();
+    set_shape(
+        &mut world,
+        entity,
+        [0.0, y, 0.0],
+        "slab",
+        DVec3::ZERO,
+        false,
+    )
+    .unwrap();
+    settle(&mut world);
+    let after = terrain_world(&world, entity).unwrap();
+    assert!(std::ptr::eq(before.field(), after.field()), "built again");
+    let height = |world: &mut World, x: f64| (10.0 - down(world, entity, x) - ground) / voxel;
+    assert!((height(&mut world, 0.0) - 0.5).abs() < 1e-3);
+
+    // Hung, its top is the cell's.
+    set_shape(&mut world, entity, [0.0, y, 0.0], "slab", DVec3::ZERO, true).unwrap();
+    assert!((height(&mut world, 0.0) - 1.0).abs() < 1e-3);
+
+    // Stairs up towards +x, then towards -x.
+    let cell = |world: &World| {
+        let planet = terrain_world(world, entity).unwrap();
+        let (cell, _) = planet.grid().locate(DVec3::new(0.0, y, 0.0));
+        planet.grid().cell_center(cell).x
+    };
+    let middle = cell(&world);
+    for (toward, low) in [(DVec3::X, -0.25), (DVec3::NEG_X, 0.25)] {
+        let toward = toward + DVec3::new(0.0, 0.4, 0.3);
+        set_shape(&mut world, entity, [0.0, y, 0.0], "stairs", toward, false).unwrap();
+        let at = |side: f64| middle + side * voxel;
+        assert!((height(&mut world, at(low)) - 0.5).abs() < 1e-3);
+        assert!((height(&mut world, at(-low)) - 1.0).abs() < 1e-3);
+    }
+
+    // What they are: a form, and the material they are made of.
+    let id = get(&mut world, entity, [0.0, y, 0.0]);
+    let args: Vec<Box<dyn Any>> = vec![Box::new(id)];
+    let of = call(&mut world, entity, "block_material", args).unwrap();
+    assert_eq!(*of.unwrap().downcast::<u32>().unwrap(), material::BRICK);
+    for (up, form) in [(0.0, "stairs"), (1.0, ""), (-1.0, "cube")] {
+        let args: Vec<Box<dyn Any>> =
+            vec![Box::new(0.0f64), Box::new(y + up * voxel), Box::new(0.0f64)];
+        let is = call(&mut world, entity, "block_form", args).unwrap();
+        assert_eq!(*is.unwrap().downcast::<String>().unwrap(), form);
+    }
+    set_shape(&mut world, entity, [4.0, y, 0.0], "slab", DVec3::X, false).unwrap();
+    let shapes = &world
+        .get::<VoxelTerrainComponent>(entity)
+        .unwrap()
+        .block_shapes;
+    assert_eq!(shapes.len(), 4, "{shapes:?}");
+    assert!(set_shape(&mut world, entity, [0.0; 3], "ramp", DVec3::X, false).is_err());
+}

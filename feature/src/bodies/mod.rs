@@ -38,6 +38,7 @@ pub(crate) use pass::node;
 pub use pass::{tracer, BodiesPass, BodyRayPass};
 
 use crate::chunks::scene;
+use crate::shape::BlockShapes;
 use storage::{Drawn, Storage, Table};
 
 /// Where scene content publishes its voxel bodies.
@@ -66,7 +67,7 @@ pub(crate) fn draw_source(early: bool) -> String {
     [
         helio_core::shader::PRELUDE.to_owned(),
         format!(
-            "const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = false;\n",
+            "const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = false;\nconst SHAPES: bool = false;\n",
             crate::grid::DOMAIN_UNIT
         ),
         helio_core::shader::hot::source_text(
@@ -505,6 +506,7 @@ impl BodyWorld {
             let table = crate::engine::material_table(
                 look.appearance.as_deref().unwrap_or(&own),
                 &look.textures,
+                &BlockShapes::default(),
             );
             let made = Look {
                 of: look.clone(),

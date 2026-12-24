@@ -74,11 +74,16 @@ fn the_inspector_shows_the_whole_world_description() {
             "air_tint",
             "air_haze",
             "materials",
+            "block_shapes",
             "patch_contrast",
             "voxel_contrast",
             "edge_darkening",
             "step_softness",
-            "editable"
+            "editable",
+            "falling",
+            "largest_piece",
+            "most_pieces",
+            "piece_lifetime"
         ]
     );
     // Bookkeeping stays serialized but internal; a world has no chunk

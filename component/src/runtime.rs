@@ -41,6 +41,7 @@ use helio_voxel_world::frame::{
     MaterialTextures, PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
 use helio_voxel_world::queries::WorldQueries;
+use helio_voxel_world::shape::BlockShapes;
 use helio_voxel_world::terrain::{TerrainAppearance, material};
 use helio_voxel_world::{Brush, Planet, VoxelVolume};
 use pulsar_scene_model::shown::is_shown;
@@ -48,6 +49,7 @@ use pulsar_scenedb::{Entity, World};
 
 #[cfg(feature = "gpu")]
 use crate::ground_look::GroundLooks;
+use crate::shapes::block_shapes;
 use crate::sync::VoxelWorldSync;
 use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
@@ -62,6 +64,9 @@ const MAX_PENDING_EVENTS: usize = 10_000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldTarget {
     pub source: WorldSource,
+    /// The shapes of its blocks: nothing of the ground follows from them, so
+    /// a world takes others as it takes edits.
+    pub shapes: BlockShapes,
     pub edits: VoxelEditJournal,
 }
 
@@ -627,7 +632,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
             let undone = base.target.edits.len() - alike;
             (undone <= base.planet.edits().undoable()).then_some((base, alike, undone))
         });
-    let (planet, how, applied) = match shared {
+    let (mut planet, how, applied) = match shared {
         Some((base, alike, undone)) => {
             let mut planet = (*base.planet).clone();
             for _ in 0..undone {
@@ -652,6 +657,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
             None,
         ),
     };
+    planet.set_shapes(target.shapes.clone());
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     if ms >= 20.0 {
         tracing::warn!("VOXEL_WORLD {how} in {ms:.1} ms ({} edits)", edits.len());
@@ -691,7 +697,11 @@ pub fn entity_target(
     // journal on it: `sync::sync_edit_journals`).
     let mut edits = component.edits.clone();
     edits.on_grid(grid_fingerprint(&source.recipe.grid()?));
-    Ok(WorldTarget { source, edits })
+    Ok(WorldTarget {
+        source,
+        shapes: block_shapes(&component.block_shapes),
+        edits,
+    })
 }
 
 /// Queue the block events of edits shown in `entity`'s world.
@@ -1018,6 +1028,7 @@ mod tests {
                 },
                 features: Default::default(),
             },
+            shapes: BlockShapes::default(),
             edits: VoxelEditJournal::default(),
         }
     }

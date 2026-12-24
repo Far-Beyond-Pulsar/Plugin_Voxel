@@ -27,7 +27,8 @@ use helio_voxel_world::queries::{Answer, Query, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_voxel_world::terrain::material;
 use helio_voxel_world::{
-    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource, VolumeTransform,
+    Brush, BrushOp, BrushShape, Cell, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
+    VolumeTransform,
     grid::{Shape, Surface},
     terrain,
 };
@@ -36,6 +37,7 @@ use pulsar_solids::Ray;
 
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 
+use crate::shapes::{VoxelBlockForm, entry_of, shape_material};
 use crate::{
     VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
     VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
@@ -364,6 +366,58 @@ pub fn block_edit(grid: &Grid, p: DVec3, material: u32) -> VoxelBrushEdit {
     }
 }
 
+/// How many quarters a block at `cell` turns for its high side to be the way
+/// `toward` points along the ground (0 where it points nowhere along it).
+pub fn facing(grid: &Grid, cell: Cell, toward: DVec3) -> u32 {
+    let middle = [cell.i, cell.j, cell.k].map(|v| f64::from(v) + 0.5);
+    let along = |axis: usize| {
+        let mut next = middle;
+        next[axis] += 1.0;
+        let way = grid.position(cell.face, next) - grid.position(cell.face, middle);
+        way.dot(toward)
+    };
+    let (first, second) = (along(0), along(1));
+    match (first.abs() >= second.abs(), first < 0.0, second < 0.0) {
+        (true, false, _) => 0,
+        (false, _, false) => 1,
+        (true, true, _) => 2,
+        (false, _, true) => 3,
+    }
+}
+
+/// The number blocks of `material` in the form `form` have on `entity`'s
+/// terrain, added to its list where new ([`crate::shapes::shape_material`]).
+pub fn form_material(
+    world: &mut World,
+    entity: Entity,
+    material: u32,
+    form: VoxelBlockForm,
+    quarters: u32,
+    upside_down: bool,
+) -> Result<u32, String> {
+    let terrain = terrain(world, entity)?;
+    if terrain.surface == VoxelSurface::Smooth {
+        return Err("smooth ground has no blocks to shape".into());
+    }
+    if !terrain.editable {
+        return Err("the voxel terrain is not editable".into());
+    }
+    let mut shapes = terrain.block_shapes.clone();
+    let known = shapes.len();
+    let block = shape_material(
+        &terrain.materials,
+        &mut shapes,
+        material,
+        form,
+        quarters,
+        upside_down,
+    )?;
+    if shapes.len() > known {
+        terrain_mut(world, entity)?.block_shapes = shapes;
+    }
+    Ok(block)
+}
+
 /// The edit that fills (or, with material 0, clears) a sphere or cube.
 pub fn shape_edit(
     center: DVec3,
@@ -465,6 +519,64 @@ impl VoxelTerrainComponent {
         let transform = terrain_transform(world, entity)?;
         let edit = block_edit(&grid, transform.to_local(position(x, y, z)?), material);
         append_edits(world, entity, vec![edit])
+    }
+
+    /// Make the block containing the point a slab, stairs, corner stairs, a
+    /// panel or a post of `material`. `form`: "slab", "stairs",
+    /// "corner_stairs", "panel" or "post". Its high side is turned towards
+    /// (`toward_x`, `toward_y`, `toward_z`), a direction (where who builds
+    /// looks, say; the zero direction: any way). Upside down, a slab is the
+    /// upper half. Blocks worlds only.
+    #[world_method(category = "Voxel")]
+    #[allow(clippy::too_many_arguments)]
+    fn set_block_shape(
+        world: &mut World,
+        entity: Entity,
+        x: f64,
+        y: f64,
+        z: f64,
+        material: u32,
+        form: String,
+        toward_x: f64,
+        toward_y: f64,
+        toward_z: f64,
+        upside_down: bool,
+    ) -> Result<(), String> {
+        let form = VoxelBlockForm::from_name(&form).ok_or_else(|| {
+            let names = VoxelBlockForm::ALL.map(VoxelBlockForm::name);
+            format!("unknown block form {form:?} ({})", names.join(", "))
+        })?;
+        let grid = terrain_grid(world, entity)?;
+        let transform = terrain_transform(world, entity)?;
+        let at = transform.to_local(position(x, y, z)?);
+        let toward = transform.dir_to_local(position(toward_x, toward_y, toward_z)?);
+        let quarters = facing(&grid, grid.locate(at).0, toward);
+        let block = form_material(world, entity, material, form, quarters, upside_down)?;
+        append_edits(world, entity, vec![block_edit(&grid, at, block)])
+    }
+
+    /// The form of the block containing the point: "slab", "stairs",
+    /// "corner_stairs", "panel" or "post", "cube" for a whole one and
+    /// nothing where there is air.
+    #[world_method(pure, category = "Voxel")]
+    fn block_form(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<String, String> {
+        let id = Self::get_block(world, entity, x, y, z)?;
+        let entry = entry_of(&terrain(world, entity)?.block_shapes, id);
+        Ok(match entry {
+            _ if id == material::AIR => "",
+            Some(entry) => entry.form.name(),
+            None => "cube",
+        }
+        .into())
+    }
+
+    /// The material a block of number `block` (`get_block`, a block event's)
+    /// is made of: a shaped block has a number of its own, any other is its
+    /// material's.
+    #[world_method(pure, category = "Voxel")]
+    fn block_material(world: &World, entity: Entity, block: u32) -> Result<u32, String> {
+        let entry = entry_of(&terrain(world, entity)?.block_shapes, block);
+        Ok(entry.map_or(block, |entry| entry.material.0))
     }
 
     /// Fill every block whose centre lies within `radius` of the point with

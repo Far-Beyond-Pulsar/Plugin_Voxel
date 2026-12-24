@@ -494,10 +494,15 @@ fn smooth_depth(slot: u32, c: vec3<i32>, o: vec3<f32>) -> f32 {
     return smooth_blend(smooth_cell(index, c), o - vec3<f32>(c)) / f32(SMOOTH_CELL);
 }
 
+// Whether chunk `slot`'s cells are the world's own, not coarser ones.
+fn base_cells(slot: u32) -> bool {
+    return key_level(chunk_keys[slot].x) == 0;
+}
+
 // Whether point `o` of chunk `slot` (its cells) is in the ground.
 fn in_ground(slot: u32, o: vec3<f32>) -> bool {
     let c = vec3<i32>(floor(o));
-    if !solid_at(slot, c) { return false; }
+    if !solid_at(slot, c) || !filled_at(slot, c, o - vec3<f32>(c)) { return false; }
     return !SMOOTH || smooth_depth(slot, c, o) >= 0.0;
 }
 
@@ -2583,10 +2588,12 @@ struct SolidFace {
     found: bool,
     axis: u32,
     sign: u32,
+    // The side is of its block's shape, across the middle of the cell.
+    middle: bool,
 }
 
 fn no_face() -> SolidFace {
-    return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u);
+    return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), 0u, false, 3u, 0u, false);
 }
 
 // How near a face of a cell `size` m wide counts (cells): `within` m for a
@@ -2620,8 +2627,8 @@ fn face_across(spot: Spot, org: vec3<f32>, r: i32, within: f32, bare: f32, axis:
     let c = clamp(vec3<i32>(floor(o)), vec3<i32>(0), vec3<i32>(63));
     let d = max(vec3<f32>(c) - o, max(o - vec3<f32>(c + 1), vec3<f32>(0.0)));
     let most = max(d.x, max(d.y, d.z));
-    if most >= near || !solid_at(box.slot, c) { return out; }
-    out = SolidFace(box.slot, key, c, cell_pair(box.slot, c), true, 3u, 0u);
+    if most >= near || !solid_at(box.slot, c) || !filled_at(box.slot, c, clamp(o - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0))) { return out; }
+    out = SolidFace(box.slot, key, c, cell_pair(box.slot, c), true, 3u, 0u, false);
     if most > 0.0 {
         out.axis = select(select(2u, 1u, d.y >= d.z), 0u, d.x >= d.y && d.x >= d.z);
         out.sign = select(0u, 1u, o[out.axis] >= f32(c[out.axis] + 1));
@@ -2657,7 +2664,7 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
     if !spot.ok { return no_face(); }
     let box = place_at(spot.face, level_near(org), spot.cell, r);
     if box.level == LOST { return no_face(); }
-    if box.level == ROCK { return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), ROCK_PAIR | box.rock, true, 3u, 0u); }
+    if box.level == ROCK { return SolidFace(NONE, vec4<i32>(0), vec3<i32>(0), ROCK_PAIR | box.rock, true, 3u, 0u, false); }
     // The origin in the box, in cells of its level.
     let level = u32(box.level);
     let size = cell_size(box.level);
@@ -2688,6 +2695,8 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
     let into = clamp(o - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0));
     out.slot = box.slot;
     out.key = chunk_keys[box.slot];
+    // In the open part of a shaped block's cell: walked from where it is.
+    if solid_at(box.slot, c) && !filled_at(box.slot, c, into) { return no_face(); }
     if solid_at(box.slot, c) {
         out.cell = c;
         out.pair = cell_pair(box.slot, c);
@@ -2699,6 +2708,21 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
         // axis at a tread and riser's crease. Deeper, the origin is no
         // terrain pixel's (a prop's buried in the ground, say): blocked.
         var best = near;
+        if SHAPES {
+            // Or of the faces across the middle of its own cell.
+            let shape = shape_at(box.slot, c);
+            let half_cell = vec3<u32>(into >= vec3<f32>(0.5));
+            for (var axis = 0u; axis < 3u && shape != 0u; axis++) {
+                let apart = abs(into[axis] - 0.5);
+                var beside = half_cell;
+                beside[axis] ^= 1u;
+                if apart >= best || shape_has(shape, beside) { continue; }
+                best = apart;
+                out.axis = axis;
+                out.sign = beside[axis];
+                out.middle = true;
+            }
+        }
         for (var axis = 0u; axis < 3u; axis++) {
             for (var up = 0u; up < 2u; up++) {
                 let apart = select(into[axis], 1.0 - into[axis], up == 1u);
@@ -2709,6 +2733,7 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
                 best = apart;
                 out.axis = axis;
                 out.sign = up;
+                out.middle = false;
             }
         }
         return out;
@@ -2721,10 +2746,12 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
         var n = c;
         n[axis] += select(-1, 1, up);
         if all(n >= vec3<i32>(0)) && all(n <= vec3<i32>(63)) {
-            if solid_at(box.slot, n) {
+            var across = into;
+            across[axis] = select(1.0, 0.0, up);
+            if solid_at(box.slot, n) && filled_at(box.slot, n, across) {
                 best = apart;
                 // The origin is off the side of `n` facing back across.
-                out = SolidFace(box.slot, chunk_keys[box.slot], n, cell_pair(box.slot, n), true, axis, select(1u, 0u, up));
+                out = SolidFace(box.slot, chunk_keys[box.slot], n, cell_pair(box.slot, n), true, axis, select(1u, 0u, up), false);
             }
             continue;
         }
@@ -2931,7 +2958,7 @@ fn stream_enter(index: u32, ray: SceneRay, reach: f32, within: f32) -> RayStart 
                             let axes = cell_axes(face.slot, face.cell);
                             let inverse = select(select(axes.i2, axes.i1, face.axis == 1u), axes.i0, face.axis == 0u);
                             let rate = dot(inverse, dir);
-                            let deep = f32(face.cell[face.axis]) + f32(face.sign) - o[face.axis];
+                            let deep = f32(face.cell[face.axis]) + select(f32(face.sign), 0.5, face.middle) - o[face.axis];
                             if abs(rate) * cell_size(key_level(face.key.x)) > 1e-6 && (rate > 0.0) == (face.sign == 1u) {
                                 let size = cell_size(key_level(face.key.x));
                                 start = min(deep / rate + 2e-3 * size, 0.5 * size);

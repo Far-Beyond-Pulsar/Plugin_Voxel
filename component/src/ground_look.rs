@@ -26,6 +26,7 @@ use crate::VoxelTerrainComponent;
 use crate::asteroids::{AsteroidFieldComponent, field::Field, field::fields};
 use crate::materials::{GroundDetail, VoxelMaterial, terrain_appearance};
 use crate::runtime::{GroundLook, TerrainWorld, runtimes};
+use crate::shapes::{VoxelBlockShape, share_looks, shown_materials};
 
 /// A loaded material's content: the asset and its version.
 type Content = (AssetId, u64);
@@ -58,6 +59,7 @@ struct Shown {
 #[derive(PartialEq)]
 struct Made {
     materials: Vec<VoxelMaterial>,
+    shapes: Vec<VoxelBlockShape>,
     detail: GroundDetail,
     /// The generator's field, by address: it is shared by a world's edits.
     field: usize,
@@ -71,6 +73,9 @@ pub(crate) struct GroundLooks {
     means: HashMap<Content, Mean>,
 }
 
+/// What a component says of its look: `Wearer::says`.
+type Said = (Vec<VoxelMaterial>, Vec<VoxelBlockShape>, GroundDetail);
+
 /// Whose materials have a look: a terrain or an asteroid field.
 enum Wearer {
     Terrain(Arc<TerrainWorld>),
@@ -78,16 +83,19 @@ enum Wearer {
 }
 
 impl Wearer {
-    /// What its component says: its materials and how strong their detail is.
-    fn says(&self, world: &World, entity: Entity) -> Option<(Vec<VoxelMaterial>, GroundDetail)> {
+    /// What its component says: its materials, the blocks shaped of them and
+    /// how strong their detail is.
+    fn says(&self, world: &World, entity: Entity) -> Option<Said> {
         match self {
             Self::Terrain(_) => {
                 let terrain = world.get::<VoxelTerrainComponent>(entity)?;
-                Some((terrain.materials.clone(), terrain.ground_detail()))
+                let shapes = terrain.block_shapes.clone();
+                Some((terrain.materials.clone(), shapes, terrain.ground_detail()))
             }
             Self::Field(_) => {
                 let field = world.get::<AsteroidFieldComponent>(entity)?;
-                Some((field.materials.clone(), GroundDetail::default()))
+                let materials = field.materials.clone();
+                Some((materials, Vec::new(), GroundDetail::default()))
             }
         }
     }
@@ -176,7 +184,7 @@ impl GroundLooks {
         let mut used = BTreeSet::new();
         let mut changed = false;
         for (entity, wearer) in &wearers {
-            let Some((materials, detail)) = wearer.says(world, *entity) else {
+            let Some((materials, shapes, detail)) = wearer.says(world, *entity) else {
                 continue;
             };
             let held = self.held.entry(*entity).or_default();
@@ -211,6 +219,7 @@ impl GroundLooks {
             };
             let made = Made {
                 materials,
+                shapes,
                 detail,
                 field,
                 shown: held.shown.clone(),
@@ -280,8 +289,8 @@ impl Held {
 impl Made {
     /// The look over the generator's `own`.
     fn look(&self, own: TerrainAppearance) -> GroundLook {
-        let textures = self
-            .materials
+        let materials = shown_materials(&self.materials, &self.shapes);
+        let textures = materials
             .iter()
             .filter(|entry| material::is_solid(entry.material.0))
             .filter_map(|entry| {
@@ -305,12 +314,10 @@ impl Made {
                     })
             })
             .collect();
+        let mut looks = terrain_appearance(own, &self.materials, self.detail);
+        share_looks(&mut looks, &self.shapes);
         GroundLook {
-            appearance: Some(Arc::new(terrain_appearance(
-                own,
-                &self.materials,
-                self.detail,
-            ))),
+            appearance: Some(Arc::new(looks)),
             textures,
         }
     }

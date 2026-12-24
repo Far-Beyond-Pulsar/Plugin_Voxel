@@ -45,6 +45,8 @@ draw phases and api crates.
   so bodies, characters, cameras and particles near it take its up, and ground that moves carries what stands on it.
   A level holds any number of worlds; **Add a Planet** in the terrain's panel puts one in the sky of the first, with
   its own gravity and air.
+- **Builds with slabs, stairs, panels and posts**: a block fills some of its cell's eight half cells, for rays, bodies,
+  walkers and the picture alike; the Sculpt tool and scripts place them (`VoxelTerrainComponent::block_shapes`).
 - **Lets fall what a dig leaves hanging**: a felled tree, an undermined ledge. The piece is a body with the weight of its
   materials, can be dug and lies where it fell when the level is saved ([falling pieces](world/docs/falling.md)).
 - **Has asteroid fields**: an `AsteroidFieldComponent` is a ball or a ring of up to 50,000 floating rocks of voxels that

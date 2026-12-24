@@ -62,12 +62,14 @@ impl<'de> serde::Deserialize<'de> for VoxelMaterialRef {
     }
 }
 
-fn to_json<T: serde::Serialize>(value: &T) -> pulsar_reflection::ReflectResult<serde_json::Value> {
+pub(crate) fn to_json<T: serde::Serialize>(
+    value: &T,
+) -> pulsar_reflection::ReflectResult<serde_json::Value> {
     serde_json::to_value(value)
         .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
 }
 
-fn from_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn from_json<T: serde::de::DeserializeOwned>(
     value: serde_json::Value,
 ) -> pulsar_reflection::ReflectResult<T> {
     serde_json::from_value(value)
@@ -222,6 +224,21 @@ impl VoxelMaterial {
         }
     }
 
+    /// It with the look `look`, its name, textures and number as they are.
+    #[must_use]
+    pub fn with_look(self, look: &MaterialAppearance) -> Self {
+        Self {
+            name: self.name,
+            texture: self.texture,
+            side_texture: self.side_texture,
+            bottom_texture: self.bottom_texture,
+            tile_m: self.tile_m,
+            scatter: self.scatter,
+            colour_from_texture: self.colour_from_texture,
+            ..Self::styled(self.material.0, look)
+        }
+    }
+
     /// Whether it is one of the terrain's own materials, not a built-in one.
     pub fn is_own(&self) -> bool {
         self.material.0 >= material::COUNT
@@ -320,16 +337,7 @@ impl ReflectedListItem for VoxelMaterial {
         *self = edited;
         if starts {
             let look = &TerrainAppearance::default().materials[self.material.0 as usize];
-            *self = Self {
-                name: std::mem::take(&mut self.name),
-                texture: std::mem::take(&mut self.texture),
-                side_texture: std::mem::take(&mut self.side_texture),
-                bottom_texture: std::mem::take(&mut self.bottom_texture),
-                tile_m: self.tile_m,
-                scatter: self.scatter,
-                colour_from_texture: self.colour_from_texture,
-                ..Self::styled(self.material.0, look)
-            };
+            *self = std::mem::take(self).with_look(look);
         }
         starts
     }

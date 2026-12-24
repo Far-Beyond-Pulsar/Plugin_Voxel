@@ -46,6 +46,7 @@ pub mod presets;
 pub mod records;
 pub mod runtime;
 pub mod sculpt;
+pub mod shapes;
 pub mod solids;
 pub mod sync;
 pub mod world;
@@ -59,6 +60,7 @@ pub use helio_mats::instance::register_columns;
 /// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
+pub use shapes::{VoxelBlockForm, VoxelBlockShape};
 
 use helio_voxel_world::terrain::material;
 

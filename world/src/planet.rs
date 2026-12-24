@@ -4,7 +4,8 @@ use crate::edit_store::{BrickKey, ColumnKey, EditStore, StoreUndo};
 use crate::edits::{apply, apply_depths, Brush, BrushOp, EditLog, FaceBrush, ALL_LAYERS};
 use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, Placement, PlacementStore};
 use crate::grid::{face_axes, Cell, Grid, Shape, Surface, BRICK};
-pub use crate::skyline::Open;
+pub use crate::shape::{BlockShape, BlockShapes};
+use crate::skyline::Open;
 use crate::skyline::{Additions, FINEST};
 use crate::smooth::{self, Corners};
 use crate::terrain::{self, material, Column, TerrainField, TerrainSource, HEIGHT_ONE};
@@ -374,11 +375,21 @@ pub enum Seen {
     Open(Open),
     /// A solid block: the ray ends where it enters.
     Solid,
+    /// A block of another shape than a cube: the ray ends where it enters
+    /// what of the cell it fills.
+    Shaped(BlockShape),
     /// A smooth world's cell with ground in it: its corners' distances.
     Ground(Corners),
 }
 
 impl Seen {
+    pub fn block(shape: BlockShape) -> Self {
+        if shape.is_cube() {
+            Self::Solid
+        } else {
+            Self::Shaped(shape)
+        }
+    }
     pub fn of(corners: Corners) -> Self {
         if corners.iter().all(|&c| c < 0) {
             Self::Clear
@@ -402,6 +413,12 @@ struct Nearby {
 
 /// Level columns along a [`Nearby`] tile's side, as a shift.
 const NEARBY_TILE: u32 = 3;
+
+/// Where face coordinates `at` are in `cell`: its own [0, 1] coordinates.
+pub(crate) fn within(cell: Cell, at: [f64; 3]) -> DVec3 {
+    let low = DVec3::new(cell.i.into(), cell.j.into(), cell.k.into());
+    (DVec3::from_array(at) - low).clamp(DVec3::ZERO, DVec3::ONE)
+}
 
 /// The cells a ray at `cell` leaves in one step, `[low, high)` along each
 /// axis: that one, or those of the `open` air around it, on a face of `n`
@@ -513,6 +530,8 @@ pub struct Planet {
     /// alone, so every copy of the world (a snapshot) shares them.
     heights: Arc<TerrainCache<(u8, i32, i32, u32), i32>>,
     features: Arc<CompiledFeatures>,
+    /// The form of each material's blocks (a block world's).
+    shapes: BlockShapes,
     placements: Arc<TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>>,
     /// The field's volume layer (`docs/volumes.md`), its regions' cave
     /// networks and the volume columns queries read (functions of the
@@ -634,6 +653,7 @@ impl Clone for Planet {
             additions: self.additions.clone(),
             heights: Arc::clone(&self.heights),
             features: Arc::clone(&self.features),
+            shapes: self.shapes.clone(),
             placements: Arc::clone(&self.placements),
             volumes: self.volumes.clone(),
             networks: Arc::clone(&self.networks),
@@ -672,11 +692,24 @@ impl Planet {
             additions: Additions::default(),
             heights: Default::default(),
             features,
+            shapes: BlockShapes::default(),
             placements: Default::default(),
             volumes,
             networks: Default::default(),
             volume_columns: Default::default(),
         })
+    }
+    /// The form of each material's blocks.
+    pub fn shapes(&self) -> &BlockShapes {
+        &self.shapes
+    }
+    /// Gives the materials' blocks other forms. A smooth world has no blocks.
+    pub fn set_shapes(&mut self, shapes: BlockShapes) {
+        if !self.grid.is_smooth() && self.shapes != shapes {
+            self.grid = self.grid.with_shapes(!shapes.all_cubes());
+            self.shapes = shapes;
+            self.revision += 1;
+        }
     }
     pub fn recipe(&self) -> &PlanetRecipe {
         &self.recipe
@@ -1733,6 +1766,7 @@ impl Planet {
         match self.seen(&mut SeenColumns::default(), cell, matter) {
             Seen::Clear | Seen::Open(_) => false,
             Seen::Solid => true,
+            Seen::Shaped(shape) => shape.holds(within(cell, at)),
             Seen::Ground(corners) => smooth::holds(&corners, cell, at),
         }
     }
@@ -1782,6 +1816,29 @@ impl Planet {
         i: i32,
         j: i32,
     ) -> Vec<(Option<i32>, i32)> {
+        let halves = self.halves(standing, Cell::new(face, i, j, 0), None);
+        let whole = |(bottom, top): (Option<i32>, i32)| (bottom.map(|b| b / 2), top / 2);
+        halves.into_iter().map(whole).collect()
+    }
+    /// [`Self::solid_runs_with`] at a point of the column (`at`, its own
+    /// [0, 1] coordinates), in half layers, two to a cell: what the shapes of
+    /// its blocks leave open there is left out.
+    pub fn solid_halves_with(
+        &self,
+        standing: &Standing,
+        column: Cell,
+        at: [f64; 2],
+    ) -> Vec<(Option<i32>, i32)> {
+        self.halves(standing, column, self.grid.is_shaped().then_some(at))
+    }
+    /// The solid half layers of `column`: of whole cells, or of their shapes
+    /// at a point of it.
+    fn halves(
+        &self,
+        standing: &Standing,
+        Cell { face, i, j, .. }: Cell,
+        at: Option<[f64; 2]>,
+    ) -> Vec<(Option<i32>, i32)> {
         let volume = self.volume_column(face, i, j, 0);
         let mut sampled = vec![(volume.top - volume.below, volume.top + volume.above)];
         // What the features make of the layers from `first` up.
@@ -1808,7 +1865,7 @@ impl Planet {
         sampled.sort_unstable();
 
         let mut runs: Vec<(Option<i32>, i32)> = Vec::new();
-        // Joins the solid layers `[bottom, top)` to the runs.
+        // Joins the solid half layers `[bottom, top)` to the runs.
         let mut solid = |bottom: Option<i32>, top: i32| match runs.last_mut() {
             Some(run) if bottom.is_some_and(|bottom| bottom <= run.1) => run.1 = run.1.max(top),
             _ => runs.push((bottom, top)),
@@ -1823,17 +1880,23 @@ impl Planet {
             }
             let natural = low.min(volume.top);
             if done.is_none_or(|done| done < natural) {
-                solid(done, natural);
+                solid(done.map(|done| 2 * done), 2 * natural);
             }
             for k in low..high {
                 if self.kind_given(&mut column, 0, face, i, j, k, || features(k)) == 1 {
-                    solid(Some(k), k + 1);
+                    let [low, high] = at.map_or([0, 2], |[x, y]| {
+                        let shape = self.shapes.of(self.material(Cell::new(face, i, j, k)));
+                        shape.run(x, y).map(|end| (2.0 * end) as i32)
+                    });
+                    if low < high {
+                        solid(Some(2 * k + low), 2 * k + high);
+                    }
                 }
             }
             done = Some(high);
         }
         if done.is_none_or(|done| done < volume.top) {
-            solid(done, volume.top);
+            solid(done.map(|done| 2 * done), 2 * volume.top);
         }
         runs
     }
@@ -1935,7 +1998,7 @@ impl Planet {
             if t > limit {
                 return Walked::Miss;
             }
-            let (mut ground, mut open) = (None, None);
+            let (mut ground, mut shaped, mut open) = (None, None, None);
             match visit(cell, t) {
                 Some(Seen::Solid) => {
                     return Walked::Hit(RayHit {
@@ -1947,6 +2010,7 @@ impl Planet {
                 }
                 Some(Seen::Clear) => {}
                 Some(Seen::Open(air)) => open = Some(air),
+                Some(Seen::Shaped(shape)) => shaped = Some(shape),
                 Some(Seen::Ground(corners)) => ground = Some(corners),
                 None => return Walked::Stopped(t),
             }
@@ -2023,6 +2087,12 @@ impl Planet {
                     return Walked::Hit(hit);
                 }
             }
+            if let Some(shape) = shaped {
+                let ray = (origin, d, [t, best.max(t)]);
+                if let Some(hit) = self.shape_hit(cell, previous, shape, ray, normal) {
+                    return Walked::Hit(hit);
+                }
+            }
             previous = cell;
             t = best.max(t);
             normal = step.2;
@@ -2067,11 +2137,11 @@ impl Planet {
         d: DVec3,
         span: [f64; 2],
     ) -> Option<RayHit> {
-        let g = &self.grid;
-        let low = DVec3::new(cell.i.into(), cell.j.into(), cell.k.into());
         let local = |t: f64| {
-            let p = g.face_coords(cell.face, origin + d * t)?;
-            Some((DVec3::from_array(p) - low).clamp(DVec3::ZERO, DVec3::ONE))
+            Some(within(
+                cell,
+                self.grid.face_coords(cell.face, origin + d * t)?,
+            ))
         };
         let (a, b) = (local(span[0])?, local(span[1])?);
         let share = smooth::cross(corners, a, b)?;
@@ -2084,6 +2154,49 @@ impl Planet {
             normal: normal.unwrap_or(-d),
         })
     }
+    /// Where a ray from `origin` along `d`, inside `cell` over the distances
+    /// `span`, meets its block of `shape`; `entered` is the normal of the side
+    /// it came into the cell by.
+    fn shape_hit(
+        &self,
+        cell: Cell,
+        previous: Cell,
+        shape: BlockShape,
+        (origin, d, span): (DVec3, DVec3, [f64; 2]),
+        entered: DVec3,
+    ) -> Option<RayHit> {
+        let local = |t: f64| {
+            Some(within(
+                cell,
+                self.grid.face_coords(cell.face, origin + d * t)?,
+            ))
+        };
+        let entry = shape.enter(local(span[0])?, local(span[1])?)?;
+        let normal = entry.face.and_then(|(axis, up)| {
+            let mut inward = DVec3::ZERO;
+            inward[axis] = if up { 1.0 } else { -1.0 };
+            self.outward(cell, inward)
+        });
+        // On a face inside its cell, what is built there goes over that face.
+        let over = entry.face.and_then(|(axis, up)| self.over(cell, axis, up));
+        let previous = over.unwrap_or(previous);
+        Some(RayHit {
+            cell,
+            previous,
+            distance: span[0] + (span[1] - span[0]) * entry.share,
+            normal: normal.unwrap_or(entered),
+        })
+    }
+    /// The open cell before `cell` for what moves along `axis` (`up` it),
+    /// none across a face's edge.
+    fn over(&self, cell: Cell, axis: usize, up: bool) -> Option<Cell> {
+        let mut at = [cell.i, cell.j, cell.k];
+        at[axis] += if up { -1 } else { 1 };
+        let within = |v: &i32| (0..self.grid.cells()).contains(v);
+        let on_face = self.grid.is_plane() || at[..2].iter().all(within);
+        let next = Cell::new(cell.face, at[0], at[1], at[2]);
+        (on_face && !self.solid(next)).then_some(next)
+    }
     /// What a ray over solid `matter` finds in `cell`.
     fn seen(&self, columns: &mut SeenColumns, cell: Cell, matter: Matter) -> Seen {
         if self.grid.is_smooth() {
@@ -2091,8 +2204,10 @@ impl Planet {
         }
         if self.clear(columns, 0, cell, matter) {
             Seen::Clear
-        } else {
+        } else if self.shapes.all_cubes() {
             Seen::Solid
+        } else {
+            Seen::block(self.shapes.of(self.material(cell)))
         }
     }
     /// A smooth world's distances at the corners of `cell` of `level`. The four columns
@@ -2200,7 +2315,7 @@ impl Planet {
                 return Walked::Miss;
             }
             let cell = cell_of(idx);
-            let mut ground = None;
+            let (mut ground, mut shaped) = (None, None);
             match visit(cell, t) {
                 Some(Seen::Solid) => {
                     return Walked::Hit(RayHit {
@@ -2243,6 +2358,7 @@ impl Planet {
                         next[axis] = after(axis, idx[axis]);
                     }
                 }
+                Some(Seen::Shaped(shape)) => shaped = Some(shape),
                 Some(Seen::Ground(corners)) => ground = Some(corners),
                 None => return Walked::Stopped(t),
             }
@@ -2257,6 +2373,12 @@ impl Planet {
             if let Some(corners) = ground {
                 let span = [t, next[axis]];
                 if let Some(hit) = self.ground_hit(cell, previous, &corners, origin, d, span) {
+                    return Walked::Hit(hit);
+                }
+            }
+            if let Some(shape) = shaped {
+                let ray = (origin, d, [t, next[axis]]);
+                if let Some(hit) = self.shape_hit(cell, previous, shape, ray, normal) {
                     return Walked::Hit(hit);
                 }
             }
@@ -2399,15 +2521,9 @@ impl Planet {
         let (mut hit, mut previous) = (g.locate(at + half).0, g.locate(at - half).0);
         if level == 0 {
             hit = cell;
-            if let Some(code) = entered {
-                let step = if code & 1 == 1 { -1 } else { 1 };
-                let mut before = [cell.i, cell.j, cell.k];
-                before[(code >> 1) as usize] += step;
-                // Across a face edge the walk's neighbour is on another face.
-                if (0..2).all(|a| (0..g.cells()).contains(&before[a])) || g.is_plane() {
-                    previous = Cell::new(cell.face, before[0], before[1], before[2]);
-                }
-            }
+            // Across a face edge the walk's neighbour is on another face.
+            let over = |code: u32| self.over(cell, (code >> 1) as usize, code & 1 == 1);
+            previous = entered.and_then(over).unwrap_or(previous);
         }
         RayHit {
             cell: hit,
@@ -2909,6 +3025,44 @@ mod tests {
                 crate::feature_recipe::FeatureRecipe::earth().grow(recipe.voxel_size_m, 7);
             let forest = Planet::new(PlanetRecipe { features, ..recipe }).unwrap();
             runs_are_the_solid_cells(forest, Matter::All);
+        }
+    }
+
+    /// A slab's column ends half a cell up, a stair's where it is asked, and
+    /// under a slab hung from a block there is room.
+    #[test]
+    fn solid_halves_follow_the_blocks_shapes() {
+        let mut planet = planet();
+        let (slab, stairs, hung) = (100, 101, 102);
+        planet.set_shapes(BlockShapes::new([
+            (slab, BlockShape::SLAB),
+            (stairs, BlockShape::STAIRS),
+            (hung, BlockShape::SLAB.flipped()),
+        ]));
+        let (face, middle) = (2, planet.grid().cells() / 2);
+        let top = planet.generated_top(face, middle, middle, 0) + 40;
+        for (up, material) in [(0, slab), (2, stairs), (4, hung), (5, material::STONE)] {
+            let at = Cell::new(face, middle, middle, top + up);
+            planet
+                .apply(Brush {
+                    center: planet.grid().cell_center(at).to_array(),
+                    radius: planet.grid().voxel_size() * 0.5,
+                    shape: BrushShape::Cube,
+                    op: BrushOp::Add,
+                    material,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        let column = Cell::new(face, middle, middle, 0);
+        for (x, step) in [(0.2, 1), (0.8, 2)] {
+            let runs = planet.solid_halves_with(&Standing::default(), column, [x, 0.3]);
+            let above: Vec<_> = runs
+                .iter()
+                .filter_map(|(bottom, end)| Some((bottom.as_ref()? - 2 * top, end - 2 * top)))
+                .filter(|(bottom, _)| *bottom >= 0)
+                .collect();
+            assert_eq!(above, [(0, 1), (4, 4 + step), (9, 12)]);
         }
     }
 

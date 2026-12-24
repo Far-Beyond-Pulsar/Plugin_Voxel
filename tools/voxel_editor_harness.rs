@@ -823,6 +823,7 @@ fn main() {
                     shape: helio_voxel_data::VoxelBrushShape::Sphere,
                     radius,
                     material,
+                    form: None,
                     single_block: false,
                     tool,
                 };
