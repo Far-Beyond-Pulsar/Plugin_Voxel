@@ -704,6 +704,7 @@ fn main() {
         format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let csv = engine_fs::virtual_fs::open_write(&out.join("frames.csv")).expect("frames.csv");

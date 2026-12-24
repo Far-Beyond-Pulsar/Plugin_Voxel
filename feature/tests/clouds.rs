@@ -129,6 +129,7 @@ fn view(width: u32, height: u32, ground: bool) -> Option<View> {
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let (sun, air) = (scene.world.spawn(), scene.world.spawn());
     Some(View {
