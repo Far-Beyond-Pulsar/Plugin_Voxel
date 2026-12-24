@@ -36,7 +36,7 @@ draw phases and api crates.
 - **Requires**: nothing. A project enables or disables the plugin in its
   `Pulsar.toml` (`[plugins]`); disabled, the kind is absent and the frame
   draws without it.
-- **Reads other kinds through**: `helio-foliage-api` (foliage); `helio-light-api` (lights); `helio-mats` (materials); `helio-water-api` (water).
+- **Reads other kinds through**: `helio-foliage-api` (foliage); `helio-light-api` (lights); `helio-mats` (materials).
 - **Is solid ground for the engine**: the terrain answers `pulsar_solids` (`voxel.terrain`), caves and edits
   included, so a fluid stands on it without knowing what it is, and a body or a character collides with
   its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),

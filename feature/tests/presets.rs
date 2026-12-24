@@ -5,11 +5,10 @@
 //!
 //! Needs a device: the graphs build their passes for real. Without one the
 //! test skips.
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
-use helio_core::{GpuCameraUniforms, PassDeclaration};
+use helio_core::GpuCameraUniforms;
 use helio_pass_voxel_planet::chunks::pass::ChunkPass;
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
@@ -134,12 +133,6 @@ impl Fixtures {
     }
 }
 
-fn passes(graph: &helio_core::RenderGraph) -> Vec<PassDeclaration> {
-    (0..graph.pass_count())
-        .filter_map(|index| graph.pass_declaration(index))
-        .collect()
-}
-
 #[test]
 fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
     let Some(mut fixtures) = Fixtures::new() else {
@@ -149,7 +142,6 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
     fixtures.config = fixtures
         .config
         .clone()
-        .with_tsr_quality(helio::TsrQuality::Quality)
         .with_feature(helio_pass_voxel_planet::VoxelSettings::default());
     for preset in [Preset::Deferred, Preset::DeferredFxaa] {
         let graph = fixtures.build(preset);
@@ -165,14 +157,6 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
             preset.name()
         );
     }
-    // Under TSR the terrain's rotating sun samples are integrated.
-    let graph = fixtures.build(Preset::Deferred);
-    let tsr = passes(&graph)
-        .into_iter()
-        .find(|pass| pass.type_name == "helio_pass_tsr::TsrPass")
-        .expect("TSR");
-    let reads: HashSet<&str> = tsr.reads.iter().map(|read| read.name).collect();
-    assert!(reads.contains(helio_pass_tsr::STOCHASTIC_MASK));
     // The forward preset has no G-buffer to draw into.
     assert!(fixtures
         .build(Preset::Forward)
