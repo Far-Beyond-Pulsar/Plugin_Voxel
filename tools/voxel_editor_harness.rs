@@ -54,6 +54,14 @@
 //!   a pit just dug: no lift to the generated ground), settled, captured.
 //! - `sun:<degrees a second>`: in later frames the level's sun turns about
 //!   the world's Y at that rate (a frame is 1/60 s of it).
+//! - `play`: in later frames the level plays: its systems and components
+//!   run before each frame as a game runs them, physics included (rocks
+//!   turn, what a dig leaves hanging falls).
+//! - `dig:<x>:<y>:<z>:<radius>`: a cube of that half size out of the
+//!   ground, as a script digs.
+//! - `hold:<seconds>[:<capture every>]`: the view held for that long in
+//!   real time, its frames' times, and a capture every that many seconds
+//!   (`hold_<n>_<t>.png`).
 //! - `profile:<seconds>`: the view held (the camera nudged a millimetre
 //!   every other frame, so the editor keeps rendering): the graph's GPU
 //!   time, and by pass.
@@ -86,6 +94,7 @@ use foliage_plugin as _;
 use gi_plugin as _;
 use lights_plugin as _;
 use materials_plugin as _;
+use physics_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
 use water_plugin as _;
@@ -93,6 +102,8 @@ use water_plugin as _;
 use engine_backend::subsystems::render::{
     EditorCameraState, HelioRenderer, PendingPointerEvent, ToolRay,
 };
+use pulsar_events::{EventHub, FlushPoint};
+use pulsar_world_registry::{ComponentRuntimeState, tick_live_components};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -152,6 +163,8 @@ struct Harness {
     still: bool,
     /// Degrees the sun turns a frame (the `sun` step).
     sun_turn: f32,
+    /// What plays the level (the `play` step).
+    play: Option<(ComponentRuntimeState, EventHub, Instant)>,
     /// Submitted frames not yet done on the GPU.
     in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -173,11 +186,20 @@ impl Harness {
         if self.sun_turn != 0.0 {
             let mut scene = self.scene.write();
             let owner = voxel_component::runtime::scene_sun_owner(&scene.world);
-            if let Some(mut t) = owner.and_then(|sun| scene.world.get_mut::<pulsar_scene_model::Transform>(sun)) {
+            if let Some(mut t) =
+                owner.and_then(|sun| scene.world.get_mut::<pulsar_scene_model::Transform>(sun))
+            {
                 t.get_mut().rotation[1] += self.sun_turn;
             }
         }
         let started = Instant::now();
+        if let Some((state, events, last)) = &mut self.play {
+            let seconds = last.elapsed().as_secs_f32().min(0.1);
+            *last = started;
+            let world = &mut self.scene.write().world;
+            tick_live_components(world, events, seconds, 1, state);
+            events.flush(FlushPoint::AfterSystems);
+        }
         let submitted = self.renderer.render_frame(
             &self.device,
             &self.queue,
@@ -506,6 +528,27 @@ impl Harness {
         }
     }
 
+    fn dig(&self, center: [f64; 3], radius: f64) {
+        let world = &mut self.scene.write().world;
+        let terrain = world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .next()
+            .map(|(entity, _)| entity);
+        let edit = helio_voxel_data::VoxelBrushEdit {
+            center,
+            radius,
+            shape: helio_voxel_data::VoxelBrushShape::Cube,
+            op: helio_voxel_data::VoxelBrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        };
+        match terrain.map(|it| voxel_component::world::append_edits(world, it, vec![edit])) {
+            Some(Ok(())) => println!("HARNESS dig {center:?} {radius} m"),
+            Some(Err(error)) => println!("HARNESS dig: {error}"),
+            None => println!("HARNESS dig: no terrain"),
+        }
+    }
+
     fn edits(&self) -> usize {
         let scene = self.scene.read();
         scene
@@ -735,6 +778,7 @@ fn main() {
         frame: 0,
         still,
         sun_turn: 0.0,
+        play: None,
         in_flight: Default::default(),
     };
     writeln!(h.csv, "frame,step,ms,rendered,phases").ok();
@@ -890,6 +934,36 @@ fn main() {
             "sun" => {
                 h.sun_turn = number(1, 0.0) as f32 / 60.0;
                 println!("HARNESS sun turns {} degrees a second", h.sun_turn * 60.0);
+            }
+            "play" => {
+                h.play = Some((
+                    ComponentRuntimeState::default(),
+                    EventHub::new(),
+                    Instant::now(),
+                ));
+                println!("HARNESS plays");
+            }
+            "dig" => {
+                let center = [1, 2, 3].map(|i| number(i, 0.0));
+                h.dig(center, number(4, 1.0));
+            }
+            "hold" => {
+                let (seconds, every) = (number(1, 5.0), number(2, f64::INFINITY));
+                let camera = h.camera();
+                let mailbox = h.renderer.editor_mailbox();
+                let (started, mut times, mut shots) = (Instant::now(), Vec::new(), 0);
+                while started.elapsed().as_secs_f64() < seconds {
+                    let mut nudged = camera;
+                    nudged.position[1] += (times.len() % 2) as f64 * 1e-3;
+                    mailbox.queue_camera(nudged);
+                    times.extend(h.frame());
+                    if started.elapsed().as_secs_f64() > f64::from(shots) * every {
+                        h.capture(&format!("hold_{n}_{shots}"));
+                        shots += 1;
+                    }
+                }
+                h.report(&format!("hold {seconds} s"), &times);
+                println!("HARNESS hold: {} edits", h.edits());
             }
             "grid" => {
                 h.renderer

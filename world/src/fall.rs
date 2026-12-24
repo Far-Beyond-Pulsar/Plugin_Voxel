@@ -191,7 +191,10 @@ impl<'a> Search<'a> {
             let at = left.trailing_zeros() as i32;
             left &= left - 1;
             let runs = planet.solid_runs_with(standing, key.face, i + at % 8, j + at / 8);
-            if runs.first().is_some_and(|(from, to)| from.is_none() && k < *to) {
+            if runs
+                .first()
+                .is_some_and(|(from, to)| from.is_none() && k < *to)
+            {
                 return true;
             }
         }
@@ -336,8 +339,7 @@ impl Planet {
             };
             for z in 0..8 {
                 loop {
-                    let left =
-                        beside[z] & solid[z] & !of(&search.held, z) & !of(&taken, z);
+                    let left = beside[z] & solid[z] & !of(&search.held, z) & !of(&taken, z);
                     if left == 0 {
                         break;
                     }
@@ -500,7 +502,10 @@ impl<'a> Shape<'a> {
             let lo = lo.round().as_ivec3() - 1;
             let hi = hi.round().as_ivec3() + 1;
             bounds = [bounds[0].min(lo), bounds[1].max(hi)];
-            let (first, last) = (lo.div_euclid(IVec3::splat(8)), (hi - 1).div_euclid(IVec3::splat(8)));
+            let (first, last) = (
+                lo.div_euclid(IVec3::splat(8)),
+                (hi - 1).div_euclid(IVec3::splat(8)),
+            );
             for z in first.z..=last.z {
                 for y in first.y..=last.y {
                     for x in first.x..=last.x {
@@ -526,17 +531,21 @@ impl BodyShape for Shape<'_> {
     }
 
     fn uniform(&self, lo: IVec3, size: i32) -> Option<u8> {
-        let (first, last) = (lo.div_euclid(IVec3::splat(8)), (lo + size - 1).div_euclid(IVec3::splat(8)));
+        let (first, last) = (
+            lo.div_euclid(IVec3::splat(8)),
+            (lo + size - 1).div_euclid(IVec3::splat(8)),
+        );
         let any = (first.z..=last.z).any(|z| {
-            (first.y..=last.y).any(|y| {
-                (first.x..=last.x).any(|x| self.blocks.contains(&IVec3::new(x, y, z)))
-            })
+            (first.y..=last.y)
+                .any(|y| (first.x..=last.x).any(|x| self.blocks.contains(&IVec3::new(x, y, z))))
         });
         (!any).then_some(0)
     }
 
     fn cell(&self, c: IVec3) -> u8 {
-        let p = self.place.to_world((c.as_dvec3() + 0.5) * self.grid.voxel_size());
+        let p = self
+            .place
+            .to_world((c.as_dvec3() + 0.5) * self.grid.voxel_size());
         let Some(at) = self.grid.face_coords(self.face, p) else {
             return 0;
         };
