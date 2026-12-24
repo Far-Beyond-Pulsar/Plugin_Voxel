@@ -8,7 +8,7 @@ use crate::{VoxelTerrainComponent, VoxelWorldShape};
 
 /// The nearest a pull may end, in radii: it fades over the last fifth, and
 /// the ground has all of it.
-const NEAREST: f64 = 1.5;
+pub(crate) const NEAREST: f64 = 1.5;
 
 /// The scene's enabled planets that pull (`GravityRegistration::wells`).
 pub fn wells(world: &World, out: &mut Vec<Well>) {

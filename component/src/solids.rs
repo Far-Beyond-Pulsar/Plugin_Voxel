@@ -22,8 +22,8 @@ use pulsar_solids::{
     Region, SolidColumns, SolidSource, Surface,
 };
 
-use crate::VoxelTerrainComponent;
 use crate::runtime::VoxelTerrainRuntime;
+use crate::{VoxelTerrainComponent, VoxelWorldShape};
 
 /// The most a terrain's vertical may lean from the world's where it answers:
 /// the sine of one degree.
@@ -40,6 +40,8 @@ struct State {
     queries: Option<Arc<WorldQueries>>,
     /// The object it moves with.
     object: Option<Entity>,
+    /// Where the world will be, before there is one.
+    coming: Option<Region>,
     /// In the world.
     changes: ChangeLog,
     /// In its own frame.
@@ -58,6 +60,11 @@ impl TerrainSolids {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Its first world, still being built, will be in `place`.
+    fn expect(&self, place: Region) {
+        self.state().coming = Some(place);
     }
 
     /// Answers for `planet`, placed by `transform` with `object`, from now
@@ -266,6 +273,11 @@ impl SolidSource for TerrainSolids {
         })
     }
 
+    fn coming(&self) -> Option<Region> {
+        let state = self.state();
+        state.coming.filter(|_| state.shown.is_none())
+    }
+
     fn block_changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
         self.state().block_changes.since(cursor, out)
     }
@@ -362,6 +374,17 @@ fn brick_bounds(grid: &Grid, key: BrickKey) -> Region {
 /// Shows no world: a terrain that has no runtime yet.
 static UNKNOWN: LazyLock<Arc<TerrainSolids>> = LazyLock::new(Arc::default);
 
+/// Where the ground of a terrain that has no world yet will be.
+fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Region {
+    match crate::world::owner_transform(world, entity) {
+        Ok((at, scale)) if terrain.shape == VoxelWorldShape::Sphere => {
+            let reach = terrain.planet_radius * scale * crate::gravity::NEAREST;
+            Region::around(at.position, DVec3::splat(reach))
+        }
+        _ => Region::EVERYWHERE,
+    }
+}
+
 /// The scene's enabled terrains (`SolidsRegistration::sources`). One whose
 /// first world is still being built is there, and does not know yet; one
 /// whose world cannot be built is not.
@@ -373,8 +396,11 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
         let source = match VoxelTerrainRuntime::of(world, entity) {
             Some(runtime) => {
                 let planet = runtime.world();
-                if planet.is_none() && runtime.error().is_some() {
-                    continue;
+                if planet.is_none() {
+                    if runtime.error().is_some() {
+                        continue;
+                    }
+                    runtime.solids().expect(coming(world, entity, terrain));
                 }
                 if let (Some(planet), Ok(transform)) =
                     (planet, crate::world::terrain_transform(world, entity))
@@ -435,6 +461,20 @@ mod tests {
             out.open(area.len(), |spans| columns.push(spans.to_vec()));
             columns
         })
+    }
+
+    /// What falls waits for a world that is being built, until it is there.
+    #[test]
+    fn a_world_is_coming_until_it_is_shown() {
+        let solids = TerrainSolids::default();
+        assert!(solids.coming().is_none(), "nobody said where");
+        let place = Region::around(DVec3::X, DVec3::splat(3.0));
+        solids.expect(place);
+        assert_eq!(solids.coming(), Some(place));
+        assert!(solids.frame().is_none());
+        let planet = Arc::new(planet());
+        solids.show(OBJECT, &planet, VolumeTransform::IDENTITY, None);
+        assert!(solids.coming().is_none() && solids.frame().is_some());
     }
 
     /// Around a planet's top, columns are open above the ground its own
