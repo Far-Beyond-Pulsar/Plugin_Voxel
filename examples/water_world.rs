@@ -239,7 +239,7 @@ impl Showcase {
             wind_response: [0.7, 0.4, 0.8],
             interaction_stiffness: 1.0,
             ground_mask: 1 << helio_pass_voxel_planet::terrain::material::GRASS,
-            density_layer: 0,
+            seed: 0,
             kind_and_flags: pack_kind_and_flags(
                 FoliageKind::Blade,
                 FOLIAGE_FLAG_TWO_SIDED | FOLIAGE_FLAG_GROUND_COLOUR,
