@@ -374,6 +374,8 @@ pub fn add_voxel_world(
     })
 }
 
+const TERRAIN: &str = "VoxelTerrainComponent";
+
 /// How wide a new planet looks from the first world, as the sine of half its
 /// angle: some twelve degrees, two dozen moons.
 const PLANET_LOOKS: f64 = 0.105;
@@ -389,23 +391,23 @@ const PLANET_TURN: f64 = 2.399_963;
 /// far as `pull`, and stays clear of the pull of every planet there is and
 /// they of its own; what pulls nothing is as near as it looks its size.
 fn sky_place(world: &World, radius: f64, pull: Option<f64>) -> [f64; 3] {
-    let mut worlds: Vec<(String, DVec3, f64, f64)> =
-        attachments::enabled_components::<VoxelTerrainComponent>(world)
-            .filter_map(|(instance, owner, terrain)| {
-                let (at, scale) = crate::world::owner_transform(world, instance).ok()?;
-                let id = world.stable_id_of(owner)?.to_string();
-                let radius = match terrain.shape {
-                    VoxelWorldShape::Sphere => terrain.planet_radius * scale,
-                    VoxelWorldShape::Plane | VoxelWorldShape::InfinitePlane => 0.0,
-                };
-                let reach = radius * terrain.gravity_reach;
-                Some((id, at.position, radius, reach))
-            })
-            .collect();
-    worlds.sort_by(|a, b| a.0.cmp(&b.0));
+    // In the order of the level: which is first does not hang on their ids.
+    let worlds: Vec<(DVec3, f64, f64)> = others::instances_of(world, TERRAIN)
+        .into_iter()
+        .filter(|instance| attachments::is_enabled(world, *instance))
+        .filter_map(|instance| {
+            let terrain = world.get::<VoxelTerrainComponent>(instance)?;
+            let (at, scale) = crate::world::owner_transform(world, instance).ok()?;
+            let radius = match terrain.shape {
+                VoxelWorldShape::Sphere => terrain.planet_radius * scale,
+                VoxelWorldShape::Plane | VoxelWorldShape::InfinitePlane => 0.0,
+            };
+            Some((at.position, radius, radius * terrain.gravity_reach))
+        })
+        .collect();
     let fields = world.query::<&AsteroidFieldComponent>().count();
     let from = match worlds.first() {
-        Some((_, first, ground, _)) => *first + DVec3::Y * *ground,
+        Some((first, ground, _)) => *first + DVec3::Y * *ground,
         None if fields == 0 => return [0.0; 3],
         None => DVec3::ZERO,
     };
@@ -418,7 +420,7 @@ fn sky_place(world: &World, radius: f64, pull: Option<f64>) -> [f64; 3] {
         pull.is_none_or(|reach| {
             worlds
                 .iter()
-                .all(|(_, other, _, pull)| at.distance(*other) >= pull + reach)
+                .all(|(other, _, pull)| at.distance(*other) >= pull + reach)
         })
     };
     // Far enough for any reach a level gives a planet (1.1^256).
