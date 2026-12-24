@@ -13,6 +13,7 @@ pub const SETS: &[&str] = &[
     "SandstoneCliff",
     "Snow",
     "MoonDust",
+    "MoonRock",
 ];
 
 /// Every texture's images, in [`SETS`]' order: colour, height, normals,
@@ -209,5 +210,21 @@ pub const FILES: &[PinnedFile] = &[
     PinnedFile {
         url: "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/moon_01/moon_01_arm_2k.jpg",
         sha256: "bb26c585fbabaf2c52c32bbe7bd50301e7e917e264c7e2fef55a651c67146a85",
+    },
+    PinnedFile {
+        url: "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_surface/rock_surface_diff_2k.jpg",
+        sha256: "00b52fc626948b0bb4a3ebe4c6513d75d19cc8ff50c3bc92567d66002836877b",
+    },
+    PinnedFile {
+        url: "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_surface/rock_surface_disp_2k.jpg",
+        sha256: "4b84f3a9c026894191d71a8cd10a7d3ffb889b397d0d240f1ce7a5c9a6f14d9e",
+    },
+    PinnedFile {
+        url: "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_surface/rock_surface_nor_gl_2k.jpg",
+        sha256: "f1cc9e614014461bbd556e5c83f434abf2b7b2a3b19af57ab39d6dfc1fd61f32",
+    },
+    PinnedFile {
+        url: "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_surface/rock_surface_arm_2k.jpg",
+        sha256: "a3144b876a4274b61865702406d7f0cf359c8ce7c15ff4c942ae8c2add9b7ea6",
     },
 ];
