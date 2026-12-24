@@ -129,11 +129,18 @@ pub mod material {
     pub const BOULDER: u32 = 19;
     pub const BASALT: u32 = 20;
     pub const ANORTHOSITE: u32 = 21;
+    /// What the preset features grow: conifer needles, birch bark, dry
+    /// shrubs' grey-green leaves and grey wood.
+    pub const NEEDLES: u32 = 22;
+    pub const BIRCH_BARK: u32 = 23;
+    pub const SAGE: u32 = 24;
+    pub const DRY_WOOD: u32 = 25;
     /// The turf of dry lands: steppe, savanna, prairie.
-    pub const DRY_GRASS: u32 = 22;
-    /// Ids in use, air included (every terrain program shares them, so a
-    /// painted material means the same on any world).
-    pub const COUNT: u32 = 23;
+    pub const DRY_GRASS: u32 = 26;
+    /// Built-in ids, air included (every terrain program shares them, so a
+    /// painted material means the same on any world). A world's own
+    /// materials take the ids from here to [`super::MATERIALS`].
+    pub const COUNT: u32 = 27;
     /// Flag on a ground material: a single-voxel fleck of a surface (mud
     /// in a meadow) that blends into grass once its cell is about a pixel
     /// wide instead of tinting the distant ground.
@@ -164,11 +171,35 @@ pub mod material {
         "Boulder",
         "Basalt",
         "Anorthosite",
+        "Needles",
+        "BirchBark",
+        "Sage",
+        "DryWood",
         "DryGrass",
     ];
 
-    /// The material id of a name in [`NAMES`] (ignoring case and `_`).
+    /// Whether `id` is a solid material's: a built-in one's or one a world
+    /// may add.
+    pub fn is_solid(id: u32) -> bool {
+        id != AIR && (id as usize) < super::MATERIALS
+    }
+
+    /// What settings call material `id` ([`from_name`] reads it back): a
+    /// built-in one by its name, a world's own by its number, which stays
+    /// when the material is renamed.
+    pub fn reference(id: u32) -> String {
+        match (id as usize).checked_sub(1).and_then(|i| NAMES.get(i)) {
+            Some(name) => (*name).to_owned(),
+            None => id.to_string(),
+        }
+    }
+
+    /// The material id settings name: a name in [`NAMES`] (ignoring case
+    /// and `_`), or the number of any solid material.
     pub fn from_name(name: &str) -> Option<u32> {
+        if let Ok(id) = name.trim().parse::<u32>() {
+            return is_solid(id).then_some(id);
+        }
         let key: String = name
             .chars()
             .filter(|c| *c != '_')
@@ -344,8 +375,7 @@ pub trait TerrainField: Send + Sync + 'static {
 /// How one terrain material looks. Shading knows materials only through
 /// these properties (no material is special), so any generator can define
 /// its own: regolith and basalt on a moon, coloured sands elsewhere.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialAppearance {
     /// sRGB colour in [0, 1] and perceptual roughness.
     pub colour: [f32; 4],
@@ -354,14 +384,6 @@ pub struct MaterialAppearance {
     /// Dry, middle and lush world-space patch colours (sRGB), when the
     /// material varies by patches (turf).
     pub patches: Option<[[f32; 3]; 3]>,
-    /// Material showing on the sides of this material's surface cells below
-    /// a lip (soil under turf).
-    pub lip: Option<u8>,
-    /// Material of this one's single-voxel flecks and their share, averaged
-    /// into its colour once flecks are below a pixel.
-    pub fleck: Option<(u8, f32)>,
-    /// Material a filtered single-voxel speck of this one blends into.
-    pub speck_host: Option<u8>,
     /// The share of light on one side of a cell of this material that
     /// leaves the other, tinted by its colour (foliage lets some through;
     /// 0: opaque). Such a material is two-sided foliage: the sun from
@@ -380,9 +402,6 @@ impl Default for MaterialAppearance {
             colour: [1.0, 0.0, 1.0, 0.9],
             metallic: 0.0,
             patches: None,
-            lip: None,
-            fleck: None,
-            speck_host: None,
             transmission: 0.0,
             emission: 0.0,
         }
@@ -390,15 +409,16 @@ impl Default for MaterialAppearance {
 }
 
 /// Material slots of a world's appearance table (ids 0..MATERIALS; the
-/// built-in ones are [`material::NAMES`]).
-pub const MATERIALS: usize = 32;
+/// built-in ones are [`material::NAMES`], the rest a world's own). Seven
+/// bits: what a drawn hit keeps of its material (`store_hit`,
+/// chunk_draw.wgsl).
+pub const MATERIALS: usize = 128;
 
 /// Art controls, independent of occupancy, terrain recipes and edit journals.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerrainAppearance {
-    /// Per material id (see [`MaterialAppearance`]).
-    pub materials: [MaterialAppearance; MATERIALS],
+    /// Per material id, [`MATERIALS`] of them (see [`MaterialAppearance`]).
+    pub materials: Box<[MaterialAppearance; MATERIALS]>,
     /// Patch contrast, voxel pigment contrast, edge darkening, step
     /// softness (share of the slope's normal in natural voxel steps' light).
     pub detail: [f32; 4],
@@ -432,15 +452,19 @@ impl Default for TerrainAppearance {
             [112, 110, 106],
             [58, 59, 63],
             [168, 166, 158],
+            [42, 68, 48],
+            [212, 208, 196],
+            [146, 150, 116],
+            [110, 94, 78],
             [158, 143, 90],
         ];
         let roughness = [
             0.9, 0.94, 0.96, 0.84, 0.93, 0.78, 0.35, 0.9, 0.88, 0.82, 0.97, 0.94, 0.92, 0.86, 0.86,
-            0.85, 0.95, 0.95, 0.93, 0.85, 0.8, 0.85, 0.94,
+            0.85, 0.95, 0.95, 0.93, 0.85, 0.8, 0.85, 0.9, 0.8, 0.92, 0.9, 0.94,
         ];
         let unit = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
-        let mut materials: [MaterialAppearance; MATERIALS] =
-            std::array::from_fn(|i| match colours.get(i) {
+        let mut materials: Box<[MaterialAppearance; MATERIALS]> =
+            Box::new(std::array::from_fn(|i| match colours.get(i) {
                 Some(&c) => {
                     let [r, g, b] = unit(c);
                     MaterialAppearance {
@@ -449,27 +473,19 @@ impl Default for TerrainAppearance {
                     }
                 }
                 None => MaterialAppearance::default(),
-            });
+            }));
         let turf = &mut materials[GRASS as usize];
         turf.patches = Some([
             unit([160, 150, 96]),
             unit([106, 126, 68]),
             unit([62, 98, 56]),
         ]);
-        turf.lip = Some(DIRT as u8);
         let dry = &mut materials[DRY_GRASS as usize];
         dry.patches = Some([
             unit([184, 166, 112]),
             unit([158, 143, 90]),
             unit([118, 122, 70]),
         ]);
-        dry.lip = Some(DIRT as u8);
-        for speck in [DIRT, SAND] {
-            materials[speck as usize].speck_host = Some(GRASS as u8);
-        }
-        for rock in [STONE, DARK_STONE, SANDSTONE] {
-            materials[rock as usize].fleck = Some((DIRT as u8, 0.125));
-        }
         // Weathered and fresh stone: lichen-warm, the rock's grey, darker.
         materials[STONE as usize].patches = Some([
             unit([160, 157, 149]),
@@ -482,8 +498,7 @@ impl Default for TerrainAppearance {
             unit([110, 115, 119]),
             unit([82, 87, 94]),
         ]);
-        // Lunar ground varies in maturity (fresh is brighter); fresh ejecta
-        // and boulders thin out into the regolith around them.
+        // Lunar ground varies in maturity (fresh is brighter).
         materials[REGOLITH as usize].patches = Some([
             unit([158, 156, 150]),
             unit([142, 140, 135]),
@@ -496,10 +511,21 @@ impl Default for TerrainAppearance {
             unit([112, 110, 106]),
             unit([90, 89, 86]),
         ]);
-        materials[EJECTA as usize].speck_host = Some(REGOLITH as u8);
-        // A cell of leaves (a cluster with gaps) passes about two thirds of
-        // the light on it.
-        materials[LEAVES as usize].transmission = 0.65;
+        // Leaves vary by patches over the land as the turf does, and a cell
+        // of them (a cluster with gaps) passes part of the light on it.
+        for (leaves, transmission, patches) in [
+            (LEAVES, 0.65, [[86, 112, 50], [59, 102, 52], [40, 80, 40]]),
+            (NEEDLES, 0.5, [[62, 84, 54], [42, 68, 48], [30, 54, 42]]),
+            (
+                SAGE,
+                0.4,
+                [[170, 164, 124], [146, 150, 116], [116, 126, 96]],
+            ),
+        ] {
+            let leaves = &mut materials[leaves as usize];
+            leaves.transmission = transmission;
+            leaves.patches = Some(patches.map(unit));
+        }
         // Natural steps are lit mostly by the slope they stand for (step
         // softness 0.75): lit by their own faces, every 10 cm step of a
         // gentle slope showed its riser and the shadow it casts as a dark

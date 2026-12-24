@@ -392,7 +392,7 @@ mod tests {
         let woods = serde_json::from_value(serde_json::json!([{
             "growths": [{ "form": "Tree" }], "spacing_m": 8.0, "density": 1.0
         }]));
-        let woods: helio_pass_voxel_planet::feature_recipe::FeatureRecipe = woods.unwrap();
+        let woods: helio_voxel_world::feature_recipe::FeatureRecipe = woods.unwrap();
         let features = woods.grow(recipe.voxel_size_m, 7);
         let planet = Arc::new(Planet::new(PlanetRecipe { features, ..recipe }).unwrap());
         let solids = TerrainSolids::default();

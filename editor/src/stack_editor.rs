@@ -742,7 +742,7 @@ fn layer_title(index: usize, layer: &VoxelTerrainLayer) -> String {
 }
 
 fn rule_title(index: usize, rule: &VoxelMaterialRule) -> String {
-    format!("{}. {:?}", index + 1, rule.material)
+    format!("{}. {}", index + 1, rule.material)
 }
 
 /// The editor's own row: the label and the preset picker.  Everything else is

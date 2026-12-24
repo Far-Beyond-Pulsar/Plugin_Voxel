@@ -36,7 +36,7 @@ use helio_voxel_data::VoxelEditJournal;
 use helio_voxel_world::edit_yield::EditYield;
 use helio_voxel_world::fingerprint::grid_fingerprint;
 use helio_voxel_world::frame::{
-    PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
+    MaterialTextures, PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
 use helio_voxel_world::queries::WorldQueries;
 use helio_voxel_world::terrain::{TerrainAppearance, material};
@@ -44,6 +44,8 @@ use helio_voxel_world::{Brush, Planet, VoxelVolume};
 use pulsar_scene_model::shown::is_shown;
 use pulsar_scenedb::{Entity, World};
 
+#[cfg(feature = "gpu")]
+use crate::ground_look::GroundLooks;
 use crate::sync::VoxelWorldSync;
 use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
@@ -193,8 +195,10 @@ pub struct TerrainWorld {
     /// What the edits of the worlds shown changed, in order, as each count
     /// ends.
     counts: Mutex<VecDeque<mpsc::Receiver<Vec<EditYield>>>>,
-    /// Cached parse of `VoxelTerrainComponent::appearance_parameters`.
-    appearance: Mutex<Option<(String, Result<Option<TerrainAppearance>, String>)>>,
+    /// How the ground is drawn (`crate::ground_look`), and whether some of
+    /// it is still being worked out.
+    look: Mutex<GroundLook>,
+    look_settling: std::sync::atomic::AtomicBool,
     /// The world shown as solid ground for other plugins.
     solids: Arc<crate::solids::TerrainSolids>,
     /// Brick walks wait for their bricks instead of answering later (tests).
@@ -274,29 +278,27 @@ impl TerrainWorld {
             answers: Arc::default(),
             strokes: Mutex::default(),
             counts: Mutex::default(),
-            appearance: Mutex::default(),
+            look: Mutex::default(),
+            look_settling: Default::default(),
             solids: Arc::default(),
             wait_for_bricks: Default::default(),
         }
     }
 
-    /// Cached parse of `VoxelTerrainComponent::appearance_parameters`.
-    pub(crate) fn parsed_appearance(&self, raw: &str) -> Result<Option<TerrainAppearance>, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let mut cache = lock(&self.appearance);
-        if let Some((cached_raw, cached_res)) = cache.as_ref()
-            && cached_raw == trimmed
-        {
-            return cached_res.clone();
-        }
-        let parsed = serde_json::from_str::<TerrainAppearance>(trimmed)
-            .map(Some)
-            .map_err(|e| format!("invalid terrain appearance JSON: {e}"));
-        *cache = Some((trimmed.to_owned(), parsed.clone()));
-        parsed
+    /// How the terrain's ground is drawn.
+    pub fn look(&self) -> GroundLook {
+        lock(&self.look).clone()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn set_look(&self, look: GroundLook) {
+        *lock(&self.look) = look;
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn set_look_settling(&self, settling: bool) {
+        self.look_settling
+            .store(settling, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The terrain's sculpt strokes.
@@ -408,9 +410,13 @@ impl TerrainWorld {
     }
 
     /// Whether anything is still on its way: a world building, its edits
-    /// counted, sculpt samples or requests waiting on the renderer.
+    /// counted, its ground's look worked out, sculpt samples or requests
+    /// waiting on the renderer.
     pub fn settling(&self) -> bool {
-        let asked = !lock(&self.asked).picks.is_empty();
+        let asked = !lock(&self.asked).picks.is_empty()
+            || self
+                .look_settling
+                .load(std::sync::atomic::Ordering::Relaxed);
         asked || self.building() || self.counting() || self.strokes().waiting()
     }
 
@@ -723,12 +729,30 @@ fn queue_events(world: &mut World, entity: Entity, yields: Vec<EditYield>) {
     keep(&mut component.pending_block_material_changed, changed);
 }
 
+/// How a terrain's ground is drawn.
+#[derive(Clone, Default)]
+pub struct GroundLook {
+    /// None: the terrain generator's own look.
+    pub appearance: Option<Arc<TerrainAppearance>>,
+    pub textures: Arc<[MaterialTextures]>,
+}
+
+/// Every terrain's runtime.
+pub(crate) fn runtimes(world: &World) -> Vec<(Entity, Arc<TerrainWorld>)> {
+    world
+        .query::<&VoxelTerrainRuntime>()
+        .map(|(entity, runtime)| (entity, runtime.0.clone()))
+        .collect()
+}
+
 /// The scene subsystem that steps every voxel terrain's runtime
 /// ([`Self::step`]); hosts install it into each scene they step
 /// (`pulsar_world_registry::install_scene_subsystems`).
 #[derive(Default)]
 pub struct VoxelWorlds {
     sync: Option<VoxelWorldSync>,
+    #[cfg(feature = "gpu")]
+    looks: GroundLooks,
     /// The scene revision the terrains were last read at.
     revision: Option<u64>,
 }
@@ -745,17 +769,20 @@ impl VoxelWorlds {
         self.sync
             .get_or_insert_with(|| VoxelWorldSync::new(world))
             .poll(world);
-        let runtimes: Vec<(Entity, Arc<TerrainWorld>)> = world
-            .query::<&VoxelTerrainRuntime>()
-            .map(|(entity, runtime)| (entity, runtime.0.clone()))
-            .collect();
+        let runtimes = runtimes(world);
         let mut landed = false;
         for (entity, runtime) in &runtimes {
             landed |= runtime.receive() | runtime.again();
             queue_events(world, *entity, runtime.counted());
         }
+        #[cfg(feature = "gpu")]
+        {
+            landed |= self.looks.receive();
+        }
         if landed || self.revision != Some(world.revision()) {
             self.want(world);
+            #[cfg(feature = "gpu")]
+            self.looks.step(world);
             self.revision = Some(world.revision());
         }
         // Sculpt samples whose picks came back stamp, in order.
@@ -856,18 +883,15 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
         let Some(built) = runtime.shown() else {
             continue;
         };
-        // No appearance JSON: the terrain generator's own materials.
-        let appearance = match runtime.parsed_appearance(&terrain.appearance_parameters) {
-            Ok(appearance) => appearance,
-            Err(error) => {
-                problems.push(format!("voxel terrain {}: {error}", entity.bits()));
-                None
-            }
-        };
+        let GroundLook {
+            appearance,
+            textures,
+        } = runtime.look();
         volumes.push(VolumeFrame {
             volume: VoxelVolume::new(entity.bits(), built.planet.clone(), transform)
                 .in_space(pulsar_scene_model::frames::space_of(world, owner)),
             appearance,
+            textures,
             requests: runtime.volume_requests(),
         });
     }

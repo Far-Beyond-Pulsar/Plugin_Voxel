@@ -1,8 +1,10 @@
 //! Voxel sculpt tool settings. They persist across tool switches.
 
 use engine_backend::scene::SceneWorldExt;
+use voxel_component::VoxelMaterial;
 use voxel_component::data::{VoxelBrushOp, VoxelBrushShape};
 use voxel_component::sculpt::{VoxelBrushRequest, VoxelBrushTool};
+use voxel_component::world::material;
 
 /// What a click does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +29,7 @@ pub struct VoxelSculptDomain {
     /// Edit exactly one block per click.
     pub single_block: bool,
     /// Material palette favorites, retained across mode switches in this editor.
-    favorite_materials: u32,
+    favorite_materials: u128,
 }
 
 impl Default for VoxelSculptDomain {
@@ -49,19 +51,14 @@ pub const MIN_RADIUS_M: f32 = 0.1;
 /// cost is the tiles they cover regenerating, coarsest first, which
 /// streaming spreads over frames.
 pub const MAX_RADIUS_M: f32 = 10_000_000.0;
-/// Solid terrain material ids (see `voxel_component::world::material`):
-/// every built-in material, shared by all terrain programs.
-pub const MATERIALS: std::ops::RangeInclusive<u32> =
-    1..=voxel_component::world::material::COUNT - 1;
-
 impl VoxelSculptDomain {
     pub fn is_favorite(&self, material: u32) -> bool {
-        MATERIALS.contains(&material) && self.favorite_materials & (1u32 << material) != 0
+        material::is_solid(material) && self.favorite_materials & (1 << material) != 0
     }
 
     pub fn toggle_favorite(&mut self, material: u32) {
-        if MATERIALS.contains(&material) {
-            self.favorite_materials ^= 1u32 << material;
+        if material::is_solid(material) {
+            self.favorite_materials ^= 1 << material;
         }
     }
 
@@ -97,19 +94,36 @@ impl VoxelSculptDomain {
     }
 
     pub fn set_material(&mut self, material: u32) {
-        self.material = material.clamp(*MATERIALS.start(), *MATERIALS.end());
-    }
-
-    /// Name of the selected material.
-    pub fn material_name(&self) -> &'static str {
-        voxel_component::world::material::NAMES
-            .get(self.material.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or("?")
+        if material::is_solid(material) {
+            self.material = material;
+        }
     }
 }
 
 ui_level_editor::plugin_state!(VoxelSculptDomain);
+
+/// The material list the sculpt tool offers: the selected object's terrain's,
+/// else the level's first terrain's with one.
+pub fn terrain_materials(state: &ui_level_editor::LevelEditorState) -> Vec<VoxelMaterial> {
+    use engine_backend::scene::attachments;
+    let world = state.scene.world();
+    let selected = world.selected_id();
+    let mut lists: Vec<_> = world
+        .query::<&voxel_component::VoxelTerrainComponent>()
+        .filter(|(_, terrain)| !terrain.materials.is_empty())
+        .map(|(instance, terrain)| {
+            let owner =
+                attachments::owner_of(&world, instance).and_then(|owner| world.stable_id_of(owner));
+            let picked = owner.is_some_and(|id| Some(id.to_string()) == selected);
+            (!picked, instance.bits(), &terrain.materials)
+        })
+        .collect();
+    lists.sort_by_key(|(other, id, _)| (*other, *id));
+    lists
+        .first()
+        .map(|(_, _, materials)| (*materials).clone())
+        .unwrap_or_default()
+}
 
 /// The sculpt tool's brush (its default before the tool was used).
 pub fn brush(state: &ui_level_editor::LevelEditorState) -> VoxelSculptDomain {
@@ -294,11 +308,13 @@ mod tests {
         );
         sculpt.mode = VoxelSculptMode::Paint;
         sculpt.set_radius(1.0e9);
+        sculpt.set_material(127);
         sculpt.set_material(0);
-        assert_eq!((sculpt.radius_m, sculpt.material), (MAX_RADIUS_M, 1));
-        assert_eq!(sculpt.material_name(), "Grass");
-        sculpt.set_material(15);
-        assert_eq!(sculpt.material_name(), "Cobble");
+        sculpt.set_material(128);
+        assert_eq!((sculpt.radius_m, sculpt.material), (MAX_RADIUS_M, 127));
+        assert!(!sculpt.is_favorite(127));
+        sculpt.toggle_favorite(127);
+        assert!(sculpt.is_favorite(127) && !sculpt.is_favorite(1));
     }
 
     #[test]

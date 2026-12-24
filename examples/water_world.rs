@@ -34,7 +34,7 @@ use helio_pass_foliage_place::{
 };
 use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_voxel_planet::chunks::pass::ChunkPass;
-use helio_pass_voxel_planet::engine::{PlanetFrame, TerrainAppearance, VOXEL_FRAME};
+use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
 use helio_pass_voxel_planet::{Brush, BrushOp, BrushShape, Planet, PlanetRecipe, VolumeTransform};
 use helio_pass_water_sim::host_rows::WaterVolumeComponent;
 use helio_pass_water_sim::{GpuWaterVolume, OceanSpectrum, WaterSimPass, WaterSpraySettings};
@@ -59,8 +59,6 @@ struct Showcase {
     queue: Arc<wgpu::Queue>,
     renderer: Renderer,
     planet: Arc<Planet>,
-    /// The terrain's look, published with the planet each frame.
-    appearance: TerrainAppearance,
     scene: pulsar_scenedb::SceneDb,
     sun_entity: pulsar_scenedb::Entity,
     /// The water volume and its row: its `sun_direction` is the scene's sun, which
@@ -297,7 +295,6 @@ impl Showcase {
             WaterVolumeComponent::from(helio_pass_water_sim::WaterVolumeRow::from(water)),
         );
 
-        let appearance = worlds::Preset::Earth.appearance(planet.field().appearance());
         let terrain = helio_pass_voxel_planet::VoxelSettings::default();
         let mut renderer_config = RendererConfig::new(size[0], size[1], format);
         renderer_config
@@ -501,7 +498,6 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
             queue,
             renderer,
             planet,
-            appearance,
             scene,
             sun_entity,
             water_entity,
@@ -544,8 +540,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
         }
         let (azimuth, elevation) = preset_sun(preset);
         let sun = sun_direction(azimuth, elevation);
-        let mut frame = PlanetFrame::single(self.planet.clone(), sun);
-        frame.volumes[0].appearance = Some(self.appearance);
+        let frame = PlanetFrame::single(self.planet.clone(), sun);
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         let forward = forward.normalize();

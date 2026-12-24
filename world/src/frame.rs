@@ -44,7 +44,10 @@ impl PlanetFrame {
 pub struct VolumeFrame {
     pub volume: VoxelVolume,
     /// The owner's art settings (none: the terrain generator's own).
-    pub appearance: Option<TerrainAppearance>,
+    pub appearance: Option<Arc<TerrainAppearance>>,
+    /// The scene materials its voxel materials show (one entry a material
+    /// that shows any).
+    pub textures: Arc<[MaterialTextures]>,
     /// What the owner asks of the drawn world, and where the answers go.
     pub requests: VolumeRequests,
 }
@@ -54,9 +57,43 @@ impl VolumeFrame {
         Self {
             volume,
             appearance: None,
+            textures: Arc::default(),
             requests: VolumeRequests::default(),
         }
     }
+}
+
+/// No scene material: the voxel material's own colour.
+pub const NO_MATERIAL_ROW: u32 = u32::MAX;
+
+/// What one face of a voxel material shows of the scene's materials.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialFace {
+    /// Its row of the materials' table ([`NO_MATERIAL_ROW`]: none).
+    pub row: u32,
+    /// Its mean colour (linear): the terrain's colour wherever its textures
+    /// are not read. None: the voxel material's own.
+    pub colour: Option<[f32; 3]>,
+}
+
+/// The scene materials a voxel material shows, on devices with texture
+/// binding arrays (`helio_pass_voxel_planet::chunks::scene`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialTextures {
+    /// The voxel material.
+    pub material: u32,
+    /// Its top, side and bottom faces. A face showing the top's row is of
+    /// the same ground: it varies over the land with it.
+    pub faces: [MaterialFace; 3],
+    /// The side of a texture in the world (metres, to the nearest whole
+    /// number of voxels; 0: one voxel, a block's face). Textures run on
+    /// across voxels, so a world of small voxels shows its surfaces at
+    /// their size, not a texture a voxel.
+    pub tile_m: f32,
+    /// Whether patches of the ground about half a texture wide each show
+    /// another part of it, so its marks do not repeat in rows. Not for what
+    /// has a pattern of its own (planks, bricks).
+    pub scatter: bool,
 }
 
 /// A volume owner's questions about the drawn world, published with every

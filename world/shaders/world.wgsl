@@ -25,7 +25,7 @@ const M_EJECTA: u32 = 18u;
 const M_BOULDER: u32 = 19u;
 const M_BASALT: u32 = 20u;
 const M_ANORTHOSITE: u32 = 21u;
-const M_DRY_GRASS: u32 = 22u;
+const M_DRY_GRASS: u32 = 26u;
 // Ground material flag: a single-voxel fleck that blends into grass once
 // its cell is about a pixel wide.
 const M_SPECK: u32 = 0x100u;

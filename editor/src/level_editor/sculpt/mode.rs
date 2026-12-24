@@ -69,7 +69,10 @@ impl ToolMode for VoxelSculptMode {
         Some(StatusReadout {
             text: format!(
                 "Voxel sculpt · {mode} · {size} · {} · Shift swaps dig and build",
-                sculpt.material_name()
+                voxel_component::materials::name_of(
+                    &super::super::state::terrain_materials(ctx.state),
+                    sculpt.material
+                )
             ),
             tooltip: Some("Edits use exact voxels and are saved with the terrain".into()),
         })
