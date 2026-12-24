@@ -169,6 +169,8 @@ pub(super) struct Volume {
     /// The volume layer's constants (`crate::volumes::VolumeConstants`).
     pub volumes: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    /// Whether its materials show any of the scene's (`set_appearance`).
+    pub textured: bool,
     pub views: VolumeViews,
     /// Its footprint pool: columns, cave primitives
     /// (`crate::volumes::CAVE_SLOT_WORDS` a footprint), material slopes,
@@ -1165,7 +1167,7 @@ impl ChunkWorld {
             .0,
         );
         let (brushes, brush_capacity) = brush_buffer(&device, &queue, &view.faces);
-        let (rows, variation, detail) = crate::engine::material_table(&planet.field().appearance());
+        let materials = crate::engine::material_table(&planet.field().appearance(), &[]);
         let params = |label: &str| {
             buffer(
                 label,
@@ -1258,13 +1260,10 @@ impl ChunkWorld {
             }),
             materials: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk materials"),
-                contents: bytemuck::bytes_of(&ChunkMaterials {
-                    rows,
-                    variation,
-                    detail,
-                }),
+                contents: bytemuck::bytes_of(&*materials),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
+            textured: false,
             views: VolumeViews {
                 camera: params("chunk draw params"),
                 sun: params("chunk sun params"),

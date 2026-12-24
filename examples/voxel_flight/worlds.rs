@@ -18,7 +18,6 @@ use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
 use helio_pass_voxel_planet::layers::TerrainLayers;
 use helio_pass_voxel_planet::meadow::Meadow;
 use helio_pass_voxel_planet::planet::EARTH_RADIUS;
-use helio_pass_voxel_planet::terrain::TerrainAppearance;
 
 /// The Moon's mean radius (m).
 const MOON_RADIUS: f64 = 1_737_400.0;
@@ -63,12 +62,6 @@ impl Preset {
             Preset::Moon => FeatureRecipe::moon(),
             Preset::Desert => FeatureRecipe::desert(),
         }
-    }
-
-    /// The world's look: the generator's (`base`) with the materials its
-    /// features add.
-    pub fn appearance(self, base: TerrainAppearance) -> TerrainAppearance {
-        FeatureRecipe::appearance(base)
     }
 
     /// The air (none on the Moon), around a planet of `radius` m. Its

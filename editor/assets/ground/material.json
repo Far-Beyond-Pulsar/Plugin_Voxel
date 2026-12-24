@@ -1,0 +1,676 @@
+{
+ "format_version": 1,
+ "main_graph": {
+  "metadata": {
+   "name": "@NAME@",
+   "description": "Ground texture: colour (its alpha is the height), normals, and occlusion, roughness and metalness packed.",
+   "version": "1.0.0",
+   "created_at": "2025-01-01T00:00:00+00:00",
+   "modified_at": "2025-01-01T00:00:00+00:00"
+  },
+  "nodes": {
+   "uv": {
+    "id": "uv",
+    "node_type": "frag_uv",
+    "position": {
+     "x": 0.0,
+     "y": 300.0
+    },
+    "inputs": [],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec2<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "surface_normal": {
+    "id": "surface_normal",
+    "node_type": "frag_normal",
+    "position": {
+     "x": 300.0,
+     "y": 900.0
+    },
+    "inputs": [],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec3<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "position": {
+    "id": "position",
+    "node_type": "world_position",
+    "position": {
+     "x": 300.0,
+     "y": 1060.0
+    },
+    "inputs": [],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec3<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "colour": {
+    "id": "colour",
+    "node_type": "sample_texture",
+    "position": {
+     "x": 300.0,
+     "y": 0.0
+    },
+    "inputs": [
+     {
+      "id": "texture",
+      "pin": {
+       "id": "texture",
+       "name": "texture",
+       "data_type": {
+        "Data": {
+         "type_string": "TextureSrc"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "uv",
+      "pin": {
+       "id": "uv",
+       "name": "uv",
+       "data_type": {
+        "Data": {
+         "type_string": "vec2<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {
+     "texture": "@COLOUR@"
+    }
+   },
+   "surface": {
+    "id": "surface",
+    "node_type": "sample_texture",
+    "position": {
+     "x": 300.0,
+     "y": 260.0
+    },
+    "inputs": [
+     {
+      "id": "texture",
+      "pin": {
+       "id": "texture",
+       "name": "texture",
+       "data_type": {
+        "Data": {
+         "type_string": "TextureSrc"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "uv",
+      "pin": {
+       "id": "uv",
+       "name": "uv",
+       "data_type": {
+        "Data": {
+         "type_string": "vec2<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {
+     "texture": "@SURFACE@"
+    }
+   },
+   "normals": {
+    "id": "normals",
+    "node_type": "sample_texture",
+    "position": {
+     "x": 300.0,
+     "y": 680.0
+    },
+    "inputs": [
+     {
+      "id": "texture",
+      "pin": {
+       "id": "texture",
+       "name": "texture",
+       "data_type": {
+        "Data": {
+         "type_string": "TextureSrc"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "uv",
+      "pin": {
+       "id": "uv",
+       "name": "uv",
+       "data_type": {
+        "Data": {
+         "type_string": "vec2<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {
+     "texture": "@NORMAL@"
+    }
+   },
+   "occlusion": {
+    "id": "occlusion",
+    "node_type": "component_r",
+    "position": {
+     "x": 620.0,
+     "y": 200.0
+    },
+    "inputs": [
+     {
+      "id": "vec",
+      "pin": {
+       "id": "vec",
+       "name": "vec",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "roughness": {
+    "id": "roughness",
+    "node_type": "component_g",
+    "position": {
+     "x": 620.0,
+     "y": 320.0
+    },
+    "inputs": [
+     {
+      "id": "vec",
+      "pin": {
+       "id": "vec",
+       "name": "vec",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "metalness": {
+    "id": "metalness",
+    "node_type": "component_b",
+    "position": {
+     "x": 620.0,
+     "y": 440.0
+    },
+    "inputs": [
+     {
+      "id": "vec",
+      "pin": {
+       "id": "vec",
+       "name": "vec",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "normal": {
+    "id": "normal",
+    "node_type": "normal_map",
+    "position": {
+     "x": 620.0,
+     "y": 680.0
+    },
+    "inputs": [
+     {
+      "id": "texel",
+      "pin": {
+       "id": "texel",
+       "name": "texel",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "uv",
+      "pin": {
+       "id": "uv",
+       "name": "uv",
+       "data_type": {
+        "Data": {
+         "type_string": "vec2<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "normal",
+      "pin": {
+       "id": "normal",
+       "name": "normal",
+       "data_type": {
+        "Data": {
+         "type_string": "vec3<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "position",
+      "pin": {
+       "id": "position",
+       "name": "position",
+       "data_type": {
+        "Data": {
+         "type_string": "vec3<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [
+     {
+      "id": "result",
+      "pin": {
+       "id": "result",
+       "name": "result",
+       "data_type": {
+        "Data": {
+         "type_string": "vec3<f32>"
+        }
+       },
+       "pin_type": "Output"
+      }
+     }
+    ],
+    "properties": {}
+   },
+   "output": {
+    "id": "output",
+    "node_type": "fragment_output",
+    "position": {
+     "x": 940.0,
+     "y": 200.0
+    },
+    "inputs": [
+     {
+      "id": "base_color",
+      "pin": {
+       "id": "base_color",
+       "name": "base_color",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "metallic",
+      "pin": {
+       "id": "metallic",
+       "name": "metallic",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "roughness",
+      "pin": {
+       "id": "roughness",
+       "name": "roughness",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "emissive_color",
+      "pin": {
+       "id": "emissive_color",
+       "name": "emissive_color",
+       "data_type": {
+        "Data": {
+         "type_string": "vec4<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "normal",
+      "pin": {
+       "id": "normal",
+       "name": "normal",
+       "data_type": {
+        "Data": {
+         "type_string": "vec3<f32>"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "ambient_occlusion",
+      "pin": {
+       "id": "ambient_occlusion",
+       "name": "ambient_occlusion",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "opacity",
+      "pin": {
+       "id": "opacity",
+       "name": "opacity",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Input"
+      }
+     },
+     {
+      "id": "opacity_mask",
+      "pin": {
+       "id": "opacity_mask",
+       "name": "opacity_mask",
+       "data_type": {
+        "Data": {
+         "type_string": "f32"
+        }
+       },
+       "pin_type": "Input"
+      }
+     }
+    ],
+    "outputs": [],
+    "properties": {}
+   }
+  },
+  "connections": [
+   {
+    "source_node": "uv",
+    "source_pin": "result",
+    "target_node": "colour",
+    "target_pin": "uv",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "uv",
+    "source_pin": "result",
+    "target_node": "surface",
+    "target_pin": "uv",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "uv",
+    "source_pin": "result",
+    "target_node": "normals",
+    "target_pin": "uv",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "uv",
+    "source_pin": "result",
+    "target_node": "normal",
+    "target_pin": "uv",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "normals",
+    "source_pin": "result",
+    "target_node": "normal",
+    "target_pin": "texel",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "surface_normal",
+    "source_pin": "result",
+    "target_node": "normal",
+    "target_pin": "normal",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "position",
+    "source_pin": "result",
+    "target_node": "normal",
+    "target_pin": "position",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "surface",
+    "source_pin": "result",
+    "target_node": "occlusion",
+    "target_pin": "vec",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "surface",
+    "source_pin": "result",
+    "target_node": "roughness",
+    "target_pin": "vec",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "surface",
+    "source_pin": "result",
+    "target_node": "metalness",
+    "target_pin": "vec",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "colour",
+    "source_pin": "result",
+    "target_node": "output",
+    "target_pin": "base_color",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "occlusion",
+    "source_pin": "result",
+    "target_node": "output",
+    "target_pin": "ambient_occlusion",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "roughness",
+    "source_pin": "result",
+    "target_node": "output",
+    "target_pin": "roughness",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "metalness",
+    "source_pin": "result",
+    "target_node": "output",
+    "target_pin": "metallic",
+    "connection_type": "Data"
+   },
+   {
+    "source_node": "normal",
+    "source_pin": "result",
+    "target_node": "output",
+    "target_pin": "normal",
+    "connection_type": "Data"
+   }
+  ],
+  "comments": []
+ },
+ "shader_metadata": {
+  "shader_model": "Standard_unlit",
+  "stage": "Fragment",
+  "description": "@NAME@ (Poly Haven, CC0).",
+  "category": "Ground"
+ }
+}

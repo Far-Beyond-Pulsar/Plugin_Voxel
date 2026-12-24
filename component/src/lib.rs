@@ -8,6 +8,8 @@
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
+//! - The materials a terrain extends the built-in ones with ([`materials`])
+//!   and what its ground looks like with them (`ground_look`).
 //! - Where a terrain is solid, for other plugins ([`solids`]).
 //! - File formats: the edit journal (in the component) and its file beside
 //!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
@@ -26,8 +28,12 @@ pub mod component;
 mod component_runtime;
 pub mod edit_files;
 pub mod features;
+#[cfg(feature = "gpu")]
+mod ground_look;
+pub mod materials;
 pub mod others;
 pub mod presets;
+pub mod records;
 pub mod runtime;
 pub mod sculpt;
 pub mod solids;
@@ -36,8 +42,12 @@ pub mod world;
 
 pub use component::*;
 pub use features::*;
+// The rows of the scene materials the ground shows (`ground_look`).
+#[cfg(feature = "gpu")]
+pub use helio_mats::instance::register_columns;
 /// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
+pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
 
 use helio_voxel_world::terrain::material;
 
@@ -66,7 +76,7 @@ pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfi
     ))
 }
 
-/// A terrain material's name (ids start at 1).
+/// A built-in terrain material's name (ids start at 1).
 pub fn material_name(id: u32) -> Option<&'static str> {
     let index = (id as usize).checked_sub(1)?;
     material::NAMES.get(index).copied()

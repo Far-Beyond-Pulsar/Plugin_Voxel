@@ -1193,7 +1193,8 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     appearance.materials[helio_pass_voxel_planet::terrain::material::GRASS as usize].patches =
         Some([[0.85, 0.03, 0.03]; 3]);
     appearance.detail = [0.0; 4];
-    editor.show(look(Some(appearance)));
+    let appearance = std::sync::Arc::new(appearance);
+    editor.show(look(Some(appearance.clone())));
     editor
         .renderer
         .find_pass_mut::<helio_pass_tsr::TsrPass>()

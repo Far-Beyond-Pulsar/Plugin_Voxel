@@ -17,7 +17,7 @@
 
 use crate::features::{FeatureSet, Spawn, MAX_SPACING};
 use crate::flora::{self, Species};
-use crate::terrain::{material, MaterialAppearance, TerrainAppearance};
+use crate::terrain::material;
 use serde::{Deserialize, Serialize};
 
 /// What a [`Growth`] grows.
@@ -254,14 +254,6 @@ impl Default for SpawnRecipe {
 pub struct FeatureRecipe {
     pub spawns: Vec<SpawnRecipe>,
 }
-
-/// Materials the presets' features add past the built-in ones: conifer
-/// needles, birch bark, a dry shrub's grey-green leaves and its wood
-/// ([`FeatureRecipe::appearance`]).
-pub const NEEDLES: u32 = 22;
-pub const BIRCH_BARK: u32 = 23;
-pub const SAGE: u32 = 24;
-pub const DRY_WOOD: u32 = 25;
 
 impl FeatureRecipe {
     pub fn is_empty(&self) -> bool {
@@ -525,40 +517,6 @@ impl FeatureRecipe {
                 },
             ],
         }
-    }
-
-    /// `base` with the look of the materials the presets add
-    /// ([`NEEDLES`], [`BIRCH_BARK`], [`SAGE`], [`DRY_WOOD`]), leaves varying
-    /// by patches over the land as the turf does.
-    pub fn appearance(mut base: TerrainAppearance) -> TerrainAppearance {
-        let unit = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
-        let look =
-            |c: [u8; 3], roughness: f32, patches: Option<[[u8; 3]; 3]>, transmission: f32| {
-                let [r, g, b] = unit(c);
-                MaterialAppearance {
-                    colour: [r, g, b, roughness],
-                    patches: patches.map(|p| p.map(unit)),
-                    transmission,
-                    ..MaterialAppearance::default()
-                }
-            };
-        base.materials[material::LEAVES as usize].patches =
-            Some([[86, 112, 50], [59, 102, 52], [40, 80, 40]].map(unit));
-        base.materials[NEEDLES as usize] = look(
-            [42, 68, 48],
-            0.9,
-            Some([[62, 84, 54], [42, 68, 48], [30, 54, 42]]),
-            0.5,
-        );
-        base.materials[BIRCH_BARK as usize] = look([212, 208, 196], 0.8, None, 0.0);
-        base.materials[SAGE as usize] = look(
-            [146, 150, 116],
-            0.92,
-            Some([[170, 164, 124], [146, 150, 116], [116, 126, 96]]),
-            0.4,
-        );
-        base.materials[DRY_WOOD as usize] = look([110, 94, 78], 0.9, None, 0.0);
-        base
     }
 }
 

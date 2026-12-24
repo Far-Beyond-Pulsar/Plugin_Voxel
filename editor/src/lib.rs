@@ -26,4 +26,6 @@ pub mod level_editor;
 pulsar_world_registry::submit_world_component!(voxel_component::VoxelTerrainComponent);
 
 pub mod generator_editor;
+pub mod ground_textures;
+pub mod material_editor;
 pub mod stack_editor;
