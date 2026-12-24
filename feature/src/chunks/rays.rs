@@ -58,9 +58,10 @@ use glam::DVec3;
 use helio_core::compile::Compiling;
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, TracerId};
+use helio_scene_join::origin_pair;
 
+use super::entry;
 use super::volumes::DrawLayouts;
-use super::{entry, split};
 use crate::engine::Form;
 
 /// A ray stream kernel of a form's draw source (chunk_draw.wgsl 8): each
@@ -600,7 +601,7 @@ impl StreamTracer {
     /// to, written by `write` (the graph's `write_buffer`, a queue's)
     /// before the passes run.
     pub fn write_frame(&self, origin: DVec3, write: impl FnOnce(&wgpu::Buffer, &[u8])) {
-        let (origin_hi, origin_lo) = split(origin);
+        let (origin_hi, origin_lo) = origin_pair(origin);
         let frame = GpuRayFrame {
             origin_hi,
             origin_lo,

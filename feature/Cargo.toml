@@ -24,6 +24,7 @@ helio-core = { workspace = true }
 helio-tasks = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
+helio-scene-join = { workspace = true }
 # Specular anti-aliasing for the scene materials' normal maps.
 helio-mats = { workspace = true }
 # Foliage grows on the terrain (`chunks::ground`).
