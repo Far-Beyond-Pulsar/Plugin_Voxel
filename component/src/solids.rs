@@ -8,24 +8,31 @@
 //! answers everywhere: a block is a query brick, features included, as the
 //! world's queries hold it ([`WorldQueries::skin`]).
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use helio_voxel_world::edits::BrushOp;
 use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_brushes};
+use helio_voxel_world::terrain::material;
 use helio_voxel_world::{Cell, Grid, Matter, Planet, Standing, VolumeTransform};
 use pulsar_scenedb::World;
 use pulsar_solids::{
-    Block, BlockId, ChangeLog, ColumnArea, Footing, PlacedSource, Region, SolidColumns,
-    SolidSource, Surface,
+    Block, BlockId, ChangeLog, ColumnArea, Footing, Owner, PlacedSource, Region, SolidColumns,
+    SolidSource, Surface, UNNAMED,
 };
 
 use crate::VoxelTerrainComponent;
+use crate::materials::surface_of;
 use crate::runtime::VoxelTerrainRuntime;
 
 /// The most a terrain's vertical may lean from the world's where it answers:
 /// the sine of one degree.
 const LEAN: f64 = 0.017_452;
+
+/// Metres under its top that a solid stretch of a column is what it is said to
+/// be made of.
+const DEEP: f64 = 0.5;
 
 /// A terrain's solid ground, and what changed in it.
 #[derive(Default)]
@@ -141,6 +148,11 @@ fn fill(
         }
     }
     let nothing = Standing::default();
+    // The layers down to where a run is asked what it is made of.
+    let deep = (DEEP / grid.voxel_size()).ceil().max(1.0) as i32;
+    // By patches of a metre, this many cells wide.
+    let wide = (1.0 / grid.voxel_size()).round().max(1.0) as i32;
+    let mut land: HashMap<(u8, [i32; 2]), &'static str> = HashMap::new();
     for (column, aside, cell) in cells {
         let height = |layer: i32| {
             let radial = grid.layer_radius(f64::from(layer));
@@ -154,8 +166,23 @@ fn fill(
         let features = standing.iter().find(|(face, _)| *face == cell.face);
         let features = features.map_or(&nothing, |(_, standing)| standing);
         for (bottom, top) in planet.solid_runs_with(features, cell.face, cell.i, cell.j) {
+            // A wall on the ground is one run with it: what counts is what
+            // stands out, and not the turf on top of it.
+            let k = bottom.map_or(top - deep, |bottom| (top - deep).max((bottom + top) / 2));
+            let made_of = Cell { k, ..cell };
+            let surface = match planet.given_material(made_of) {
+                Some(given) => surface_of(given),
+                // The land's own changes little from one to the next, and
+                // takes as long to tell as all the rest.
+                None => {
+                    let patch = [cell.i, cell.j].map(|v| v.div_euclid(wide));
+                    *land
+                        .entry((cell.face, patch))
+                        .or_insert_with(|| surface_of(planet.terrain_material(made_of)))
+                }
+            };
             let bottom = bottom.map_or(f64::NEG_INFINITY, height);
-            out.add(column, bottom, height(top));
+            out.add_of(column, bottom, height(top), surface);
         }
     }
     true
@@ -179,6 +206,29 @@ impl SolidSource for TerrainSolids {
 
     fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
         self.state().changes.since(cursor, out)
+    }
+
+    fn surface_at(&self, point: DVec3, out: Vec3) -> &'static str {
+        let (planet, transform, queries) = {
+            let state = self.state();
+            let Some((planet, transform)) = &state.shown else {
+                return UNNAMED;
+            };
+            (planet.clone(), *transform, state.queries.clone())
+        };
+        let grid = planet.grid();
+        let into = -out.as_dvec3() * grid.voxel_size();
+        // Half a cell in is the one that was hit. A smooth surface may lie
+        // further from the centres it goes around.
+        let mut cells = [0.5, 1.0, 1.5]
+            .into_iter()
+            .map(|depth| grid.locate(transform.to_local(point + into * depth)).0);
+        let material = |cell: Cell| match queries.as_ref().map(|q| q.material(cell)) {
+            Some(Resident::Ready(material)) => material,
+            _ => planet.material(cell),
+        };
+        let solid = cells.find_map(|cell| Some(material(cell)).filter(|m| *m != material::AIR));
+        solid.map_or(UNNAMED, surface_of)
     }
 
     fn blocks(&self, region: &Region, out: &mut Vec<(BlockId, Region)>) {
@@ -282,6 +332,10 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
         };
         out.push(PlacedSource {
             id: entity.bits(),
+            of: Some(Owner {
+                object: pulsar_scene_model::attachments::object_of(world, entity),
+                component: entity,
+            }),
             source,
         });
     }
@@ -456,6 +510,75 @@ mod tests {
         solids.show(&first, VolumeTransform::IDENTITY, None);
         solids.changes(cursor, &mut regions);
         assert_eq!(regions, [Region::EVERYWHERE]);
+    }
+
+    /// Turf is grass, what is built on it is what it is built of, and what is
+    /// dug away shows what is under it: for what hits it and for what is
+    /// heard through it, however the planet is turned.
+    #[test]
+    fn a_place_says_what_it_is_made_of() {
+        let up = DVec3::Y;
+        for surface in [
+            helio_voxel_world::grid::Surface::Blocks,
+            helio_voxel_world::grid::Surface::Smooth,
+        ] {
+            let recipe = PlanetRecipe {
+                surface,
+                ..PlanetRecipe::default()
+            };
+            let mut planet = Planet::new(recipe).unwrap();
+            let top = planet.surface_point(up, 0.0);
+            let voxel = planet.grid().voxel_size();
+            let brush = |centre: DVec3, op, material| Brush {
+                center: centre.to_array(),
+                radius: 2.0,
+                shape: BrushShape::Cube,
+                op,
+                material,
+                height: 0.0,
+            };
+            // Snow all around, a wooden block in it, and a hole.
+            planet
+                .apply(Brush {
+                    radius: 12.0,
+                    ..brush(top, BrushOp::Paint, material::SNOW)
+                })
+                .unwrap();
+            let block = top + up * 1.0;
+            planet
+                .apply(brush(block, BrushOp::Add, material::PLANKS))
+                .unwrap();
+            let place = VolumeTransform::from_position(DVec3::Y * -planet.grid().radius());
+            let planet = Arc::new(planet);
+            let solids = TerrainSolids::default();
+            let at = |solids: &TerrainSolids, from: DVec3, along: DVec3| {
+                let hit = planet.raycast(from, along, 20.0).expect("a hit");
+                let point = place.to_world(from + along * hit.distance);
+                solids.surface_at(point, -along.as_vec3())
+            };
+            assert_eq!(solids.surface_at(DVec3::ZERO, Vec3::Y), UNNAMED);
+            solids.show(&planet, place, None);
+            let aside = top + DVec3::X * 7.0 + up * 6.0;
+            assert_eq!(at(&solids, aside, -up), "snow", "{surface:?}");
+            assert_eq!(at(&solids, block + up * 8.0, -up), "wood", "{surface:?}");
+            let beside = block + DVec3::X * 8.0 + up * 1.0;
+            assert_eq!(at(&solids, beside, -DVec3::X), "wood", "{surface:?}");
+
+            // One column through the block, and one through the snow.
+            let world = place.to_world(top);
+            let area = ColumnArea {
+                min: [world.x - 3.5, world.z - 3.5],
+                cell: 7.0,
+                size: [2, 1],
+            };
+            let mut out = SolidColumns::default();
+            assert!(solids.columns(&area, &mut out));
+            let mut made_of = Vec::new();
+            out.solid(area.len(), |column| {
+                made_of.push(column.last().unwrap().surface)
+            });
+            assert_eq!(made_of, ["wood", "snow"], "{surface:?} {voxel}");
+        }
     }
 
     /// The blocks around a place hold the ground there, wherever the planet
