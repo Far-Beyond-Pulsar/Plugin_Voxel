@@ -615,13 +615,16 @@ pub const EARTH_SUN_ANGULAR_RADIUS: f32 = 0.004675;
 const ATMOSPHERE_SUN_DISK: u64 = 28;
 
 /// `DrawParams::rays` for `view_proj` (eye-relative) at `size` pixels: the
-/// pixels' rays as `pixel_ray` makes them, scaled to a view depth unit.
+/// pixels' rays as `pixel_ray` makes them, scaled to a view depth unit. In
+/// f64: a step is the difference of two pixels' rays, and what it rounds off
+/// grows with every pixel across the picture.
 fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
+    let view_proj = view_proj.as_dmat4();
     let inverse = view_proj.inverse();
-    let ray = |x: f32, y: f32| {
-        let ndc = glam::Vec4::new(
-            (x + 0.5) / size[0] as f32 * 2.0 - 1.0,
-            1.0 - (y + 0.5) / size[1] as f32 * 2.0,
+    let ray = |x: f64, y: f64| {
+        let ndc = glam::DVec4::new(
+            (x + 0.5) / f64::from(size[0]) * 2.0 - 1.0,
+            1.0 - (y + 0.5) / f64::from(size[1]) * 2.0,
             0.5,
             1.0,
         );
@@ -631,9 +634,12 @@ fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
     };
     let (origin, x, y) = (ray(0.0, 0.0), ray(1.0, 0.0), ray(0.0, 1.0));
     [
-        origin.extend((view_proj * glam::Vec4::W).w).to_array(),
-        (x - origin).extend(0.0).to_array(),
-        (y - origin).extend(0.0).to_array(),
+        origin
+            .extend((view_proj * glam::DVec4::W).w)
+            .as_vec4()
+            .to_array(),
+        (x - origin).extend(0.0).as_vec4().to_array(),
+        (y - origin).extend(0.0).as_vec4().to_array(),
     ]
 }
 
