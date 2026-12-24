@@ -40,7 +40,8 @@ draw phases and api crates.
 - **Is solid ground for the engine**: the terrain answers `pulsar_solids` (`voxel.terrain`), caves and edits
   included, so a fluid stands on it without knowing what it is, and a body or a character collides with
   its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),
-  and NPCs walk on it, around its trees and rocks.
+  and NPCs walk on it, around its trees and rocks. A planet also tells its floors all the way round (`round_footing`),
+  which navigation does not read yet: NPCs walk around its top only.
 - **Is a place to stand, all the way round**: a planet pulls toward its centre out to its reach (`pulsar_gravity`),
   so bodies, characters, cameras and particles near it take its up, and ground that moves carries what stands on it.
   A level holds any number of worlds; **Add a Planet** in the terrain's panel puts one in the sky of the first, with

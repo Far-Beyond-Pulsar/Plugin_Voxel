@@ -4,7 +4,8 @@
 //! from the world its runtime shows.
 //!
 //! Columns are vertical, so a planet answers them only around its top, where
-//! its own vertical is the world's. Its surface, for what collides with it, it
+//! its own vertical is the world's. What walks all the way round it asks for
+//! columns out of its middle ([`SolidSource::round_footing`]). Its surface, for what collides with it, it
 //! answers everywhere: a block is a query brick, features included, as the
 //! world's queries hold it ([`WorldQueries::skin`]). Blocks are in the
 //! terrain's own frame, so one that moves keeps them.
@@ -15,6 +16,7 @@ use glam::DVec3;
 use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
 use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
+use pulsar_solids::round::{Ball, RoundArea};
 use pulsar_solids::{
     Block, BlockId, ChangeLog, ColumnArea, Footing, Frame, Met, PlacedSource, Placement, Ray,
     Region, SolidColumns, SolidSource, Surface,
@@ -97,6 +99,18 @@ impl TerrainSolids {
     }
 }
 
+/// A column of the terrain that somebody asked for.
+struct Column {
+    /// Its index in what was asked.
+    index: usize,
+    cell: Cell,
+    /// Where in the cell, along its two sides.
+    at: [f64; 2],
+    /// How far it is from the vertical through the planet's middle, squared.
+    /// 0 where it runs out from there, and on a plane.
+    aside: f64,
+}
+
 /// Adds what is solid of `matter` in each column of `area`. False, and
 /// nothing added, where the terrain's vertical is not the world's.
 fn fill(
@@ -111,10 +125,8 @@ fn fill(
     if grid.is_plane() && transform.dir_to_world(DVec3::Y).y < (1.0 - LEAN * LEAN).sqrt() {
         return false;
     }
-    let mut cells = Vec::with_capacity(area.len());
-    for (column, [x, z]) in area.centres() {
-        // How far the column is from the vertical through the planet's
-        // centre, squared (0 on a plane, whose layers are flat).
+    let mut columns = Vec::with_capacity(area.len());
+    for (index, [x, z]) in area.centres() {
         let mut aside = 0.0;
         let mut point = DVec3::new(x, centre.y, z);
         if !grid.is_plane() {
@@ -125,46 +137,69 @@ fn fill(
             }
             point.y += (radius * radius - aside).sqrt();
         }
-        let (cell, [i, j, _]) = grid.locate(transform.to_local(point));
-        let edge = f64::from(grid.cells());
-        if grid.is_plane() && !((0.0..edge).contains(&i) && (0.0..edge).contains(&j)) {
-            continue;
-        }
-        let at = [i - f64::from(cell.i), j - f64::from(cell.j)];
-        cells.push((column, aside, cell, at));
+        columns.extend(column(grid, index, transform.to_local(point), aside));
     }
+    fill_columns(planet, &columns, centre.y, matter, out);
+    true
+}
+
+/// The column through `point` of the terrain's frame, if there is ground.
+fn column(grid: &Grid, index: usize, point: DVec3, aside: f64) -> Option<Column> {
+    let (cell, [i, j, _]) = grid.locate(point);
+    let edge = f64::from(grid.cells());
+    if grid.is_plane() && !((0.0..edge).contains(&i) && (0.0..edge).contains(&j)) {
+        return None;
+    }
+    let at = [i - f64::from(cell.i), j - f64::from(cell.j)];
+    Some(Column {
+        index,
+        cell,
+        at,
+        aside,
+    })
+}
+
+/// Adds what is solid of `matter` in each of `columns`, the terrain's middle
+/// at height `middle`.
+fn fill_columns(
+    planet: &Planet,
+    columns: &[Column],
+    middle: f64,
+    matter: Matter,
+    out: &mut SolidColumns,
+) {
+    let grid = planet.grid();
     // The features are listed once for each face the area is on.
     let mut standing: Vec<(u8, Standing)> = Vec::new();
     if matter == Matter::All {
-        for (_, _, Cell { face, .. }, _) in &cells {
-            if standing.iter().any(|(known, _)| known == face) {
+        for Column { cell, .. } in columns {
+            let face = cell.face;
+            if standing.iter().any(|(known, _)| *known == face) {
                 continue;
             }
-            let on = || {
-                cells
-                    .iter()
-                    .map(|(_, _, c, _)| c)
-                    .filter(|c| c.face == *face)
-            };
+            let on = || columns.iter().map(|c| &c.cell).filter(|c| c.face == face);
             let range = |along: fn(&Cell) -> i32| {
                 let (low, high) = on().fold((i32::MAX, i32::MIN), |(low, high), cell| {
                     (low.min(along(cell)), high.max(along(cell)))
                 });
                 [low, high + 1]
             };
-            standing.push((
-                *face,
-                planet.standing(*face, range(|c| c.i), range(|c| c.j)),
-            ));
+            standing.push((face, planet.standing(face, range(|c| c.i), range(|c| c.j))));
         }
     }
     let nothing = Standing::default();
-    for (column, aside, cell, at) in cells {
+    for &Column {
+        index,
+        cell,
+        at,
+        aside,
+    } in columns
+    {
         // Of a half layer.
         let height = |layer: i32| {
             let radial = grid.layer_radius(f64::from(layer) * 0.5);
-            centre.y
-                + if grid.is_plane() {
+            middle
+                + if aside == 0.0 {
                     radial
                 } else {
                     (radial * radial - aside).max(0.0).sqrt()
@@ -174,10 +209,9 @@ fn fill(
         let features = features.map_or(&nothing, |(_, standing)| standing);
         for (bottom, top) in planet.solid_halves_with(features, cell, at) {
             let bottom = bottom.map_or(f64::NEG_INFINITY, height);
-            out.add(column, bottom, height(top));
+            out.add(index, bottom, height(top));
         }
     }
-    true
 }
 
 impl SolidSource for TerrainSolids {
@@ -193,6 +227,29 @@ impl SolidSource for TerrainSolids {
         };
         // Down a planet's side nothing stands on it by the world's vertical.
         fill(&planet, at, area, Matter::All, out);
+        Footing::Known
+    }
+
+    fn ball(&self) -> Option<Ball> {
+        let state = self.state();
+        let grid = state.shown.as_ref()?.0.grid();
+        (!grid.is_plane()).then(|| Ball {
+            radius: grid.radius(),
+        })
+    }
+
+    fn round_footing(&self, area: &RoundArea, out: &mut SolidColumns) -> Footing {
+        let Some((planet, _)) = self.state().shown.clone() else {
+            return Footing::Loading;
+        };
+        let grid = planet.grid();
+        if grid.is_plane() {
+            return Footing::Components;
+        }
+        let columns = area
+            .centres()
+            .filter_map(|(index, there)| column(grid, index, there.up() * grid.radius(), 0.0));
+        fill_columns(&planet, &columns.collect::<Vec<_>>(), 0.0, Matter::All, out);
         Footing::Known
     }
 
@@ -349,6 +406,7 @@ mod tests {
     use glam::DQuat;
     use helio_voxel_world::PlanetRecipe;
     use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
+    use pulsar_solids::round::OnFace;
 
     const OBJECT: Entity = Entity::DANGLING;
 
@@ -441,6 +499,91 @@ mod tests {
             ..area
         };
         assert!(floors(&solids, far).is_none());
+    }
+
+    /// The columns out of a planet's middle are open above the ground its own
+    /// queries find, on every face, across their edges and in a dug room.
+    #[test]
+    fn a_planets_round_columns_follow_its_ground_everywhere() {
+        let planet = planet();
+        let radius = planet.grid().radius();
+        let voxel = planet.grid().voxel_size();
+        let cell = 0.5 / radius;
+        let room = OnFace {
+            face: 3,
+            angles: [0.2, 0.1],
+        };
+        let room = planet.surface_point(room.up(), 0.0) - room.up() * 8.0;
+        let dug = Arc::new(dig(&planet, room, 2.0));
+        let solids = TerrainSolids::default();
+        let mut out = SolidColumns::default();
+        let area = |face, min| RoundArea {
+            face,
+            min,
+            cell,
+            size: [16, 16],
+        };
+        let anywhere = area(0, [0.0; 2]);
+        assert_eq!(solids.round_footing(&anywhere, &mut out), Footing::Loading);
+        assert!(solids.ball().is_none());
+        let place = VolumeTransform::new(DVec3::X * 7.0e6, DQuat::from_rotation_x(2.0));
+        solids.show(OBJECT, &dug, place, None);
+        assert_eq!(solids.ball(), Some(Ball { radius }));
+        let half = 8.0 * cell;
+        let edge = RoundArea::EDGE - half;
+        let mut rooms = 0;
+        for face in 0..6 {
+            // In the middle, over an edge, and where the room is.
+            for min in [[-half; 2], [edge, 0.3], [0.2 - half, 0.1 - half]] {
+                let area = area(face, min);
+                out.clear();
+                assert_eq!(solids.round_footing(&area, &mut out), Footing::Known);
+                let mut columns = Vec::new();
+                out.open(area.len(), |spans| columns.push(spans.to_vec()));
+                for (index, there) in area.centres() {
+                    let up = there.up();
+                    let above = up * (radius + planet.max_terrain_height() + 10.0);
+                    let ground = above.length() - dug.ground_height(above);
+                    let [floor, sky] = *columns[index].last().unwrap();
+                    assert_eq!(sky, f64::INFINITY);
+                    assert!((floor - ground).abs() < 2.0 * voxel, "{floor} for {ground}");
+                    let aside = (room - up * room.dot(up)).length();
+                    if face == 3 && aside < 1.5 {
+                        let depth = room.dot(up);
+                        let inside = |span: &&[f64; 2]| span[0] < depth && depth < span[1];
+                        let span = columns[index].iter().find(inside).expect("the room");
+                        let half = (4.0 - aside * aside).sqrt();
+                        assert!((span[0] - (depth - half)).abs() < 2.0 * voxel);
+                        assert!((span[1] - (depth + half)).abs() < 2.0 * voxel);
+                        rooms += 1;
+                    }
+                }
+            }
+        }
+        assert!(rooms > 10, "{rooms} columns through the room");
+    }
+
+    /// The contract cuts a ball into faces as the terrain's own grid does, so
+    /// a column asked for at a cell's middle is that cell's.
+    #[test]
+    fn round_columns_are_the_grids_own() {
+        let planet = planet();
+        let grid = planet.grid();
+        for face in 0..6 {
+            let area = RoundArea {
+                face,
+                min: [grid.angle(40.0), grid.angle(900.0)],
+                cell: grid.delta(),
+                size: [3, 2],
+            };
+            for (index, there) in area.centres() {
+                let Column { cell, at, .. } =
+                    column(grid, index, there.up() * grid.radius(), 0.0).unwrap();
+                let expected = [40 + index as i32 % 3, 900 + index as i32 / 3];
+                assert_eq!((cell.face, [cell.i, cell.j]), (face, expected));
+                assert!(at.iter().all(|at| (at - 0.5).abs() < 1.0e-3), "{at:?}");
+            }
+        }
     }
 
     /// What stands on the ground is footing, and not the ground's own.
