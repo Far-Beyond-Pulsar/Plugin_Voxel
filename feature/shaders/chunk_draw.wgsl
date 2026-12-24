@@ -50,7 +50,8 @@ struct DrawParams {
     planet: vec4<f32>,
     // x: the octree's coarsest level; y: nodes fading (none: no switch to
     // look past); z: the chunk over an eye under the ground (NONE: rays
-    // start at their seed boxes).
+    // start at their seed boxes); w: how many pixels the cut lets a cell
+    // cover (f32 bits: the `lod_pixels` asked for times the budget's scale).
     cut: vec4<u32>,
     // x: how far the sky rays reach (m): the distance at which the frame's
     // indirect diffuse resolves occlusion (helio_frame_api's
@@ -483,6 +484,16 @@ fn leaf_ground(slot: u32, c: vec3<i32>, f: CellAxes) -> vec3<f32> {
     let length2 = dot(n, n);
     if !(length2 > 1e-12) { return vec3<f32>(0.0); }
     return n * inverseSqrt(length2);
+}
+
+// Whether solid cell `c` of chunk `slot`, whose leaf stores no slope
+// (`leaf_ground`), stands for none: a leaf with natural tops stores theirs,
+// so a feature or an edit made this one's. A full leaf stores nothing, as
+// a steep wall's under its top: ground, but for a crown's leaves.
+fn of_no_slope(slot: u32, c: vec3<i32>) -> bool {
+    if stored_leaf(slot, c) != NONE { return true; }
+    let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
+    return material_transmission(slot_material(mid_materials[slot * 64u + m] & 0xffu)) > 0.0;
 }
 
 // How deep in the ground point `o` of chunk `slot` (its cells) lies, by the
@@ -1204,14 +1215,14 @@ fn voxel_side() -> f32 {
 
 // How far a cell of chunk key `key` spanning `projected` pixels is coarser
 // than its cut wants (0 to 1): the cut keeps every level but the finest at
-// a pixel a cell or less, so a larger one is a tile still refining (an eye
-// dropped from orbit, a slow frame's generation). It reads as the ground it
-// stands for, not as the box it is: lit by the slope, without its own
-// pigment, edges or corner shading. Finest cells keep their voxel look at
-// any size.
+// `params.cut.w` pixels a cell or less, so a larger one is a tile still
+// refining (an eye dropped from orbit, a slow frame's generation). It reads
+// as the ground it stands for, not as the box it is: lit by the slope,
+// without its own pigment, edges or corner shading. Finest cells keep their
+// voxel look at any size.
 fn under_refined(key: vec4<i32>, projected: f32) -> f32 {
     if (key_level(key.x)) == 0 { return 0.0; }
-    return smoothstep(1.5, 4.0, projected);
+    return smoothstep(1.5, 4.0, projected / bitcast<f32>(params.cut.w));
 }
 
 // A pixel's width (m) at distance `t` along pixel `q`'s ray.
@@ -1698,7 +1709,10 @@ fn slope_normal(slot: u32, key: vec4<i32>, cell: vec3<i32>, c: CellAxes) -> vec3
 // the same on both sides of a switch between levels, and a coarse level's
 // steps (each a cell tall, their shadows long under a low sun) never show
 // as stripes. A cell larger than its cut wants (`under_refined`) is lit by
-// the slope's normal too. The slope's normal is `ground` when given (a
+// the slope's normal too. A feature's or an edit's cell (`of_no_slope`: a
+// boulder, a crown's leaves) is lit by its own face at every size: it has no
+// slope to be lit by, and the crowns' tops darkened far leaves by a quarter.
+// The slope's normal is `ground` when given (a
 // nearby sample's), else the world's (`face_rule`, `face_lit`: the leaf's
 // stored slope, then the column tops), the one a ray's hit takes: the
 // screen and the rays light a hit by one description of its slope.
@@ -1749,6 +1763,10 @@ fn face_rule(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, position: vec3<f3
     // shadows, and leaves' sun rays skipped the leaves around them (canopy
     // speckle).
     let stored = leaf_ground(slot, cell, c);
+    if dot(stored, stored) == 0.0 && of_no_slope(slot, cell) {
+        out.coarse = 0.0;
+        return out;
+    }
     out.step = dot(stored, stored) > 0.0 && !solid_near(slot, key, cell + vec3<i32>(0, 0, 1));
     if !out.step && out.coarse == 0.0 { return out; }
     out.done = false;
