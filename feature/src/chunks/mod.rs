@@ -653,7 +653,8 @@ const PAGES_SETTLE_FRAMES: u64 = 180;
 struct FaceEye {
     /// For each index, in the plane of its axis and the face's normal: the
     /// cosine and the sine of the eye's angle from the normal, its distance
-    /// from the centre line, and where in its cell it is.
+    /// from the centre line (from behind the face, its negative at the
+    /// angle through that line), and where in its cell it is.
     index: [[f32; 4]; 2],
     /// Its cell; where in its layer (f32 bits).
     cell: [i32; 4],
@@ -680,10 +681,15 @@ impl FaceEye {
                     [1.0, 0.0, 0.0],
                 )
             } else {
-                let angle = across.atan2(normal);
+                // Behind the face, from the direction through the centre
+                // line: its cells are then within three eighths of a turn
+                // of the eye's, never half a turn off on either side, where
+                // the shader's angle from it would jump by a whole one.
+                let side = if normal < 0.0 { -1.0 } else { 1.0 };
+                let angle = (side * across).atan2(side * normal);
                 (
                     grid.index_of_angle(angle),
-                    [angle.cos(), angle.sin(), across.hypot(normal)],
+                    [angle.cos(), angle.sin(), side * across.hypot(normal)],
                 )
             };
             out.cell[axis] = at.floor() as i32;
@@ -853,7 +859,9 @@ impl Eye {
 
 /// Distance from `eye` to the tile's columns between layers `range` (level
 /// cells): to the nearest point when the eye is over the tile's face and
-/// near it ([`Eye::offset`]), else to its centre less its half-diagonal.
+/// near it ([`Eye::offset`]), else to its centre less the farthest of its
+/// corners: a bound never past its nearest point. A face's tiles are skewed,
+/// so their diagonals differ, up to by 1.7 times beside a cube corner.
 fn tile_distance(grid: &Grid, tile: Footprint, range: (i32, i32), eye: &Eye) -> f64 {
     if let Some(offset) = eye.offset(tile, range) {
         return offset.length();
@@ -866,8 +874,13 @@ fn tile_distance(grid: &Grid, tile: Footprint, range: (i32, i32), eye: &Eye) -> 
     let w = f64::from(CHUNK) * s;
     let (k0, k1) = (f64::from(range.0) * s, f64::from(range.1) * s);
     let c = grid.position(tile.face, [i0 + w / 2.0, j0 + w / 2.0, (k0 + k1) / 2.0]);
-    let corner = grid.position(tile.face, [i0, j0, k0]);
-    ((c - eye.position).length() - (corner - c).length()).max(0.0)
+    // Outward ones: the layers' lower corners lie nearer the middle.
+    let corners = [[i0, j0], [i0 + w, j0], [i0, j0 + w], [i0 + w, j0 + w]];
+    let half = corners
+        .map(|[i, j]| (grid.position(tile.face, [i, j, k1]) - c).length())
+        .into_iter()
+        .fold(0.0, f64::max);
+    ((c - eye.position).length() - half).max(0.0)
 }
 
 fn loaded(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -8348,6 +8361,90 @@ mod tests {
             streak = next_streak;
         }
         assert_eq!(bg, vec![1, 2, 3]);
+    }
+
+    /// Every point of a face is at its own index from the eye, wherever the
+    /// eye is: from behind a face, half of it came a whole turn off, and
+    /// showed as bare rock at a moon's limb.
+    #[test]
+    fn a_face_seen_from_behind_it_is_in_its_place() {
+        use super::{FaceEye, Grid};
+        let grid = Grid::new(1_737_400.0, 0.1).unwrap();
+        let cells = f64::from(grid.cells());
+        let delta = std::f64::consts::FRAC_PI_2 / cells;
+        for eye in [
+            DVec3::new(0.0, 5_741_400.0, 100_000.0),
+            DVec3::new(-3.0, 5_741_400.0, -100_000.0),
+            DVec3::new(2_100_000.0, 1_900_000.0, -2_000_000.0),
+        ] {
+            for face in 0..6 {
+                let [n, a, b] = crate::grid::face_axes(face);
+                let on = FaceEye::new(&grid, face, eye);
+                for p in 0..81 {
+                    let index = [p % 9, p / 9].map(|p| cells * f64::from(p) / 8.0);
+                    let ground = grid.position(face, [index[0], index[1], 0.0]);
+                    // As `grid_ray` and `grid_at` find it.
+                    let org = ground - eye;
+                    for (axis, along) in [a, b].into_iter().enumerate() {
+                        let [c, s, r, frac] = on.index[axis].map(f64::from);
+                        let (o, normal) = (org.dot(along), org.dot(n));
+                        let across = o * c - normal * s;
+                        let angle = across.atan2(r + o * s + normal * c);
+                        let at = f64::from(on.cell[axis]) + frac + angle / delta;
+                        let off = (at - index[axis]).abs() / cells;
+                        assert!(off < 1e-6, "face {face} {eye:?}: {at} for {}", index[axis]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A tile is never thought farther than its nearest point, or ground
+    /// before the horizon passes for ground behind it: a tile's first corner
+    /// may be nearer its middle than the others.
+    #[test]
+    fn a_tile_is_never_thought_farther_than_it_is() {
+        use super::{Footprint, Grid, CHUNK};
+        let grid = Grid::new(1_737_400.0, 0.1).unwrap();
+        let cells = f64::from(grid.cells());
+        let top = (cells / f64::from(CHUNK)).log2().ceil() as u32;
+        let range = |level: u32| (-(20_000 >> level) - 1, (20_000 >> level) + 1);
+        for eye in [
+            DVec3::new(0.0, 5_741_400.0, 100_000.0),
+            DVec3::new(2_100_000.0, 1_900_000.0, -2_000_000.0),
+            DVec3::new(-1_800_000.0, 30_000.0, 10_000.0),
+        ] {
+            let eye = super::Eye::new(&grid, eye);
+            for level in [top - 1, top - 2, top - 4] {
+                let s = f64::from(1u32 << level);
+                let w = f64::from(CHUNK) * s;
+                let tiles = (cells / w).ceil() as i32;
+                for n in 0..tiles * tiles * 6 {
+                    let tile = Footprint {
+                        volume: 0,
+                        face: (n / (tiles * tiles)) as u8,
+                        level,
+                        cx: n % tiles,
+                        cy: n / tiles % tiles,
+                    };
+                    let (lo, hi) = range(level);
+                    let nearest = (0..17 * 17 * 2)
+                        .map(|p| {
+                            let at = |c: i32, p: i32| {
+                                (f64::from(c) * w + w * f64::from(p) / 16.0).min(cells)
+                            };
+                            let k = if p < 17 * 17 { lo } else { hi };
+                            let (i, j) = (at(tile.cx, p % 17), at(tile.cy, p / 17 % 17));
+                            let point = grid.position(tile.face, [i, j, f64::from(k) * s]);
+                            (point - eye.position).length()
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let thought = super::tile_distance(&grid, tile, (lo, hi), &eye);
+                    // The near frame's own error: 1 % at its reach.
+                    assert!(thought <= nearest * 1.02, "{tile:?}: {thought} > {nearest}");
+                }
+            }
+        }
     }
 
     #[test]

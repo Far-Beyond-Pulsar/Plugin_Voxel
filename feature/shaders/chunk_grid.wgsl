@@ -24,8 +24,10 @@ const PLANE_FACE: i32 = 2;
 
 // The eye on one face's grid (`FaceEye` of chunks/mod.rs). For each index,
 // in the plane of its axis and the face's normal: the cosine and the sine of
-// the eye's angle from the normal, its distance from the centre line, and
-// where in its cell it is (cells, [0, 1)); a plane's: only the last.
+// the eye's angle from the normal, its distance from the centre line (from
+// behind the face, its negative at the angle through that line: the face's
+// cells are then never half a turn from it), and where in its cell it is
+// (cells, [0, 1)); a plane's: only the last.
 struct FaceEye {
     i: vec4<f32>,
     j: vec4<f32>,

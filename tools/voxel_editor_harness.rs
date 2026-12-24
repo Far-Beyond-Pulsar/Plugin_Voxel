@@ -22,6 +22,8 @@
 //! - `view:<height m>:<pitch deg>[:<yaw deg>]`: the camera that high above
 //!   the ground below the level's camera, settled, captured
 //!   (`view_<n>.png`).
+//! - `from:<x>:<y>:<z>:<pitch deg>[:<yaw deg>]`: the camera at a place of the
+//!   world, as the editor states it, settled, captured (`from_<n>.png`).
 //! - `fly:<metres>:<seconds>[:<frames>]`: fly forward that far at the
 //!   camera's height, capturing every second or every that many frames
 //!   (`fly_<n>_<t>.png`), then settle and capture.
@@ -817,6 +819,16 @@ fn main() {
                 let times = h.settle(20_000);
                 h.report(&format!("view {height} m pitch {pitch}"), &times);
                 h.capture(&format!("view_{n}"));
+            }
+            "from" => {
+                h.renderer.editor_mailbox().queue_camera(EditorCameraState {
+                    position: [1, 2, 3].map(|i| number(i, 0.0)),
+                    yaw: number(5, 0.0).to_radians() as f32,
+                    pitch: number(4, 0.0).to_radians() as f32,
+                });
+                let times = h.settle(20_000);
+                h.report("from", &times);
+                h.capture(&format!("from_{n}"));
             }
             "fly" => {
                 let (metres, seconds) = (number(1, 200.0), number(2, 4.0));
