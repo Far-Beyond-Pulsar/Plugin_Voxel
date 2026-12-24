@@ -435,7 +435,8 @@ struct DrawParams {
     /// way across a base chunk bends ([`bend`]); a base cell's angle.
     planet: [f32; 4],
     /// x: the octree's coarsest level; y: nodes fading; z: the chunk over
-    /// an eye under the ground.
+    /// an eye under the ground; w: how many pixels the cut lets a cell cover
+    /// (f32 bits).
     cut: [u32; 4],
     /// x: the sky rays' reach (m) with GI probes, else 0; y: the sun's
     /// angular radius (radians); z: the cosine of the atmosphere's
@@ -5494,7 +5495,7 @@ impl ChunkWorld {
                     Some(g) if v.ortho.is_none() => self.eye_chunk(g, eye),
                     _ => u32::MAX,
                 },
-                0,
+                ((self.config.plan.lod_pixels * self.plan_made.2.max(1.0)) as f32).to_bits(),
             ],
             // A camera's pixels' sky rays (`set_sky_reach`).
             sky: [

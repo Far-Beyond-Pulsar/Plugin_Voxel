@@ -246,7 +246,7 @@ fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>
     var roughness = material.roughness_metallic.x;
     var metallic = clamp(material.roughness_metallic.y, 0.0, 1.0);
     var occlusion = 1.0;
-    if scene_texture_valid(material.tex_roughness) {
+    if scene_texture_here(material.tex_roughness) {
         // Occlusion-roughness-metallic packing: roughness is green, metallic is blue.
         let orm = scene_sample(material.tex_roughness, uv, tile_px);
         roughness *= orm.g;
@@ -257,7 +257,7 @@ fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>
         occlusion = scene_sample(material.tex_occlusion, uv, tile_px).r;
     }
     var normal = vec3<f32>(0.0, 0.0, 1.0);
-    if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && scene_texture_valid(material.tex_normal) {
+    if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && scene_texture_here(material.tex_normal) {
         let slot = material.tex_normal;
         let n = scene_sample(slot, uv, tile_px).rgb * 2.0 - 1.0;
         normal = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n / max(length(n), 1e-4), detail));
