@@ -83,6 +83,7 @@ impl SunOcclusion {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Self {
             params_ring: params_ring(device, sun_pages::MAX_VIEWS as u64),
@@ -187,6 +188,7 @@ impl OrthoTargets {
                 format,
                 usage: usage | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let a = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -323,6 +325,7 @@ impl Targets {
                 format,
                 usage: usage | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let a = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -377,6 +380,7 @@ impl Targets {
                 format: wgpu::TextureFormat::Rg32Float,
                 usage: s,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             }),
         }
     }
@@ -400,6 +404,7 @@ impl Targets {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: s | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         true
     }

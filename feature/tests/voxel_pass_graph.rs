@@ -202,6 +202,7 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
 
@@ -380,6 +381,7 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         renderer
@@ -566,6 +568,7 @@ fn editor_on(
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     Some(Editor {
         device,
@@ -860,6 +863,7 @@ fn atmosphere_follows_the_world_eye_and_sun_through_resize() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let (eye, forward, up, _) = cases[1];
     let camera = Camera::perspective_look_to(
