@@ -168,15 +168,18 @@ fn pixels_show_the_voxels_their_rays_meet() {
     let mut frame = rocks();
     let eye = Vec3::new(1.0, 2.0, 3.0);
     let camera = camera(eye);
-    let mut bodies = BodyWorld::new(&gpu.device, helio_core::ViewDescription::PRIMARY);
+    let mut bodies = BodyWorld::new(Programs::new(
+        &gpu.device,
+        helio_core::ViewDescription::PRIMARY,
+    ));
     world(&gpu, &frame, &camera, 1, &mut bodies);
     // One moves for the next frame.
     frame.bodies[1].position.x += 0.5;
     world(&gpu, &frame, &camera, 2, &mut bodies);
     assert!(bodies.storage.settled());
-    bodies.want(Program::Draw);
-    bodies.programs[&Program::Draw].wait().unwrap();
-    let Some(Pipelines::Draw([outside, inside])) = bodies.ready(Program::Draw) else {
+    bodies.programs.want(Program::Draw);
+    bodies.programs.compiled[&Program::Draw].wait().unwrap();
+    let Some(Pipelines::Draw([outside, inside])) = bodies.programs.ready(Program::Draw) else {
         panic!("no draw programs");
     };
     let texture = |format| {
@@ -304,8 +307,11 @@ fn every_program_compiles_beside_the_scenes_textures() {
     let Some(gpu) = gpu_with(helio_core::TEXTURE_BINDING_ARRAYS) else {
         return;
     };
-    let mut bodies = BodyWorld::new(&gpu.device, helio_core::ViewDescription::default());
-    if bodies.scene.is_none() {
+    let mut bodies = BodyWorld::new(Programs::new(
+        &gpu.device,
+        helio_core::ViewDescription::default(),
+    ));
+    if bodies.programs.scene.is_none() {
         eprintln!("GPU_VALIDATION_SKIPPED: no binding arrays");
         return;
     }
@@ -316,11 +322,34 @@ fn every_program_compiles_beside_the_scenes_textures() {
         Program::SurfaceDiffuse,
         Program::SurfaceFull,
     ] {
-        bodies.want(program);
-        if let Err(error) = bodies.programs[&program].wait() {
+        bodies.programs.want(program);
+        if let Err(error) = bodies.programs.compiled[&program].wait() {
             panic!("{program:?}: {error}");
         }
     }
+}
+
+/// A scene without a body for a frame lets the bodies go and not their
+/// programs: the next body is drawn with those.
+#[test]
+fn programs_outlive_the_bodies() {
+    let Some(gpu) = gpu() else { return };
+    let view = helio_core::ViewDescription::PRIMARY;
+    let mut shared = Shared::default();
+    shared
+        .world(&gpu.device, view)
+        .programs
+        .want(Program::Nearest);
+    let started = |shared: &mut Shared| {
+        let programs = &shared.world(&gpu.device, view).programs;
+        std::ptr::from_ref(programs.compiled[&Program::Nearest].wait().unwrap())
+    };
+    let first = started(&mut shared);
+    shared.clear();
+    assert!(shared.world.is_none() && shared.idle.is_some());
+    shared.clear();
+    assert_eq!(started(&mut shared), first);
+    assert!(shared.idle.is_none());
 }
 
 #[test]
@@ -329,7 +358,10 @@ fn rays_meet_the_voxels() {
     let Some(gpu) = gpu() else { return };
     let frame = rocks();
     let camera = camera(Vec3::ZERO);
-    let mut bodies = BodyWorld::new(&gpu.device, helio_core::ViewDescription::PRIMARY);
+    let mut bodies = BodyWorld::new(Programs::new(
+        &gpu.device,
+        helio_core::ViewDescription::PRIMARY,
+    ));
     world(&gpu, &frame, &camera, 1, &mut bodies);
     let random = |i: u32, k: u32| {
         let h = (i * 7 + k).wrapping_mul(2654435761);
@@ -391,9 +423,9 @@ fn rays_meet_the_voxels() {
         (Program::SurfaceFull, &nearest),
         (Program::Occlusion, &occluded),
     ] {
-        bodies.want(program);
-        bodies.programs[&program].wait().unwrap();
-        let Some(Pipelines::Rays(pipeline)) = bodies.ready(program) else {
+        bodies.programs.want(program);
+        bodies.programs.compiled[&program].wait().unwrap();
+        let Some(Pipelines::Rays(pipeline)) = bodies.programs.ready(program) else {
             panic!("no ray program");
         };
         let shades = program == Program::SurfaceFull;
@@ -411,7 +443,7 @@ fn rays_meet_the_voxels() {
             .collect();
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &bodies.layouts.stream[usize::from(shades)],
+            layout: &bodies.programs.layouts.stream[usize::from(shades)],
             entries: &entries,
         });
         let mut pass = encoder.begin_compute_pass(&Default::default());

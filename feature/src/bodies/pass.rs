@@ -100,10 +100,13 @@ impl RenderPass for BodiesPass {
         if previous.view != self.view {
             return false;
         }
-        let world = previous.shared.lock().world.take();
-        let inherited = world.is_some();
-        self.shared.lock().world = world;
-        inherited
+        let (world, idle) = {
+            let mut previous = previous.shared.lock();
+            (previous.world.take(), previous.idle.take())
+        };
+        let mut shared = self.shared.lock();
+        (shared.world, shared.idle) = (world, idle);
+        shared.world.is_some()
     }
 
     fn render_pass_descriptor<'a>(
@@ -123,15 +126,14 @@ impl RenderPass for BodiesPass {
             .payload(&VOXEL_BODIES)
             .filter(|f| !f.is_empty());
         let Some(frame) = frame else {
-            shared.world = None;
+            shared.clear();
             return Ok(());
         };
-        let world = shared
-            .world
-            .get_or_insert_with(|| BodyWorld::new(ctx.device, self.view));
-        world.want(Program::Draw);
-        for program in &shared.wanted {
-            world.want(*program);
+        let wanted = shared.wanted.clone();
+        let world = shared.world(ctx.device, self.view);
+        world.programs.want(Program::Draw);
+        for program in wanted {
+            world.programs.want(program);
         }
         world.update(
             ctx.queue,
@@ -153,13 +155,14 @@ impl RenderPass for BodiesPass {
         let Some(world) = shared.world.as_ref().filter(|w| !w.draws.is_empty()) else {
             return Ok(());
         };
-        let Some(Pipelines::Draw([outside, inside])) = world.ready(Program::Draw) else {
+        let Some(Pipelines::Draw([outside, inside])) = world.programs.ready(Program::Draw) else {
             return Ok(());
         };
         // With texture binding arrays the programs read the scene's
         // materials: without them there is nothing to bind.
-        let materials = world.scene.as_ref().map(|s| {
-            scene::scene_materials(ctx).and_then(|i| s.bind(&world.device, &world.cache, i))
+        let materials = world.programs.scene.as_ref().map(|s| {
+            scene::scene_materials(ctx)
+                .and_then(|i| s.bind(&world.programs.device, &world.cache, i))
         });
         let materials = match materials {
             Some(None) => return Ok(()),
@@ -281,15 +284,17 @@ impl RenderPass for BodyRayPass {
             (_, SurfaceDetail::Diffuse) => Some(Program::SurfaceDiffuse),
             (_, SurfaceDetail::Full) => Some(Program::SurfaceFull),
         };
-        let compiled = surface.is_none_or(|p| world.ready(p).is_some());
-        let (Some(Pipelines::Rays(pipeline)), true) = (world.ready(self.program), compiled) else {
+        let compiled = surface.is_none_or(|p| world.programs.ready(p).is_some());
+        let (Some(Pipelines::Rays(pipeline)), true) =
+            (world.programs.ready(self.program), compiled)
+        else {
             self.answers.short();
             return Ok(());
         };
-        let materials = match (&world.scene, self.program) {
+        let materials = match (&world.programs.scene, self.program) {
             (Some(s), Program::SurfaceFull) => {
                 let bound = scene::scene_materials(ctx)
-                    .and_then(|i| s.bind(&world.device, &world.cache, i));
+                    .and_then(|i| s.bind(&world.programs.device, &world.cache, i));
                 let Some(bound) = bound else {
                     return Ok(());
                 };
@@ -325,7 +330,7 @@ impl RenderPass for BodyRayPass {
             ctx.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("voxel body rays"),
-                layout: &world.layouts.stream[usize::from(shades)],
+                layout: &world.programs.layouts.stream[usize::from(shades)],
                 entries: &entries,
             },
         );

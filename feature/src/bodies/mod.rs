@@ -21,7 +21,8 @@
 //!   shapes of those about to ([`BodiesFrame::coming`]): their chunks and the
 //!   programs are there when they come, or a tree would be gone until then.
 //!
-//! A scene without either compiles, holds and records nothing.
+//! A scene without either compiles, holds and records nothing; one that had
+//! some keeps the programs for the next.
 
 mod bvh;
 mod pass;
@@ -202,18 +203,23 @@ struct Layouts {
     stream: [wgpu::BindGroupLayout; 2],
 }
 
-/// The bodies of a graph's frame on the GPU: written by the G-buffer pass,
-/// read by it and the ray passes.
-struct BodyWorld {
+/// What bodies are drawn and traced with, compiled once for a view.
+struct Programs {
     device: wgpu::Device,
+    view: helio_core::ViewDescription,
     layouts: Arc<Layouts>,
     /// The programs' modules, each made by the first that compiles: without the
     /// scene materials' textures, and with them.
     modules: [Arc<std::sync::OnceLock<wgpu::ShaderModule>>; 2],
     scene: Option<scene::SceneState>,
+    compiled: FxHashMap<Program, Compiling<Pipelines>>,
+}
+
+/// The bodies of a graph's frame on the GPU: written by the G-buffer pass,
+/// read by it and the ray passes.
+struct BodyWorld {
+    programs: Programs,
     cache: GpuCache,
-    view: helio_core::ViewDescription,
-    programs: FxHashMap<Program, Compiling<Pipelines>>,
     storage: Storage,
     bodies: Table,
     nodes: Table,
@@ -235,8 +241,32 @@ pub struct SharedBodies(Arc<Mutex<Shared>>);
 #[derive(Default)]
 struct Shared {
     world: Option<BodyWorld>,
+    /// The programs of the last world, while there is none: a scene may have
+    /// no body for a frame (a level that starts playing), or until one breaks off.
+    idle: Option<Programs>,
     /// The ray programs the graph's streams need.
     wanted: Vec<Program>,
+}
+
+impl Shared {
+    /// Lets the bodies go, and keeps their programs.
+    fn clear(&mut self) {
+        if let Some(world) = self.world.take() {
+            self.idle = Some(world.programs);
+        }
+    }
+
+    /// The bodies, made if there are none.
+    fn world(
+        &mut self,
+        device: &wgpu::Device,
+        view: helio_core::ViewDescription,
+    ) -> &mut BodyWorld {
+        let idle = &mut self.idle;
+        self.world.get_or_insert_with(|| {
+            BodyWorld::new(idle.take().unwrap_or_else(|| Programs::new(device, view)))
+        })
+    }
 }
 
 impl SharedBodies {
@@ -259,7 +289,11 @@ impl SharedBodies {
             chunks: world.storage.held(),
             bytes: world.storage.bytes(),
             settled: world.storage.settled()
-                && world.programs.values().all(|p| p.ready().is_some()),
+                && world
+                    .programs
+                    .compiled
+                    .values()
+                    .all(|p| p.ready().is_some()),
         }
     }
 }
@@ -298,15 +332,11 @@ fn level_for(voxel: f32, pixel: f32, levels: u32, finest: u32) -> f32 {
 }
 
 impl BodyWorld {
-    fn new(device: &wgpu::Device, view: helio_core::ViewDescription) -> Self {
+    fn new(programs: Programs) -> Self {
+        let device = &programs.device.clone();
         Self {
-            device: device.clone(),
-            layouts: Arc::new(Layouts::new(device)),
-            modules: Default::default(),
-            scene: scene::SceneState::new(device),
+            programs,
             cache: GpuCache::new(),
-            view,
-            programs: FxHashMap::default(),
             storage: Storage::new(device),
             bodies: Table::new(device, "voxel bodies", 4096),
             nodes: Table::new(device, "voxel body boxes", 4096),
@@ -330,7 +360,7 @@ impl BodyWorld {
         });
         let shapes = shapes.chain(&frame.coming);
         self.storage
-            .sync(&self.device, queue, shapes, view.frame, all);
+            .sync(&self.programs.device, queue, shapes, view.frame, all);
         self.sync_looks(&frame.looks);
 
         let camera = view.camera;
@@ -472,12 +502,12 @@ impl BodyWorld {
         let rows: Vec<GpuBody> = placed.iter().map(|p| p.row).collect();
         let boxes: Vec<[Vec3; 2]> = placed.iter().map(|p| p.bounds).collect();
         let nodes = bvh::build(&boxes);
-        let mut regrown = self
-            .bodies
-            .write(&self.device, queue, bytemuck::cast_slice(&rows));
+        let mut regrown =
+            self.bodies
+                .write(&self.programs.device, queue, bytemuck::cast_slice(&rows));
         regrown |= self
             .nodes
-            .write(&self.device, queue, bytemuck::cast_slice(&nodes));
+            .write(&self.programs.device, queue, bytemuck::cast_slice(&nodes));
         if regrown {
             self.bound = None;
         }
@@ -516,14 +546,15 @@ impl BodyWorld {
             );
             let made = Look {
                 of: look.clone(),
-                materials: self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                materials: self.programs.device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
                         label: Some("voxel body materials"),
                         contents: bytemuck::bytes_of(&*table),
                         usage: wgpu::BufferUsages::UNIFORM,
-                    }),
+                    },
+                ),
                 frame: self
+                    .programs
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("voxel body look"),
@@ -566,46 +597,17 @@ impl BodyWorld {
             })
             .collect();
             entries.extend(self.storage.entries());
-            look.group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("voxel bodies"),
-                layout: &self.layouts.bodies,
-                entries: &entries,
-            }));
+            look.group = Some(
+                self.programs
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("voxel bodies"),
+                        layout: &self.programs.layouts.bodies,
+                        entries: &entries,
+                    }),
+            );
         }
         self.bound = Some(bound);
-    }
-
-    /// Starts compiling `program` if nothing has.
-    fn want(&mut self, program: Program) {
-        if self.programs.contains_key(&program) {
-            return;
-        }
-        // Only what shows the scene's textures names their groups.
-        let scene = self.scene.as_ref().filter(|_| program.textured());
-        let module = self.modules[usize::from(scene.is_some())].clone();
-        let layouts = self.layouts.clone();
-        let scene = scene.map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
-        let view = self.view;
-        let label = format!("voxel bodies {program:?}");
-        self.programs.insert(
-            program,
-            Compiling::start(&self.device, label, move |device| {
-                let module = module.get_or_init(|| {
-                    let early = device
-                        .features()
-                        .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
-                    let mut source = draw_source(early);
-                    if let Some((_, _, capacity)) = &scene {
-                        source = scene::scene_source(&source, *capacity);
-                    }
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("voxel bodies"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    })
-                });
-                program.build(device, module, &layouts, scene.as_ref(), view)
-            }),
-        );
     }
 
     /// Records the draws of the bodies in view with `pipelines` (the boxes'
@@ -629,9 +631,55 @@ impl BodyWorld {
             pass.draw(0..36, draw.first..draw.end);
         }
     }
+}
+
+impl Programs {
+    fn new(device: &wgpu::Device, view: helio_core::ViewDescription) -> Self {
+        Self {
+            device: device.clone(),
+            view,
+            layouts: Arc::new(Layouts::new(device)),
+            modules: Default::default(),
+            scene: scene::SceneState::new(device),
+            compiled: FxHashMap::default(),
+        }
+    }
+
+    /// Starts compiling `program` if nothing has.
+    fn want(&mut self, program: Program) {
+        if self.compiled.contains_key(&program) {
+            return;
+        }
+        // Only what shows the scene's textures names their groups.
+        let scene = self.scene.as_ref().filter(|_| program.textured());
+        let module = self.modules[usize::from(scene.is_some())].clone();
+        let layouts = self.layouts.clone();
+        let scene = scene.map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
+        let view = self.view;
+        let label = format!("voxel bodies {program:?}");
+        self.compiled.insert(
+            program,
+            Compiling::start(&self.device, label, move |device| {
+                let module = module.get_or_init(|| {
+                    let early = device
+                        .features()
+                        .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+                    let mut source = draw_source(early);
+                    if let Some((_, _, capacity)) = &scene {
+                        source = scene::scene_source(&source, *capacity);
+                    }
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("voxel bodies"),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    })
+                });
+                program.build(device, module, &layouts, scene.as_ref(), view)
+            }),
+        );
+    }
 
     fn ready(&self, program: Program) -> Option<&Pipelines> {
-        self.programs.get(&program)?.ready()
+        self.compiled.get(&program)?.ready()
     }
 }
 
