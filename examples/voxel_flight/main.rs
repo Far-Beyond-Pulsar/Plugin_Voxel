@@ -379,6 +379,7 @@ impl Flight {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Self {
             device,
@@ -1163,7 +1164,7 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
         // Two frames in flight at most.
         if pending.len() > 2 {
             let _ = flight.device.poll(wgpu::PollType::Wait {
-                submission_index: pending.pop_front(),
+                submission_index: pending.pop_front().flatten(),
                 timeout: None,
             });
         }
@@ -2890,7 +2891,7 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         world.submitted();
         if pending.len() > 2 {
             let _ = flight.device.poll(wgpu::PollType::Wait {
-                submission_index: pending.pop_front(),
+                submission_index: pending.pop_front().flatten(),
                 timeout: None,
             });
         }

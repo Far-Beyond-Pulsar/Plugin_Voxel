@@ -227,6 +227,7 @@ impl SceneState {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Some(Self {
             layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

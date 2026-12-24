@@ -18,7 +18,7 @@ rustc-hash = "2.1"
 rayon = "1.12"
 # Host settings (`ResidencyConfig::from_settings`).
 helio-settings = { workspace = true }
-wgpu = { version = "30.0.1" }
+wgpu = { version = "31" }
 helio-core = { workspace = true }
 # Its planners' threads and pipeline compiles run on the host's task system.
 helio-tasks = { workspace = true }
@@ -43,7 +43,7 @@ helio-pass-mesh-rays = { workspace = true }
 pollster = "0.4"
 # examples/shader_stats.rs: driver statistics of the compute pipelines.
 ash = "0.38"
-naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 # The terrain in Helio's presets, as an engine adds it (tests/presets.rs,
 # voxel_pass_graph.rs, foliage_on_voxels.rs, clouds.rs); dev-only: a feature
 # crate depends on Helio core and other plugins' api crates only.

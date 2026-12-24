@@ -196,6 +196,7 @@ fn pixels_show_the_voxels_their_rays_meet() {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let targets = helio_frame_api::gbuffer::color_targets().map(|t| texture(t.unwrap().format));
