@@ -132,30 +132,74 @@ struct SceneFace {
     row: u32,
     uv: vec2<f32>,
     tile_px: f32,
+    turned: vec2<f32>, // -1: the texture is mirrored along that axis there
+}
+
+// The patch of ground around base cell `c` of a face (its two indices): a
+// number that every cell nearest to the same one of a grid's jittered points,
+// `size` cells apart, has in common. The borders between patches run along
+// cells' edges.
+fn ground_patch(c: vec2<i32>, size: i32, face: u32) -> u32 {
+    let within = ((c % size) + size) % size;
+    let q = (c - within) / size;
+    let at = (vec2<f32>(within) + 0.5) / f32(size);
+    let first = q - select(vec2<i32>(0), vec2<i32>(1), at < vec2<f32>(0.5));
+    var nearest = 1e9;
+    var found = 0u;
+    for (var n = 0; n < 4; n++) {
+        let p = first + vec2<i32>(n & 1, n >> 1u);
+        let h = patch_hash(vec3<u32>(bitcast<vec2<u32>>(p), face));
+        let point = vec2<f32>(p - q) + 0.15 + 0.7 * vec2<f32>(vec2<u32>(h, h >> 8u) & vec2<u32>(255u)) / 255.0;
+        let away = dot(point - at, point - at);
+        if away < nearest {
+            nearest = away;
+            found = h;
+        }
+    }
+    return found;
+}
+
+fn patch_hash(p: vec3<u32>) -> u32 {
+    var h = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return h ^ (h >> 16u);
 }
 
 fn voxel_scene_face(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) -> SceneFace {
     let row = voxel_materials.faces[material_slot(m)].face[face].row;
     if row == MATERIAL_NO_TEXTURE || row >= arrayLength(&scene_materials) {
-        return SceneFace(MATERIAL_NO_TEXTURE, vec2<f32>(0.0), 0.0);
+        return SceneFace(MATERIAL_NO_TEXTURE, vec2<f32>(0.0), 0.0, vec2<f32>(1.0));
     }
     let tile_m = voxel_materials.faces[material_slot(m)].tile_m;
     let tile = max(i32(round(tile_m / params.planet.y)), 1);
     let span = f32(1u << min(level, 15u));
     let base = cell << vec3<u32>(min(level, 15u));
     // u along the face's first index, v down its second (down a side).
-    var uv = vec2<f32>(tile_coord(base.x, in_cell.x, span, tile), tile_coord(base.y, in_cell.y, span, tile));
+    var along = base.xy;
+    var in_face = in_cell.xy;
     if axis == 0u {
-        uv = vec2<f32>(tile_coord(base.y, in_cell.y, span, tile), 1.0 - tile_coord(base.z, in_cell.z, span, tile));
+        along = base.yz;
+        in_face = in_cell.yz;
     } else if axis == 1u {
-        uv = vec2<f32>(tile_coord(base.x, in_cell.x, span, tile), 1.0 - tile_coord(base.z, in_cell.z, span, tile));
+        along = base.xz;
+        in_face = in_cell.xz;
     }
-    uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.99999));
+    var turned = vec2<f32>(1.0);
+    if voxel_materials.faces[material_slot(m)].scatter != 0u && tile >= 4 {
+        let which = ground_patch(along + vec2<i32>(in_face * span), tile / 2, face);
+        turned = select(vec2<f32>(1.0), vec2<f32>(-1.0), (vec2<u32>(which >> 16u, which >> 17u) & vec2<u32>(1u)) != vec2<u32>(0u));
+        // Whole cells further on: the texture's place stays exact.
+        along = along % tile + vec2<i32>(vec2<u32>(which >> 18u, which >> 25u) & vec2<u32>(127u)) * tile / 128;
+    }
+    var uv = vec2<f32>(tile_coord(along.x, in_face.x, span, tile), tile_coord(along.y, in_face.y, span, tile));
+    if axis != 2u { uv.y = 1.0 - uv.y; }
+    uv = clamp(select(uv, 1.0 - uv, turned < vec2<f32>(0.0)), vec2<f32>(0.0), vec2<f32>(0.99999));
     // A texture's pixels on screen; a texel a half pixel wide (not a whole
     // one): TSR averages the jittered samples, so the detail the mip would
     // have averaged away is rebuilt.
     let tile_px = f32(tile) * params.planet.y / max(pixel_m, 1e-6);
-    return SceneFace(row, uv, tile_px);
+    return SceneFace(row, uv, tile_px, turned);
 }
 
 // A tile this wide on the screen shows none of its texture but the mean, one
@@ -217,6 +261,7 @@ fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>
         let slot = material.tex_normal;
         let n = scene_sample(slot, uv, tile_px).rgb * 2.0 - 1.0;
         normal = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n / max(length(n), 1e-4), detail));
+        normal = vec3<f32>(normal.xy * shown.turned, normal.z);
         // The spread of the normals under the pixel's whole footprint, along
         // its longer side (not the half pixel the direction is sampled at):
         // the mip whose texels are that long.

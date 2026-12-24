@@ -90,6 +90,10 @@ pub struct MaterialTextures {
     /// across voxels, so a world of small voxels shows its surfaces at
     /// their size, not a texture a voxel.
     pub tile_m: f32,
+    /// Whether patches of the ground about half a texture wide each show
+    /// another part of it, so its marks do not repeat in rows. Not for what
+    /// has a pattern of its own (planks, bricks).
+    pub scatter: bool,
 }
 
 /// A volume owner's questions about the drawn world, published with every
