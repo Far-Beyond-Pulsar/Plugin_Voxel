@@ -4642,9 +4642,19 @@ impl ChunkWorld {
                 .chain(finer.iter().map(|k| (k, true)))
             {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
+                    // Refined, a face moves by its cell at most, but where
+                    // a forest's canopy becomes its trees.
+                    let off = if refined {
+                        let voxel = vol.grid.voxel_size();
+                        let canopy = vol.features.canopy_refined(key.level.into());
+                        voxel * f64::from(key.level).exp2().max(f64::from(canopy))
+                    } else {
+                        f64::INFINITY
+                    };
                     let b = sun_pages::ChangedBox {
                         volume: key.volume,
                         local: node_box(&vol.grid, *key),
+                        off,
                     };
                     if refined {
                         self.occluder_refined.push(b);

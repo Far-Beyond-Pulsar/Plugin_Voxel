@@ -62,6 +62,12 @@ const JUMP: f64 = 0.05;
 /// How far another volume may move past an epoch's before the pages under it
 /// are traced again (finest texels): under one, no page shows it.
 const STILL: f64 = 0.5;
+/// Texels of a page the ground may lie off what the page was traced through
+/// before rays walk rather than read it: a few are within a read's bias, and
+/// a page traced through a forest's far canopy, or a cut several levels
+/// coarser, holds the trees and slopes drawn since in its shade (dark patches
+/// with a page's straight edges, in a flight, until the view rested).
+const OFF_TEXELS: f64 = 8.0;
 /// Frames a new epoch may take to replace the last before it is dropped
 /// anyway (pages the atlas cannot hold never complete it).
 const HANDOVER_FRAMES: u64 = 120;
@@ -105,11 +111,14 @@ pub(super) struct Placed {
     pub radius: Option<f64>,
 }
 
-/// A box of a volume whose terrain changed, in the volume's own frame.
+/// A box of a volume whose terrain changed, or is drawn finer, in the volume's
+/// own frame.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChangedBox {
     pub volume: u16,
     pub local: [DVec3; 2],
+    /// How far what is drawn there now may lie from what was (m).
+    pub off: f64,
 }
 
 /// The axes of an epoch's pages: the sun they were traced for (`sun`,
@@ -671,9 +680,10 @@ impl SunPages {
     /// one; a finer page is stale when one of its ancestors is marked (the
     /// region marked is at most a page larger than the box at that level).
     /// Hash lookups only: a settle's thousands of boxes a frame against
-    /// thousands of pages stay well under a millisecond. Those where the
-    /// terrain changed say so in the table until they are
-    /// ([`SUN_OCCLUSION_CHANGED`]), for rays to walk there meanwhile.
+    /// thousands of pages stay well under a millisecond. Those whose ground
+    /// lies more than [`OFF_TEXELS`] off what they hold say so in the table
+    /// until they are ([`SUN_OCCLUSION_CHANGED`]), for rays to walk there
+    /// meanwhile.
     pub fn invalidate(&mut self, boxes: &[ChangedBox], why: Stale) {
         if boxes.is_empty() {
             return;
@@ -689,7 +699,8 @@ impl SunPages {
             for k in e.resident.keys() {
                 held[usize::from(k.level)] = true;
             }
-            let mut marked: FxHashSet<PageKey> = FxHashSet::default();
+            // How far off the ground is there, at most.
+            let mut marked: FxHashMap<PageKey, f64> = FxHashMap::default();
             // The levels some box's marks start at.
             let mut starts = 0u32;
             for b in boxes {
@@ -732,10 +743,12 @@ impl SunPages {
                     let (x1, y1) = ((r[2] / m).floor() as i32, (r[3] / m).floor() as i32);
                     for y in y0..=y1.min(y0 + 1) {
                         for x in x0..=x1.min(x0 + 1) {
-                            marked.insert(PageKey {
+                            let key = PageKey {
                                 level: level as u8,
                                 page: [x, y],
-                            });
+                            };
+                            let off = marked.entry(key).or_insert(b.off);
+                            *off = off.max(b.off);
                         }
                     }
                 }
@@ -748,21 +761,23 @@ impl SunPages {
             // a coarser level some box starts at.
             for (key, &p) in &e.resident {
                 let k = usize::from(key.level);
-                let hit = std::iter::once(k)
+                let off = std::iter::once(k)
                     .chain((k + 1..LEVELS).filter(|&l| starts >> l & 1 == 1))
-                    .any(|l| {
+                    .filter_map(|l| {
                         let up = (l - k) as u32;
-                        marked.contains(&PageKey {
+                        marked.get(&PageKey {
                             level: l as u8,
                             page: key.page.map(|c| c >> up),
                         })
-                    });
-                if hit {
+                    })
+                    .copied()
+                    .reduce(f64::max);
+                if let Some(off) = off {
                     let stale = &mut self.physical[p as usize].stale;
                     if why == Stale::Changed || *stale == Stale::No {
                         *stale = why;
                     }
-                    if why == Stale::Changed {
+                    if off > OFF_TEXELS * texel(finest, k) {
                         let i = sun_occlusion_table_index(e.slot, k, key.page);
                         let held = sun_occlusion_entry_physical(self.table[i], key.page);
                         if held == Some(u32::from(p)) {
@@ -1548,6 +1563,7 @@ mod tests {
             &[ChangedBox {
                 volume: 0,
                 local: [eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)],
+                off: f64::INFINITY,
             }],
             Stale::Changed,
         );
@@ -1576,6 +1592,24 @@ mod tests {
         assert!(near.iter().all(|k| told(&pages, k) == stale(k)));
         settle(&mut pages, 0);
         assert!(changed(&pages).is_empty() && !near.iter().any(|k| told(&pages, k)));
+        // Drawn finer, only the pages whose texels are much finer than the
+        // ground moved (a forest's canopy become its trees) say so.
+        let canopy = 12.0;
+        pages.invalidate(
+            &[ChangedBox {
+                volume: 0,
+                local: [eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)],
+                off: canopy,
+            }],
+            Stale::Coarse,
+        );
+        let finest = pages.finest;
+        let wide = |k: &PageKey| texel(finest, usize::from(k.level)) * OFF_TEXELS >= canopy;
+        assert!(over.iter().any(|k| wide(k)) && !over.iter().all(|k| wide(k)));
+        assert!(over.iter().all(|k| told(&pages, k) != wide(k)));
+        assert!(changed(&pages).is_empty());
+        settle(&mut pages, 0);
+        assert!(!near.iter().any(|k| told(&pages, k)));
     }
 
     #[test]
@@ -1641,6 +1675,7 @@ mod tests {
                     vec![ChangedBox {
                         volume: 0,
                         local: [c, c + DVec3::splat(3.0)],
+                        off: f64::INFINITY,
                     }]
                 } else {
                     Vec::new()
@@ -1648,6 +1683,7 @@ mod tests {
                 refined: vec![ChangedBox {
                     volume: 0,
                     local: [c - DVec3::splat(20.0), c + DVec3::splat(6.4)],
+                    off: 0.2,
                 }],
             }
         };
@@ -1763,6 +1799,7 @@ mod tests {
                     ChangedBox {
                         volume: 0,
                         local: [c, c + DVec3::splat(6.4)],
+                        off: 0.2,
                     }
                 })
                 .collect();
