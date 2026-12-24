@@ -465,7 +465,12 @@ impl Harness {
         );
     }
 
-    /// The chunk pass's `name=value` from its diagnostics (NaN: none).
+    /// A GPU time (ms) of the chunk pass's diagnostics (`name=Some(value)`).
+    fn voxel_time(&self, name: &str) -> Option<f64> {
+        let word = self.voxel_word(name);
+        word.strip_prefix("Some(")?.strip_suffix(')')?.parse().ok()
+    }
+
     /// A word of the chunk pass's diagnostics line (`name=word`).
     fn voxel_word(&self, name: &str) -> String {
         let key = format!(" {name}=");
@@ -479,16 +484,9 @@ impl Harness {
             .unwrap_or_default()
     }
 
+    /// The chunk pass's `name=value` from its diagnostics (NaN: none).
     fn voxel_stat(&self, name: &str) -> f64 {
-        let key = format!(" {name}=");
-        self.renderer
-            .diagnostics()
-            .iter()
-            .find_map(|line| {
-                let at = line.find(&key)? + key.len();
-                line[at..].split(' ').next()?.parse().ok()
-            })
-            .unwrap_or(f64::NAN)
+        self.voxel_word(name).parse().unwrap_or(f64::NAN)
     }
 
     /// The editor camera at `position` looking along `forward` (world).
@@ -992,6 +990,9 @@ fn main() {
                 let mut passes: std::collections::BTreeMap<&'static str, (f64, u32)> =
                     Default::default();
                 let mut totals = Vec::new();
+                // The chunk pass's own: its seeds and traces, its shading
+                // normals and sky samples, its sky denoiser.
+                let mut chunks = ["draw_ms", "shade_ms", "denoise_ms"].map(|part| (part, vec![]));
                 let started = Instant::now();
                 let mut k = 0u32;
                 let mut next_memory = 0.0;
@@ -1007,6 +1008,9 @@ fn main() {
                     if t >= next_memory {
                         next_memory += 60.0;
                         h.memory_line(&format!("profile t={t:.0}s frame={k}"));
+                    }
+                    for (part, times) in &mut chunks {
+                        times.extend(h.voxel_time(part));
                     }
                     if let Some((total, by)) = h.renderer.gpu_timings() {
                         totals.push(f64::from(total));
@@ -1033,6 +1037,12 @@ fn main() {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                let of_chunks = chunks.map(|(part, mut times)| {
+                    times.sort_by(f64::total_cmp);
+                    let p50 = times.get(times.len() / 2).copied().unwrap_or(f64::NAN);
+                    format!("{part} {p50:.2}")
+                });
+                println!("HARNESS profile: VoxelChunks p50: {}", of_chunks.join(", "));
             }
             "compare" => {
                 let (pairs, seconds) = (number(1, 5.0) as u32, number(2, 6.0));
