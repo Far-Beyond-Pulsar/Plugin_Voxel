@@ -7,7 +7,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, Tracer, TracerId};
 use helio_frame_api::{gbuffer, FrameNode, Phase};
 
-use super::{BodyWorld, Pipelines, Program, SharedBodies, View, VOXEL_BODIES};
+use super::{Pipelines, Program, SharedBodies, View, VOXEL_BODIES};
 use crate::chunks::scene;
 
 const TARGETS: &[&str] = &[
