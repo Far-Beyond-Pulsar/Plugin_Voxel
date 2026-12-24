@@ -412,3 +412,37 @@ fn what_stands_on_a_post_in_the_falling_level_falls_with_it() {
         assert_eq!(!dug.loose_after(&dig, 1 << 18).is_empty(), falls, "{x}");
     }
 }
+
+/// The house's roof is stairs: every shape the level lists is built with, and
+/// its steps are half a block high.
+#[test]
+fn the_building_level_is_built_of_shaped_blocks() {
+    let (level, _) = level("voxel_building");
+    let (terrain, component) = level
+        .query::<&VoxelTerrainComponent>()
+        .next()
+        .expect("a terrain");
+    let planet = voxel_component::world::terrain_world(&level, terrain).unwrap();
+    let used: std::collections::BTreeSet<u32> = component
+        .edits
+        .iter_from(0)
+        .map(|edit| edit.material)
+        .collect();
+    for entry in &component.block_shapes {
+        assert!(used.contains(&entry.block.0), "{entry:?} is unused");
+        assert_eq!(planet.shapes().of(entry.block.0), entry.shape());
+    }
+    // Down the front of the roof, a quarter of a block apart.
+    let voxel = component.voxel_size;
+    let tops: Vec<f64> = (0..16)
+        .map(|n| {
+            let from = DVec3::new(2.6, 30.0, voxel * (5.125 + 0.25 * f64::from(n)));
+            let hit = planet.raycast(from, DVec3::NEG_Y, 60.0).unwrap();
+            (30.0 - hit.distance) / voxel
+        })
+        .collect();
+    assert!(tops[0] > 9.0, "{tops:?}");
+    for pair in tops.windows(3) {
+        assert!((pair[0] - pair[2] - 0.5).abs() < 1e-3, "{tops:?}");
+    }
+}
