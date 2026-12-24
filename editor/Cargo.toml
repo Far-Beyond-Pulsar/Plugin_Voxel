@@ -12,6 +12,8 @@ name = "voxel_editor"
 voxel_component = { workspace = true }
 helio-pass-voxel-planet = { workspace = true }
 helio_component = { workspace = true }
+# The file a shader-graph material's folder is known by.
+helio-mats = { workspace = true }
 # The property editors' GPUI-typed prims (as helio-component).
 pulsar_reflection = { workspace = true, features = ["prims-gpui"] }
 gpui-ce = { workspace = true }
@@ -25,8 +27,11 @@ ui_common = { workspace = true }
 engine_backend = { workspace = true }
 # Whether this machine writes a shared project's files (`save`).
 engine_fs = { workspace = true }
+engine_state = { workspace = true }
 glam = { workspace = true }
 pulsar_scenedb = { workspace = true }
+# The ground textures' images (`ground_textures`).
+image = { workspace = true, features = ["jpeg", "png"] }
 tracing = { workspace = true }
 profiling = { workspace = true }
 parking_lot = { workspace = true }

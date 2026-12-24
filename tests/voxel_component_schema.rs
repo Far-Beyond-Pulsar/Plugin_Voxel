@@ -7,7 +7,7 @@ use voxel_component::{VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayersCom
 #[test]
 fn voxel_terrain_defaults_and_round_trips_as_scene_component_data() {
     let terrain = VoxelTerrainComponent::default();
-    assert!(terrain.appearance_parameters.is_empty());
+    assert!(terrain.materials.is_empty());
     assert_eq!(terrain.air, voxel_component::VoxelAir::Custom);
     // New terrain rows start as a 4 km plane of Helio's terrain generator.
     assert_eq!(
@@ -29,15 +29,13 @@ fn voxel_terrain_defaults_and_round_trips_as_scene_component_data() {
         .as_object_mut()
         .unwrap()
         .remove("generator_version");
-    older_json
-        .as_object_mut()
-        .unwrap()
-        .remove("appearance_parameters");
+    older_json.as_object_mut().unwrap().remove("materials");
+    older_json.as_object_mut().unwrap().remove("patch_contrast");
     older_json.as_object_mut().unwrap().remove("surface");
     let older: VoxelTerrainComponent = serde_json::from_value(older_json).unwrap();
     // Files without a version use the generator's registered version.
     assert_eq!(older.generator.version, 0);
-    assert!(older.appearance_parameters.is_empty());
+    assert!(older.materials.is_empty() && older.patch_contrast == 1.0);
     // Levels from before smooth ground are blocks, as they were drawn.
     assert_eq!(older.surface, VoxelSurface::Blocks);
 
@@ -73,7 +71,11 @@ fn the_inspector_shows_the_whole_world_description() {
             "air_density",
             "air_tint",
             "air_haze",
-            "appearance_parameters",
+            "materials",
+            "patch_contrast",
+            "voxel_contrast",
+            "edge_darkening",
+            "step_softness",
             "editable"
         ]
     );
@@ -106,7 +108,11 @@ fn voxel_terrain_hydrates_as_a_typed_scenedb_world_row() {
     let mut terrain = VoxelTerrainComponent::default();
     terrain.generator.id = "test.generator".into();
     terrain.seed = 1234;
-    terrain.appearance_parameters = r#"{"detail":[0.6,0.12,0.04,0.0]}"#.into();
+    terrain.materials = vec![voxel_component::VoxelMaterial {
+        texture: voxel_component::VoxelMaterialPath("materials/lava.material".into()),
+        emission: 2.0,
+        ..voxel_component::VoxelMaterial::own(40, "Lava")
+    }];
     let terrain_json = serde_json::to_value(&terrain).unwrap();
     assert!(
         pulsar_world_registry::hydrate_world_component_for_class(
@@ -122,10 +128,7 @@ fn voxel_terrain_hydrates_as_a_typed_scenedb_world_row() {
         .expect("typed SceneDB component");
     assert_eq!(hydrated.generator.id, "test.generator");
     assert_eq!(hydrated.seed, 1234);
-    assert_eq!(
-        hydrated.appearance_parameters,
-        terrain.appearance_parameters
-    );
+    assert_eq!(hydrated.materials, terrain.materials);
 }
 
 /// The layer stack component serializes to the generator's settings JSON:

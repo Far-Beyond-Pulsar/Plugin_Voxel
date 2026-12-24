@@ -99,10 +99,6 @@ fn check(name: &str, world: Preset, flat: bool) {
         "{name}"
     );
     assert!(
-        terrain.appearance_parameters.contains("\"materials\""),
-        "{name}: the look of the features' materials"
-    );
-    assert!(
         terrain.enabled && terrain.editable,
         "{name}: sculpted as it is"
     );

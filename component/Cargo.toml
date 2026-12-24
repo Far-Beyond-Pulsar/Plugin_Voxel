@@ -16,6 +16,7 @@ gpu = [
     "dep:helio",
     "dep:helio-feature-api",
     "dep:helio-pass-voxel-planet",
+    "dep:helio-mats",
     "helio_component/gpu",
     "pulsar_scenedb/gpu",
     "pulsar_scene_model/gpu",
@@ -48,6 +49,8 @@ helio-feature-api = { workspace = true, optional = true }
 helio-settings = { workspace = true }
 # The world builder's thread runs on the host's task system.
 helio-tasks = { workspace = true }
+# The scene materials the ground shows, as the scene's shared instances.
+helio-mats = { workspace = true, features = ["instances"], optional = true }
 # The edits' files beside the level (`edit_files`).
 engine_fs = { workspace = true }
 engine_state = { workspace = true }

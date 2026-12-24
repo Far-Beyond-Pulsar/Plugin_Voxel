@@ -1,5 +1,6 @@
 //! Tool selection, brush setup, size presets, and stroke guidance.
 
+use super::super::state::terrain_materials;
 use super::super::state::{MAX_RADIUS_M, MIN_RADIUS_M, VoxelSculptDomain, VoxelSculptMode as Mode};
 use super::{
     materials_panel::{material_color, material_label},
@@ -278,6 +279,7 @@ impl VoxelSculptPanel {
             .child(reset)
             .into_any_element();
 
+        let materials = terrain_materials(&self.state.read());
         let material = v_flex()
             .gap_2()
             .child(
@@ -288,9 +290,13 @@ impl VoxelSculptPanel {
                         div()
                             .size(px(28.))
                             .rounded(px(4.))
-                            .bg(material_color(brush.material)),
+                            .bg(material_color(&materials, brush.material)),
                     )
-                    .child(div().text_sm().child(material_label(brush.material))),
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(material_label(&materials, brush.material)),
+                    ),
             )
             .child(
                 div()

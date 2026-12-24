@@ -2,6 +2,8 @@
 
 LevelEditor.Terrain.NavigationHint: "Sculpt voxel terrain with the Voxel Sculpt tool. Right and middle mouse navigate the viewport."
 LevelEditor.Terrain.Status: "Terrain · create a voxel world or manage foliage"
+LevelEditor.TerrainPanel.AddTextures: "Add Ground Textures"
+LevelEditor.TerrainPanel.AddTexturesHint: "This world shows textures the project does not have yet. Downloads %{megabytes} MB from Poly Haven (CC0); plain colours until then."
 LevelEditor.TerrainPanel.CreateHint: "Adds the terrain with its sky, sun, haze, ground cover, wind and look, and moves the camera over the ground. Undo removes it."
 LevelEditor.TerrainPanel.InfinitePlane: "Endless plane"
 LevelEditor.TerrainPanel.NoTerrain: "No voxel terrain in this level"

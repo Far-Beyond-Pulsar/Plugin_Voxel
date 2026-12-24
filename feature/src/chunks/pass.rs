@@ -9,7 +9,7 @@ use super::{
     residency, Capacity, CaptureState, CaptureView, ChunkWorld, FrameTimings, LightingConfig,
     ResidencyConfig, UpdateStats, VolumeId,
 };
-use crate::engine::{PlanetFrame, TerrainAppearance, VOXEL_FRAME};
+use crate::engine::{MaterialTextures, PlanetFrame, TerrainAppearance, VolumeFrame, VOXEL_FRAME};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use helio_core::Result as HelioResult;
 use helio_core::{
@@ -23,12 +23,11 @@ use std::sync::Arc;
 /// [`ChunkWorld`] for secondary capture views ([`VoxelCapturePass`]).
 pub const VOXEL_WORLD_RESOURCE: &str = "helio.voxel.world";
 
-/// Read-only view of the primary graph's [`ChunkWorld`] and optional scene
-/// material source published into the frame [`ResourceRegistry`](helio_core::ResourceRegistry).
+/// Read-only view of the primary graph's [`ChunkWorld`] published into the
+/// frame [`ResourceRegistry`](helio_core::ResourceRegistry).
 #[derive(Clone, Copy)]
 pub struct VoxelWorldRef<'a> {
     pub world: &'a ChunkWorld,
-    pub scene_source: Option<&'a super::scene::SceneMaterialSource>,
 }
 
 /// A frame's volume as the world holds it: the host's id, the world's, the
@@ -38,8 +37,10 @@ struct HeldVolume {
     id: u64,
     volume: VolumeId,
     recipe: u64,
-    /// The appearance shown (none: the generator's own).
-    look: Option<TerrainAppearance>,
+    /// The appearance shown (none: the generator's own) and the scene
+    /// materials it shows.
+    look: Option<Arc<TerrainAppearance>>,
+    textures: Arc<[MaterialTextures]>,
     /// The newest pick request taken (answered here or not this camera's).
     picked: u64,
 }
@@ -70,11 +71,6 @@ pub struct ChunkPass {
     budget_ms: Option<f64>,
     /// The last frame's CPU milliseconds: prepare, execute.
     cpu_ms: [f64; 2],
-    /// Voxel materials as the host's scene materials (`set_scene_materials`).
-    scene: Option<(
-        super::scene::VoxelMaterialMap,
-        super::scene::SceneMaterialSource,
-    )>,
     /// How far each pixel's sky rays walk (`set_sky_reach`).
     sky_reach: Option<f32>,
     /// The last frame's projection jitter (NDC).
@@ -125,7 +121,6 @@ impl ChunkPass {
             timings: Vec::new(),
             budget_ms: None,
             cpu_ms: [0.0; 2],
-            scene: None,
             sky_reach: None,
             last_jitter: [Vec2::ZERO; 2],
             xr_mode: false,
@@ -146,19 +141,6 @@ impl ChunkPass {
     /// the terrain changed under it.
     pub fn foliage_ground(&self) -> std::sync::Arc<helio_foliage_api::GroundLink> {
         self.foliage_ground.clone()
-    }
-
-    /// Voxel materials shown as the host's scene materials: `map` says which
-    /// scene material rows each voxel material's faces use, `source` reads
-    /// the frame's material table from the context (see
-    /// `super::scene::helio_scene_materials`). Devices without
-    /// texture binding arrays keep the appearance table's colours.
-    pub fn set_scene_materials(
-        &mut self,
-        map: super::scene::VoxelMaterialMap,
-        source: super::scene::SceneMaterialSource,
-    ) {
-        self.scene = Some((map, source));
     }
 
     /// How far each pixel's sky rays walk (metres): the distance at which
@@ -360,9 +342,6 @@ impl RenderPass for ChunkPass {
             previous.world = None;
             previous.held.clear();
         }
-        if self.scene.is_none() {
-            self.scene = previous.scene.take();
-        }
         self.residency_eye = previous.residency_eye;
         self.world.is_some()
     }
@@ -418,15 +397,9 @@ impl RenderPass for ChunkPass {
             // `ResourceRegistry<'a>` used by this frame and any inherited
             // secondary capture views. Matches `ResourceRegistry::write_texture_binding`.
             let world: &'a ChunkWorld = unsafe { &*(world as *const ChunkWorld) };
-            let scene_source = self.scene.as_ref().map(|(_, source)| unsafe {
-                &*(source as *const super::scene::SceneMaterialSource)
-            });
             frame.write(
                 helio_core::ResourceKey::new(VOXEL_WORLD_RESOURCE),
-                VoxelWorldRef {
-                    world,
-                    scene_source,
-                },
+                VoxelWorldRef { world },
                 self.name(),
             );
         }
@@ -529,10 +502,10 @@ impl ChunkPass {
                 let mut h = self.held.swap_remove(at.unwrap());
                 world.set_transform(h.volume, v.volume.transform);
                 world.set_space(h.volume, v.volume.space);
-                if h.look != v.appearance {
-                    let own = || planet.field().appearance();
-                    world.set_appearance(h.volume, &v.appearance.unwrap_or_else(own));
-                    h.look = v.appearance;
+                if h.look != v.appearance || h.textures != v.textures {
+                    show_look(world, h.volume, v);
+                    h.look = v.appearance.clone();
+                    h.textures = v.textures.clone();
                     self.settling = LOOK_SETTLE_FRAMES;
                 }
                 held.push(h);
@@ -543,15 +516,16 @@ impl ChunkPass {
             }
             let volume = world.add_volume(v.volume.id, planet, v.volume.transform);
             world.set_space(volume, v.volume.space);
-            if let Some(appearance) = &v.appearance {
-                world.set_appearance(volume, appearance);
+            if v.appearance.is_some() || !v.textures.is_empty() {
+                show_look(world, volume, v);
             }
             self.last_eye = [None; 2];
             held.push(HeldVolume {
                 id: v.volume.id,
                 volume,
                 recipe,
-                look: v.appearance,
+                look: v.appearance.clone(),
+                textures: v.textures.clone(),
                 picked: 0,
             });
         }
@@ -717,9 +691,6 @@ impl ChunkPass {
                 &config,
             )
         };
-        if let Some((map, _)) = &self.scene {
-            world.set_material_map(map);
-        }
         world.set_sky_reach(self.sky_reach);
         world.set_lighting(self.lighting);
         // The atmosphere's sun disk sizes the shadows' penumbrae.
@@ -772,7 +743,7 @@ impl ChunkPass {
             }
         }
         drop(ground_scope);
-        let scene_inputs = self.scene.as_ref().and_then(|(_, source)| source(ctx));
+        let scene_inputs = super::scene::scene_materials(ctx);
         self.rays.publish(world.ray_cut_with_scene(scene_inputs));
         {
             helio_core::cpu_scope!("VoxelChunks: publish scene");
@@ -918,7 +889,7 @@ impl RenderPass for VoxelCapturePass {
             jitter_now,
             std::mem::replace(&mut self.last_jitter, jitter_now),
         ];
-        let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
+        let scene_inputs = super::scene::scene_materials(ctx);
 
         let mut cmds = ctx.graphics_cmds();
         let encoder = &mut cmds;
@@ -1018,7 +989,7 @@ impl RenderPass for VoxelFeedbackPass {
         if helio_mats::feedback::skips(ctx.registry) {
             return Ok(());
         }
-        let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
+        let scene_inputs = super::scene::scene_materials(ctx);
         let recorded = {
             let mut cmds = ctx.graphics_cmds();
             world_ref.world.record_scene_demand(
@@ -1033,6 +1004,18 @@ impl RenderPass for VoxelFeedbackPass {
             helio_mats::feedback::note_drawn_at(ctx.registry, self.layout.divisor);
         }
         Ok(())
+    }
+}
+
+/// Shade `volume` as `frame` says: the owner's look, or its terrain
+/// generator's own.
+fn show_look(world: &mut ChunkWorld, volume: VolumeId, frame: &VolumeFrame) {
+    match &frame.appearance {
+        Some(appearance) => world.set_appearance(volume, appearance, &frame.textures),
+        None => {
+            let own = frame.volume.planet.field().appearance();
+            world.set_appearance(volume, &own, &frame.textures);
+        }
     }
 }
 

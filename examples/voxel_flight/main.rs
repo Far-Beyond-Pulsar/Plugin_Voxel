@@ -65,9 +65,7 @@ use helio_light_host::LightComponent;
 use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_voxel_planet::chunks::pass::ChunkPass;
 use helio_pass_voxel_planet::chunks::VolumeId;
-use helio_pass_voxel_planet::engine::{
-    PlanetFrame, TerrainAppearance, VolumeFrame, VolumeRequests, VOXEL_FRAME,
-};
+use helio_pass_voxel_planet::engine::{PlanetFrame, VolumeFrame, VolumeRequests, VOXEL_FRAME};
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Planet, PlanetRecipe, VolumeTransform, VoxelVolume,
 };
@@ -83,8 +81,6 @@ struct Flight {
     queue: Arc<wgpu::Queue>,
     renderer: Renderer,
     planet: Arc<Planet>,
-    /// The volumes' look: the generator's with the preset's materials.
-    appearance: TerrainAppearance,
     target: wgpu::Texture,
     size: [u32; 2],
     sun: Vec3,
@@ -247,8 +243,6 @@ impl Flight {
         config.generate_ms = config
             .generate_ms
             .or(helio_pass_voxel_planet::chunks::ResidencyConfig::default().generate_ms);
-        // The generator's look with the materials the preset's features add.
-        let appearance = preset.appearance(planet.field().appearance());
         let terrain = helio_pass_voxel_planet::VoxelSettings {
             residency: config,
             ..Default::default()
@@ -392,7 +386,6 @@ impl Flight {
             queue,
             renderer,
             planet: Arc::new(planet),
-            appearance,
             target,
             size,
             sun: sun_dir,
@@ -418,9 +411,6 @@ impl Flight {
         frame
             .volumes
             .extend(self.extra.iter().cloned().map(VolumeFrame::new));
-        for v in &mut frame.volumes {
-            v.appearance = Some(self.appearance);
-        }
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         let up = up_for(eye);
@@ -3406,10 +3396,9 @@ fn main() {
     })
     .unwrap();
     // HELIO_VOXEL_FLIGHT_EXPORT=<dir>: the preset's layer stack, features
-    // recipe and look as a Pulsar level holds them
-    // (`VoxelTerrainLayersComponent`, `VoxelTerrainComponent::features`,
-    // `appearance_parameters`), written to `layers.json`, `features.json`
-    // and `appearance.json`; nothing is drawn.
+    // recipe as a Pulsar level holds them (`VoxelTerrainLayersComponent`,
+    // `VoxelTerrainComponent::features`), written to `layers.json` and
+    // `features.json`; nothing is drawn.
     if let Ok(dir) = std::env::var("HELIO_VOXEL_FLIGHT_EXPORT") {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("export directory");
@@ -3421,11 +3410,6 @@ fn main() {
         std::fs::write(
             dir.join("features.json"),
             serde_json::to_string_pretty(&features).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("appearance.json"),
-            serde_json::to_string(&preset.appearance(planet.field().appearance())).unwrap(),
         )
         .unwrap();
         eprintln!("exported {preset:?} to {}", dir.display());

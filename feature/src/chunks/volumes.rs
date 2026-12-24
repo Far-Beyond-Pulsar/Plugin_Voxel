@@ -45,10 +45,7 @@ impl GenPipelines {
         smooth: bool,
         gen_layout: &wgpu::PipelineLayout,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("chunk generation"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = helio_core::shader::module(device, "chunk generation", source);
         let compute = |entry: &str| {
             helio_core::shader::create_compute_pipeline(
                 device,
@@ -169,6 +166,8 @@ pub(super) struct Volume {
     /// The volume layer's constants (`crate::volumes::VolumeConstants`).
     pub volumes: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    /// Whether its materials show any of the scene's (`set_appearance`).
+    pub textured: bool,
     pub views: VolumeViews,
     /// Its footprint pool: columns, cave primitives
     /// (`crate::volumes::CAVE_SLOT_WORDS` a footprint), material slopes,
@@ -689,10 +688,7 @@ impl DrawPipelines {
         source: &str,
         scene: Option<&(wgpu::BindGroupLayout, u32, wgpu::BindGroupLayout)>,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("chunk draw"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = helio_core::shader::module(device, "chunk draw", source);
         let layout = |second: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -860,10 +856,11 @@ impl DrawPipelines {
         let publish_scene = kernels.add(|| {
             scene.map(|(textures, capacity, shore_params)| {
                 let capacity = *capacity;
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("chunk draw (scene materials)"),
-                    source: wgpu::ShaderSource::Wgsl(scene::scene_source(source, capacity).into()),
-                });
+                let module = helio_core::shader::module(
+                    device,
+                    "chunk draw (scene materials)",
+                    &scene::scene_source(source, capacity),
+                );
                 let pipeline_layout =
                     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: None,
@@ -1165,7 +1162,7 @@ impl ChunkWorld {
             .0,
         );
         let (brushes, brush_capacity) = brush_buffer(&device, &queue, &view.faces);
-        let (rows, variation, detail) = crate::engine::material_table(&planet.field().appearance());
+        let materials = crate::engine::material_table(&planet.field().appearance(), &[]);
         let params = |label: &str| {
             buffer(
                 label,
@@ -1258,13 +1255,10 @@ impl ChunkWorld {
             }),
             materials: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk materials"),
-                contents: bytemuck::bytes_of(&ChunkMaterials {
-                    rows,
-                    variation,
-                    detail,
-                }),
+                contents: bytemuck::bytes_of(&*materials),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
+            textured: false,
             views: VolumeViews {
                 camera: params("chunk draw params"),
                 sun: params("chunk sun params"),
