@@ -10,8 +10,9 @@
 //! - `colour.png`: the colour, its alpha the height (the displacement image,
 //!   stretched to the full range), by which the terrain blends two materials
 //!   that meet: grit fills the gaps between stones first;
-//! - `normal.jpg` (OpenGL's green), levelled: a scan that leaned would light
-//!   level ground as a slope, another way in each patch the terrain turns;
+//! - `normal.jpg` (OpenGL's green), levelled and eased ([`levelled`]): a scan
+//!   that leaned would light level ground as a slope, another way in each patch
+//!   the terrain turns, and one of blades and pebbles as black grain;
 //! - `surface.jpg` (occlusion, roughness and metalness), as downloaded;
 //! - the shader graph that shows them, an ordinary `.material`.
 //!
@@ -28,7 +29,7 @@ pub const PACK: &str = "voxel.ground_textures";
 /// Where the materials go, relative to the project folder.
 pub const PROJECT_DIR: &str = "assets/ground";
 /// What the pack's images download, in megabytes.
-pub const DOWNLOAD_MB: u64 = 138;
+pub const DOWNLOAD_MB: u64 = 151;
 /// The most the pack may download.
 pub const MAX_BYTES: u64 = 200 << 20;
 
@@ -97,8 +98,15 @@ fn with_height(colour: &[u8], height: &[u8]) -> Result<Vec<u8>, String> {
     Ok(png)
 }
 
+/// How steep the bumps of a texture may be: nine tenths of it at most this
+/// slope (the tangent of 20 degrees). Steeper ones are what stands on the
+/// ground (blades, pebbles), which shade and hide each other: a normal map
+/// can't, so it shows them as black grain, whose light no two pixels share.
+const STEEPEST: f32 = 0.364;
+
 /// The normal map `normal` with its mean slope taken from every texel, so
-/// the ground it covers is as level as the face it lies on, as JPEG bytes.
+/// the ground it covers is as level as the face it lies on, and its bumps
+/// eased alike until nine tenths are within [`STEEPEST`], as JPEG bytes.
 fn levelled(normal: &[u8]) -> Result<Vec<u8>, String> {
     let mut image = image::load_from_memory(normal)
         .map_err(|e| format!("normals: {e}"))?
@@ -115,9 +123,22 @@ fn levelled(normal: &[u8]) -> Result<Vec<u8>, String> {
             [sum[0] + f64::from(x), sum[1] + f64::from(y)]
         })
         .map(|sum| (sum / f64::from(texels)) as f32);
+    let mut steep: Vec<f32> = image
+        .pixels()
+        .step_by(7)
+        .map(slope)
+        .map(|[x, y]| (x - mean[0]).hypot(y - mean[1]))
+        .collect();
+    let tenth = steep.len() / 10;
+    let ease = if steep.is_empty() {
+        1.0
+    } else {
+        let (_, at, _) = steep.select_nth_unstable_by(tenth, |a, b| b.total_cmp(a));
+        (STEEPEST / at.max(STEEPEST)).min(1.0)
+    };
     for texel in image.pixels_mut() {
         let [x, y] = slope(texel);
-        let (x, y) = (x - mean[0], y - mean[1]);
+        let (x, y) = ((x - mean[0]) * ease, (y - mean[1]) * ease);
         let z = 1.0 / (x * x + y * y + 1.0).sqrt();
         texel.0 = [x * z, y * z, z].map(|c| ((c + 1.0) * 127.5).round() as u8);
     }
@@ -241,6 +262,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Bumps steeper than the ground's own are eased, all of them alike.
+    #[test]
+    fn steep_bumps_are_eased_alike() {
+        let texel = |x: f32| {
+            let z = 1.0 / (x * x + 1.0).sqrt();
+            Rgb([x * z, 0.0, z].map(|c| ((c + 1.0) * 127.5).round() as u8))
+        };
+        // Half the texture at twice the steepest slope, half at a third of that.
+        let steep = |x: u32| [2.0, -2.0, 0.66, -0.66][(x / 16) as usize] * STEEPEST;
+        let map = image::RgbImage::from_fn(64, 64, |x, _| texel(steep(x)));
+        let eased = levelled(&encoded(map.into(), ImageFormat::Png)).unwrap();
+        let eased = image::load_from_memory(&eased).unwrap().into_rgb8();
+        for x in [8, 24, 40, 56] {
+            let want = texel(steep(x) / 2.0);
+            for (got, want) in eased.get_pixel(x, 8).0.into_iter().zip(want.0) {
+                assert!(got.abs_diff(want) <= 3, "{x}: {got} against {want}");
+            }
+        }
     }
 
     /// A map that leans one way all over is level again, its bumps kept.
