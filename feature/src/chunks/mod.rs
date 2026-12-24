@@ -435,7 +435,8 @@ struct DrawParams {
     /// way across a base chunk bends ([`bend`]); a base cell's angle.
     planet: [f32; 4],
     /// x: the octree's coarsest level; y: nodes fading; z: the chunk over
-    /// an eye under the ground.
+    /// an eye under the ground; w: how many pixels the cut lets a cell cover
+    /// (f32 bits).
     cut: [u32; 4],
     /// x: the sky rays' reach (m) with GI probes, else 0; y: the sun's
     /// angular radius (radians); z: the cosine of the atmosphere's
@@ -630,16 +631,6 @@ fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
 /// Frames the sun's occlusion pages may take to converge after the
 /// residency settles before `ChunkWorld::settled` stops waiting for them.
 const PAGES_SETTLE_FRAMES: u64 = 180;
-
-/// `VoxelMaterials` of chunk_draw.wgsl: each voxel material id's material
-/// row and the voxel's variation of it (`engine::material_table`).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ChunkMaterials {
-    rows: [helio_mats::MaterialRow; crate::engine::MATERIALS],
-    variation: [crate::engine::VariationGpu; crate::engine::MATERIALS],
-    detail: [f32; 4],
-}
 
 /// `FaceEye` of chunk_grid.wgsl: an eye on one face's grid.
 #[repr(C)]
@@ -1494,13 +1485,10 @@ struct SceneState {
     shore_params_layout: wgpu::BindGroupLayout,
     /// Entries of the texture table the pipeline was built for.
     capacity: u32,
-    map: wgpu::Buffer,
     /// Bound when the frame has no water fields. `state.x` disables swash.
     _swash_fallback_texture: wgpu::Texture,
     swash_fallback_view: wgpu::TextureView,
     swash_fallback_params: wgpu::Buffer,
-    /// The map the buffer holds.
-    map_written: Option<scene::VoxelMaterialMap>,
     /// The bind group of the inputs' version and bound shore resources.
     group: std::sync::Mutex<Option<CachedSceneGroup>>,
 }
@@ -2234,10 +2222,7 @@ struct BasePipelines {
 impl BasePipelines {
     fn new(device: &wgpu::Device, layouts: &[wgpu::BindGroupLayout; 3]) -> Self {
         let compute = |label: &str, source: &str, layout: &wgpu::BindGroupLayout, entry: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+            let module = helio_core::shader::module(device, label, source);
             helio_core::shader::create_compute_pipeline(
                 device,
                 wgpu::ComputePipelineDescriptor {
@@ -2434,16 +2419,9 @@ impl ChunkWorld {
                 }),
                 shore_params_layout: scene::shore_params_layout(device),
                 capacity,
-                map: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("chunk scene material map"),
-                    size: std::mem::size_of::<scene::VoxelMaterialMap>() as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
                 _swash_fallback_texture: fallback_texture,
                 swash_fallback_view: fallback_view,
                 swash_fallback_params: fallback_params,
-                map_written: None,
                 group: std::sync::Mutex::new(None),
             }
         });
@@ -5387,6 +5365,13 @@ impl ChunkWorld {
         u32::MAX
     }
 
+    /// How many pixels the drawn cut lets a cell cover: what the settings ask
+    /// for (`PlanConfig::lod_pixels`), times what the chunk budget makes of it.
+    fn cell_pixels(&self) -> f64 {
+        let asked = self.plan_sent.map_or(1.0, |plan| plan.lod_pixels);
+        (asked * self.plan_made.2).max(1.0)
+    }
+
     /// The draw parameters of view `v` (in the world frame), in volume
     /// `vol`'s frame when given (placed by its transform now, and by `prev`
     /// at the view's last frame: its points' motion), else in the world's
@@ -5514,7 +5499,7 @@ impl ChunkWorld {
                     Some(g) if v.ortho.is_none() => self.eye_chunk(g, eye),
                     _ => u32::MAX,
                 },
-                0,
+                (self.cell_pixels() as f32).to_bits(),
             ],
             // A camera's pixels' sky rays (`set_sky_reach`).
             sky: [
@@ -7654,19 +7639,33 @@ impl ChunkWorld {
     }
 
     /// Shade volume `id` with `appearance` (the terrain's materials and
-    /// detail).
-    pub fn set_appearance(&mut self, id: VolumeId, appearance: &crate::engine::TerrainAppearance) {
-        let Some(vol) = self.volume(id) else { return };
-        let (rows, variation, detail) = crate::engine::material_table(appearance);
+    /// detail) and the scene materials `textures` names.
+    pub fn set_appearance(
+        &mut self,
+        id: VolumeId,
+        appearance: &crate::engine::TerrainAppearance,
+        textures: &[crate::engine::MaterialTextures],
+    ) {
+        let Some(vol) = self
+            .volumes
+            .get_mut(usize::from(id.0))
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+        vol.textured = !textures.is_empty();
         self.queue.write_buffer(
             &vol.materials,
             0,
-            bytemuck::bytes_of(&ChunkMaterials {
-                rows,
-                variation,
-                detail,
-            }),
+            bytemuck::bytes_of(&*crate::engine::material_table(appearance, textures)),
         );
+    }
+
+    /// Whether volume `index`'s materials show any of the scene's.
+    fn shows_textures(&self, index: u16) -> bool {
+        self.volumes[usize::from(index)]
+            .as_ref()
+            .is_some_and(|v| v.textured)
     }
 
     /// The last draw's hits into Helio's gbuffer (`helio_frame_api::gbuffer::TARGET_FORMATS`)
@@ -7678,17 +7677,6 @@ impl ChunkWorld {
         depth: &wgpu::TextureView,
     ) {
         self.publish_scene(encoder, gbuffer, depth, None);
-    }
-
-    /// Voxel materials show the scene material rows of `map` (written to the
-    /// GPU when it changes).
-    pub fn set_material_map(&mut self, map: &scene::VoxelMaterialMap) {
-        let Some(scene) = &mut self.scene else { return };
-        if scene.map_written.as_ref() != Some(map) {
-            self.queue
-                .write_buffer(&scene.map, 0, bytemuck::bytes_of(map));
-            scene.map_written = Some(*map);
-        }
     }
 
     /// 4c. The sky denoiser (`chunk_draw.wgsl`): the sky's history and two
@@ -7837,7 +7825,7 @@ impl ChunkWorld {
     }
 
     /// The cut drawn last, enriched with the host's cached scene material
-    /// bind groups when scene materials are set and mapped.
+    /// bind groups.
     pub fn ray_cut_with_scene(
         &self,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
@@ -7854,14 +7842,16 @@ impl ChunkWorld {
     }
 
     /// Resolves and caches the scene-material and water-shore bind groups for
-    /// `inputs` when a material map is written and capacity fits.
+    /// `inputs` when the texture table fits.
     fn scene_bind_groups(
         &self,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
-        let (s, i) = self.scene.as_ref().zip(inputs).filter(|(s, i)| {
-            s.map_written.is_some() && i.texture_views.len() <= s.capacity as usize
-        })?;
+        let (s, i) = self
+            .scene
+            .as_ref()
+            .zip(inputs)
+            .filter(|(s, i)| i.texture_views.len() <= s.capacity as usize)?;
         let mut cached = s.group.lock().unwrap();
         let cache_hit = cached.as_ref().is_some_and(|entry| {
             entry.version == i.version
@@ -7875,16 +7865,10 @@ impl ChunkWorld {
                     label: Some("chunk scene materials"),
                     layout: &s.layout,
                     entries: &{
-                        let mut entries = vec![
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: s.map.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: i.materials.as_entire_binding(),
-                            },
-                        ];
+                        let mut entries = vec![wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: i.materials.as_entire_binding(),
+                        }];
                         scene::table_binding(s.capacity).append_bind_group_entries(
                             &mut entries,
                             2,
@@ -8018,7 +8002,7 @@ impl ChunkWorld {
             let Some(pipeline) = &self.pipelines_of(*index).scene_demand else {
                 continue;
             };
-            if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            if rect[2] <= rect[0] || rect[3] <= rect[1] || !self.shows_textures(*index) {
                 continue;
             }
             pass.set_pipeline(pipeline);
@@ -8089,6 +8073,7 @@ impl ChunkWorld {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let shore = inputs.is_some_and(|i| i.water_shore_fields.is_some());
         let scene_group = self.scene_bind_groups(inputs);
         if let Some((textures, shore_params)) = &scene_group {
             pass.set_bind_group(2, textures, &[]);
@@ -8098,8 +8083,11 @@ impl ChunkWorld {
         // Each volume's hits by its own draw (its frame, its materials).
         for (index, group, rect) in volumes {
             let pipelines = self.pipelines_of(*index);
+            // Only a volume that shows a scene material, or a shore's swash,
+            // pays for reading them.
+            let reads_scene = shore || self.shows_textures(*index);
             match (&pipelines.publish_scene, &scene_group) {
-                (Some(textured), Some(_)) => pass.set_pipeline(textured),
+                (Some(textured), Some(_)) if reads_scene => pass.set_pipeline(textured),
                 _ => pass.set_pipeline(&pipelines.publish),
             }
             pass.set_bind_group(0, group, &[]);

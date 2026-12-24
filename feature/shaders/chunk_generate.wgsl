@@ -1366,7 +1366,9 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     var natural = !SMOOTH;
     for (var c = 0u; c < 16u && natural; c++) {
         let height = tile_columns[tile_at(tile.slot, i32(lx * 4u + (c & 3u)), i32(ly * 4u + (c >> 2u)))].x;
-        if height == OUTSIDE { natural = false; break; }
+        // Past the grid face's side (a coarse level's last leaves reach over
+        // it), nothing stands: the leaf's slope is that of its other columns.
+        if height == OUTSIDE { continue; }
         let hf = clamp((div_floor(height, world.grid.y) >> tile.level) - base, 0, 64);
         if tops[c] != hf && !(hf == 64 && tops[c] == 64) { natural = false; }
     }
@@ -1376,20 +1378,38 @@ fn chunk_build_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
         let x1 = min(i32(lx * 4u) + 4, 63);
         let y0 = max(i32(ly * 4u) - 1, 0);
         let y1 = min(i32(ly * 4u) + 4, 63);
+        // Along each axis, the mean over the rows whose two ends are on the
+        // face, the far end drawn in to the last column that is.
         var g = vec2<f32>(0.0);
-        var valid = true;
+        var rows = vec2<f32>(0.0);
         for (var r = 0u; r < 4u; r++) {
             let row = i32(ly * 4u + r);
             let col = i32(lx * 4u + r);
             let hx0 = tile_columns[tile_at(tile.slot, x0, row)].x;
-            let hx1 = tile_columns[tile_at(tile.slot, x1, row)].x;
             let hy0 = tile_columns[tile_at(tile.slot, col, y0)].x;
-            let hy1 = tile_columns[tile_at(tile.slot, col, y1)].x;
-            if hx0 == OUTSIDE || hx1 == OUTSIDE || hy0 == OUTSIDE || hy1 == OUTSIDE { valid = false; }
-            g += vec2<f32>(f32(hx1 - hx0) / f32(x1 - x0), f32(hy1 - hy0) / f32(y1 - y0));
+            var hx1 = OUTSIDE;
+            var hy1 = OUTSIDE;
+            var x = x1;
+            var y = y1;
+            for (; x > x0; x--) {
+                hx1 = tile_columns[tile_at(tile.slot, x, row)].x;
+                if hx1 != OUTSIDE { break; }
+            }
+            for (; y > y0; y--) {
+                hy1 = tile_columns[tile_at(tile.slot, col, y)].x;
+                if hy1 != OUTSIDE { break; }
+            }
+            if hx0 != OUTSIDE && hx1 != OUTSIDE {
+                g.x += f32(hx1 - hx0) / f32(x - x0);
+                rows.x += 1.0;
+            }
+            if hy0 != OUTSIDE && hy1 != OUTSIDE {
+                g.y += f32(hy1 - hy0) / f32(y - y0);
+                rows.y += 1.0;
+            }
         }
-        if valid {
-            g = g / (4.0 * cell_mm);
+        if rows.x > 0.0 && rows.y > 0.0 {
+            g = g / (rows * cell_mm);
             ground = encode_slope(g.x) | (encode_slope(g.y) << 8u);
         }
     }
@@ -1633,7 +1653,7 @@ const NEAR_LEVELS: u32 = 10u;
 const NO_RELIEF: i32 = 0x7fffffff;
 
 fn spawn_word(s: u32, w: u32) -> u32 {
-    return features[features[1] + 24u * s + w];
+    return features[features[1] + 26u * s + w];
 }
 
 // Whether ground at layer `ground` of a base column (its domain point `p`)
@@ -1680,12 +1700,17 @@ fn feature_grid(level: u32, s: u32) -> vec3<i32> {
     return vec3<i32>(i32(features[at]), i32(features[at + 1u]), i32(features[at + 2u]));
 }
 
-// Whether a spawn's surface mask (`spawn_word` 6, 7) takes `material`
-// (an empty mask takes any).
+// Whether a spawn grows on some materials only: its surface mask
+// (`spawn_word` 6, 7, 24, 25; empty: any).
+fn spawn_picks_surface(s: u32) -> bool {
+    return (spawn_word(s, 6u) | spawn_word(s, 7u) | spawn_word(s, 24u) | spawn_word(s, 25u)) != 0u;
+}
+
+// Whether the mask of a spawn that does takes `material`.
 fn spawn_surface(s: u32, material: u32) -> bool {
-    let surfaces = vec2<u32>(spawn_word(s, 6u), spawn_word(s, 7u));
-    if (surfaces.x | surfaces.y) == 0u { return true; }
-    return material < 64u && ((select(surfaces.x, surfaces.y, material >= 32u) >> (material & 31u)) & 1u) != 0u;
+    if material >= 128u { return false; }
+    let word = select(6u, 22u, material >= 64u) + (material >> 5u);
+    return ((spawn_word(s, word) >> (material & 31u)) & 1u) != 0u;
 }
 
 struct Placed {
@@ -1873,7 +1898,7 @@ fn far_spawn(tile: TileJob, i: i32, j: i32, p: vec3<i32>, top: i32, height: i32,
         if feature_drawn(level, s) || far == 0u || !spawn_grows_at(s, base, ground) { continue; }
         // The column holds canopy with the spawn's coverage for odds.
         if (hash3(i, j, i32((level << 3u) | tile.face), spawn_word(s, 5u) ^ 0xfa7f0e55u) >> 16u) >= spawn_word(s, 18u) { continue; }
-        if (spawn_word(s, 6u) | spawn_word(s, 7u)) != 0u {
+        if spawn_picks_surface(s) {
             if material == NONE {
                 let q = volume_point_half(p, sample_half(top - 1, level));
                 material = ground_material(q, surface, height, 0, 0, (top - 1) << level) & M_ID;
@@ -2368,7 +2393,7 @@ fn feature_block_candidates_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(
         feature_blocks[out_at + 1u] = 0u;
         return;
     }
-    if (spawn_word(s, 6u) | spawn_word(s, 7u)) != 0u {
+    if spawn_picks_surface(s) {
         // The terrain's rules at its top cell on level ground.
         let q = volume_point_half(p, ((ground - 1) << 1u) + 1);
         if !spawn_surface(s, ground_material(q, surf_raw & 0xffu, h_raw, 0, 0, ground - 1) & M_ID) {

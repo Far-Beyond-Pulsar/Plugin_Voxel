@@ -26,6 +26,22 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: material::from_name,
     });
 
+    // ── Level records ───────────────────────────────────────────────────────
+
+    // A terrain's look was a JSON text: it is its material list now.
+    p.add(pulsar_class::records::RecordMigrationRegistration {
+        origin: p.origin(),
+        name: "voxel.appearance_to_materials",
+        description: voxel_component::records::APPEARANCE_MOVED,
+        entries: Some(voxel_component::records::move_appearance),
+        from_props: None,
+        stale_props: &[],
+        retired_fields: &[(
+            "VoxelTerrainComponent",
+            voxel_component::records::APPEARANCE,
+        )],
+    });
+
     // ── Scene ───────────────────────────────────────────────────────────────
 
     // The subsystem that keeps journals on their ground and skies on their

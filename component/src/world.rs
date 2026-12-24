@@ -40,15 +40,24 @@ use crate::{
     VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
 };
 
-/// Base colour (linear 0..1 sRGB-encoded components, as authored) of material
-/// `id` in the built-in appearance, for editor palettes.
-pub fn material_colour(id: u32) -> [f32; 3] {
-    let table = helio_voxel_world::terrain::TerrainAppearance::default();
-    let colour = table
-        .materials
-        .get(id as usize)
-        .map_or([0.5; 4], |m| m.colour);
-    [colour[0], colour[1], colour[2]]
+/// Base colour (sRGB, 0 to 1, as authored) of material `id` on a terrain
+/// with the material list `materials`, for editor palettes: its own list's,
+/// else the built-in look's.
+pub fn material_colour(materials: &[crate::VoxelMaterial], id: u32) -> [f32; 3] {
+    let own = materials
+        .iter()
+        .rev()
+        .find(|entry| entry.material.0 == id && entry.has_look())
+        .map(|entry| entry.look());
+    let look = own.or_else(|| {
+        terrain::TerrainAppearance::default()
+            .materials
+            .get(id as usize)
+            .copied()
+    });
+    look.map_or([0.5; 3], |look| {
+        [look.colour[0], look.colour[1], look.colour[2]]
+    })
 }
 
 /// The world `component` describes at its owner's `scale`, filled by
@@ -306,13 +315,11 @@ pub fn append_edits(
     }
     let grid = entity_grid(world, entity, component)?;
     for edit in &edits {
-        if edit.op != VoxelBrushOp::Remove
-            && (edit.material == material::AIR || edit.material >= material::COUNT)
-        {
+        if edit.op != VoxelBrushOp::Remove && !material::is_solid(edit.material) {
             return Err(format!(
                 "material {} is not a solid terrain material (1 to {})",
                 edit.material,
-                material::COUNT - 1
+                terrain::MATERIALS - 1
             ));
         }
         planet_brush(edit).resolve(&grid)?;

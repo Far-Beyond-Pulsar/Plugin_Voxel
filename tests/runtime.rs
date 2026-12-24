@@ -19,7 +19,7 @@ use helio_pass_voxel_planet::{PlanetRecipe, TerrainSource};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
 use pulsar_scenedb::{Entity, World};
 use voxel_component::runtime::{VoxelTerrainRuntime, VoxelWorlds, wait_for_voxel_worlds};
-use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelTerrainMaterial};
+use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
 /// The world `PlanetRecipe::default()` describes, as a terrain.
 fn planet_terrain() -> VoxelTerrainComponent {
@@ -151,7 +151,7 @@ fn plane_worlds_follow_the_component_and_its_settings() {
     let (mut world, entity) = scene_with(VoxelTerrainComponent::plane(1_024.0));
     let owner = pulsar_scene_model::attachments::owner_of(&world, entity).unwrap();
     let mut flat = VoxelTerrainLayersComponent::flat(12.0);
-    flat.stack.surface = VoxelTerrainMaterial::Sand;
+    flat.stack.surface = voxel_component::VoxelMaterialRef(material::SAND);
     pulsar_world_registry::attach_value(&mut world, owner, flat).unwrap();
     settle(&mut world);
     let planet = shown(&world, entity);

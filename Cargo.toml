@@ -42,6 +42,7 @@ helio-pass-voxel-planet = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_world_registry = { workspace = true }
+pulsar_class = { workspace = true }
 pulsar_solids = { workspace = true }
 pulsar_settings = { workspace = true }
 # The editor's extension points.
@@ -58,6 +59,11 @@ path = "tools/voxel_editor_harness.rs"
 name = "inspector"
 required-features = ["editor"]
 
+# The ground textures' installer: the editor's.
+[[test]]
+name = "ground_textures"
+required-features = ["editor"]
+
 [dev-dependencies]
 # The plugin's integration tests (`tests/`) and the harness: the plugin as a
 # game links it, with the kinds a voxel world composes (sky, haze, wind,
@@ -69,9 +75,11 @@ fog_plugin = { workspace = true }
 foliage_plugin = { workspace = true }
 gi_plugin = { workspace = true }
 lights_plugin = { workspace = true }
+materials_plugin = { workspace = true }
 post_plugin = { workspace = true }
 sky_plugin = { workspace = true }
 lights_component = { workspace = true }
+helio-mats = { workspace = true }
 fog_component = { workspace = true }
 post_component = { workspace = true }
 foliage_component = { workspace = true }
@@ -98,6 +106,7 @@ parking_lot = { workspace = true }
 engine_state = { workspace = true }
 engine_fs = { workspace = true }
 image = { workspace = true }
+tempfile = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 # The inspector tests (`tests/inspector.rs`): the shared inspector and a
 # headless window.

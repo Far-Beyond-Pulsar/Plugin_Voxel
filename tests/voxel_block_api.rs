@@ -137,8 +137,8 @@ fn set_block_changes_exactly_one_block_and_is_journaled() {
     let terrain = world.get::<VoxelTerrainComponent>(entity).unwrap();
     assert_eq!((terrain.edits.len(), terrain.source_revision), (2, 2));
     assert!(
-        set(&mut world, entity, [0.0, 0.0, 0.0], 99).is_err(),
-        "unknown materials are rejected"
+        set(&mut world, entity, [0.0, 0.0, 0.0], 128).is_err(),
+        "a number no material can have is rejected"
     );
     assert_eq!(
         world
