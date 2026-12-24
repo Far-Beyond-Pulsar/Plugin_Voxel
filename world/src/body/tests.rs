@@ -105,6 +105,99 @@ fn a_body_and_its_trees_hold_the_shape() {
     }
 }
 
+/// The hull holds every voxel and touches some with each side, a rock's is
+/// far smaller than its box, and it is closed: every edge is of two sides,
+/// once each way.
+#[test]
+fn a_hull_is_close_around_the_voxels() {
+    let ball = |x: f64, r: f64, m: u8| (DVec3::new(x, 0.3 * x, 2.0), r, m);
+    let bodies = [
+        VoxelBody::new(0.5, &Balls(vec![ball(0.0, 30.0, 3)])),
+        VoxelBody::new(0.5, &Balls(vec![ball(-20.0, 11.0, 3), ball(40.0, 1.2, 4)])),
+        VoxelBody::new(0.5, &Balls(vec![ball(0.0, 0.9, 1)])),
+        VoxelBody::new(
+            0.5,
+            &Balls(vec![
+                ball(7.0, 9.0, 3),
+                ball(-9.0, 14.0, 2),
+                ball(3.0, 17.0, 5),
+            ]),
+        ),
+    ];
+    for (n, body) in bodies.into_iter().enumerate() {
+        let hull = body.hull().unwrap();
+        let mut edges: FxHashMap<[u32; 2], i32> = FxHashMap::default();
+        let mut volume = 0.0;
+        let [lo, hi] = body.bounds().unwrap().map(|c| (c / 0.5).round().as_ivec3());
+        for t in &hull.triangles {
+            let [a, b, c] = t.map(|i| hull.corners[i as usize].as_dvec3());
+            volume += a.dot(b.cross(c)) / 6.0;
+            for i in 0..3 {
+                *edges.entry([t[i], t[(i + 1) % 3]]).or_default() += 1;
+            }
+            let out = (b - a).cross(c - a);
+            if out.length() < 1e-3 {
+                continue;
+            }
+            let out = out.normalize();
+            // The furthest corner of a voxel along the side's way out is on it.
+            let furthest = cells_in([lo, hi])
+                .filter(|c| body.material(*c).is_some())
+                .map(|c| {
+                    out.dot(
+                        c.as_dvec3()
+                            + DVec3::select(out.cmpgt(DVec3::ZERO), DVec3::ONE, DVec3::ZERO),
+                    )
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (furthest - out.dot(a)).abs() < 1e-2,
+                "body {n}: {furthest} {}",
+                out.dot(a)
+            );
+        }
+        for (&[a, b], &times) in &edges {
+            assert_eq!((times, edges.get(&[b, a])), (1, Some(&1)), "body {n}");
+        }
+        assert!(hull.triangles.len() <= 92, "{}", hull.triangles.len());
+        assert!(volume >= body.voxels() as f64 * 0.999, "body {n}");
+        if n == 0 {
+            let whole = (hi - lo).as_dvec3().element_product();
+            assert!(volume < 0.66 * whole, "{}", volume / whole);
+        }
+    }
+    // A dug body's follows what is left.
+    let mut half = VoxelBody::new(1.0, &Balls(vec![ball(0.0, 20.0, 3)]));
+    half.edit(IVec3::new(0, -40, -40), IVec3::splat(40), |_, _| 0);
+    assert_eq!(half.bounds().unwrap()[1].x, 0.0);
+    half.edit(IVec3::splat(-40), IVec3::splat(41), |_, _| 0);
+    assert!(half.bounds().is_none() && half.hull().is_none());
+}
+
+/// Trees made ahead are those made when asked for, and a dig after them
+/// leaves none of the old ones behind.
+#[test]
+fn trees_made_ahead_are_the_bodys() {
+    let mut body = VoxelBody::new(0.1, &Balls(vec![(DVec3::ZERO, 50.0, 3u8)]));
+    let same = |body: &VoxelBody| {
+        let asked = body.clone();
+        for level in 0..body.levels() {
+            for key in body.chunks(level) {
+                assert_eq!(
+                    body.tree(level, key),
+                    asked.tree(level, key),
+                    "{level} {key}"
+                );
+            }
+        }
+    };
+    body.make_trees();
+    same(&body);
+    body.make_trees();
+    body.ball(DVec3::new(4.0, 0.3, 0.0), 1.55, None);
+    same(&body);
+}
+
 /// A dug body is the body made without what was dug, at every level, its
 /// trees and counts with it; another body that shared its blocks is as it
 /// was.

@@ -3197,16 +3197,18 @@ fn pages_hold(ray: SceneRay) -> bool {
 // Whether epoch `e`'s pages answer `ray` read at camera-relative `p` in
 // level `level`: the page there resident, its epoch's sun the ray's within
 // the sun's disc and `drift` (m) over the ray's length to the page's near
-// plane, for a ray that reaches that plane.
-fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32) -> bool {
+// plane, for a ray that reaches that plane; for a reader that can walk
+// instead (`walks`), only while the ground it was traced through is the same.
+fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32, walks: bool) -> bool {
     if sun_occlusion_frame.epochs[e].right.w == 0.0 { return false; }
     let forward = sun_occlusion_frame.epochs[e].forward.xyz;
     if dot(ray.dir, -forward) <= 0.0 { return false; }
     let at = sun_occlusion_texel(p, e, level);
     let eye = sun_occlusion_frame.epochs[e].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
     let slot = u32(sun_occlusion_frame.epochs[e].right.w) - 1u;
-    let physical = sun_occlusion_physical(slot, level, at.texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT), eye);
-    if physical == SUN_OCCLUSION_NONE { return false; }
+    let page = at.texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
+    let physical = sun_occlusion_physical(slot, level, page, eye);
+    if physical == SUN_OCCLUSION_NONE || (walks && sun_occlusion_changed(slot, level, page)) { return false; }
     let near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
     let length_to_near = max(dot(p, forward) - near, 0.0);
     let sine = length(cross(ray.dir, -forward));
@@ -3218,7 +3220,9 @@ fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32) -> 
 // under the read's taps (at or above `sun_occlusion_min_level()`) up to the
 // one whose texel is the largest no wider than half the ray's width, of an
 // epoch whose sun is the ray's (`pages_answer`: checked at the exact read
-// point `lifted` so availability matches the taps). Returns
+// point `lifted` so availability matches the taps). Where the ground just
+// changed the ray walks on: the page still holds the hill that was dug, or
+// the tree that fell, until it is traced again. Returns
 // (share, texel, blocker_dist_m); texel == 0 on miss.
 fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32>) -> vec3<f32> {
     let none = vec3<f32>(1.0, 0.0, 0.0);
@@ -3239,7 +3243,7 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32
         let lift_d = (PAGE_WALK_TEXELS - 1.0) * texel;
         let lifted = p + ray.dir * lift_d;
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
-            if !pages_answer(ray, e, level, lifted, PAGE_DRIFT * width) { continue; }
+            if !pages_answer(ray, e, level, lifted, PAGE_DRIFT * width, true) { continue; }
             let r = sun_occlusion_read_level_with_distance(lifted, receiver_n, e, level);
             if r.y > 0.0 {
                 let dist = select(0.0, lift_d + r.z, r.z > 0.0);
@@ -3274,7 +3278,7 @@ fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32, receiver_n: vec3<f32>)
         let at = p - ray.dir * back;
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
             if e == 0u && level < min_level { continue; }
-            if !pages_answer(ray, e, level, at, PAGE_DRIFT * max(width, texel)) { continue; }
+            if !pages_answer(ray, e, level, at, PAGE_DRIFT * max(width, texel), false) { continue; }
             let r = sun_occlusion_read_level_with_distance(at, receiver_n, e, level);
             if r.y > 0.0 {
                 let occ_dist = max(safe_along - back, 0.0) + r.z;

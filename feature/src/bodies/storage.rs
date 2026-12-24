@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::{IVec3, Vec3};
+use helio_voxel_world::body::hull::Hull;
 use helio_voxel_world::body::tree::{BodyChunk, ChunkTree};
 use helio_voxel_world::body::VoxelBody;
 use rayon::prelude::*;
@@ -94,6 +95,9 @@ struct Shape {
     levels: Vec<Level>,
     /// Its first row in the level rows.
     first_level: u32,
+    hull: Hull,
+    /// Its hull's first corner in the hull rows.
+    first_corner: u32,
     seen: u64,
 }
 
@@ -118,6 +122,8 @@ impl Shape {
             body: body.clone(),
             levels,
             first_level: 0,
+            hull: body.hull().unwrap_or_default(),
+            first_corner: 0,
             seen,
         }
     }
@@ -142,6 +148,8 @@ struct GpuLevel {
 pub(super) struct Drawn {
     pub first_level: u32,
     pub levels: u32,
+    /// Its hull's first row.
+    pub first_corner: u32,
     /// The finest level that is whole.
     pub finest: u32,
 }
@@ -159,6 +167,10 @@ pub(super) struct Storage {
     shapes: FxHashMap<usize, Shape>,
     pub levels: Table,
     pub grid: Table,
+    /// The shapes' hulls (`body_hulls` of bodies.wgsl), and the corners of the
+    /// one with the most triangles.
+    pub hulls: Table,
+    pub most_corners: u32,
     /// Changes whenever a buffer of it does.
     pub version: u64,
 }
@@ -247,6 +259,8 @@ impl Storage {
             shapes: FxHashMap::default(),
             levels: Table::new(device, "voxel body levels", 1024),
             grid: Table::new(device, "voxel body chunk grids", 4096),
+            hulls: Table::new(device, "voxel body hulls", 4096),
+            most_corners: 0,
             version: 0,
         }
     }
@@ -325,8 +339,15 @@ impl Storage {
         (whole > 0).then_some(Drawn {
             first_level: shape.first_level,
             levels,
+            first_corner: shape.first_corner,
             finest: levels - whole,
         })
+    }
+
+    /// The corners of `shape`'s hull, in its voxels.
+    pub fn corners(&self, shape: &Arc<VoxelBody>) -> &[Vec3] {
+        let shape = self.shapes.get(&(Arc::as_ptr(shape) as usize));
+        shape.map_or(&[], |s| &s.hull.corners)
     }
 
     /// Lets go of shapes not shown for [`KEPT_FRAMES`]; whether any was.
@@ -561,12 +582,21 @@ impl Storage {
         self.version += 1;
     }
 
-    /// Writes every shape's level rows and chunk boxes.
+    /// Writes every shape's level rows, chunk boxes and hull.
     fn write_tables(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut rows: Vec<GpuLevel> = Vec::new();
         let mut grid: Vec<u32> = Vec::new();
+        let mut hulls: Vec<[f32; 4]> = Vec::new();
+        self.most_corners = 0;
         for shape in self.shapes.values_mut() {
             shape.first_level = rows.len() as u32;
+            shape.first_corner = hulls.len() as u32;
+            let corners = shape.hull.triangles.len() as u32 * 3;
+            self.most_corners = self.most_corners.max(corners);
+            hulls.extend(shape.hull.triangles.iter().flatten().map(|&corner| {
+                let at = shape.hull.corners[corner as usize];
+                at.extend(corners as f32).to_array()
+            }));
             for level in &shape.levels {
                 let first = grid.len();
                 rows.push(GpuLevel {
@@ -588,7 +618,10 @@ impl Storage {
         let grown = self
             .levels
             .write(device, queue, bytemuck::cast_slice(&rows))
-            | self.grid.write(device, queue, bytemuck::cast_slice(&grid));
+            | self.grid.write(device, queue, bytemuck::cast_slice(&grid))
+            | self
+                .hulls
+                .write(device, queue, bytemuck::cast_slice(&hulls));
         self.version += u64::from(grown);
     }
 }

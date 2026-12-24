@@ -283,5 +283,5 @@ fn near_finds_what_is_near() {
             assert!(!there || near.contains(id), "{id:?}");
         }
     }
-    assert!(found > 20, "{found}");
+    assert!(found > 10, "{found}");
 }

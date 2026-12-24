@@ -26,8 +26,8 @@ use glam::DVec3;
 use helio_light_api::{
     sun_occlusion_entry, sun_occlusion_entry_physical, sun_occlusion_table_index,
     SunOcclusionEpoch, SunOcclusionFrame, SunOcclusionLevel, SUN_OCCLUSION_ATLAS_PAGES,
-    SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_PHYSICAL, SUN_OCCLUSION_TABLE_WORDS,
-    SUN_OCCLUSION_WINDOW,
+    SUN_OCCLUSION_CHANGED, SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_PHYSICAL,
+    SUN_OCCLUSION_TABLE_WORDS, SUN_OCCLUSION_WINDOW,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -671,7 +671,9 @@ impl SunPages {
     /// one; a finer page is stale when one of its ancestors is marked (the
     /// region marked is at most a page larger than the box at that level).
     /// Hash lookups only: a settle's thousands of boxes a frame against
-    /// thousands of pages stay well under a millisecond.
+    /// thousands of pages stay well under a millisecond. Those where the
+    /// terrain changed say so in the table until they are
+    /// ([`SUN_OCCLUSION_CHANGED`]), for rays to walk there meanwhile.
     pub fn invalidate(&mut self, boxes: &[ChangedBox], why: Stale) {
         if boxes.is_empty() {
             return;
@@ -759,6 +761,14 @@ impl SunPages {
                     let stale = &mut self.physical[p as usize].stale;
                     if why == Stale::Changed || *stale == Stale::No {
                         *stale = why;
+                    }
+                    if why == Stale::Changed {
+                        let i = sun_occlusion_table_index(e.slot, k, key.page);
+                        let held = sun_occlusion_entry_physical(self.table[i], key.page);
+                        if held == Some(u32::from(p)) {
+                            self.table[i] |= SUN_OCCLUSION_CHANGED;
+                            self.dirty_rows.insert(i / SUN_OCCLUSION_WINDOW as usize);
+                        }
                     }
                     if e.asked.contains_key(key) {
                         e.todo.insert(*key);
@@ -1553,6 +1563,19 @@ mod tests {
             .collect();
         assert!(!over.is_empty() && over.iter().all(|k| stale(k)));
         assert!(near.iter().filter(|k| stale(k)).count() <= over.len() * 4);
+        // The table says which until they are traced again.
+        let told = |pages: &SunPages, k: &PageKey| {
+            let slot = pages.current().unwrap().slot;
+            let entry = pages.table[sun_occlusion_table_index(slot, usize::from(k.level), k.page)];
+            assert!(
+                sun_occlusion_entry_physical(entry, k.page).is_some(),
+                "{k:?}"
+            );
+            entry & SUN_OCCLUSION_CHANGED != 0
+        };
+        assert!(near.iter().all(|k| told(&pages, k) == stale(k)));
+        settle(&mut pages, 0);
+        assert!(changed(&pages).is_empty() && !near.iter().any(|k| told(&pages, k)));
     }
 
     #[test]

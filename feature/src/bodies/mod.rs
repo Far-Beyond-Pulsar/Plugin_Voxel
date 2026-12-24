@@ -2,8 +2,8 @@
 //! boulders, pieces that broke off): any number of them, each turned any
 //! way, sharing shapes.
 //!
-//! * A body is a box in the G-buffer phase before the terrain, a walk of the
-//!   pixel's ray in each of its fragments (shaders/bodies.wgsl), with the
+//! * A body is its hull in the G-buffer phase before the terrain (a rock
+//!   covers half of what its box does), a walk of the pixel's ray in each of its fragments (shaders/bodies.wgsl), with the
 //!   terrain's own chunk trees, materials and textures (chunk_tree.wgsl,
 //!   chunk_look.wgsl): one draw for all bodies of a look, near ones first,
 //!   so what they cover costs a depth test.
@@ -31,7 +31,7 @@ mod storage;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytemuck::Zeroable;
-use glam::{DQuat, DVec3, Mat4, Vec3};
+use glam::{DQuat, DVec3, Mat3, Mat4, Vec3};
 use helio_core::compile::Compiling;
 use helio_core::gpu_cache::GpuCache;
 use helio_voxel_world::body::VoxelBody;
@@ -131,7 +131,7 @@ struct GpuBody {
     levels: u32,
     look: u32,
     space: u32,
-    _pad: u32,
+    hull: u32,
 }
 
 /// `BodyLook` of bodies.wgsl.
@@ -441,14 +441,18 @@ impl BodyWorld {
                 levels: drawn.levels,
                 look: body.look,
                 space: body.space,
-                _pad: 0,
+                hull: drawn.first_corner,
             };
             let [centre, half] = [(lo + hi) * 0.5 * side, (hi - lo) * 0.5 * side];
             let centre = at + turn * centre;
-            let reach = [Vec3::X, Vec3::Y, Vec3::Z]
+            let axes = Mat3::from_quat(turn) * side;
+            let bounds = self
+                .storage
+                .corners(&shape)
                 .iter()
-                .fold(Vec3::ZERO, |sum, a| {
-                    sum + (turn * (*a * half.dot(*a))).abs()
+                .map(|corner| at + axes * *corner)
+                .fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[lo, hi], c| {
+                    [lo.min(c), hi.max(c)]
                 });
             let radius = half.length();
             let sees = camera
@@ -461,7 +465,7 @@ impl BodyWorld {
             let from = turn.inverse() * (eye - centre);
             placed.push(Placed {
                 row,
-                bounds: [centre - reach, centre + reach],
+                bounds,
                 distance,
                 shown: sees && in_view,
                 inside: from.abs().cmple(half + NEAR).all(),
@@ -589,6 +593,7 @@ impl BodyWorld {
                 (10, &self.storage.levels.buffer),
                 (11, &self.storage.grid.buffer),
                 (12, &self.nodes.buffer),
+                (13, &self.storage.hulls.buffer),
             ]
             .into_iter()
             .map(|(binding, buffer)| wgpu::BindGroupEntry {
@@ -610,7 +615,7 @@ impl BodyWorld {
         self.bound = Some(bound);
     }
 
-    /// Records the draws of the bodies in view with `pipelines` (the boxes'
+    /// Records the draws of the bodies in view with `pipelines` (the hulls'
     /// near sides, and their far sides) and the scene's `materials`.
     fn draw(
         &self,
@@ -628,7 +633,7 @@ impl BodyWorld {
                 pass.set_bind_group(2, textures, &[]);
                 pass.set_bind_group(3, shore, &[]);
             }
-            pass.draw(0..36, draw.first..draw.end);
+            pass.draw(0..self.storage.most_corners, draw.first..draw.end);
         }
     }
 }
@@ -818,6 +823,7 @@ impl Layouts {
             entry(10, shade, read),
             entry(11, shade, read),
             entry(12, shade, read),
+            entry(13, wgpu::ShaderStages::VERTEX, read),
         ];
         bodies.extend(Storage::bindings().map(|b| entry(b, shade, read)));
         let stream = |surface: bool| {

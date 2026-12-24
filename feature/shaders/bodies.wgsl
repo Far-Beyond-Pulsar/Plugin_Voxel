@@ -1,6 +1,6 @@
 // Free-form voxel bodies (`helio_voxel_world::body`): asteroids, boulders and
 // pieces that broke off, each a rigid box of cells turned any way. A body is
-// drawn as its box, and in each of the box's fragments one walk of the
+// drawn as its hull (`body_hulls`), and in each of the hull's fragments one walk of the
 // pixel's ray through the chunks of one of the body's levels (`BodyLevel`);
 // a hit writes the surface, its own depth and its motion. The same walk
 // answers the frame's ray streams (shadows, GI, reflections), which find the
@@ -31,7 +31,8 @@ struct Body {
     look: u32,
     // The authored coordinate space it is in.
     space: u32,
-    _pad: u32,
+    // Its hull's first corner in `body_hulls`.
+    hull: u32,
 }
 
 // The chunks of a level of a shape: a box of them, x fastest, in
@@ -43,15 +44,21 @@ struct BodyLevel {
     _pad: u32,
 }
 
-// The tree of the bodies' boxes, in depth-first order: a ray that misses a
-// node goes to `skip`, one that meets it to the next.
+// A node of the tree of the bodies' boxes (`bodies::bvh`): the boxes of its
+// four children, an axis at a time, and what each is: a node, a body
+// (`BODY_LEAF`) or NONE (whose box no ray meets).
 struct BodyNode {
-    lo: vec3<f32>,
-    skip: u32,
-    hi: vec3<f32>,
-    // The body a leaf holds (NONE: a node over others).
-    body: u32,
+    lo_x: vec4<f32>,
+    lo_y: vec4<f32>,
+    lo_z: vec4<f32>,
+    hi_x: vec4<f32>,
+    hi_y: vec4<f32>,
+    hi_z: vec4<f32>,
+    child: vec4<u32>,
 }
+const BODY_LEAF: u32 = 0x80000000u;
+// Nodes a walk has waiting at most (`bvh::DEPTH`: three a level, and one).
+const BODY_STACK: u32 = 32u;
 
 struct BodyLook {
     index: u32,
@@ -65,6 +72,9 @@ struct BodyLook {
 @group(0) @binding(10) var<storage, read> body_levels: array<BodyLevel>;
 @group(0) @binding(11) var<storage, read> body_chunks: array<u32>;
 @group(0) @binding(12) var<storage, read> body_nodes: array<BodyNode>;
+// Each shape's hull, a corner after another of its triangles (finest cells);
+// in the first's `w`, how many there are.
+@group(0) @binding(13) var<storage, read> body_hulls: array<vec4<f32>>;
 
 // ---- What `chunk_look.wgsl` asks of whoever it is composed with ----
 
@@ -274,22 +284,13 @@ struct BodyVertex {
     @location(1) @interpolate(flat) body: u32,
 }
 
-// The 36 vertices of a box's twelve triangles, counter-clockwise from
-// outside: a corner each, a bit an axis.
-fn box_corner(vertex: u32) -> vec3<f32> {
-    var corners = array<u32, 36>(
-        0u, 4u, 6u, 0u, 6u, 2u, 1u, 3u, 7u, 1u, 7u, 5u,
-        0u, 1u, 5u, 0u, 5u, 4u, 2u, 6u, 7u, 2u, 7u, 3u,
-        0u, 2u, 3u, 0u, 3u, 1u, 4u, 5u, 7u, 4u, 7u, 6u,
-    );
-    let c = corners[vertex % 36u];
-    return vec3<f32>(f32(c & 1u), f32((c >> 1u) & 1u), f32(c >> 2u));
-}
-
 @vertex
 fn body_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BodyVertex {
     let body = bodies[instance];
-    let world = body.place.xyz + turned(body.turn, mix(body.lo, body.hi, box_corner(vertex)) * body.place.w);
+    // Past the hull's last corner: its first again, triangles of no size.
+    let corners = u32(body_hulls[body.hull].w);
+    let corner = body_hulls[body.hull + select(0u, vertex, vertex < corners)].xyz;
+    let world = body.place.xyz + turned(body.turn, corner * body.place.w);
     return BodyVertex(cameras[0].proj * (cameras[0].view * vec4<f32>(world, 1.0)), world, instance);
 }
 
@@ -334,7 +335,7 @@ fn pixel_direction(world: vec3<f32>) -> vec3<f32> {
     return normalize(world - cameras[0].position_near.xyz);
 }
 
-// The box's near sides: the ray starts there, and what it meets is no nearer
+// The hull's near sides: the ray starts there, and what it meets is no nearer
 // (`BODY_EARLY`: the depth test may come first).
 @fragment BODY_EARLY
 fn body_outside(in: BodyVertex) -> GBufferDepthOutput {
@@ -343,7 +344,7 @@ fn body_outside(in: BodyVertex) -> GBufferDepthOutput {
     return out;
 }
 
-// The box's far sides, for an eye in it: the ray starts at the eye.
+// The hull's far sides, for an eye in the box: the ray starts at the eye.
 @fragment
 fn body_inside(in: BodyVertex) -> GBufferDepthOutput {
     let dir = pixel_direction(in.world);
@@ -384,40 +385,86 @@ fn ray_level(body: Body, footprint: f32) -> u32 {
     return min(u32(max(ceil(body.level), floor(wide))), body.levels - 1u);
 }
 
-// The nearest body along `ray` within `reach` (`any`: the first found).
+// Where `ray` meets `body` no further than `reach`, walking its cells
+// (`h.hit.hit`: false for a miss).
+fn trace_body(ray: SceneRay, row: u32, enter: f32, reach: f32) -> Found {
+    var found = Found(reach, false, NONE, 0u, BodyHit(Hit(reach, vec3<i32>(0), 0u, false, 0u, false), NONE, vec3<i32>(0)));
+    let body = bodies[row];
+    if !scene_ray_sees_space(ray, body.space) { return found; }
+    let level = ray_level(body, scene_ray_footprint(ray, max(enter, 0.0)));
+    let cell_m = body.place.w * f32(1u << level);
+    let o = unturned(body.turn, ray.origin - body.place.xyz) / cell_m;
+    let d = unturned(body.turn, ray.dir) / cell_m;
+    let shrink = 1.0 / f32(1u << level);
+    let s = slab(body.lo * shrink, body.hi * shrink, o, inverse(d));
+    // Coarse cells stand off the surface they stand for: a ray that
+    // starts among them (it leaves a face of another level) starts past
+    // the ones around it.
+    let first = max(s.enter, select(0.0, 1.5 * cell_m, level > 0u && s.enter < 0.0));
+    let end = min(s.leave, reach);
+    if first >= end { return found; }
+    let h = walk_body(body_levels[body.first_level + level], o, d, first, end, s.axis);
+    if h.hit.hit && h.hit.t < reach {
+        found = Found(h.hit.t, h.hit.t <= first && s.enter < 0.0, row, level, h);
+    }
+    return found;
+}
+
+// The nearest body along `ray` within `reach` (`any_hit`: the first found).
 fn trace_bodies(ray: SceneRay, reach: f32, any_hit: bool) -> Found {
     var found = Found(reach, false, NONE, 0u, BodyHit(Hit(reach, vec3<i32>(0), 0u, false, 0u, false), NONE, vec3<i32>(0)));
-    if (scene_ray_mask(ray) & RAY_MASK_MOVABLE) == 0u { return found; }
+    if body_look.nodes == 0u || (scene_ray_mask(ray) & RAY_MASK_MOVABLE) == 0u { return found; }
     let inv = inverse(ray.dir);
+    // Nodes waiting, and where the ray enters each.
+    var nodes: array<u32, BODY_STACK>;
+    var enters: array<f32, BODY_STACK>;
+    var waiting = 0u;
     var at = 0u;
-    for (var n = 0u; n < body_look.nodes && at < body_look.nodes; n++) {
+    for (var n = 0u; n < body_look.nodes; n++) {
         let node = body_nodes[at];
-        let box = slab(node.lo, node.hi, ray.origin, inv);
-        if box.enter > box.leave || box.leave < 0.0 || box.enter >= found.t {
-            at = node.skip;
-            continue;
+        let ax = (node.lo_x - ray.origin.x) * inv.x;
+        let bx = (node.hi_x - ray.origin.x) * inv.x;
+        let ay = (node.lo_y - ray.origin.y) * inv.y;
+        let by = (node.hi_y - ray.origin.y) * inv.y;
+        let az = (node.lo_z - ray.origin.z) * inv.z;
+        let bz = (node.hi_z - ray.origin.z) * inv.z;
+        var enter = max(max(min(ax, bx), min(ay, by)), min(az, bz));
+        let leave = min(min(max(ax, bx), max(ay, by)), max(az, bz));
+        let met = node.child != vec4<u32>(NONE) & enter <= leave & leave >= vec4<f32>(0.0);
+        enter = select(vec4<f32>(1e30), enter, met);
+        // The children met, near to far: the bodies at once, the nodes put
+        // down so that the nearest is taken up first.
+        let first = waiting;
+        for (var k = 0u; k < 4u; k++) {
+            let near = min(min(enter.x, enter.y), min(enter.z, enter.w));
+            if near >= found.t || near >= 1e30 { break; }
+            let i = select(select(select(3u, 2u, enter.z == near), 1u, enter.y == near), 0u, enter.x == near);
+            let child = node.child[i];
+            enter[i] = 1e30;
+            if (child & BODY_LEAF) != 0u {
+                let hit = trace_body(ray, child & ~BODY_LEAF, near, found.t);
+                if hit.body != NONE {
+                    found = hit;
+                    if any_hit { return found; }
+                }
+            } else if waiting < BODY_STACK {
+                for (var j = waiting; j > first; j--) {
+                    nodes[j] = nodes[j - 1u];
+                    enters[j] = enters[j - 1u];
+                }
+                nodes[first] = child;
+                enters[first] = near;
+                waiting += 1u;
+            }
         }
-        at += 1u;
-        if node.body == NONE { continue; }
-        let body = bodies[node.body];
-        if !scene_ray_sees_space(ray, body.space) { continue; }
-        let level = ray_level(body, scene_ray_footprint(ray, max(box.enter, 0.0)));
-        let cell_m = body.place.w * f32(1u << level);
-        let o = unturned(body.turn, ray.origin - body.place.xyz) / cell_m;
-        let d = unturned(body.turn, ray.dir) / cell_m;
-        let shrink = 1.0 / f32(1u << level);
-        let s = slab(body.lo * shrink, body.hi * shrink, o, inverse(d));
-        // Coarse cells stand off the surface they stand for: a ray that
-        // starts among them (it leaves a face of another level) starts past
-        // the ones around it.
-        let first = max(s.enter, select(0.0, 1.5 * cell_m, level > 0u && s.enter < 0.0));
-        let end = min(s.leave, found.t);
-        if first >= end { continue; }
-        let h = walk_body(body_levels[body.first_level + level], o, d, first, end, s.axis);
-        if h.hit.hit && h.hit.t < found.t {
-            found = Found(h.hit.t, h.hit.t <= first && s.enter < 0.0, node.body, level, h);
-            if any_hit { break; }
+        // What was found since is nearer than some of those waiting.
+        var next = NONE;
+        while waiting > 0u && next == NONE {
+            waiting -= 1u;
+            if enters[waiting] < found.t { next = nodes[waiting]; }
         }
+        if next == NONE { break; }
+        at = next;
     }
     return found;
 }

@@ -218,7 +218,7 @@ fn a_block_falls_when_its_stem_is_dug_and_holds_again_when_that_is_undone() {
 }
 
 /// What draws a piece hears of its shape before it is out of the ground, and
-/// of a game that may drop some from its first frame.
+/// of a level that may drop some before the game begins.
 #[cfg(feature = "gpu")]
 #[test]
 fn a_piece_is_told_of_before_it_falls() {
@@ -227,13 +227,9 @@ fn a_piece_is_told_of_before_it_falls() {
         let payload = crate::bodies::publish_payload(&scene.world, &mut Vec::new())?;
         Some(payload.downcast_ref::<BodiesFrame>().unwrap().clone())
     };
-    assert!(
-        frame(&scene).is_none(),
-        "nothing falls before the game runs"
-    );
-    scene.frame();
-    let first = frame(&scene).expect("the game runs");
+    let first = frame(&scene).expect("a level whose ground may break");
     assert!(first.expects && first.bodies.is_empty());
+    scene.frame();
     let dig = cube(STEM, 0.6, VoxelBrushOp::Remove);
     append_edits(&mut scene.world, scene.terrain, vec![dig]).unwrap();
     let mut before = first;

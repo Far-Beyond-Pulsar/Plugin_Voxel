@@ -462,7 +462,7 @@ not evicted before it is gone.
    enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
    finds the drawn node there: the seed's own chunk, or a neighbour's or
    another level's where margins overlap. Inside a chunk, an integer DDA
-   through the 64-tree: an empty child crossed in one step, a full one a hit
+   through the 64-tree: an empty child (or 2x2x2 of them, `empty_run`) crossed in one step, a full one a hit
    where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
@@ -758,7 +758,10 @@ offers that to its graph (`stream::offer`).
   the one whose texel is its width (the finest such), walks its first two
   texels of that level in every volume and takes what the pages let through
   past that, multiplied in by the cut's first volume's dispatch
-  (`RAY_VOLUME_FIRST`), read a texel up the sun. Decided by the ray's footprint
+  (`RAY_VOLUME_FIRST`), read a texel up the sun. A page whose ground just
+  changed says so until it is traced again (`SUN_OCCLUSION_CHANGED`), and a
+  ray there walks on instead: read, it shaded a falling tree with the crown
+  that stood there. Decided by the ray's footprint
   and page residency alone. Rays ask for no pages: the pixels' and the
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where

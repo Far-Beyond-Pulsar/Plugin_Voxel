@@ -22,6 +22,7 @@
 //! * [`rock`]: irregular rocks from a seed.
 //! * [`tree`]: a chunk as the renderer's 64-tree.
 
+pub mod hull;
 mod pieces;
 pub mod rock;
 pub mod tree;
@@ -254,6 +255,9 @@ impl BodyEdit {
 pub struct VoxelBody {
     voxel: f64,
     levels: Vec<Level>,
+    reach: hull::Reach,
+    /// Made ahead of who draws it ([`VoxelBody::make_trees`]).
+    trees: tree::Trees,
 }
 
 impl VoxelBody {
@@ -279,7 +283,9 @@ impl VoxelBody {
     fn of_base(voxel: f64, base: Level) -> Self {
         let mut body = Self {
             voxel,
+            reach: hull::Reach::of(&base),
             levels: vec![base],
+            trees: Default::default(),
         };
         while body.levels.len() < 32 {
             let level = body.levels.len() - 1;
@@ -352,10 +358,15 @@ impl VoxelBody {
             .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
     }
 
-    /// The box holding it, metres in its frame, to a block (8 voxels).
+    /// The box holding it, metres in its frame.
     pub fn bounds(&self) -> Option<[DVec3; 2]> {
-        self.bounds_at(0)
-            .map(|b| b.map(|corner| corner.as_dvec3() * self.voxel))
+        let bounds = self.reach.bounds()?;
+        Some(bounds.map(|corner| corner.as_dvec3() * self.voxel))
+    }
+
+    /// The solid around it whose sides face 26 ways ([`hull`]).
+    pub fn hull(&self) -> Option<hull::Hull> {
+        self.reach.hull()
     }
 
     /// The material of a voxel, if it is solid.
@@ -378,6 +389,7 @@ impl VoxelBody {
     /// Give every voxel of the box from `lo` to one before `hi` the material
     /// `f(voxel, its material)` (0: air).
     pub fn edit(&mut self, lo: IVec3, hi: IVec3, f: impl Fn(IVec3, u8) -> u8 + Sync) -> BodyEdit {
+        self.trees = Default::default();
         let mut counts = [[0u64; 256]; 2];
         let mut blocks = FxHashSet::default();
         let (first, last) = (chunk_of(lo), chunk_of(hi - 1));
@@ -420,6 +432,7 @@ impl VoxelBody {
                 .filter(|&b| set_block(&mut coarse[0], b, coarse_block(&fine[level], b)))
                 .collect();
         }
+        self.reach = hull::Reach::of(&self.levels[0]);
         edit
     }
 

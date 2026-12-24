@@ -99,6 +99,8 @@ impl Fell {
         let shape = Arc::new(Shape::new(body)?);
         // Physics asks for them at once.
         shape.cells();
+        // And the picture: it is seen whole in the frame it leaves the ground.
+        shape.body.make_trees();
         Some(Self {
             brush,
             shape,
@@ -673,9 +675,10 @@ impl Fallen {
         let state = self.state();
         state.bodies.publish(frame, look.clone(), space);
         state.shards.publish(frame, look, space);
-        // While the game runs any dig may drop one, and those found are out
-        // of the ground as soon as the world without them is there.
-        frame.expects |= state.rules.on && state.seen.is_some();
+        // Any dig of a game may drop one: what draws them is ready before it
+        // begins. Those found are out of the ground as soon as the world
+        // without them is there.
+        frame.expects |= state.rules.on;
         let found = state.found.iter().flat_map(|(_, found)| &found.pieces);
         frame
             .coming

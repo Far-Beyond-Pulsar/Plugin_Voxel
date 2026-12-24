@@ -53,6 +53,14 @@ fn rank64(m: vec2<u32>, b: u32) -> u32 {
     return countOneBits(m.x) + countOneBits(m.y & ((1u << (b - 32u)) - 1u));
 }
 
+// How much further than one child the space about child `at` (0 to 3 an axis),
+// which is empty, is: 2 where the 2x2x2 children it is one of all are.
+fn empty_run(occ: vec2<u32>, at: vec3<i32>) -> i32 {
+    let corner = vec3<u32>(at) & vec3<u32>(2u);
+    let word = select(occ.x, occ.y, corner.z != 0u);
+    return select(1, 2, ((word >> (corner.x + (corner.y << 2u))) & 0x00330033u) == 0u);
+}
+
 struct Hit {
     t: f32,
     cell: vec3<i32>,
@@ -284,8 +292,10 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
     for (var n = 0u; n < 512u; n++) {
         WCOUNT(1)
         let m = u32((c.x >> 4u) + ((c.y >> 4u) << 2u) + ((c.z >> 4u) << 4u));
-        var size = 16;
-        if bit64(root.root_occ, m) {
+        var size: i32;
+        if !bit64(root.root_occ, m) {
+            size = 16 * empty_run(root.root_occ, c >> vec3<u32>(4u));
+        } else {
             if bit64(root.root_full, m) { return Hit(t, c, axis, true, mid_materials[slot * 64u + m] & 0xffffu, positive[axis]); }
             if m != node_at {
                 node = mids[slot * 64u + m];
@@ -293,8 +303,9 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
                 node_at = m;
             }
             let l = u32(((c.x >> 2u) & 3) + (((c.y >> 2u) & 3) << 2u) + (((c.z >> 2u) & 3) << 4u));
-            size = 4;
-            if bit64(node.xy, l) {
+            if !bit64(node.xy, l) {
+                size = 4 * empty_run(node.xy, (c >> vec3<u32>(2u)) & vec3<i32>(3));
+            } else {
                 if bit64(node.zw, l) { return Hit(t, c, axis, true, mid_materials[slot * 64u + m] & 0xffffu, positive[axis]); }
                 let index = first_leaf + rank64(node.xy & ~node.zw, l);
                 if index != leaf_at {
@@ -303,7 +314,9 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
                     leaf_at = index;
                 }
                 size = 1;
-                if bit64(leaf, u32((c.x & 3) + ((c.y & 3) << 2u) + ((c.z & 3) << 4u))) {
+                if !bit64(leaf, u32((c.x & 3) + ((c.y & 3) << 2u) + ((c.z & 3) << 4u))) {
+                    size = empty_run(leaf, c & vec3<i32>(3));
+                } else {
                     let shape = select(0u, shape_of(leaf_detail(stored, c)), SHAPES && base);
                     if !SMOOTH && shape == 0u {
                         return Hit(t, c, axis, true, (leaf_materials[stored >> 1u] >> ((stored & 1u) * 16u)) & 0xffffu, positive[axis]);

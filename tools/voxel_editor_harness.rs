@@ -54,9 +54,11 @@
 //!   a pit just dug: no lift to the generated ground), settled, captured.
 //! - `sun:<degrees a second>`: in later frames the level's sun turns about
 //!   the world's Y at that rate (a frame is 1/60 s of it).
-//! - `play`: in later frames the level plays: its systems and components
-//!   run before each frame as a game runs them, physics included (rocks
-//!   turn, what a dig leaves hanging falls).
+//! - `play[:<longest step>]`: in later frames the level plays: its systems
+//!   and components run before each frame as a game runs them, physics
+//!   included (rocks turn, what a dig leaves hanging falls). A frame steps
+//!   them by the time it took, that many seconds at most (0.1): on a slow
+//!   machine a short one shows every frame of what a fast one shows.
 //! - `dig:<x>:<y>:<z>:<radius>`: a cube of that half size out of the
 //!   ground, as a script digs.
 //! - `hold:<seconds>[:<capture every>]`: the view held for that long in
@@ -165,6 +167,8 @@ struct Harness {
     sun_turn: f32,
     /// What plays the level (the `play` step).
     play: Option<(ComponentRuntimeState, EventHub, Instant)>,
+    /// The longest a frame steps it (s): a slow machine plays slower.
+    play_step: f32,
     /// Submitted frames not yet done on the GPU.
     in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -194,7 +198,7 @@ impl Harness {
         }
         let started = Instant::now();
         if let Some((state, events, last)) = &mut self.play {
-            let seconds = last.elapsed().as_secs_f32().min(0.1);
+            let seconds = last.elapsed().as_secs_f32().min(self.play_step);
             *last = started;
             let world = &mut self.scene.write().world;
             tick_live_components(world, events, seconds, 1, state);
@@ -777,6 +781,7 @@ fn main() {
         still,
         sun_turn: 0.0,
         play: None,
+        play_step: 0.1,
         in_flight: Default::default(),
     };
     writeln!(h.csv, "frame,step,ms,rendered,phases").ok();
@@ -934,11 +939,10 @@ fn main() {
                 println!("HARNESS sun turns {} degrees a second", h.sun_turn * 60.0);
             }
             "play" => {
-                h.play = Some((
-                    ComponentRuntimeState::default(),
-                    EventHub::new(),
-                    Instant::now(),
-                ));
+                let events = EventHub::new();
+                pulsar_world_registry::register_component_events(&events).expect("events");
+                h.play = Some((ComponentRuntimeState::default(), events, Instant::now()));
+                h.play_step = number(1, 0.1) as f32;
                 // The game has begun: what is dug from here on is dug in it.
                 h.frame();
                 println!("HARNESS plays");

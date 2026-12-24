@@ -17,10 +17,13 @@ each material weighs; `shell` the cells something can collide with; `rock::RockR
 
 `helio_pass_voxel_planet::bodies`, from the `VOXEL_BODIES` payload. One buffer holds each distinct chunk once, however
 many bodies show it, so 500 rocks of 24 shapes cost 24. A body is drawn whole at one level, by the size of its voxels
-on the screen, fading over the last quarter to the next. One indirect draw a look rasterises each body's box, near to
+on the screen, fading over the last quarter to the next. One draw a look rasterises each body's hull (`body::hull`: its
+box with the edges and corners cut to how far its voxels reach, some 90 triangles), near to
 far, and walks the chunks' trees in the pixel: conservative depth, so what is behind a nearer rock is not walked.
-Rays (shadows, GI, reflections, occlusion) go through a tree of the bodies' boxes built each frame, then the same
-walk. A frame uploads for at most 2 ms; a body that was dug keeps its last look until the new one is up.
+Rays (shadows, GI, reflections, occlusion) go through a tree of the hulls' boxes built each frame (`bodies::bvh`: four
+boxes a node, by surface area), nearest first, then the same walk. A frame uploads for at most 2 ms; a body that was
+dug keeps its last look until the new one is up. A piece that is about to fall is whole on the GPU before it does: its
+trees are made with its shape, off the frame (`VoxelBody::make_trees`), and its programs with the level.
 
 How others do it: Teardown draws each object's box and marches its own volume; Unreal's Nanite and Space Engineers
 mesh theirs. A mesh of a dug rock is made again on every dig; a walk of the cells only uploads the chunks that changed,

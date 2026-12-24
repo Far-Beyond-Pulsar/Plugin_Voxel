@@ -5,6 +5,7 @@
 
 use super::*;
 use glam::Vec3;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// One chunk's tree, in the order the shaders read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +63,30 @@ impl std::hash::Hash for BodyChunk {
     }
 }
 
+/// Trees made and not taken yet, by level and chunk: a copy of the body has
+/// none of its own.
+#[derive(Debug, Default)]
+pub(super) struct Trees(Mutex<FxHashMap<(u32, IVec3), ChunkTree>>);
+
+impl Trees {
+    fn made(&self) -> MutexGuard<'_, FxHashMap<(u32, IVec3), ChunkTree>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Clone for Trees {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// They say nothing the body does not.
+impl PartialEq for Trees {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// The most common of `materials` but air (the lower on a tie; 0: none).
 fn most(materials: impl Iterator<Item = u8>) -> u8 {
     let mut counts = [0u16; 256];
@@ -102,6 +127,24 @@ impl VoxelBody {
 
     /// Chunk `key` of `level` as the renderer's tree (`None`: air).
     pub fn tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
+        let made = self.trees.made().remove(&(level, key));
+        made.or_else(|| self.make_tree(level, key))
+    }
+
+    /// Makes every chunk's tree now, for the first who asks for each: off the
+    /// frame, for a body that has to be seen whole at once.
+    pub fn make_trees(&self) {
+        let keys: Vec<_> = (0..self.levels())
+            .flat_map(|level| self.chunks(level).map(move |key| (level, key)))
+            .collect();
+        let trees: Vec<_> = keys
+            .into_par_iter()
+            .filter_map(|(level, key)| Some(((level, key), self.make_tree(level, key)?)))
+            .collect();
+        self.trees.made().extend(trees);
+    }
+
+    fn make_tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
         let chunk = self.levels.get(level as usize)?.get(&key)?;
         let mut tree = ChunkTree::empty();
         if let Chunk::Full(m) = chunk {
