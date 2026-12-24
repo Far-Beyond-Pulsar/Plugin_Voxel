@@ -15,7 +15,6 @@ requires = [
   { id = "pulsar.lights.api", optional = true },
   { id = "pulsar.materials.table", optional = true },
   { id = "pulsar.materials.api", optional = true },
-  { id = "pulsar.water.api", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it

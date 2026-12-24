@@ -90,13 +90,6 @@ impl Feature for VoxelFeature {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mats::MATERIALS);
         registrar.ray_tracer(tracer());
-        // With terrain to draw, its sun samples rotate over blocks of pixels
-        // for TSR to integrate.
-        registrar.prepare(std::sync::Arc::new(|env| {
-            if env.setting::<VoxelSettings>().is_some() {
-                env.insert_setting(helio_pass_tsr::StochasticSamples);
-            }
-        }));
         registrar.node(
             NodeDescriptor::new(
                 "helio.pass.voxel_chunks",

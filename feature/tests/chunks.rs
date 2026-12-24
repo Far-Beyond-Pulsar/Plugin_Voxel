@@ -8043,6 +8043,7 @@ fn every_material_shows(row: u32) -> Vec<helio_pass_voxel_planet::engine::Materi
             material,
             faces: [MaterialFace { row, colour: None }; 3],
             tile_m: 0.0,
+            scatter: false,
         })
         .collect()
 }

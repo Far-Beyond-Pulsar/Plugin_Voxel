@@ -28,7 +28,8 @@ pub(crate) struct FacesGpu {
     /// Top, side, bottom: linear colour, material row bits.
     face: [FaceGpu; 3],
     tile_m: f32,
-    _pad: [f32; 3],
+    scatter: u32,
+    _pad: [u32; 2],
 }
 
 /// `VoxelFace` of chunk_draw.wgsl.
@@ -122,7 +123,8 @@ pub(crate) fn material_table(
                 },
             }),
             tile_m: shown.map_or(0.0, |t| t.tile_m.max(0.0)),
-            _pad: [0.0; 3],
+            scatter: shown.is_some_and(|t| t.scatter).into(),
+            _pad: [0; 2],
         }
     });
     let variation = std::array::from_fn(|id| {
@@ -1423,6 +1425,7 @@ mod wide_tests {
                 material: GRASS,
                 faces: [turf, soil, turf],
                 tile_m: 2.0,
+                scatter: true,
             }],
         );
         let grass = &table.faces[GRASS as usize];
@@ -1432,7 +1435,7 @@ mod wide_tests {
             grass.face[1].colour[..],
             table.rows[GRASS as usize].base_color[..3]
         );
-        assert_eq!(grass.tile_m, 2.0);
+        assert_eq!((grass.tile_m, grass.scatter), (2.0, 1));
         assert_eq!(
             table.variation[GRASS as usize].tints.map(|t| t[3]),
             [1.0, 0.0, 1.0]
