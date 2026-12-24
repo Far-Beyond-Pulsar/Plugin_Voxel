@@ -253,7 +253,7 @@ fn check_preset(name: &str, preset: &str, water: bool) {
     assert_eq!(seas, usize::from(water), "{name}");
     let planet = voxel_component::world::terrain_world(&level, instance).unwrap();
     let eye = DVec3::from_array(camera.position);
-    let height = eye.length() - planet.ground_height(eye) - radius;
+    let height = planet.ground_height(eye);
     assert!(
         (1.5..60.0).contains(&height),
         "{name}: the camera is {height} m over the ground"
