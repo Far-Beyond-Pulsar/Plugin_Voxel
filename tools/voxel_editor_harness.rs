@@ -53,6 +53,11 @@
 //! - `profile:<seconds>`: the view held (the camera nudged a millimetre
 //!   every other frame, so the editor keeps rendering): the graph's GPU
 //!   time, and by pass.
+//! - `compare:<pairs>:<seconds>`: what the ground textures cost: the view
+//!   held as `profile` does, by turns with them and without for that long
+//!   each, `pairs` times. Each pass's fastest tenth of frames of either is
+//!   compared, which other programs on the GPU (a remote desktop) leave
+//!   alone.
 //! - `stress:<ascent|descent|cruise|orbit|dive|turn>:<seconds>[:<sample>[:<speed>[:<altitude>]]]`: a flight in real
 //!   time (the path follows the wall clock, as the editor's camera does:
 //!   a slow frame moves it further) from the camera's ground: from 2 m to
@@ -462,6 +467,30 @@ impl Harness {
                 yaw,
                 pitch,
             });
+    }
+
+    /// The looks the first terrain gives its ground.
+    fn ground_materials(&self) -> Vec<voxel_component::VoxelMaterial> {
+        self.scene
+            .read()
+            .world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .next()
+            .map(|(_, terrain)| terrain.materials.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_ground_materials(&self, materials: &[voxel_component::VoxelMaterial]) {
+        let world = &mut self.scene.write().world;
+        let terrain = world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .next()
+            .map(|(entity, _)| entity);
+        if let Some(mut terrain) = terrain
+            .and_then(|entity| world.get_mut::<voxel_component::VoxelTerrainComponent>(entity))
+        {
+            terrain.materials = materials.to_vec();
+        }
     }
 
     fn edits(&self) -> usize {
@@ -908,6 +937,59 @@ fn main() {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+            }
+            "compare" => {
+                let (pairs, seconds) = (number(1, 5.0) as u32, number(2, 6.0));
+                let camera = h.camera();
+                let mailbox = h.renderer.editor_mailbox();
+                let textured = h.ground_materials();
+                // By pass: its times without the textures and with them.
+                let mut passes: std::collections::BTreeMap<&'static str, [Vec<f32>; 2]> =
+                    Default::default();
+                let mut k = 0u32;
+                for turn in 0..pairs * 2 {
+                    let with = turn as usize % 2;
+                    h.set_ground_materials(if with == 1 { &textured } else { &[] });
+                    let started = Instant::now();
+                    let hold = 3.0 + seconds;
+                    while started.elapsed().as_secs_f64() < hold {
+                        let mut nudged = camera;
+                        nudged.position[1] += f64::from(k % 2) * 1e-3;
+                        k += 1;
+                        mailbox.queue_camera(nudged);
+                        h.frame();
+                        let Some((total, by)) = h.renderer.gpu_timings() else {
+                            continue;
+                        };
+                        // What came with the change settles first.
+                        if started.elapsed().as_secs_f64() > 3.0 {
+                            passes.entry("whole frame").or_default()[with].push(total);
+                            for (name, ms) in by {
+                                passes.entry(name).or_default()[with].push(ms);
+                            }
+                        }
+                    }
+                }
+                let mut rows: Vec<(&str, [f32; 2], usize)> = passes
+                    .iter_mut()
+                    .map(|(name, times)| {
+                        let fast = times.each_mut().map(|t| {
+                            t.sort_by(f32::total_cmp);
+                            t.get(t.len() / 10).copied().unwrap_or(0.0)
+                        });
+                        (*name, fast, times[0].len().min(times[1].len()))
+                    })
+                    .collect();
+                rows.sort_by(|a, b| (b.1[1] - b.1[0]).total_cmp(&(a.1[1] - a.1[0])));
+                println!("HARNESS compare: GPU ms, plain -> textured, the fastest tenth");
+                for (name, [plain, shown], frames) in rows {
+                    if plain.max(shown) >= 0.05 {
+                        println!(
+                            "HARNESS compare {name}: {plain:.3} -> {shown:.3} ({:+.3}), {frames} frames",
+                            shown - plain
+                        );
+                    }
+                }
             }
             "stress" => {
                 let mode = parts.get(1).copied().unwrap_or("descent").to_string();

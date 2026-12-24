@@ -301,6 +301,7 @@ impl Made {
                         material: entry.material.0,
                         faces,
                         tile_m: entry.tile_m,
+                        scatter: entry.scatter,
                     })
             })
             .collect();

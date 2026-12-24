@@ -112,6 +112,10 @@ pub struct VoxelMaterial {
     /// How much ground one repeat of the textures covers.
     #[property(min = 0.1, max = 1000.0, step = 0.1, label = "Texture size (m)")]
     pub tile_m: f32,
+    /// Show another part of the texture every metre or so, so its marks do
+    /// not repeat in rows: for soil, grass and rock, not for planks or bricks.
+    #[property(label = "Break up repeats")]
+    pub scatter: bool,
     /// Take the colour from the texture, so near ground, far ground and the
     /// light it bounces agree with it. Off: the texture is tinted to the
     /// material's own colour.
@@ -153,6 +157,7 @@ impl Default for VoxelMaterial {
             side_texture: VoxelMaterialPath::default(),
             bottom_texture: VoxelMaterialPath::default(),
             tile_m: 2.0,
+            scatter: false,
             colour_from_texture: true,
             restyle: false,
             colour: grey,
@@ -176,6 +181,7 @@ impl PartialEq for VoxelMaterial {
             && self.side_texture == other.side_texture
             && self.bottom_texture == other.bottom_texture
             && self.tile_m == other.tile_m
+            && self.scatter == other.scatter
             && self.colour_from_texture == other.colour_from_texture
             && self.restyle == other.restyle
             && self.look() == other.look()
@@ -270,7 +276,7 @@ impl VoxelMaterial {
         match name {
             "name" => self.is_own(),
             "restyle" => !self.is_own(),
-            "tile_m" | "colour_from_texture" => textured,
+            "tile_m" | "scatter" | "colour_from_texture" => textured,
             "colour" | "roughness" | "metallic" | "varies" | "transmission" | "emission" => {
                 self.has_look()
             }
@@ -320,6 +326,7 @@ impl ReflectedListItem for VoxelMaterial {
                 side_texture: std::mem::take(&mut self.side_texture),
                 bottom_texture: std::mem::take(&mut self.bottom_texture),
                 tile_m: self.tile_m,
+                scatter: self.scatter,
                 colour_from_texture: self.colour_from_texture,
                 ..Self::styled(self.material.0, look)
             };
@@ -537,7 +544,7 @@ mod tests {
             ..VoxelMaterial::default()
         };
         assert_eq!(entry.face_textures(), ["a", "b", "a"]);
-        assert!(entry.reads("tile_m") && !entry.reads("colour"));
+        assert!(entry.reads("tile_m") && entry.reads("scatter") && !entry.reads("colour"));
         assert!(!VoxelMaterial::default().reads("tile_m"));
         assert!(VoxelMaterial::own(50, "x").reads("colour"));
     }
