@@ -497,3 +497,39 @@ fn rays_meet_the_voxels() {
         &wrong[..wrong.len().min(8)]
     );
 }
+
+/// A piece that breaks off is seen whole in the frame it leaves the ground,
+/// however little of it the frames before had time for.
+#[test]
+fn a_piece_is_whole_in_the_frame_it_leaves_the_ground() {
+    let Some(gpu) = gpu() else { return };
+    let mut body = VoxelBody::rock(helio_voxel_world::body::rock::RockRecipe {
+        seed: 5,
+        size: 40.0,
+        voxel: 0.1,
+        roughness: 0.6,
+        craters: 0.2,
+        surface: 18,
+        inside: 16,
+        ore: 21,
+        ore_share: 0.0,
+    });
+    assert!(!body.ball(DVec3::ZERO, 1.0, None).is_empty());
+    let coming = [Arc::new(body)];
+    coming[0].make_trees();
+    let finest = |s: &super::Storage| s.drawn(&coming[0]).map(|d| d.finest);
+    let sync = |s: &mut super::Storage, shown: &[Arc<VoxelBody>], coming, frame| {
+        s.sync(&gpu.device, &gpu.queue, shown.iter(), coming, frame, false);
+    };
+
+    let mut storage = super::Storage::new(&gpu.device);
+    sync(&mut storage, &[], &coming, 1);
+    assert_ne!(finest(&storage), Some(0), "a frame had time for all of it");
+    sync(&mut storage, &coming, &[], 2);
+    assert_eq!(finest(&storage), Some(0));
+
+    // One nobody announced comes over the frames.
+    let mut storage = super::Storage::new(&gpu.device);
+    sync(&mut storage, &coming, &[], 1);
+    assert_ne!(finest(&storage), Some(0));
+}

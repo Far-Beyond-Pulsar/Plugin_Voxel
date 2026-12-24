@@ -353,14 +353,14 @@ impl BodyWorld {
     /// they look and which of them `view` sees.
     fn update(&mut self, queue: &wgpu::Queue, frame: &BodiesFrame, view: &View<'_>, all: bool) {
         // The shapes shown: each body's, and the one it had until its new
-        // one is up. And those about to come.
+        // one is up.
         let shapes = frame.bodies.iter().flat_map(|b| {
             let before = self.seen.get(&b.id).map(|s| &s.shape);
             [Some(&b.shape), before].into_iter().flatten()
         });
-        let shapes = shapes.chain(&frame.coming);
+        let device = &self.programs.device;
         self.storage
-            .sync(&self.programs.device, queue, shapes, view.frame, all);
+            .sync(device, queue, shapes, &frame.coming, view.frame, all);
         self.sync_looks(&frame.looks);
 
         let camera = view.camera;

@@ -99,6 +99,10 @@ struct Shape {
     /// Its hull's first corner in the hull rows.
     first_corner: u32,
     seen: u64,
+    /// It was announced before a body showed it.
+    announced: bool,
+    /// A body shows it.
+    shown: bool,
 }
 
 impl Shape {
@@ -125,11 +129,54 @@ impl Shape {
             hull: body.hull().unwrap_or_default(),
             first_corner: 0,
             seen,
+            announced: false,
+            shown: false,
         }
+    }
+
+    /// Whether the rest of it comes up now, whatever that takes: it leaves
+    /// the ground in this frame, which showed it whole until the last.
+    fn due(&self) -> bool {
+        self.announced && self.shown
     }
 
     fn missing(&self) -> usize {
         self.levels.iter().map(|l| l.missing.len()).sum()
+    }
+
+    /// The chunks to bring up next, each its level and its number there: the
+    /// coarsest level's first, and of each level the last missing first. A
+    /// small piece's levels come together, so no frame shows it coarse.
+    fn next(&self) -> Vec<(usize, usize)> {
+        let levels = self.levels.iter().enumerate().rev();
+        levels
+            .flat_map(|(level, l)| l.missing.iter().rev().map(move |&i| (level, i)))
+            .take(BATCH)
+            .collect()
+    }
+
+    /// Those chunks' trees. Only what nobody made ahead is made here, which
+    /// may have to wait for other work.
+    fn trees(&self, batch: &[(usize, usize)]) -> Vec<(BodyChunk, Option<ChunkTree>)> {
+        let mut trees: Vec<_> = batch
+            .iter()
+            .map(|&(level, i)| {
+                let (key, chunk) = &self.levels[level].chunks[i];
+                let tree = self.body.made_tree(level as u32, *key);
+                (chunk.clone(), tree)
+            })
+            .collect();
+        let missing = trees.iter().filter(|(_, tree)| tree.is_none()).count();
+        if missing > 0 {
+            trees
+                .par_iter_mut()
+                .zip(batch)
+                .filter(|((_, tree), _)| tree.is_none())
+                .for_each(|((_, tree), &(level, i))| {
+                    *tree = self.body.tree(level as u32, self.levels[level].chunks[i].0);
+                });
+        }
+        trees
     }
 }
 
@@ -296,19 +343,22 @@ impl Storage {
         self.shapes.values().all(|s| s.missing() == 0)
     }
 
-    /// Takes the frame's shapes: brings up chunks of those not whole, as
-    /// many as a frame has time for (`all`: every one), and lets go of
-    /// shapes no body has shown for a while.
+    /// Takes the shapes the frame's bodies show, and `coming`, those about to
+    /// be shown: brings up chunks of those not whole, as many as a frame has
+    /// time for (`all`: every one), and lets go of shapes no body has shown
+    /// for a while. One that was coming is whole when it is shown.
     pub fn sync<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shapes: impl Iterator<Item = &'a Arc<VoxelBody>>,
+        coming: &'a [Arc<VoxelBody>],
         frame: u64,
         all: bool,
     ) {
         let mut changed = false;
-        for body in shapes {
+        let shapes = shapes.map(|body| (body, true));
+        for (body, shown) in shapes.chain(coming.iter().map(|body| (body, false))) {
             let shape = self
                 .shapes
                 .entry(Arc::as_ptr(body) as usize)
@@ -317,6 +367,8 @@ impl Storage {
                     Shape::new(body, frame)
                 });
             shape.seen = frame;
+            shape.shown |= shown;
+            shape.announced |= !shown;
         }
         changed |= self.release(frame);
         changed |= self.bring_up(device, queue, all);
@@ -405,49 +457,39 @@ impl Storage {
                 });
             }
         }
-        // The shapes with the least to do first (a dug rock's few chunks),
-        // each from its coarsest level.
-        let mut waiting: Vec<(usize, usize)> = self
+        // Those due first, then the shapes with the least to do (a dug rock's
+        // few chunks), each from its coarsest level.
+        let mut waiting: Vec<(bool, usize, usize)> = self
             .shapes
             .iter()
-            .map(|(key, s)| (s.missing(), *key))
-            .filter(|(missing, _)| *missing > 0)
+            .map(|(key, s)| (!s.due(), s.missing(), *key))
+            .filter(|(_, missing, _)| *missing > 0)
             .collect();
         waiting.sort_unstable();
         let started = Instant::now();
-        for (_, key) in waiting {
-            for level in (0..self.shapes[&key].levels.len()).rev() {
-                loop {
-                    let shape = &self.shapes[&key];
-                    let l = &shape.levels[level];
-                    let batch: Vec<usize> = l.missing.iter().rev().take(BATCH).copied().collect();
-                    if batch.is_empty() {
-                        break;
+        for (later, _, key) in waiting {
+            while let Some(shape) = self.shapes.get(&key) {
+                let batch = shape.next();
+                if batch.is_empty() {
+                    break;
+                }
+                for (chunk, tree) in shape.trees(&batch) {
+                    // A body may hold one chunk in two places.
+                    if let Some(held) = self.chunks.get_mut(&chunk) {
+                        held.users += 1;
+                        continue;
                     }
-                    let trees: Vec<(BodyChunk, Option<ChunkTree>)> = batch
-                        .par_iter()
-                        .map(|&i| {
-                            let (key, chunk) = &l.chunks[i];
-                            (chunk.clone(), shape.body.tree(level as u32, *key))
-                        })
-                        .collect();
-                    for (chunk, tree) in trees {
-                        // A body may hold one chunk in two places.
-                        if let Some(held) = self.chunks.get_mut(&chunk) {
-                            held.users += 1;
-                            continue;
-                        }
-                        let held = self.upload(device, queue, tree.as_ref());
-                        self.chunks.insert(chunk, held);
+                    let held = self.upload(device, queue, tree.as_ref());
+                    self.chunks.insert(chunk, held);
+                }
+                if let Some(shape) = self.shapes.get_mut(&key) {
+                    for (level, _) in batch {
+                        shape.levels[level].missing.pop();
                     }
-                    if let Some(shape) = self.shapes.get_mut(&key) {
-                        let missing = &mut shape.levels[level].missing;
-                        missing.truncate(missing.len() - batch.len());
-                    }
-                    came = true;
-                    if !all && started.elapsed() > UPLOAD_TIME {
-                        return came;
-                    }
+                }
+                came = true;
+                if !all && later && started.elapsed() > UPLOAD_TIME {
+                    return came;
                 }
             }
         }

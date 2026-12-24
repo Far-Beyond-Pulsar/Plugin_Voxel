@@ -127,8 +127,14 @@ impl VoxelBody {
 
     /// Chunk `key` of `level` as the renderer's tree (`None`: air).
     pub fn tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
-        let made = self.trees.made().remove(&(level, key));
-        made.or_else(|| self.make_tree(level, key))
+        self.made_tree(level, key)
+            .or_else(|| self.make_tree(level, key))
+    }
+
+    /// The same, if it was made ahead ([`Self::make_trees`]) and nobody took
+    /// it yet.
+    pub fn made_tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
+        self.trees.made().remove(&(level, key))
     }
 
     /// Makes every chunk's tree now, for the first who asks for each: off the
