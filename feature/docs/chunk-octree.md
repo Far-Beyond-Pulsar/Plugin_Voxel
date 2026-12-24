@@ -632,6 +632,15 @@ so it runs on across cells and levels; its mip follows the tile's size on
 screen, never a derivative. The same mip is noted for the host's texture
 residency (`scene_demand`).
 
+**Repeats.** A material that asks for it (`MaterialTextures::scatter`) shows
+another part of its texture, mirrored or not, in each patch of ground
+(`ground_patch`: the nearest of jittered points half a texture apart, by whole
+cells), so no row of a texture repeats to the horizon. It costs a few integer
+hashes and no texture read: a blend of several reads (hex tiling, stochastic
+sampling) would hide the patches' borders in a smooth ground, which voxels'
+own edges and the noise of a natural ground do here. Off for bricks and other
+patterns that must line up.
+
 ## Ray streams
 
 The terrain is a tracer of the frame's ray streams

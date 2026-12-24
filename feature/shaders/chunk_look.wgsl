@@ -21,6 +21,7 @@ struct VoxelFace {
 struct VoxelFaces {
     face: array<VoxelFace, 3>, // top, side, bottom (`face_of`)
     tile_m: f32, // the side of a texture in the world (0: one voxel)
+    scatter: u32, // 1: patches of the ground show other parts of it (`ground_patch`)
 }
 struct VoxelVariation {
     tints: array<vec4<f32>, 3>, // dry/middle/lush tints of a face's colour; tints[f].w 1: face f varies

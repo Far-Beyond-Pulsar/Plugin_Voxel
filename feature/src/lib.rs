@@ -15,9 +15,9 @@ pub mod bodies;
 pub mod chunks;
 pub mod engine;
 mod feature;
+mod ground;
 mod region_makers;
-mod water_shore;
-pub use water_shore::VoxelShoreTerrain;
+pub use ground::ground_height;
 pub mod meadow;
 pub mod settings;
 
