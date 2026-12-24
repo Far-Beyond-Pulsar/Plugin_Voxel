@@ -273,7 +273,7 @@ pub struct Targets {
 }
 
 /// The screen's sky visibility: its samples, the denoiser's history and the
-/// result the gbuffer takes (48 bytes a pixel, so held only while the view
+/// result the gbuffer takes (44 bytes a pixel, so held only while the view
 /// casts sky rays of its own).
 pub struct SkyTargets {
     /// The sky's visibility at each hit, denoised, for the gbuffer

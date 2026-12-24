@@ -813,7 +813,7 @@ offers that to its graph (`stream::offer`).
   `SKY_RANGE_CELLS` cells. Where the indirect diffuse resolves occlusion
   nearer than half a voxel (GI's gather, whose rays leave the pixels
   themselves) the screen casts none: no samples, no denoiser, none of its
-  48 bytes a pixel (`Targets::sky`), and the gbuffer's occlusion is the
+  44 bytes a pixel (`Targets::sky`), and the gbuffer's occlusion is the
   corners' and the materials' (`voxel_surface`), which has no noise. GI
   divides a traced surface's own occlusion out of its light anyway, so what
   the rays added there was their grain. A capture view follows its own
