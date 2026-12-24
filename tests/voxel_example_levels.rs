@@ -221,6 +221,66 @@ fn the_blocks_level_is_voxel_flights_earth_on_flat_ground() {
     check("voxel_blocks", Preset::Earth, true);
 }
 
+/// Example `name` is the generator's preset `preset`: its layers and what
+/// grows on them, under a sky and with its camera over the ground.
+fn check_preset(name: &str, preset: &str, water: bool) {
+    let (level, camera) = level(name);
+    let (instance, terrain) = level
+        .query::<&VoxelTerrainComponent>()
+        .next()
+        .expect("a terrain");
+    let settings = voxel_component::world::generator_settings(&level, instance, terrain);
+    assert_eq!(
+        Some(serde_json::from_str::<TerrainLayers>(&settings).unwrap()),
+        TerrainLayers::preset(preset),
+        "{name}"
+    );
+    assert_eq!(
+        Some(voxel_component::feature_recipe(&terrain.features)),
+        helio_voxel_world::feature_recipe::FeatureRecipe::preset(preset),
+        "{name}"
+    );
+    let radius = terrain.planet_radius;
+    let sky = one!(level, AtmosphereComponent).expect("a sky");
+    assert!(sky.enabled, "{name}");
+    assert_eq!(f64::from(sky.planet_radius_km) * 1_000.0, radius, "{name}");
+    let haze = one!(level, GlobalFogComponent).expect("a haze");
+    assert_eq!(f64::from(haze.medium.planet_radius), radius, "{name}");
+    let seas = level
+        .query::<&attachments::ComponentMeta>()
+        .filter(|(_, meta)| meta.class_name == "WaterVolumeComponent")
+        .count();
+    assert_eq!(seas, usize::from(water), "{name}");
+    let planet = voxel_component::world::terrain_world(&level, instance).unwrap();
+    let eye = DVec3::from_array(camera.position);
+    let height = eye.length() - planet.ground_height(eye) - radius;
+    assert!(
+        (1.5..60.0).contains(&height),
+        "{name}: the camera is {height} m over the ground"
+    );
+    assert!(!water || eye.length() > radius + 1.0, "{name}: under water");
+}
+
+#[test]
+fn the_volcanic_level_is_its_preset() {
+    check_preset("voxel_volcanic", "volcanic", false);
+}
+
+#[test]
+fn the_ice_level_is_its_preset() {
+    check_preset("voxel_ice", "ice", false);
+}
+
+#[test]
+fn the_red_desert_level_is_its_preset() {
+    check_preset("voxel_red_desert", "red_desert", false);
+}
+
+#[test]
+fn the_islands_level_is_its_preset() {
+    check_preset("voxel_islands", "islands", true);
+}
+
 /// Every ready-made world is one of these examples.
 #[test]
 fn the_presets_are_the_examples() {
@@ -230,7 +290,16 @@ fn the_presets_are_the_examples() {
         .collect();
     assert_eq!(
         examples,
-        ["voxel_planet", "voxel_moon", "voxel_desert", "voxel_blocks"]
+        [
+            "voxel_planet",
+            "voxel_moon",
+            "voxel_desert",
+            "voxel_volcanic",
+            "voxel_ice",
+            "voxel_red_desert",
+            "voxel_islands",
+            "voxel_blocks",
+        ]
     );
 }
 

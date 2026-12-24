@@ -440,6 +440,10 @@ fn terrain_programs_are_bit_identical_to_cpu() {
         ..Layer::new(LayerKind::Cliffs)
     });
     let cliffs = cliffs.source(7);
+    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
+        let terrain = TerrainLayers::preset(name).unwrap().source(7);
+        (Shape::Sphere, 0.1, terrain)
+    });
     for (shape, size, terrain) in [
         (Shape::Sphere, 0.1, TerrainSource::default()),
         (Shape::Sphere, 0.3, TerrainSource::default()),
@@ -459,7 +463,10 @@ fn terrain_programs_are_bit_identical_to_cpu() {
         (Shape::Sphere, 0.1, cliffs.clone()),
         (Shape::Plane, 0.3, cliffs.clone()),
         (Shape::InfinitePlane, 1.0, cliffs),
-    ] {
+    ]
+    .into_iter()
+    .chain(presets)
+    {
         let planet = Planet::new(PlanetRecipe {
             shape,
             voxel_size_m: size,
@@ -8208,6 +8215,7 @@ fn every_material_shows(row: u32) -> Vec<helio_pass_voxel_planet::engine::Materi
             material,
             faces: [MaterialFace { row, colour: None }; 3],
             tile_m: 0.0,
+            scatter: false,
         })
         .collect()
 }

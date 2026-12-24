@@ -742,6 +742,351 @@ impl TerrainLayers {
         }
     }
 
+    /// Young basalt: worn ranges and terraced flows with calderas in them,
+    /// lava running down their valleys, cinder in patches, lava tubes under
+    /// them (skylights for entrances).
+    pub fn volcanic() -> Self {
+        use LayerKind::*;
+        let rule = |material: &str| MaterialRule::new(material);
+        Self {
+            layers: vec![
+                Layer {
+                    height_m: 900.0,
+                    base_m: 150.0,
+                    scale_km: 700.0,
+                    ..Layer::new(Continents)
+                },
+                Layer {
+                    height_m: 400.0,
+                    scale_km: 40.0,
+                    ..Layer::new(Hills)
+                },
+                Layer {
+                    mask: LayerMask::Land,
+                    region_km: 120.0,
+                    coverage: 0.5,
+                    ..Layer::new(Mountains)
+                },
+                Layer {
+                    region_km: 1.0,
+                    ratio: 4.0,
+                    base_m: 4.0,
+                    ..Layer::new(Rivers)
+                },
+                Layer {
+                    scale_km: 9.0,
+                    octaves: 3,
+                    coverage: 0.3,
+                    persistence: 1.0,
+                    ratio: 0.12,
+                    ratio2: 0.7,
+                    ratio3: 0.0,
+                    ..Layer::new(Craters)
+                },
+                Layer {
+                    height_m: 14.0,
+                    scale_km: 12.0,
+                    coverage: 0.45,
+                    ..Layer::new(Cliffs)
+                },
+                Layer {
+                    height_m: 16.0,
+                    scale_km: 0.4,
+                    octaves: 4,
+                    ratio: 0.25,
+                    ..Layer::new(Erosion)
+                },
+                Layer {
+                    ratio: 0.045,
+                    ..Layer::new(Roughness)
+                },
+            ],
+            volumes: Volumes {
+                caves: Caves::lava_tubes(),
+                ..Volumes::default()
+            },
+            materials: MaterialStyle::Rules,
+            rules: vec![
+                MaterialRule {
+                    river_bed: RiverBed::Only,
+                    max_depth_m: 0.6,
+                    ..rule("Lava")
+                },
+                MaterialRule {
+                    max_depth_m: 0.5,
+                    max_slope: 0.35,
+                    patch_km: 0.4,
+                    patch_share: 0.25,
+                    ..rule("Gravel")
+                },
+                MaterialRule {
+                    min_slope: 0.5,
+                    band_m: 4.0,
+                    odd_bands: true,
+                    ..rule("DarkStone")
+                },
+            ],
+            rock: "Basalt".into(),
+            // The lava runs where rain would.
+            climate: Climate::uniform(0.0, 1.0),
+            ..Self::earth()
+        }
+    }
+
+    /// A frozen world: snowfields broken by gullies, patches and terraces of
+    /// blue ice, ice caves under them, dark rock where the ranges stand out.
+    pub fn ice() -> Self {
+        use LayerKind::*;
+        let rule = |material: &str| MaterialRule::new(material);
+        Self {
+            layers: vec![
+                Layer::new(Warp),
+                Layer {
+                    height_m: 220.0,
+                    scale_km: 18.0,
+                    ..Layer::new(Hills)
+                },
+                Layer {
+                    height_m: 1_800.0,
+                    coverage: 0.35,
+                    ..Layer::new(Mountains)
+                },
+                Layer {
+                    height_m: 18.0,
+                    scale_km: 6.0,
+                    coverage: 0.45,
+                    ratio: 0.08,
+                    ..Layer::new(Cliffs)
+                },
+                Layer {
+                    height_m: 14.0,
+                    scale_km: 0.3,
+                    octaves: 3,
+                    ratio: 0.15,
+                    ..Layer::new(Erosion)
+                },
+                Layer {
+                    ratio: 0.022,
+                    ..Layer::new(Roughness)
+                },
+            ],
+            volumes: Volumes {
+                caves: Caves {
+                    entrances: 0.6,
+                    ..Caves::default()
+                },
+                cliffs: volumes::Cliffs {
+                    noise: 0.6,
+                    ..volumes::Cliffs::default()
+                },
+            },
+            materials: MaterialStyle::Rules,
+            rules: vec![
+                MaterialRule {
+                    min_height_m: 650.0,
+                    min_slope: 0.9,
+                    ..rule("DarkStone")
+                },
+                MaterialRule {
+                    max_erosion: -0.25,
+                    max_slope: 0.9,
+                    ..rule("Ice")
+                },
+                MaterialRule {
+                    max_slope: 0.25,
+                    patch_km: 0.09,
+                    patch_share: 0.1,
+                    ..rule("Ice")
+                },
+                MaterialRule {
+                    max_depth_m: 0.8,
+                    max_slope: 0.55,
+                    min_erosion: -0.6,
+                    ..rule("Snow")
+                },
+            ],
+            rock: "Ice".into(),
+            climate: Climate::uniform(80.0, 0.3),
+            ..Self::earth()
+        }
+    }
+
+    /// A cold red desert under thin air: dust plains, valleys whose rivers
+    /// dried up, old craters, terraced walls of banded sandstone, a few lava
+    /// tubes.
+    pub fn red_desert() -> Self {
+        use LayerKind::*;
+        let rule = |material: &str| MaterialRule::new(material);
+        Self {
+            layers: vec![
+                Layer {
+                    height_m: 1_500.0,
+                    base_m: 300.0,
+                    scale_km: 1_800.0,
+                    ..Layer::new(Continents)
+                },
+                Layer {
+                    height_m: 900.0,
+                    scale_km: 90.0,
+                    octaves: 5,
+                    ..Layer::new(Hills)
+                },
+                Layer {
+                    mask: LayerMask::Land,
+                    height_m: 1_600.0,
+                    region_km: 300.0,
+                    coverage: 0.25,
+                    ..Layer::new(Mountains)
+                },
+                Layer {
+                    coverage: 0.7,
+                    region_km: 2.0,
+                    ratio: 3.0,
+                    base_m: 8.0,
+                    ..Layer::new(Rivers)
+                },
+                Layer {
+                    scale_km: 14.0,
+                    octaves: 6,
+                    coverage: 0.12,
+                    persistence: 1.15,
+                    ratio: 0.12,
+                    ratio2: 0.2,
+                    ratio3: 0.0,
+                    ..Layer::new(Craters)
+                },
+                Layer {
+                    height_m: 45.0,
+                    scale_km: 10.0,
+                    coverage: 0.5,
+                    ratio: 0.16,
+                    ..Layer::new(Cliffs)
+                },
+                Layer {
+                    height_m: 22.0,
+                    scale_km: 0.8,
+                    ..Layer::new(Erosion)
+                },
+                Layer {
+                    ratio: 0.028,
+                    ..Layer::new(Roughness)
+                },
+            ],
+            volumes: Volumes {
+                caves: Caves {
+                    share: 0.35,
+                    ..Caves::lava_tubes()
+                },
+                ..Self::desert().volumes
+            },
+            materials: MaterialStyle::Rules,
+            rules: vec![
+                MaterialRule {
+                    river_bed: RiverBed::Only,
+                    max_depth_m: 0.5,
+                    ..rule("Gravel")
+                },
+                MaterialRule {
+                    max_depth_m: 0.3,
+                    min_slope: 0.25,
+                    max_erosion: -0.4,
+                    ..rule("Gravel")
+                },
+                MaterialRule {
+                    max_depth_m: 1.2,
+                    max_slope: 0.5,
+                    ..rule("Sand")
+                },
+                MaterialRule {
+                    band_m: 3.0,
+                    odd_bands: true,
+                    ..rule("Clay")
+                },
+            ],
+            rock: "Sandstone".into(),
+            // As wet as it was when its rivers ran.
+            climate: Climate::uniform(60.0, 0.8),
+            ..Self::earth()
+        }
+    }
+
+    /// Warm islands in a shallow sea at height 0: steep green hills over
+    /// beaches, ledged cliffs, sea caves.
+    pub fn islands() -> Self {
+        use LayerKind::*;
+        Self {
+            layers: vec![
+                Layer {
+                    height_m: 60.0,
+                    scale_km: 4.0,
+                    ..Layer::new(Warp)
+                },
+                Layer {
+                    height_m: 160.0,
+                    base_m: 14.0,
+                    scale_km: 5.0,
+                    ..Layer::new(Continents)
+                },
+                Layer {
+                    mask: LayerMask::Land,
+                    height_m: 320.0,
+                    scale_km: 2.4,
+                    region_km: 7.0,
+                    coverage: 0.5,
+                    ..Layer::new(Mountains)
+                },
+                Layer {
+                    mask: LayerMask::AboveDeepSea,
+                    height_m: 26.0,
+                    scale_km: 1.2,
+                    ..Layer::new(Hills)
+                },
+                Layer {
+                    mask: LayerMask::AboveDeepSea,
+                    height_m: 9.0,
+                    scale_km: 0.2,
+                    octaves: 4,
+                    ratio: 0.6,
+                    ..Layer::new(Erosion)
+                },
+                Layer {
+                    mask: LayerMask::AboveDeepSea,
+                    ..Layer::new(Roughness)
+                },
+            ],
+            climate: Climate::uniform(12.0, 1.0),
+            ..Self::earth()
+        }
+    }
+
+    /// The presets by name: "earth", "moon", "desert", "volcanic", "ice",
+    /// "red_desert", "islands" and "flat".
+    pub const PRESETS: [&'static str; 8] = [
+        "earth",
+        "moon",
+        "desert",
+        "volcanic",
+        "ice",
+        "red_desert",
+        "islands",
+        "flat",
+    ];
+
+    /// A preset by name (case-insensitive).
+    pub fn preset(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "earth" => Some(Self::earth()),
+            "moon" => Some(Self::moon()),
+            "desert" => Some(Self::desert()),
+            "volcanic" => Some(Self::volcanic()),
+            "ice" => Some(Self::ice()),
+            "red_desert" => Some(Self::red_desert()),
+            "islands" => Some(Self::islands()),
+            "flat" => Some(Self::flat()),
+            _ => None,
+        }
+    }
+
     /// Level ground: one plateau, grass over a metre of dirt over stone.
     pub fn flat() -> Self {
         Self::flat_at(0.0)
@@ -1581,7 +1926,7 @@ mod tests {
         let mut many = TerrainLayers::desert();
         many.rules = vec![MaterialRule::default(); 17];
         assert!(many.compile(&grid, 7).is_err());
-        many.rules = vec![MaterialRule::new("Lava")];
+        many.rules = vec![MaterialRule::new("Cheese")];
         assert!(many.compile(&grid, 7).is_err());
     }
 

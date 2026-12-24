@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use glam::{DQuat, DVec3};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
-use helio_voxel_world::queries::{Answer, Query, Resident, Ticket};
+use helio_voxel_world::queries::{Answer, Query, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
 pub use helio_voxel_world::terrain::material;
 use helio_voxel_world::{
@@ -32,6 +32,7 @@ use helio_voxel_world::{
     terrain,
 };
 use pulsar_scenedb::{Entity, World};
+use pulsar_solids::Ray;
 
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 
@@ -533,30 +534,20 @@ impl VoxelTerrainComponent {
         }
         let origin = transform.to_local(position(x, y, z)?);
         let direction = transform.dir_to_local(direction);
-        // Over the bricks the world's queries keep resident (around the
-        // camera, the players, a sculpting eye) a ray reads cells, it does
-        // not evaluate terrain: taken when they hold exactly this world.
-        // A ray that leaves them walks the terrain here, on this thread:
-        // long rays belong to `cast_ray`.
-        if let Some(runtime) = crate::runtime::VoxelTerrainRuntime::of(world, entity) {
-            if let Some(queries) = runtime.queries() {
-                if queries.editing() == 0 && Arc::ptr_eq(&queries.planet(), &planet) {
-                    if let Resident::Ready(hit) =
-                        queries.raycast(origin, direction, max_distance, Matter::All)
-                    {
-                        return Ok(hit.map_or(-1.0, |hit| hit.distance));
-                    }
-                }
-            }
-        }
-        Ok(planet
-            .raycast(origin, direction, max_distance)
-            .map_or(-1.0, |hit| hit.distance))
+        let runtime = crate::runtime::VoxelTerrainRuntime::of(world, entity);
+        let queries = runtime.as_ref().and_then(|r| r.shared_queries());
+        let ray = Ray {
+            from: origin,
+            way: direction.normalize(),
+            reach: max_distance,
+        };
+        let hit = crate::solids::first_met(&planet, queries.map(|q| &**q), &ray);
+        Ok(hit.map_or(-1.0, |hit| hit.distance))
     }
 
     /// Ask for the distance along a ray to the first solid block, answered
-    /// off the game thread however long the ray is (a 100 m ray over ground
-    /// not yet in memory takes 10 ms to walk): returns a ticket for
+    /// off the game thread (over ground nobody was near yet a ray through a
+    /// forest takes tens of milliseconds the first time): returns a ticket for
     /// `ray_distance`, which has the answer a frame or so later.
     #[world_method(category = "Voxel")]
     #[allow(clippy::too_many_arguments)]
@@ -863,7 +854,8 @@ impl VoxelTerrainComponent {
     }
 
     /// Replace the world's features with a preset's: "earth", "moon",
-    /// "desert" or "none" (`FeatureRecipe::PRESETS`).
+    /// "desert", "volcanic", "ice", "red_desert", "islands" or "none"
+    /// (`FeatureRecipe::PRESETS`).
     #[world_method(category = "Voxel|Features")]
     fn use_feature_preset(world: &mut World, entity: Entity, name: String) -> Result<(), String> {
         let preset = FeatureRecipe::preset(&name).ok_or_else(|| {
@@ -1031,7 +1023,8 @@ fn layer_mut(stack: &mut VoxelTerrainStack, index: u32) -> Result<&mut VoxelTerr
 // worlds by changing layers; the terrain rebuilds from the new settings.
 #[pulsar_scenedb::component_methods]
 impl VoxelTerrainLayersComponent {
-    /// Replace the stack with a preset: "earth", "moon", "desert" or "flat"
+    /// Replace the stack with a preset: "earth", "moon", "desert",
+    /// "volcanic", "ice", "red_desert", "islands" or "flat"
     /// (`VoxelTerrainStack::PRESETS`).
     #[world_method(category = "Voxel")]
     fn use_preset(world: &mut World, entity: Entity, name: String) -> Result<(), String> {

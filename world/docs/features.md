@@ -14,7 +14,8 @@ definition (its fingerprint; saves keep the recipe):
 
 - **Stamps**: voxel models built from shapes (`stamp::Stamp`; `flora`
   grows natural ones in metres for any voxel size and materials: trees of
-  six species, bushes, dry-land shrubs, cacti, boulders, impact craters): boxes and
+  six species, bushes, dry-land shrubs, cacti, boulders, impact craters,
+  stone arches, spires): boxes and
   tapered capsules (a ball is a capsule of no length) of material ids 1 to
   127 or of air, around an anchor, the later over the earlier. A shape may
   be sparse (a share of its cells left out by hash: foliage) and rough (its
@@ -42,7 +43,7 @@ definition (its fingerprint; saves keep the recipe):
 **Recipes.** A feature set is usually grown from a **feature recipe**
 (`feature_recipe::FeatureRecipe`, a few kilobytes of JSON a level saves):
 spawns whose rules are in metres and whose stamps are growths of `flora`
-(a form: tree of a species, bush, shrub, cactus, boulder, crater; its
+(a form: tree of a species, bush, shrub, cactus, boulder, crater, arch, spire; its
 materials and sizes; a seed salt; how many variants). `grow(voxel, seed)`
 makes the set for a world's voxel size and seed, the same set wherever it
 is grown. `FeatureRecipe::earth()`, `moon()` and `desert()` are the

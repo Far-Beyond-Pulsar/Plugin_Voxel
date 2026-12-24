@@ -429,6 +429,9 @@ pub fn unresolved_relief(k: &LandformConstants, level: u32) -> f64 {
 /// Gradients are in height units per `2^GRAD_SHIFT` domain units (3.3 km):
 /// gentle slopes keep about 20 bits, which gully directions need.
 pub const GRAD_SHIFT: u32 = 18;
+/// How steep a ridge is taken to be at most, per span: ridges a few dozen
+/// metres apart rise more than their chain's sums hold.
+const RIDGE_STEEPEST: i32 = (1 << 29) - 1;
 /// Gully stripes per erosion lattice spacing.
 const STRIPES: i32 = 2;
 
@@ -1202,8 +1205,11 @@ fn ridge_step(s: &mut Accumulators, l: usize, o: &Octave, n: i32, d: IVec3, eros
     let v = mul_fine(rr, s.weight[l]);
     if erosion {
         // The crest's sign flip is softened over |n| < 1/4.
+        let steepest = RIDGE_STEEPEST >> GRAD_SHIFT.saturating_sub(o.shift);
+        let d = d.clamp(IVec3::splat(-steepest), IVec3::splat(steepest));
         let dr = mul_fine3(per_span3(-d, o.shift), (n * 4).clamp(-FINE_ONE, FINE_ONE));
         let dv = mul_fine3(mul_fine3(dr, r) * 2, s.weight[l]) + mul_fine3(s.dweight[l], rr);
+        let dv = dv.clamp(IVec3::splat(-RIDGE_STEEPEST), IVec3::splat(RIDGE_STEEPEST));
         s.dweight[l] = mul_fine3(dv * 2, soft_inside(v * 2, FINE_ONE / 4, FINE_ONE - 1));
         s.dvalue[l] += mul_fine3(dv, o.amplitude);
     }
@@ -2109,6 +2115,24 @@ mod tests {
             "{lo_m} {hi_m}"
         );
         assert!(range_lo <= lo && hi <= range_hi);
+    }
+
+    /// The steep mountains of a planet of 60 km, their longest waves a few
+    /// kilometres, stay inside the ridges' numbers (`RIDGE_STEEPEST`): an
+    /// overflow panics here, and wraps into spikes in a release.
+    #[test]
+    fn steep_ridges_of_a_small_planet_do_not_overflow() {
+        let grid = Grid::new(60_000.0, 0.1).unwrap();
+        let field = TerrainLayers::islands().field(&grid, 5).unwrap();
+        let (k, maps) = (field.constants(), Some(field.map_view()));
+        let (lo, hi) = k.height_range();
+        let mut spots = Spots::new(&grid, 40, 20_000, 0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            let (face, i, j) = spots.column();
+            let p = grid.domain_point(face, i, j, 0);
+            let h = height(k, maps, p, grid.level_offset());
+            assert!(lo <= h && h <= hi, "{h} of {lo} to {hi}");
+        }
     }
 
     /// Neighbouring columns never step: the second difference of heights

@@ -19,7 +19,7 @@ use helio_voxel_world::body::VoxelBody;
 use helio_voxel_world::frame::{BodiesFrame, BodyInstance, BodyLook};
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, PlacedLoose, SolidCells, Weight};
-use pulsar_solids::{ChangeLog, Everything, Placement, Region};
+use pulsar_solids::{ChangeLog, Everything, Met, Placement, Ray, Region};
 
 use crate::materials::density;
 #[cfg(feature = "gpu")]
@@ -241,13 +241,7 @@ impl Bodies {
 
     /// Body `n` fell for `seconds` with the pull there, and is `scale` of its
     /// size now.
-    pub fn drop_by(
-        &mut self,
-        n: usize,
-        seconds: f64,
-        pull: impl Fn(DVec3) -> DVec3,
-        scale: f64,
-    ) {
+    pub fn drop_by(&mut self, n: usize, seconds: f64, pull: impl Fn(DVec3) -> DVec3, scale: f64) {
         let body = &mut self.list[n];
         let gained = pull(body.motion.centre) * seconds;
         body.motion.centre += (body.motion.velocity + gained * 0.5) * seconds;
@@ -450,9 +444,9 @@ impl Bodies {
         Some(first..self.list.len())
     }
 
-    /// The first body a ray of the world meets within `reach` metres, how far
-    /// and what it is made of there; `way` is of unit length.
-    pub fn raycast(&self, from: DVec3, way: DVec3, reach: f64) -> Option<(f64, usize, u8)> {
+    /// The first body a line of the world meets, and where.
+    pub fn raycast(&self, ray: &Ray) -> Option<BodyMet> {
+        let Ray { from, way, reach } = *ray;
         let mut near: Vec<(f64, usize)> = (0..self.list.len())
             .filter_map(|n| {
                 let (at, shape, scale) = self.placed(n)?;
@@ -466,9 +460,9 @@ impl Bodies {
             })
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut first: Option<(f64, usize, u8)> = None;
+        let mut first: Option<BodyMet> = None;
         for (enters, n) in near {
-            if first.is_some_and(|(distance, ..)| distance <= enters) {
+            if first.is_some_and(|first| first.at.distance <= enters) {
                 break;
             }
             let Some((at, shape, scale)) = self.placed(n) else {
@@ -477,10 +471,17 @@ impl Bodies {
             let hit = shape.body.raycast(
                 at.to_local(from) / scale,
                 at.rotation.inverse() * way,
-                first.map_or(reach, |(distance, ..)| distance) / scale,
+                first.map_or(reach, |first| first.at.distance) / scale,
             );
             if let Some(hit) = hit {
-                first = Some((hit.distance * scale, n, hit.material));
+                first = Some(BodyMet {
+                    body: n,
+                    material: hit.material,
+                    at: Met {
+                        distance: hit.distance * scale,
+                        normal: at.rotation * hit.normal.as_dvec3(),
+                    },
+                });
             }
         }
         first
@@ -516,6 +517,11 @@ impl Bodies {
 
 /// What a [`pulsar_solids::loose::LooseSource`] of bodies answers.
 impl Bodies {
+    pub fn met(&self, ray: &Ray) -> Option<(LooseId, Met)> {
+        let met = self.raycast(ray)?;
+        Some((self.id(met.body), met.at))
+    }
+
     pub fn near(&self, region: &Region, out: &mut Vec<LooseId>) {
         self.meeting(&self.at.around(region), |n| out.push(self.id(n)));
     }
@@ -572,6 +578,15 @@ impl Bodies {
             self.moved_in_grid(n);
         }
     }
+}
+
+/// Where a line meets a body ([`Bodies::raycast`]).
+#[derive(Clone, Copy, Debug)]
+pub struct BodyMet {
+    pub body: usize,
+    /// What it is made of there.
+    pub material: u8,
+    pub at: Met,
 }
 
 /// How a body goes, for the parts it is cut into: they go on as they went in
@@ -640,7 +655,10 @@ pub fn publish_payload(
     let mut shown = |entity: Entity, publish: &dyn Fn(&mut BodiesFrame, u32)| {
         let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
         if pulsar_scene_model::shown::is_shown(world, owner) {
-            publish(&mut frame, pulsar_scene_model::frames::space_of(world, owner));
+            publish(
+                &mut frame,
+                pulsar_scene_model::frames::space_of(world, owner),
+            );
         }
     };
     for (entity, field) in crate::asteroids::field::fields(world) {

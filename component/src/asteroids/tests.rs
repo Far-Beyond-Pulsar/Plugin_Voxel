@@ -8,7 +8,7 @@ use pulsar_scene_model::{NewInstance, Transform, attachments};
 use pulsar_scenedb::replication::SharedChangeTracker;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::loose::{LooseId, LooseMoved, LooseSource};
-use pulsar_solids::{Placement, Region};
+use pulsar_solids::{Placement, Ray, Region};
 
 use super::field::{self, Field};
 use super::*;
@@ -60,7 +60,8 @@ impl Scene {
         (0..200)
             .find_map(|n| {
                 let from = DVec3::new(500.0, f64::from(n) - 100.0, 0.0);
-                let (distance, at) = rocks.raycast(from, way, 1000.0)?;
+                let reach = 1000.0;
+                let (distance, at) = rocks.first_rock(&Ray { from, way, reach })?;
                 Some((from + way * distance, way, at.rock))
             })
             .unwrap()

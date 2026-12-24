@@ -47,6 +47,7 @@ pub mod queries;
 pub mod relief;
 mod ridge_envelope;
 pub mod skin;
+mod skyline;
 pub mod smooth;
 pub mod stamp;
 pub mod terrain;

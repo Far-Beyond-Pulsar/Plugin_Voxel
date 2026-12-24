@@ -1,5 +1,6 @@
 //! A world's features as an author describes them: what grows (the
-//! engine's [`flora`]: trees, bushes, shrubs, cacti, boulders, craters) and
+//! engine's [`flora`]: trees, bushes, shrubs, cacti, boulders, craters,
+//! arches, spires) and
 //! where (a [`crate::features::Spawn`]'s rules), sizes in metres. It grows
 //! the [`FeatureSet`] of any voxel size and world seed ([`FeatureRecipe::grow`]),
 //! so a level saves a few lines per spawn instead of every stamp's shapes,
@@ -13,7 +14,8 @@
 //!
 //! [`FeatureRecipe::earth`], [`FeatureRecipe::moon`] and
 //! [`FeatureRecipe::desert`] are setups of it: woods to a tree line, a
-//! cratered moon, a stony desert.
+//! cratered moon, a stony desert; so are the volcanic, frozen, red desert
+//! and island worlds', with arches and spires of their rock.
 
 use crate::features::{FeatureSet, Spawn, MAX_SPACING};
 use crate::flora::{self, Species};
@@ -39,6 +41,12 @@ pub enum Form {
     /// An impact crater `min_size_m` to `max_size_m` across: a bowl inside
     /// a rim of `material`, `blocks` lumps of `second_material` thrown out.
     Crater,
+    /// A natural arch of `material`, `min_size_m` to `max_size_m` from foot
+    /// to foot, banded with `second_material` when it is not air.
+    Arch,
+    /// A spire of `material`, `min_size_m` to `max_size_m` tall, under a
+    /// block of `second_material`; to a point when that is air.
+    Spire,
 }
 
 /// Stamps grown by one of the engine's flora generators: `variants` of
@@ -52,7 +60,8 @@ pub struct Growth {
     /// The materials its form names (wood, leaves, body, rim, rocks).
     pub material: u32,
     pub second_material: u32,
-    /// Size range (m): a boulder's, a crater's diameter.
+    /// Size range (m): a boulder's, a crater's diameter, an arch's width, a
+    /// spire's height.
     pub min_size_m: f64,
     pub max_size_m: f64,
     /// Blocks a crater throws out.
@@ -142,9 +151,26 @@ impl Growth {
             ..Self::default()
         }
     }
+    /// Arches of `rock`, `width_m` from foot to foot, banded with `band`
+    /// (0: not).
+    pub fn arch(rock: u32, band: u32, width_m: [f64; 2], seed: u64) -> Self {
+        Self {
+            form: Form::Arch,
+            ..Self::boulder(rock, band, width_m, seed)
+        }
+    }
+    /// Spires of `rock`, `height_m` tall, under a block of `cap` (0: to a
+    /// point).
+    pub fn spire(rock: u32, cap: u32, height_m: [f64; 2], seed: u64) -> Self {
+        Self {
+            form: Form::Spire,
+            ..Self::boulder(rock, cap, height_m, seed)
+        }
+    }
 
     /// Its stamps on a world of seed `world_seed`, in cells of `voxel` m.
     pub fn stamps(&self, voxel: f64, world_seed: u64) -> Vec<crate::stamp::Stamp> {
+        let size = [self.min_size_m, self.max_size_m];
         (0..u64::from(self.variants))
             .map(|v| {
                 let seed = world_seed ^ (self.seed << 40) ^ v.wrapping_mul(0x9e37_79b9);
@@ -165,7 +191,7 @@ impl Growth {
                         } else {
                             self.material
                         };
-                        flora::boulder_sized(rock, seed, voxel, [self.min_size_m, self.max_size_m])
+                        flora::boulder_sized(rock, seed, voxel, size)
                     }
                     Form::Crater => flora::crater(
                         self.material,
@@ -173,8 +199,14 @@ impl Growth {
                         self.blocks,
                         seed,
                         voxel,
-                        [self.min_size_m, self.max_size_m],
+                        size,
                     ),
+                    Form::Arch => {
+                        flora::arch(self.material, self.second_material, seed, voxel, size)
+                    }
+                    Form::Spire => {
+                        flora::spire(self.material, self.second_material, seed, voxel, size)
+                    }
                 }
             })
             .collect()
@@ -299,8 +331,18 @@ impl FeatureRecipe {
         set
     }
 
-    /// The presets by name: "earth", "moon", "desert", and "none".
-    pub const PRESETS: [&'static str; 4] = ["earth", "moon", "desert", "none"];
+    /// The presets by name: "earth", "moon", "desert", "volcanic", "ice",
+    /// "red_desert", "islands" and "none".
+    pub const PRESETS: [&'static str; 8] = [
+        "earth",
+        "moon",
+        "desert",
+        "volcanic",
+        "ice",
+        "red_desert",
+        "islands",
+        "none",
+    ];
 
     /// A preset by name (case-insensitive).
     pub fn preset(name: &str) -> Option<Self> {
@@ -308,6 +350,10 @@ impl FeatureRecipe {
             "earth" => Some(Self::earth()),
             "moon" => Some(Self::moon()),
             "desert" => Some(Self::desert()),
+            "volcanic" => Some(Self::volcanic()),
+            "ice" => Some(Self::ice()),
+            "red_desert" => Some(Self::red_desert()),
+            "islands" => Some(Self::islands()),
             "none" => Some(Self::default()),
             _ => None,
         }
@@ -484,6 +530,119 @@ impl FeatureRecipe {
         Self { spawns }
     }
 
+    /// Rock standing in fields kilometres apart: arches and spires of `rock`
+    /// (banded and capped with `other`), boulders of both.
+    fn standing_rock(rock: u32, other: u32, seed: u64) -> Vec<SpawnRecipe> {
+        let field = |name: &str, growth: Growth, spacing_m: f64, density: f32| SpawnRecipe {
+            name: name.into(),
+            growths: vec![growth],
+            spacing_m,
+            density,
+            field_scale_m: 1_400.0,
+            field_threshold: 0.1,
+            max_relief_m: 7.0,
+            ..SpawnRecipe::default()
+        };
+        vec![
+            field(
+                "arches",
+                Growth::arch(rock, other, [22.0, 48.0], seed),
+                100.0,
+                0.3,
+            ),
+            field(
+                "spires",
+                Growth::spire(rock, other, [7.0, 24.0], seed + 1),
+                38.0,
+                0.35,
+            ),
+            SpawnRecipe {
+                name: "boulders".into(),
+                growths: vec![Growth::boulder(rock, other, [0.4, 2.2], seed + 2)],
+                spacing_m: 11.0,
+                density: 0.12,
+                ..SpawnRecipe::default()
+            },
+        ]
+    }
+
+    /// Basalt arches and spires, and what broke off them.
+    pub fn volcanic() -> Self {
+        use material::*;
+        Self {
+            spawns: Self::standing_rock(BASALT, DARK_STONE, 60),
+        }
+    }
+
+    /// Ice arches and seracs (spires that end in a point), fallen blocks.
+    pub fn ice() -> Self {
+        use material::*;
+        let mut spawns = Self::standing_rock(ICE, SNOW, 70);
+        spawns[1].growths = vec![Growth::spire(ICE, 0, [3.0, 16.0], 71)];
+        Self { spawns }
+    }
+
+    /// Sandstone arches, spires under blocks of darker rock, stones.
+    pub fn red_desert() -> Self {
+        use material::*;
+        let mut spawns = Self::standing_rock(SANDSTONE, CLAY, 80);
+        spawns.push(SpawnRecipe {
+            name: "stones".into(),
+            growths: vec![Growth::boulder(DARK_STONE, SANDSTONE, [0.15, 0.7], 83)],
+            spacing_m: 4.0,
+            density: 0.1,
+            ..SpawnRecipe::default()
+        });
+        Self { spawns }
+    }
+
+    /// Jungle on the hills, bushes over the beaches, stacks and arches of
+    /// stone in the surf.
+    pub fn islands() -> Self {
+        use material::*;
+        let surf = |spawn: SpawnRecipe| SpawnRecipe {
+            min_height_m: -7.0,
+            max_height_m: 2.0,
+            field_threshold: -0.1,
+            ..spawn
+        };
+        let mut standing = Self::standing_rock(STONE, DARK_STONE, 90).into_iter();
+        let mut spawns: Vec<SpawnRecipe> = standing.by_ref().take(2).map(surf).collect();
+        spawns[1].growths = vec![Growth::spire(STONE, GRASS, [10.0, 24.0], 91)];
+        let boulders = standing.next();
+        spawns.push(SpawnRecipe {
+            surfaces: vec![STONE, DARK_STONE, GRAVEL, SAND],
+            ..boulders.unwrap_or_default()
+        });
+        spawns.push(SpawnRecipe {
+            name: "jungle".into(),
+            growths: vec![
+                Growth::tree(Species::Jungle, WOOD, LEAVES, 94),
+                Growth::tree(Species::DarkOak, WOOD, LEAVES, 95),
+            ],
+            spacing_m: 9.0,
+            density: 0.75,
+            field_scale_m: 700.0,
+            field_threshold: -0.35,
+            surfaces: vec![GRASS, DIRT],
+            min_height_m: 4.0,
+            max_relief_m: 3.5,
+            far_material: LEAVES,
+            ..SpawnRecipe::default()
+        });
+        spawns.push(SpawnRecipe {
+            name: "bushes".into(),
+            growths: vec![Growth::bush(LEAVES, 96)],
+            spacing_m: 3.0,
+            density: 0.2,
+            surfaces: vec![GRASS, SAND],
+            min_height_m: 1.5,
+            max_relief_m: 1.0,
+            ..SpawnRecipe::default()
+        });
+        Self { spawns }
+    }
+
     /// Sandstone boulders, rocks and sparse shrubs over the dunes.
     pub fn desert() -> Self {
         use material::*;
@@ -530,15 +689,17 @@ mod tests {
     /// same voxel size and seed, and another from another seed.
     #[test]
     fn presets_grow_valid_planets() {
-        for (recipe, stack, radius) in [
-            (FeatureRecipe::earth(), TerrainLayers::earth(), EARTH_RADIUS),
-            (FeatureRecipe::moon(), TerrainLayers::moon(), 1_737_400.0),
-            (
-                FeatureRecipe::desert(),
-                TerrainLayers::desert(),
-                EARTH_RADIUS,
-            ),
-        ] {
+        for name in FeatureRecipe::PRESETS {
+            let recipe = FeatureRecipe::preset(name).unwrap();
+            let Some(stack) = TerrainLayers::preset(name) else {
+                assert!(recipe.is_empty(), "{name} grows on nothing");
+                continue;
+            };
+            let radius = if name == "moon" {
+                1_737_400.0
+            } else {
+                EARTH_RADIUS
+            };
             let set = recipe.grow(0.1, 7);
             assert_eq!(set.spawns.len(), recipe.spawns.len());
             assert_eq!(set, recipe.grow(0.1, 7));

@@ -20,6 +20,7 @@ use engine_class_derive::{engine_class, world_component};
 use glam::DVec3;
 use helio_voxel_world::terrain::material;
 use pulsar_scenedb::{Entity, World};
+use pulsar_solids::Ray;
 
 use crate::materials::{VoxelMaterial, VoxelMaterialRef};
 use field::{Field, RockAt};
@@ -379,7 +380,8 @@ impl AsteroidFieldComponent {
         let way = point(dx, dy, dz)?
             .try_normalize()
             .ok_or("the direction has no length")?;
-        let hit = rocks_of(world, entity)?.raycast(point(x, y, z)?, way, reach);
+        let from = point(x, y, z)?;
+        let hit = rocks_of(world, entity)?.first_rock(&Ray { from, way, reach });
         Ok(hit.map_or(-1.0, |(distance, _)| distance))
     }
 }

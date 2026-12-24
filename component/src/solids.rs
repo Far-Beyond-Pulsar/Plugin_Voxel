@@ -13,11 +13,11 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use glam::DVec3;
 use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
-use helio_voxel_world::{Cell, Grid, Matter, Planet, Standing, VolumeTransform};
+use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::{
-    Block, BlockId, ChangeLog, ColumnArea, Footing, Frame, PlacedSource, Placement, Region,
-    SolidColumns, SolidSource, Surface,
+    Block, BlockId, ChangeLog, ColumnArea, Footing, Frame, Met, PlacedSource, Placement, Ray,
+    Region, SolidColumns, SolidSource, Surface,
 };
 
 use crate::VoxelTerrainComponent;
@@ -246,6 +246,37 @@ impl SolidSource for TerrainSolids {
             }),
         }
     }
+
+    fn raycast(&self, ray: &Ray) -> Option<Met> {
+        let (planet, queries) = {
+            let state = self.state();
+            (state.shown.as_ref()?.0.clone(), state.queries.clone())
+        };
+        let hit = first_met(&planet, queries.as_deref(), ray)?;
+        let inside = hit.distance == 0.0;
+        Some(Met {
+            distance: hit.distance,
+            normal: if inside { DVec3::ZERO } else { hit.normal },
+        })
+    }
+}
+
+/// Where a line of `planet`'s frame first meets something solid. The cells
+/// `queries` keep around what plays answer it where they hold exactly this
+/// world, which costs next to nothing; past them the terrain does
+/// ([`Planet::long_ray`]), about a millisecond for each new kilometre close to
+/// the ground, and more among trees nobody was near yet.
+pub(crate) fn first_met(
+    planet: &Planet,
+    queries: Option<&WorldQueries>,
+    ray: &Ray,
+) -> Option<RayHit> {
+    let Ray { from, way, reach } = *ray;
+    let kept = queries.filter(|q| q.editing() == 0 && std::ptr::eq(&*q.planet(), planet));
+    if let Some(Resident::Ready(hit)) = kept.map(|q| q.raycast(from, way, reach, Matter::All)) {
+        return hit;
+    }
+    planet.long_ray(from, way, reach, Matter::All)
 }
 
 /// A box around brick `key`'s surface, in the terrain's frame: a smooth one's

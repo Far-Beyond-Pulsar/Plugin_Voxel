@@ -449,7 +449,7 @@ impl<T> Resident<T> {
 /// A question the workers answer against the latest snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Query {
-    /// The first solid cell along a ray (`Planet::raycast_of`).
+    /// The first solid cell along a ray (`Planet::long_ray`).
     Ray {
         origin: DVec3,
         direction: DVec3,
@@ -485,7 +485,7 @@ impl Query {
                 direction,
                 max,
                 matter,
-            } => Answer::Ray(planet.raycast_of(origin, direction, max, matter)),
+            } => Answer::Ray(planet.long_ray(origin, direction, max, matter)),
             Query::Height { at, matter } => Answer::Height(planet.ground_height_of(at, matter)),
             Query::Surface {
                 at,
@@ -1090,7 +1090,7 @@ impl WorldQueries {
             Some(brick.distance(BrickKey::index(cell), matter))
         };
         let smooth = planet.grid().is_smooth();
-        let walked = planet.walk_cells(origin, direction, max, |cell| {
+        let walked = planet.walk_cells(origin, direction, max, |cell, _| {
             if !smooth {
                 let solid = read(cell)? > 0;
                 return Some(if solid { Seen::Solid } else { Seen::Clear });
@@ -1519,9 +1519,7 @@ pub fn changed_places(old: &Planet, new: &Planet) -> Option<Vec<(DVec3, f64)>> {
     if old.recipe_fingerprint() != new.recipe_fingerprint() {
         return None;
     }
-    let baked = new
-        .edits()
-        .baked_changes_since(old.edits().baked_state())?;
+    let baked = new.edits().baked_changes_since(old.edits().baked_state())?;
     let side = f64::from(BRICK);
     let columns = baked.restated.iter().chain(&baked.world);
     let columns = columns.filter(|c| c.key.level == 0).map(|c| {

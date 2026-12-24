@@ -4,9 +4,10 @@
 mod common;
 
 use common::forest;
+use glam::DVec3;
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 use helio_voxel_world::layers::TerrainLayers;
-use helio_voxel_world::{Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe};
+use helio_voxel_world::{Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit};
 use std::time::Instant;
 
 fn earth() -> Planet {
@@ -367,5 +368,65 @@ fn a_focus_loads() {
             waits[(waits.len() - 1) * 99 / 100],
             waits[waits.len() - 1],
         );
+    }
+}
+
+/// Long rays (a shot, a line of sight), near the ground and over it.
+#[test]
+#[ignore]
+fn long_ray_cost() {
+    let worlds = [
+        ("earth", earth()),
+        (
+            "desert",
+            Planet::new(PlanetRecipe {
+                terrain: TerrainLayers::desert().source(7),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        (
+            "moon",
+            Planet::new(PlanetRecipe {
+                radius_m: 1_737_400.0,
+                terrain: TerrainLayers::moon().source(7),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    ];
+    for (name, planet) in &worlds {
+        let ground = if *name == "earth" {
+            forest(planet)
+        } else {
+            planet.surface_point(DVec3::new(0.31, 0.9, 0.2).normalize(), 1.7)
+        };
+        let up = planet.grid().up(ground);
+        let side = up.any_orthonormal_vector();
+        for (height, pitch) in [(0.0, 0.0), (60.0, -0.02), (60.0, -0.1), (2000.0, -0.1)] {
+            let eye = ground + up * height;
+            for length in [100.0, 1_000.0, 10_000.0] {
+                let ray = |i: usize| {
+                    let a = i as f64 * 0.7;
+                    let d = side * a.cos() + up.cross(side) * a.sin() + up * pitch;
+                    planet.long_ray(eye, d.normalize(), length, Matter::All)
+                };
+                let what = format!("{name}: {height} m up, slope {pitch}, {length} m");
+                time(&format!("{what}, new ground"), 8, ray);
+                time(&format!("{what}, known ground"), 8, ray);
+            }
+            // Where the cells on the way would have stopped it.
+            let off: Vec<_> = (0..8)
+                .map(|i| {
+                    let a = i as f64 * 0.7;
+                    let d = side * a.cos() + up.cross(side) * a.sin() + up * pitch;
+                    let far = |hit: Option<RayHit>| hit.map_or(5_000.0, |hit| hit.distance);
+                    let exact = far(planet.raycast(eye, d.normalize(), 5_000.0));
+                    let long = far(planet.long_ray(eye, d.normalize(), 5_000.0, Matter::All));
+                    format!("{exact:.1} {:+.2}", long - exact)
+                })
+                .collect();
+            eprintln!("  met at {off:?}");
+        }
     }
 }

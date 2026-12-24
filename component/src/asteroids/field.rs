@@ -15,7 +15,7 @@ use helio_voxel_world::body::rock::RockRecipe;
 use helio_voxel_world::frame::BodiesFrame;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, LooseSource, PlacedLoose};
-use pulsar_solids::{Placement, Region};
+use pulsar_solids::{Met, Placement, Ray, Region};
 use pulsar_world_registry::SystemContext;
 
 use super::layout::{Layout, Placed};
@@ -330,12 +330,11 @@ impl Field {
         found
     }
 
-    /// The first rock a ray of the world meets within `reach` metres, and how
-    /// far; `way` is of unit length.
-    pub fn raycast(&self, from: DVec3, way: DVec3, reach: f64) -> Option<(f64, RockAt)> {
-        let (distance, n, material) = self.state().bodies.raycast(from, way, reach)?;
-        let rock = n as u32;
-        Some((distance, RockAt { rock, material }))
+    /// The first rock a line of the world meets, and how far along it.
+    pub fn first_rock(&self, ray: &Ray) -> Option<(f64, RockAt)> {
+        let met = self.state().bodies.raycast(ray)?;
+        let (rock, material) = (met.body as u32, met.material);
+        Some((met.at.distance, RockAt { rock, material }))
     }
 
     /// Adds its rocks to `frame`, in the authored space `space`.
@@ -359,6 +358,10 @@ impl LooseSource for Field {
 
     fn changes(&self, cursor: u64, out: &mut Vec<LooseId>) -> u64 {
         self.state().bodies.changes(cursor, out)
+    }
+
+    fn raycast(&self, ray: &Ray) -> Option<(LooseId, Met)> {
+        self.state().bodies.met(ray)
     }
 
     fn moved(&self, bodies: &[LooseMoved]) {

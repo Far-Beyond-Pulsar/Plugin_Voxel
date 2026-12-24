@@ -26,7 +26,7 @@ use helio_voxel_world::{Brush, Planet, VolumeTransform};
 use pulsar_gravity::Gravity;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, LooseSource, PlacedLoose};
-use pulsar_solids::{Placement, Region};
+use pulsar_solids::{Met, Placement, Ray, Region};
 use pulsar_world_registry::SystemContext;
 
 use crate::VoxelTerrainComponent;
@@ -538,7 +538,9 @@ impl Fallen {
         let mut came = false;
         while let Some(next) = state.making.front() {
             match next.try_recv() {
-                Ok(made) => made.into_iter().for_each(|(key, fell)| state.begin(key, fell)),
+                Ok(made) => made
+                    .into_iter()
+                    .for_each(|(key, fell)| state.begin(key, fell)),
                 Err(mpsc::TryRecvError::Empty) => break,
                 // Its job died: reported by its host.
                 Err(mpsc::TryRecvError::Disconnected) => {}
@@ -734,6 +736,10 @@ impl LooseSource for Fallen {
         self.state().bodies.changes(cursor, out)
     }
 
+    fn raycast(&self, ray: &Ray) -> Option<(LooseId, Met)> {
+        self.state().bodies.met(ray)
+    }
+
     fn moved(&self, bodies: &[LooseMoved]) {
         let state = &mut *self.state();
         state.bodies.moved(bodies);
@@ -822,7 +828,9 @@ pub(crate) fn sources(world: &World, out: &mut Vec<PlacedLoose>) {
 /// Whether any terrain's pieces are on their way.
 pub(crate) fn settling(world: &World) -> bool {
     let terrains = runtimes(world);
-    terrains.iter().any(|(_, terrain)| terrain.fallen().settling())
+    terrains
+        .iter()
+        .any(|(_, terrain)| terrain.fallen().settling())
 }
 
 #[cfg(test)]

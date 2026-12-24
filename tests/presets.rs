@@ -12,6 +12,7 @@ use foliage_plugin as _;
 use lights_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
+use water_plugin as _;
 
 use engine_backend::scene::{Name, SceneWorldExt, SpawnObject, TransformValue};
 use foliage_component::FoliageComponent;
@@ -20,7 +21,8 @@ use pulsar_scene_model::attachments;
 use pulsar_scenedb::World;
 use sky_component::AtmosphereComponent;
 use voxel_component::presets::{
-    VoxelWorldPreset, add_planet, add_voxel_world, object_ids, objects_changed_by,
+    VoxelWorldPreset, add_asteroid_field, add_planet, add_voxel_world, object_ids,
+    objects_changed_by,
 };
 use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
@@ -65,7 +67,7 @@ fn a_preset_in_an_empty_level_is_its_example() {
         assert_eq!(setup.camera, template.editor_camera(), "{preset:?}");
         assert!(setup.changed.is_empty());
         assert_eq!(setup.added.len(), world.children_of(None).len());
-        let terrain = world.entity_for(&setup.terrain).unwrap();
+        let terrain = world.entity_for(&setup.object).unwrap();
         assert_eq!(
             attachments::enabled_components_of::<VoxelTerrainComponent>(&world, terrain).len(),
             1
@@ -85,7 +87,7 @@ fn a_second_world_takes_over_the_first() {
     let first = add_voxel_world(&mut world, VoxelWorldPreset::Earth).unwrap();
     let objects = world.children_of(None).len();
     let moon = add_voxel_world(&mut world, VoxelWorldPreset::Moon).unwrap();
-    assert_eq!(moon.terrain, first.terrain, "the terrain's object is kept");
+    assert_eq!(moon.object, first.object, "the terrain's object is kept");
     assert!(moon.added.is_empty(), "{moon:?}");
     // The meadow went with Earth.
     assert_eq!(world.children_of(None).len(), objects - 1);
@@ -132,7 +134,7 @@ fn a_reused_terrain_object_keeps_its_place() {
     pulsar_world_registry::attach_value(&mut world, owner, VoxelTerrainComponent::plane(512.0))
         .unwrap();
     let setup = add_voxel_world(&mut world, VoxelWorldPreset::Blocks).unwrap();
-    assert_eq!(world.entity_for(&setup.terrain), Some(owner));
+    assert_eq!(world.entity_for(&setup.object), Some(owner));
     assert_eq!(setup.changed, object_ids(&world, &[owner]));
     let example = VoxelWorldPreset::Blocks
         .template()
@@ -153,7 +155,7 @@ fn planets_are_added_beside_the_first_world() {
     let mut world = World::new();
     let earth = add_voxel_world(&mut world, VoxelWorldPreset::Earth).unwrap();
     let before = level_of(&world);
-    let mut planets = vec![earth.terrain];
+    let mut planets = vec![earth.object];
     for preset in [
         VoxelWorldPreset::Moon,
         VoxelWorldPreset::Desert,
@@ -166,10 +168,10 @@ fn planets_are_added_beside_the_first_world() {
         );
         assert_eq!(
             setup.added,
-            std::slice::from_ref(&setup.terrain),
+            std::slice::from_ref(&setup.object),
             "nothing but the planet"
         );
-        planets.push(setup.terrain);
+        planets.push(setup.object);
     }
     let after = level_of(&world);
     assert!(before.iter().all(|object| after.contains(object)));
@@ -228,4 +230,57 @@ fn a_planet_brings_what_the_level_lacks() {
     assert!(world.query::<&FoliageComponent>().count() > 0);
     let more = add_planet(&mut world, VoxelWorldPreset::Earth).unwrap();
     assert_eq!(more.added.len(), 1);
+}
+
+/// A field of rocks beside a world floats in its sky and brings nothing else;
+/// on its own it is the example, and the next one has room of its own.
+#[test]
+fn an_asteroid_field_is_added_beside_a_world_or_alone() {
+    let place = |world: &World, id: &str| {
+        let object = world.entity_for(id).unwrap();
+        let at = world
+            .get::<engine_backend::scene::Transform>(object)
+            .unwrap();
+        glam::DVec3::from_array(at.load().position)
+    };
+    let mut world = World::new();
+    add_voxel_world(&mut world, VoxelWorldPreset::Moon).unwrap();
+    let before = level_of(&world);
+    let field = add_asteroid_field(&mut world).unwrap();
+    assert_eq!(field.added, std::slice::from_ref(&field.object));
+    assert!(field.changed.is_empty() && field.camera.is_none());
+    let after = level_of(&world);
+    assert!(before.iter().all(|object| after.contains(object)));
+    assert_eq!(after.len(), before.len() + 1);
+    let seen = place(&world, &field.object) - glam::DVec3::Y * 1_737_400.0;
+    assert!(
+        seen.normalize().y > 0.4 && seen.length() < 10_000.0,
+        "{seen}"
+    );
+
+    let mut alone = World::new();
+    let field = add_asteroid_field(&mut alone).unwrap();
+    assert!(field.camera.is_some());
+    assert_eq!(lights_component::directional_lights(&alone).len(), 1);
+    assert_eq!(place(&alone, &field.object), glam::DVec3::ZERO);
+    let second = add_asteroid_field(&mut alone).unwrap();
+    assert_eq!(second.added.len(), 1);
+    assert!(second.camera.is_none());
+    assert!(place(&alone, &second.object).length() > 1_000.0);
+}
+
+/// A world with a sea replaced by one without takes its sea along.
+#[test]
+fn a_replaced_world_takes_its_sea_along() {
+    let mut world = World::new();
+    let seas = |world: &World| {
+        world
+            .query::<&attachments::ComponentMeta>()
+            .filter(|(_, meta)| meta.class_name == "WaterVolumeComponent")
+            .count()
+    };
+    add_voxel_world(&mut world, VoxelWorldPreset::Islands).unwrap();
+    assert_eq!(seas(&world), 1);
+    add_voxel_world(&mut world, VoxelWorldPreset::Moon).unwrap();
+    assert_eq!(seas(&world), 0);
 }
