@@ -136,6 +136,13 @@ things follow:
 - **One walk** serves every level, from a hand's breadth to orbit, planes
   and spheres, pixels, shadows and ray streams.
 
+The pixels' rays start at the eye too: their matrix is the frame's projection
+of the view's turn alone (`trace_camera`), never the frame's own with the
+eye's place taken out again. What an f32 leaves of that place (0.1 mm a
+kilometre from the frame's origin) turned every ray by centimetres 500 m off;
+the published depth lay off the terrain, and a pixel's sun ray no longer
+found the step it stood on (dark stripes over far hills).
+
 Leaving a box names the side crossed, and the next cell is the one across it
 whatever `t` rounds to; past a face's edge it is the cell across the edge
 (`across_edge`: equal-angle faces meet cell for cell). Inside a chunk a ray
@@ -761,7 +768,9 @@ offers that to its graph (`stream::offer`).
   (`RAY_VOLUME_FIRST`), read a texel up the sun. A page whose ground just
   changed says so until it is traced again (`SUN_OCCLUSION_CHANGED`), and a
   ray there walks on instead: read, it shaded a falling tree with the crown
-  that stood there. Decided by the ray's footprint
+  that stood there. So does a page traced through a coarser cut the ground
+  moved more than `OFF_TEXELS` of its texels from (a forest's far canopy, now
+  its trees): read, it drew dark patches with straight edges in a flight. Decided by the ray's footprint
   and page residency alone. Rays ask for no pages: the pixels' and the
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where
