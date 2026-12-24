@@ -378,10 +378,13 @@ impl Showcase {
                     [0.0, 0.0],
                     [EXTENT * 2.0, EXTENT * 2.0],
                     REST_Y,
-                    &helio_pass_voxel_planet::VoxelShoreTerrain {
-                        planet: &planet,
-                        transform: VolumeTransform::default(),
-                        rest_y: REST_Y,
+                    |x, z| {
+                        let at = DVec3::new(x, REST_Y, z);
+                        helio_pass_voxel_planet::ground_height(
+                            &planet,
+                            VolumeTransform::default(),
+                            at,
+                        )
                     },
                 )
                 .expect("bake shoreline from the edited voxel terrain"),
