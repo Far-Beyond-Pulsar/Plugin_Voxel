@@ -673,10 +673,7 @@ impl Programs {
                     if let Some((_, _, capacity)) = &scene {
                         source = scene::scene_source(&source, *capacity);
                     }
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("voxel bodies"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    })
+                    helio_core::shader::module(device, "voxel bodies", source.as_str())
                 });
                 program.build(device, module, &layouts, scene.as_ref(), view)
             }),
