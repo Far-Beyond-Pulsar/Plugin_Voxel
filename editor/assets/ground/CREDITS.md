@@ -17,6 +17,7 @@ Every texture is from [Poly Haven](https://polyhaven.com), published under CC0 1
 | `SandstoneCliff` | [Cliff Side](https://polyhaven.com/a/cliff_side) | Dario Barresi, James Ray Cock, Jenelle van Heerden |
 | `Snow` | [Snow 02](https://polyhaven.com/a/snow_02) | Rob Tuytel |
 | `MoonDust` | [Moon 01](https://polyhaven.com/a/moon_01) | Dario Barresi, Greg Zaal, Jenelle van Heerden, Rico Cilliers |
+| `MoonRock` | [Rock Surface](https://polyhaven.com/a/rock_surface) | Amal Kumar |
 
 The colour image's alpha is the texture's height, added from Poly Haven's displacement image. The normal images
-are levelled: a scan's lean is taken out.
+are levelled (a scan's lean is taken out) and their steepest bumps eased.
