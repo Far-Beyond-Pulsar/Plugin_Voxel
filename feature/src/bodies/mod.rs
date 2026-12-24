@@ -212,7 +212,7 @@ struct Programs {
     /// scene materials' textures, and with them.
     modules: [Arc<std::sync::OnceLock<wgpu::ShaderModule>>; 2],
     scene: Option<scene::SceneState>,
-    compiled: FxHashMap<Program, Compiling<Pipelines>>,
+    compiled: FxHashMap<Program, Arc<Compiling<Pipelines>>>,
 }
 
 /// The bodies of a graph's frame on the GPU: written by the G-buffer pass,
@@ -662,9 +662,12 @@ impl Programs {
         let scene = scene.map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
         let view = self.view;
         let label = format!("voxel bodies {program:?}");
+        // All that a program's pipelines are built from (`Compiling::shared`).
+        let tables = scene.as_ref().map(|(_, _, capacity)| *capacity);
+        let key = (program, tables, format!("{view:?}"));
         self.compiled.insert(
             program,
-            Compiling::start(&self.device, label, move |device| {
+            Compiling::shared(&self.device, key, label, move |device| {
                 let module = module.get_or_init(|| {
                     let early = device
                         .features()

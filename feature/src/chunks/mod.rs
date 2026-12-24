@@ -1576,17 +1576,16 @@ pub struct ChunkWorld {
     /// Generation's layouts, shared by every volume's pipelines.
     gen_layout: wgpu::BindGroupLayout,
     gen_pipeline_layout: wgpu::PipelineLayout,
-    /// Generation pipelines by their source's fingerprint: volumes of one
-    /// terrain program and form share them.
-    gen_cache:
-        FxHashMap<u64, std::sync::Weak<helio_core::compile::Compiling<volumes::GenPipelines>>>,
     layouts: volumes::DrawLayouts,
     /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
-    /// from when a volume of that form comes.
-    pipelines: [Option<helio_core::compile::Compiling<volumes::DrawPipelines>>; Form::COUNT],
+    /// from when a volume of that form comes. These and the ones below are
+    /// shared with the device's other renderers (`Compiling::shared`).
+    pipelines: [Option<std::sync::Arc<helio_core::compile::Compiling<volumes::DrawPipelines>>>;
+        Form::COUNT],
     /// Each form's passes lighting other volumes' points, compiled once the
     /// world holds more than one volume ([`Self::pipelines_ready`]).
-    cross: [Option<helio_core::compile::Compiling<volumes::CrossPipelines>>; Form::COUNT],
+    cross: [Option<std::sync::Arc<helio_core::compile::Compiling<volumes::CrossPipelines>>>;
+        Form::COUNT],
     /// Each form's ray stream kernels, each compiled once a scheduled
     /// stream needs it ([`Self::want_rays`], in the order the streams need
     /// them: `rays::RayKernel::order`); the eye of the last camera draw
@@ -1597,7 +1596,7 @@ pub struct ChunkWorld {
     ray_eye: wgpu::Buffer,
     ray_cut: Option<std::sync::Arc<rays::RayCut>>,
     /// The world's own pipelines (chunk table, records, leaf pool).
-    base: helio_core::compile::Compiling<BasePipelines>,
+    base: std::sync::Arc<helio_core::compile::Compiling<BasePipelines>>,
     /// Whether every pipeline the volumes held need is ready: the world
     /// generates and draws only then ([`Self::update`]).
     drawable: bool,
@@ -2461,9 +2460,12 @@ impl ChunkWorld {
                 records_layout.clone(),
                 pool_layout.clone(),
             ];
-            helio_core::compile::Compiling::start(device, "voxel world pipelines", move |device| {
-                BasePipelines::new(device, &layouts)
-            })
+            helio_core::compile::Compiling::shared(
+                device,
+                (),
+                "voxel world pipelines",
+                move |device| BasePipelines::new(device, &layouts),
+            )
         };
         // The pools' buffers are copied into larger ones when they grow.
         let g = s | wgpu::BufferUsages::COPY_SRC;
@@ -2475,7 +2477,6 @@ impl ChunkWorld {
             wide64,
             gen_layout,
             gen_pipeline_layout,
-            gen_cache: FxHashMap::default(),
             layouts,
             pipelines: [const { None }; Form::COUNT],
             cross: [const { None }; Form::COUNT],
@@ -5630,7 +5631,7 @@ impl ChunkWorld {
     fn form_pipelines(&self, form: Form) -> &volumes::DrawPipelines {
         self.pipelines[form.index()]
             .as_ref()
-            .and_then(helio_core::compile::Compiling::ready)
+            .and_then(|c| c.ready())
             .expect("a held volume's form has its pipelines ready")
     }
 
@@ -5647,7 +5648,7 @@ impl ChunkWorld {
         let volume = self.volumes[usize::from(index)].as_ref();
         self.cross[Form::of(&volume.expect("a held volume").grid).index()]
             .as_ref()
-            .and_then(helio_core::compile::Compiling::ready)
+            .and_then(|c| c.ready())
             .expect("a world of more than one volume has its cross pipelines")
     }
 
@@ -5677,15 +5678,13 @@ impl ChunkWorld {
                 if !forms[form] || self.cross[form].is_some() {
                     continue;
                 }
-                let Some(draw) = self.pipelines[form]
-                    .as_ref()
-                    .and_then(helio_core::compile::Compiling::ready)
-                else {
+                let Some(draw) = self.pipelines[form].as_ref().and_then(|c| c.ready()) else {
                     continue;
                 };
                 let (layouts, module) = (self.layouts.clone(), draw.module.clone());
-                self.cross[form] = Some(helio_core::compile::Compiling::start(
+                self.cross[form] = Some(helio_core::compile::Compiling::shared(
                     &self.device,
+                    draw.key,
                     "voxel cross-volume pipelines",
                     move |device| volumes::CrossPipelines::new(device, &layouts, &module),
                 ));
@@ -5696,10 +5695,7 @@ impl ChunkWorld {
                 if !forms[form] {
                     continue;
                 }
-                let Some(draw) = self.pipelines[form]
-                    .as_ref()
-                    .and_then(helio_core::compile::Compiling::ready)
-                else {
+                let Some(draw) = self.pipelines[form].as_ref().and_then(|c| c.ready()) else {
                     continue;
                 };
                 let scene = draw
@@ -5710,13 +5706,15 @@ impl ChunkWorld {
                 self.ray_pipelines[form].start(
                     &self.device,
                     &self.layouts,
-                    &draw.module,
+                    draw,
                     self.rays_wanted,
                     scene,
                 );
             }
         }
-        fn built<T: Send + Sync + 'static>(c: &Option<helio_core::compile::Compiling<T>>) -> bool {
+        fn built<T: Send + Sync + 'static>(
+            c: &Option<std::sync::Arc<helio_core::compile::Compiling<T>>>,
+        ) -> bool {
             c.as_ref().is_some_and(|c| c.ready().is_some())
         }
         self.base.ready().is_some()

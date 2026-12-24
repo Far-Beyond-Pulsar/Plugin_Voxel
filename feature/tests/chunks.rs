@@ -8520,3 +8520,35 @@ fn level_changes_seen_in_flight() {
         println!("LEVEL CHANGES {name}: light mean {:.3}% worst {:.3}%, pixels jumping mean {:.2}% worst {:.2}%", 100.0 * mean, 100.0 * worst, 100.0 * jumps, 100.0 * most);
     }
 }
+
+/// A game started in the editor draws at once with what the viewport's
+/// renderer has compiled, its ray kernels too: a second world on the device
+/// is ready without a wait (seconds of missing shadows otherwise), and
+/// settles drawing through the first's pipelines.
+#[test]
+fn a_second_world_on_a_device_compiles_nothing_again() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let editor = ray_world(gpu, &planet);
+    let mut chunks = ChunkWorld::with_capacity(&gpu.device, &gpu.queue, TEST_CAPACITY);
+    chunks.want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
+    chunks.add_volume(
+        0,
+        &planet,
+        helio_pass_voxel_planet::VolumeTransform::IDENTITY,
+    );
+    assert!(chunks.pipelines_ready() && chunks.ray_pipelines_ready());
+    let mut game = World {
+        chunks,
+        frame: 0,
+        ..editor
+    };
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [160, 90]);
+    let config = ResidencyConfig::default();
+    let from = std::time::Instant::now();
+    while !game.chunks.settled() {
+        game.frame_with(gpu, &planet, &view, &config);
+        assert!(from.elapsed().as_secs() < 300, "the view did not settle");
+    }
+    assert!(game.chunks.chunk_count() > 0);
+}

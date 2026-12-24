@@ -61,7 +61,7 @@ use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, Tr
 use helio_scene_join::origin_pair;
 
 use super::entry;
-use super::volumes::DrawLayouts;
+use super::volumes::{DrawLayouts, DrawPipelines};
 use crate::engine::Form;
 
 /// A ray stream kernel of a form's draw source (chunk_draw.wgsl 8): each
@@ -215,7 +215,7 @@ pub struct FormRayKernels {
 
 impl FormRayKernels {
     /// Starts compiling the kernels of `wanted` not started yet over the
-    /// form's draw `module`, in their order (`RayKernel::order`): a later
+    /// form's `draw` module, in their order (`RayKernel::order`): a later
     /// order once every kernel of the earlier ones it started has finished.
     /// When `scene` is provided (`scene_module`, textures layout, shore layout),
     /// also compiles the scene-textured `ray_surface_full` pipeline.
@@ -223,7 +223,7 @@ impl FormRayKernels {
         &mut self,
         device: &wgpu::Device,
         layouts: &DrawLayouts,
-        module: &wgpu::ShaderModule,
+        draw: &DrawPipelines,
         wanted: RayKernels,
         scene: Option<(
             &wgpu::ShaderModule,
@@ -236,12 +236,13 @@ impl FormRayKernels {
             for kernel in wanted.iter().filter(|k| k.order() == order) {
                 let slot = &mut self.kernels[kernel as usize];
                 if slot.is_none() {
-                    let (layouts, module) = (layouts.clone(), module.clone());
-                    *slot = Some(Arc::new(Compiling::start(
+                    let (layouts, module) = (layouts.clone(), draw.module.clone());
+                    *slot = Some(Compiling::shared(
                         device,
+                        (draw.key, kernel as usize),
                         kernel.entry().1,
                         move |device| kernel.build(device, &layouts, &module),
-                    )));
+                    ));
                 }
                 started = true;
             }
@@ -253,8 +254,9 @@ impl FormRayKernels {
                         textures.clone(),
                         shore_params.clone(),
                     );
-                    self.scene_full = Some(Arc::new(Compiling::start(
+                    self.scene_full = Some(Compiling::shared(
                         device,
+                        (draw.key, "scene full"),
                         "voxel ray surfaces (scene full)",
                         move |device| {
                             let layout =
@@ -280,7 +282,7 @@ impl FormRayKernels {
                                 },
                             )
                         },
-                    )));
+                    ));
                     started = true;
                 }
             }
