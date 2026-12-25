@@ -15,6 +15,7 @@ requires = [
   { id = "pulsar.lights.api", optional = true },
   { id = "pulsar.materials.table", optional = true },
   { id = "pulsar.materials.api", optional = true },
+  # The shore fields its terrain is shaded wet by.
   { id = "pulsar.water.api", optional = true },
 ]
 
