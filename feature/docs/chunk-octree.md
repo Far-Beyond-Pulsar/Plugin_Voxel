@@ -4,7 +4,7 @@ The terrain is drawn from **chunk trees**: 64³-cell chunks generated on the
 GPU from the terrain contract, kept in an octree per cube face whose cut
 rays decide, and rasterized as boxes that rays enter only inside one chunk.
 Code: `src/chunks/` (`mod.rs`: `ChunkWorld`; `classify.rs`, `residency.rs`,
-`drawn.rs`, `tops.rs`, `pass.rs`, `scene.rs`), `shaders/chunk_generate.wgsl`,
+`cut.rs`, `drawn.rs`, `tops.rs`, `pass.rs`, `scene.rs`), `shaders/chunk_generate.wgsl`,
 `shaders/chunk_draw.wgsl`, `shaders/chunk_table.wgsl`.
 
 ## Volumes
@@ -434,7 +434,9 @@ streaks.
 ## The drawn cut
 
 `drawn.rs` keeps the cut and the GPU chunk table up to date by the nodes
-that change; only a frame's changed entries are uploaded, and
+that change. They are linked (`cut.rs`), each with its parent and children
+at hand: a switch asks of thousands of nodes what is drawn and fading over
+and under them. Only a frame's changed entries are uploaded, and
 `chunk_table.wgsl` scatters them. The table holds every drawn node and
 every ancestor of one, `(face | level << 8, cx, cy, cz) -> (slot, state,
 kind, content)`:
