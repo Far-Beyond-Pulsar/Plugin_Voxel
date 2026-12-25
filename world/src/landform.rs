@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 /// Program key: one WGSL source for every stack; generation compiles the
 /// ridge-envelope display variant of it.
-pub(crate) const DISPLAY_PROGRAM: &str = "helio.terrain/1-stack-ridge-envelope";
+pub(crate) const DISPLAY_PROGRAM: &str = "helio.terrain/2-relief";
 
 /// Quantile of [`noise`] (in units of [`ONE`]), from 400k samples: symmetric,
 /// standard deviation 0.27, slightly lighter tails than a Gaussian
@@ -111,8 +111,8 @@ impl Octave {
 /// | cliffs (riser share in 1/1024 in kind bits 16..) | step (height units, whole layers) | mask threshold (Q24) |
 /// | rivers | | |
 ///
-/// Rivers carve what lies below them in the stack along the planet maps'
-/// river segments (`planet_maps::carve`).
+/// A Rivers layer comes first: the ground it wears (`relief::Relief`) stands
+/// for the layers before it, which only the planet maps' bake evaluates.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct StackLayer {
@@ -249,7 +249,7 @@ impl LandformConstants {
         for (l, layer) in self.stack_layers().iter().enumerate() {
             m[l] += match layer.kind {
                 StackLayer::CONTINENTS => f64::from(layer.a).abs() + f64::from(layer.b).abs(),
-                // Rivers cut at most this far under the terrain's lowest.
+                // The worn ground's highest or lowest.
                 StackLayer::BASINS | StackLayer::PLATEAU | StackLayer::RIVERS => {
                     f64::from(layer.a).abs()
                 }
@@ -350,7 +350,7 @@ impl LandformConstants {
                 .filter(|l| l.base_kind() == StackLayer::CLIFFS)
                 .map(|l| 2.0 * f64::from(l.a))
                 .sum();
-            // River valleys: their walls, beds and channels slope at most
+            // The worn ground and its banks slope at most
             // `b / 256` height units per domain unit (unwarped).
             let valleys: f64 = layers
                 .iter()
@@ -429,6 +429,9 @@ pub fn unresolved_relief(k: &LandformConstants, level: u32) -> f64 {
 /// Gradients are in height units per `2^GRAD_SHIFT` domain units (3.3 km):
 /// gentle slopes keep about 20 bits, which gully directions need.
 pub const GRAD_SHIFT: u32 = 18;
+/// How steep a ridge is taken to be at most, per span: ridges a few dozen
+/// metres apart rise more than their chain's sums hold.
+const RIDGE_STEEPEST: i32 = (1 << 29) - 1;
 /// Gully stripes per erosion lattice spacing.
 const STRIPES: i32 = 2;
 
@@ -567,6 +570,16 @@ fn land_masks(c: i32) -> (i32, i32) {
     (
         (c * 3).clamp(0, FINE_ONE),
         (FINE_ONE + c * 2).clamp(FINE_ONE / 8, FINE_ONE),
+    )
+}
+
+/// [`land_masks`] of ground a Rivers layer wears to height `h` (mm): land
+/// from the shore up 131 m, the sea fading over 2 km down.
+#[inline]
+fn relief_masks(h: i32) -> (i32, i32) {
+    (
+        h.clamp(0, 1 << 17) << 7,
+        (FINE_ONE + h.clamp(-(1 << 21), 0) * 8).max(FINE_ONE / 8),
     )
 }
 
@@ -802,11 +815,6 @@ pub const RIVER_BED: u32 = 0x80;
 /// erosion at least [`ALLUVIUM_DEPTH`]).
 pub const ALLUVIUM: u32 = 0x81;
 pub const ALLUVIUM_DEPTH: i32 = 1_000;
-
-/// `max(a, b)`, rounded over `k` like [`smooth_min`].
-pub(crate) fn smooth_max(a: i32, b: i32, k: i32) -> i32 {
-    -smooth_min(-a, -b, k)
-}
 
 /// Two-rate evaluation (`docs/two-rate-field.md`): octaves at least this
 /// many shifts above a column's level (wavelengths of 256 node spacings
@@ -1197,8 +1205,11 @@ fn ridge_step(s: &mut Accumulators, l: usize, o: &Octave, n: i32, d: IVec3, eros
     let v = mul_fine(rr, s.weight[l]);
     if erosion {
         // The crest's sign flip is softened over |n| < 1/4.
+        let steepest = RIDGE_STEEPEST >> GRAD_SHIFT.saturating_sub(o.shift);
+        let d = d.clamp(IVec3::splat(-steepest), IVec3::splat(steepest));
         let dr = mul_fine3(per_span3(-d, o.shift), (n * 4).clamp(-FINE_ONE, FINE_ONE));
         let dv = mul_fine3(mul_fine3(dr, r) * 2, s.weight[l]) + mul_fine3(s.dweight[l], rr);
+        let dv = dv.clamp(IVec3::splat(-RIDGE_STEEPEST), IVec3::splat(RIDGE_STEEPEST));
         s.dweight[l] = mul_fine3(dv * 2, soft_inside(v * 2, FINE_ONE / 4, FINE_ONE - 1));
         s.dvalue[l] += mul_fine3(dv, o.amplitude);
     }
@@ -1241,11 +1252,6 @@ impl SingleRate {
     }
     pub(crate) fn height(&self, k: &LandformConstants, p: IVec3) -> i32 {
         parts(k, None, p, self.level, None, self.ops.iter().copied()).0
-    }
-    /// [`Self::height`] with `maps` (the streams' routing: worn, not
-    /// carved).
-    pub(crate) fn height_in(&self, k: &LandformConstants, maps: Option<MapView>, p: IVec3) -> i32 {
-        parts(k, maps, p, self.level, None, self.ops.iter().copied()).0
     }
 }
 
@@ -1309,6 +1315,16 @@ fn parts(
         dregion: m.dregion,
         dweight: [IVec3::ZERO; LAYERS],
     };
+    // The ground a Rivers layer wears, and its slope in height units a
+    // gradient span: gullies run down it.
+    let ground = maps
+        .filter(|_| {
+            k.stack_layers()
+                .first()
+                .is_some_and(|l| l.kind == StackLayer::RIVERS)
+        })
+        .and_then(|m| Some(m.relief?.sample(m.header, p, level)));
+    let worn_slope = ground.as_ref().map_or(IVec3::ZERO, |g| g.slope);
     let mut eroded = 0i32;
     let mut deroded = IVec3::ZERO;
     let mut ejecta = 0u32;
@@ -1366,7 +1382,8 @@ fn parts(
                     s.value[l].wrapping_add(mul_fine(o.amplitude, noise_fine(q, o.shift, o.seed)))
             }
             EROSION => {
-                let g = *steer.get_or_insert_with(|| unwarp(steering(k, &s))) + deroded;
+                let g =
+                    *steer.get_or_insert_with(|| unwarp(steering(k, &s)) + worn_slope) + deroded;
                 let (e, de) = erosion_octave(k.layers[l].a, o, p, g, up);
                 s.value[l] = s.value[l].wrapping_add(e);
                 eroded = eroded.wrapping_add(e);
@@ -1385,7 +1402,9 @@ fn parts(
     }
     // Compose the layers in stack order.
     let c = k.continents().map_or(FINE_ONE, |l| s.value[l]);
-    let (land, wet) = land_masks(c);
+    let (mut land, mut wet) = land_masks(c);
+    // Valley floors and river beds are smooth ground (Q16).
+    let mut calm = 65_536;
     let mut h = 0i32;
     let mut basin = 0i32;
     let mut river_bed = false;
@@ -1393,25 +1412,15 @@ fn parts(
     for (l, layer) in k.stack_layers().iter().enumerate() {
         let x = match layer.kind {
             StackLayer::RIVERS => {
-                // The worn terrain (cut down, buried under sediment), then
-                // valleys and channels along the river segments, cut into
-                // what lies below them in the stack.
-                if let Some(m) = maps {
-                    if m.header[0][0] & planet_maps::FLAG_EROSION != 0 {
-                        let (cut, fill) = planet_maps::erosion(m, p);
-                        let worn = h.wrapping_add(cut);
-                        h = smooth_max(worn, fill, m.header[4][2]);
-                        alluvium = fill > worn.wrapping_add(ALLUVIUM_DEPTH);
-                    }
-                    let (carved, bed) = planet_maps::carve(m, p, level, h);
-                    h = carved;
-                    river_bed |= bed;
-                    // The streams below the maps' texels.
-                    if let Some(s) = m.streams {
-                        let (carved, bed) = s.carve(m, p, level, h);
-                        h = carved;
-                        river_bed |= bed;
-                    }
+                // The ground the rivers wear, which replaces what lies
+                // below them in the stack; the masks of the layers above
+                // follow it.
+                if let Some(g) = &ground {
+                    h = g.height;
+                    (land, wet) = relief_masks(h);
+                    calm = 65_536 - (g.floor * 7 >> 3);
+                    river_bed = g.channel;
+                    alluvium = g.floor >= 32_768;
                 }
                 continue;
             }
@@ -1431,10 +1440,8 @@ fn parts(
                 continue;
             }
             StackLayer::PLATEAU => layer.a,
-            StackLayer::HILLS
-            | StackLayer::ROUGHNESS
-            | StackLayer::EROSION
-            | StackLayer::CRATERS => s.value[l],
+            StackLayer::ROUGHNESS | StackLayer::EROSION => mul_shr_signed(s.value[l], calm, 16),
+            StackLayer::HILLS | StackLayer::CRATERS => s.value[l],
             _ if layer.base_kind() == StackLayer::CLIFFS => {
                 // Escarpments: inside their regions, terraces of what lies
                 // below them in the stack.
@@ -1484,6 +1491,10 @@ fn snowline(c: &LandformConstants, t0: i32) -> i32 {
 /// noise by 500 m over ~1.6 km, and the alpine rock band under it is 500 m.
 const SNOW_WET: i32 = 750_000;
 const SNOW_BAND: i32 = 500_000;
+/// How far (mm) a shore's sand climbs or falls short, and the depth silt
+/// covers the sea's floor from.
+const SHORE: i32 = 3_000;
+const SILT: i32 = -40_000;
 
 /// Strata altitude (mm): layers undulate +-8 m over ~100 m, so cuts
 /// through them never show flat rings.
@@ -1491,9 +1502,17 @@ fn strata(c: &LandformConstants, p: IVec3, altitude: i32) -> i32 {
     altitude + scale(noise(p, 13, (c.header[3] as u32) ^ 0x9B05_688C), 8_000)
 }
 
-/// Earthlike materials: meadows, dry lands, rock outcrops, strata and snow
-/// above the snowline (the climate's: latitude and height); gravel in
-/// erosion gullies and river beds.
+/// Ground moisture (of [`FINE_ONE`]) up to which land is desert, and up to
+/// which it is dry grassland.
+const ARID: i32 = FINE_ONE / 100 * 18;
+const DRY: i32 = FINE_ONE / 100 * 27;
+
+/// Earthlike materials, by slope, water and cold: turf where soil holds and
+/// rain falls, dry grass where little does, sand and gravel in deserts; rock
+/// on slopes, on the ribs between gullies and toward the snowline (the
+/// climate's: latitude and height), scree and bare soil at its edges; gravel
+/// in gullies and river beds; sand on shores. Noise moves every border, so
+/// none follows a contour or the climate map.
 fn earthlike_material(
     c: &LandformConstants,
     maps: MapView,
@@ -1506,6 +1525,7 @@ fn earthlike_material(
 ) -> u32 {
     use crate::terrain::material::*;
     let dirt = c.header[2];
+    let seed = c.header[3] as u32;
     let steep = slope >= c.shape[1];
     let (t0, wet) = planet_maps::climate(maps, p, 0);
     let wet = wet << 8;
@@ -1522,30 +1542,32 @@ fn earthlike_material(
             CLAY
         };
     }
-    if top_height < c.levels[3] {
-        // Low basins: meadow with mud patches of a few metres over silt,
-        // gravel and stone. Patches follow position noise, never height
-        // contours. (Single-cell mud and sand specks every few cells read as
-        // noise that hid the ground's shape.)
-        if depth == 0 {
-            let mud = noise(p, 8, (c.header[3] as u32) ^ 0x5f35_6495);
-            return if mud > ONE / 2 { DIRT } else { GRASS };
-        }
-        return if depth < dirt * 2 {
-            if h & 3 == 0 {
-                GRAVEL
-            } else {
-                CLAY
-            }
+    // Patches of ~1.6 km and ~200 m.
+    let broad = noise(p, 17, seed ^ 0x3C6E_F372);
+    let patch = noise(p, 14, seed ^ 0x5F35_6495);
+    if top_height < c.levels[3].saturating_add(scale(patch, SHORE)) && slope < 5 && depth < dirt * 3
+    {
+        // Shores and the sea's floor: sand and shingle, silt in the deep.
+        return if patch > ONE / 3 {
+            GRAVEL
+        } else if top_height > SILT {
+            SAND
         } else {
-            STONE
+            CLAY
         };
     }
+    let alluvium = surface == ALLUVIUM;
+    // Cells mingle over a hundred metres where one cover gives way to
+    // another.
+    let mingle = ((h >> 8 & 0xff) as i32 - 128) * (FINE_ONE / 8_192);
+    let ground_wet =
+        wet + 14 * broad + 14 * patch + mingle + if alluvium { FINE_ONE / 12 } else { 0 };
+    let arid = ground_wet < ARID;
     // The snowline wanders 500 m over ~1.6 km (a level snowline drew a
     // ruler-straight edge along every range), and the alpine rock band
     // below it is 500 m: meadows climb.
-    let wander = scale(noise(p, 17, (c.header[3] as u32) ^ 0x3C6E_F372), SNOW_BAND);
-    let snowline = snowline(c, t0) + mul_fine(SNOW_WET, wet - FINE_ONE / 2) + wander;
+    let snowline =
+        snowline(c, t0) + mul_fine(SNOW_WET, wet - FINE_ONE / 2) + scale(broad, SNOW_BAND);
     // Alpine weight: 0 below the rockline, ONE at the snowline.
     let rockline = snowline - SNOW_BAND;
     let band = SNOW_BAND;
@@ -1553,8 +1575,7 @@ fn earthlike_material(
     // Rock patches (~50 m and ~6 m octaves), also breaking up snow edges.
     // Noise is clamped to +-ONE, so below the rockline on gentler slopes no
     // outcrop can reach the rock fringe: skip it (same result).
-    let seed = c.header[3] as u32;
-    let outcrop = if alpine > 0 || slope >= 5 {
+    let outcrop = if alpine > 0 || slope >= 3 {
         noise(p, 12, seed ^ 0x1B56_C4E9) + noise(p, 9, seed ^ 0x6A09_E667) / 3
     } else {
         -ONE
@@ -1563,55 +1584,42 @@ fn earthlike_material(
     if top_height > snowline && depth < dirt && slope + outcrop / 8192 < 6 {
         return SNOW;
     }
-    if surface == ALLUVIUM && !steep && depth < dirt * 3 {
-        // Sediment: dry fans of sand and gravel, wet plains of meadow over
-        // soil and silt.
-        return if wet < FINE_ONE / 10 * 3 {
-            if depth == 0 && h & 3 != 0 {
-                SAND
-            } else {
-                GRAVEL
-            }
-        } else if depth == 0 {
-            GRASS
-        } else if depth < dirt {
-            DIRT
-        } else {
-            CLAY
-        };
-    }
-    if wet < FINE_ONE / 10 * 3 {
-        // Dry lands: sand over banded sandstone and clay.
-        if depth < dirt && !steep {
-            return SAND;
-        }
-        let band = strata(c, p, altitude).div_euclid(2_100).rem_euclid(5);
-        return if band == 1 || band == 3 {
-            CLAY
-        } else {
-            SANDSTONE
-        };
-    }
-    // Rock shows through the turf in the outcrop patches, which grow up the
-    // alpine band below the snowline and on hillsides over ~32 degrees; scree and
-    // bare soil fringe them. Deeper cells keep the strata.
-    let mut exposed = outcrop + 2 * alpine - ONE;
-    if slope >= 5 {
-        exposed += ONE / 2;
-    }
-    // Erosion on slopes: rock shows on the ribs between gullies; sediment
-    // fills their floors.
-    let gully = i32::from(surface as u8 as i8);
+    // Rock shows through the soil in the outcrop patches, which grow up the
+    // alpine band below the snowline and with the slope (sooner where little
+    // grows), and on the ribs between gullies; sediment fills their floors
+    // and the valleys'.
+    let gully = if alluvium {
+        0
+    } else {
+        i32::from(surface as u8 as i8)
+    };
+    let mut exposed = outcrop + 2 * alpine - ONE + exposure(slope, ground_wet);
     if slope >= 2 {
         exposed += gully * (ONE / 256);
     }
-    if steep || (exposed > 0 && depth < dirt) {
-        return if depth < 1 && h & 7 == 0 {
+    if steep || depth >= dirt * 3 || (exposed > 0 && depth < dirt) {
+        // Dry lowlands stand on banded sandstone in some provinces.
+        if alpine == 0 && wet + 14 * broad < DRY && noise(p, 23, seed ^ 0x7F4A_7C15) > 0 {
+            let bed = strata(c, p, altitude).div_euclid(3_500);
+            return if hash3(bed, 0, 0, seed) & 7 < 2 {
+                CLAY
+            } else {
+                SANDSTONE
+            };
+        }
+        return if depth >= dirt * 3 {
+            if strata(c, p, altitude).div_euclid(12_000) & 1 == 0 {
+                STONE
+            } else {
+                DARK_STONE
+            }
+        } else if depth < 1 && h & 7 == 0 {
             DIRT
-        } else if (altitude + scale(outcrop, 3_000)).div_euclid(4_500) & 1 == 0 {
-            STONE
-        } else {
+        } else if patch + outcrop / 2 < -ONE / 8 {
+            // Darker faces, fresh or wet, in patches like the outcrops'.
             DARK_STONE
+        } else {
+            STONE
         };
     }
     if depth == 0 {
@@ -1619,18 +1627,38 @@ fn earthlike_material(
             GRAVEL
         } else if exposed > -ONE / 8 {
             DIRT
+        } else if arid {
+            // Dunes and pans of sand, desert pavement on slopes and between.
+            if slope >= 3 || patch + (h >> 16 & 0x3fff) as i32 > ONE * 3 / 8 {
+                GRAVEL
+            } else {
+                SAND
+            }
+        } else if ground_wet < DRY {
+            DRY_GRASS
         } else {
             GRASS
         }
     } else if depth < dirt {
-        DIRT
-    } else if depth < dirt * 3 && h & 3 == 0 {
+        if arid && slope < 3 {
+            SAND
+        } else {
+            DIRT
+        }
+    } else if alluvium {
+        CLAY
+    } else if h & 3 == 0 {
         GRAVEL
-    } else if strata(c, p, altitude).div_euclid(12_000) & 1 == 0 {
-        STONE
     } else {
-        DARK_STONE
+        DIRT
     }
+}
+
+/// How much a slope (eighths) bares rock, of [`ONE`]: from ~20 degrees, half
+/// at ~32 and more beyond; less where turf holds the soil.
+fn exposure(slope: i32, ground_wet: i32) -> i32 {
+    let bare = if ground_wet < DRY { ONE / 6 } else { 0 };
+    ((slope - 2).clamp(0, 8) * (ONE / 6 + bare / 4) + bare).min(ONE * 3 / 2)
 }
 
 /// Material of a solid ground cell by the stack's material style.
@@ -1798,7 +1826,7 @@ pub struct LandformField {
     ridge_suffix: Option<[[i32; 4]; 66]>,
     plan: Box<LandformPlan>,
     maps: Option<Arc<PlanetMaps>>,
-    streams: Option<Arc<crate::streams::Streams>>,
+    relief: Option<Arc<crate::relief::Relief>>,
 }
 
 impl LandformField {
@@ -1810,32 +1838,19 @@ impl LandformField {
         volumes: Option<VolumeLayer>,
         maps: Option<Arc<PlanetMaps>>,
     ) -> Self {
-        let streams = maps.as_ref().and_then(|m| {
-            let r = m.rivers()?;
+        let relief = maps.as_ref().and_then(|m| {
             constants.maps = m.header;
-            (r.streams > 0).then(|| {
-                Arc::new(crate::streams::Streams::new(
-                    m.clone(),
-                    &constants,
-                    r,
-                    r.streams,
-                ))
-            })
+            m.rivers()?;
+            Some(Arc::new(crate::relief::Relief::new(m.clone())))
         });
-        if let Some(m) = &maps {
-            constants.maps = m.header;
-            if let Some(s) = &streams {
-                constants.maps[0][0] |= planet_maps::FLAG_STREAMS | (s.levels() as i32) << 8;
-            }
-            let (mut cut, mut slope) = m.valley_bounds();
-            if let Some(s) = &streams {
-                let (a, b) = s.bounds();
-                cut = cut.saturating_add(a);
-                slope = slope.saturating_add(b);
-            }
+        if let Some(r) = &relief {
+            constants.maps = r.header();
+            let (highest, lowest) = r.range();
             for layer in constants.layers.iter_mut() {
                 if layer.kind == StackLayer::RIVERS {
-                    (layer.a, layer.b) = (cut, slope);
+                    let mm = 1000.0;
+                    layer.a = (highest.max(-lowest) * mm).ceil() as i32;
+                    layer.b = (r.bounds(0).1 * mm * crate::grid::DOMAIN_UNIT * 256.0).ceil() as i32;
                 }
             }
         }
@@ -1851,6 +1866,15 @@ impl LandformField {
                 bounds[level as usize] = bounds[level as usize].saturating_add(v.rise_cells(level));
             }
         }
+        // Finer tiles of the relief move the ground of coarser ones.
+        if let Some(r) = &relief {
+            for level in 0..24u32 {
+                let cell = f64::from(constants.header[1]) / 1000.0 * 2f64.powi(level as i32);
+                let above = r.bounds(level + grid.level_offset()).0;
+                bounds[level as usize] =
+                    bounds[level as usize].saturating_add((above / cell).ceil() as i32);
+            }
+        }
         let plan = Box::new(LandformPlan::new(&constants));
         Self {
             grid: *grid,
@@ -1860,7 +1884,7 @@ impl LandformField {
             volumes,
             plan,
             maps,
-            streams,
+            relief,
         }
     }
     pub fn constants(&self) -> &LandformConstants {
@@ -1870,16 +1894,16 @@ impl LandformField {
     pub fn maps(&self) -> Option<&Arc<PlanetMaps>> {
         self.maps.as_ref()
     }
-    /// The refined drainage, if the stack's rivers have streams.
-    pub fn streams(&self) -> Option<&crate::streams::Streams> {
-        self.streams.as_deref()
+    /// The ground its rivers wear, if the stack has any.
+    pub fn relief(&self) -> Option<&Arc<crate::relief::Relief>> {
+        self.relief.as_ref()
     }
     /// What climate and river lookups read.
     pub fn map_view(&self) -> MapView<'_> {
         MapView {
             header: &self.constants.maps,
             tables: self.maps.as_ref().map_or(&[], |m| &m.tables),
-            streams: self.streams.as_deref(),
+            relief: self.relief.as_deref(),
         }
     }
 }
@@ -1895,14 +1919,17 @@ impl TerrainField for LandformField {
         )
         .0
     }
-    /// Streams only cut (and the layers after them keep the order), so the
-    /// field without them bounds it from above.
-    fn height_bound(&self, column: Column) -> i32 {
-        let view = MapView {
-            streams: None,
-            ..self.map_view()
-        };
-        column_parts(&self.constants, Some(view), &self.plan, &self.grid, column).0
+    fn is_made(&self, column: Column) -> bool {
+        self.relief.as_ref().is_none_or(|relief| {
+            let p = self
+                .grid
+                .domain_point(column.face, column.i, column.j, column.level);
+            relief.is_made(
+                &self.constants.maps,
+                p,
+                column.level + self.grid.level_offset(),
+            )
+        })
     }
     fn ground_material(
         &self,
@@ -1937,11 +1964,11 @@ impl TerrainField for LandformField {
     fn climate(&self, p: IVec3, height: i32) -> (i32, i32) {
         planet_maps::climate(self.map_view(), p, height)
     }
-    fn erosion(&self, p: IVec3) -> (i32, i32) {
-        planet_maps::erosion(self.map_view(), p)
-    }
-    fn drainage(&self, p: IVec3) -> [i32; 4] {
-        planet_maps::drainage(self.map_view(), p)
+    fn drainage(&self, p: IVec3, level: u32) -> [i32; 4] {
+        match &self.relief {
+            Some(r) => r.drainage(&self.constants.maps, p, level),
+            None => [0, 0, i32::MAX, 0],
+        }
     }
     fn height_range(&self) -> (i32, i32) {
         self.constants.height_range()
@@ -1971,7 +1998,8 @@ impl TerrainField for LandformField {
             key: Cow::Borrowed(DISPLAY_PROGRAM),
             wgsl: Cow::Borrowed(concat!(
                 include_str!("../shaders/landform.wgsl"),
-                include_str!("../shaders/planet_maps.wgsl")
+                include_str!("../shaders/planet_maps.wgsl"),
+                include_str!("../shaders/relief.wgsl")
             )),
             constants,
             tables: self
@@ -1979,7 +2007,7 @@ impl TerrainField for LandformField {
                 .as_ref()
                 .map_or_else(|| Arc::from(Vec::new()), |m| Arc::from(m.tables.as_slice())),
             regions: self
-                .streams
+                .relief
                 .clone()
                 .map(|s| crate::terrain::Regions(s as Arc<dyn crate::terrain::TerrainRegions>)),
         }
@@ -2002,23 +2030,16 @@ mod tests {
             .unwrap();
         let (k, maps) = (field.constants(), Some(field.map_view()));
         let plan = LandformPlan::new(k);
-        let n = f64::from(grid.cells());
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            (rng >> 11) as f64 / (1u64 << 53) as f64
-        };
         for level in 0..13u32 {
+            let mut spots = Spots::new(&grid, 8, 400, 0x9e37_79b9_7f4a_7c15);
             let cell = (HEIGHT_ONE as f64 * 0.1) * f64::from(1u32 << level);
             let mut worst = 0.0f64;
             for _ in 0..400 {
-                let (fi, fj) = (0.3 + 0.4 * next(), 0.3 + 0.4 * next());
+                let (face, i, j) = spots.column();
                 let column = Column {
-                    face: 2,
-                    i: (fi * n) as i32 >> level,
-                    j: (fj * n) as i32 >> level,
+                    face,
+                    i: i >> level,
+                    j: j >> level,
                     level,
                 };
                 let a = column_parts(k, maps, &plan, &grid, column).0;
@@ -2036,6 +2057,7 @@ mod tests {
         }
     }
     use crate::layers::TerrainLayers;
+    use crate::terrain::Spots;
 
     fn earth(grid: &Grid) -> LandformField {
         TerrainLayers::earth().field(grid, 7).unwrap()
@@ -2048,19 +2070,11 @@ mod tests {
             let field = earth(&grid);
             let (k, maps) = (field.constants(), Some(field.map_view()));
             let bounds = k.bound_margins(&grid);
-            let mut rng = 0x2545_F491_4F6C_DD1Du64;
-            let mut next = || {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                rng
-            };
+            let mut spots = Spots::new(&grid, 12, 5000, 0x2545_F491_4F6C_DD1D);
             for _ in 0..5000 {
-                let level = 1 + (next() % u64::from(grid.levels() - 1)) as u32;
-                let face = (next() % 6) as u8;
-                let cells = (grid.cells() >> level).max(1) as u64;
-                let i = (next() % cells) as i32;
-                let j = (next() % cells) as i32;
+                let level = 1 + spots.below(grid.levels() as i32 - 1) as u32;
+                let (face, fi, fj) = spots.column();
+                let (i, j) = (fi >> level, fj >> level);
                 let coarse = height(
                     k,
                     maps,
@@ -2068,8 +2082,6 @@ mod tests {
                     level + grid.level_offset(),
                 );
                 let top = coarse.div_euclid(k.header[1]) >> level;
-                let fi = (i << level) + (next() % (1u64 << level)) as i32;
-                let fj = (j << level) + (next() % (1u64 << level)) as i32;
                 let canonical = i64::from(height(
                     k,
                     maps,
@@ -2095,12 +2107,11 @@ mod tests {
         let (range_lo, range_hi) = k.height_range();
         let mut lo = i32::MAX;
         let mut hi = i32::MIN;
-        let n = grid.cells();
+        let mut spots = Spots::new(&grid, 40, 400, 7919);
         let offset = grid.level_offset();
-        for s in 0..400 {
-            let i = (s * 7919 % 400) * (n / 400);
-            let j = (s * 104_729 % 400) * (n / 400);
-            let p = grid.domain_point((s % 6) as u8, i, j, 0);
+        for _ in 0..400 {
+            let (face, i, j) = spots.column();
+            let p = grid.domain_point(face, i, j, 0);
             let h0 = height(k, maps, p, offset);
             let h12 = height(k, maps, p, 12 + offset);
             lo = lo.min(h0);
@@ -2118,31 +2129,48 @@ mod tests {
         assert!(range_lo <= lo && hi <= range_hi);
     }
 
-    /// Neighbouring columns never step by a voxel layer: the second
-    /// difference of heights across three adjacent 0.1 m columns stays below
-    /// 100 mm. Low-frequency weights multiply kilometres of relief, so with
-    /// 16-bit noise their quantization cut straight terraces up to a metre
-    /// high across the land (1791 of these samples). What remains is the
-    /// integer domain warp moving a steep slope by one extra domain unit
-    /// (0.05 m), under 80 mm.
+    /// The steep mountains of a planet of 60 km, their longest waves a few
+    /// kilometres, stay inside the ridges' numbers (`RIDGE_STEEPEST`): an
+    /// overflow panics here, and wraps into spikes in a release.
+    #[test]
+    fn steep_ridges_of_a_small_planet_do_not_overflow() {
+        let grid = Grid::new(60_000.0, 0.1).unwrap();
+        let field = TerrainLayers::islands().field(&grid, 5).unwrap();
+        let (k, maps) = (field.constants(), Some(field.map_view()));
+        let (lo, hi) = k.height_range();
+        let mut spots = Spots::new(&grid, 40, 20_000, 0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            let (face, i, j) = spots.column();
+            let p = grid.domain_point(face, i, j, 0);
+            let h = height(k, maps, p, grid.level_offset());
+            assert!(lo <= h && h <= hi, "{h} of {lo} to {hi}");
+        }
+    }
+
+    /// Neighbouring columns never step: the second difference of heights
+    /// across three adjacent 0.1 m columns stays below 150 mm, what a stream
+    /// bank's foot makes, where the slope turns by at most one and a half.
+    /// Inside a sharp bend of a steep stream its two arms meet at unlike
+    /// heights: at most one sample in ten thousand, and under 40 cm.
+    /// Low-frequency weights multiply kilometres of relief, so with 16-bit
+    /// noise their quantization cut straight terraces up to a metre high
+    /// across the land (1791 of these samples).
+    ///
+    /// Smooth ground shows less: a valley floor share of 8 bits moved the
+    /// ground 40 mm at a time along its contours, rows of dents a block
+    /// world hid. One sample in a hundred may turn by 20 mm (196 do).
     #[test]
     fn the_field_has_no_steps_between_neighbouring_columns() {
         let grid = Grid::new(6_371_000.0, 0.1).unwrap();
         let field = earth(&grid);
         let (k, maps) = (field.constants(), Some(field.map_view()));
-        let n = grid.cells() as u64;
-        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
+        let mut spots = Spots::new(&grid, 40, 20_000, 0x9E37_79B9_7F4A_7C15);
         let offset = grid.level_offset();
-        let (mut worst, mut steps) = (0, 0);
-        for s in 0..20_000 {
-            let face = (s % 6) as u8;
-            let (i, j) = ((next() % (n - 4)) as i32, (next() % (n - 4)) as i32);
+        let (mut worst, mut steps) = ((0, (0, 0, 0)), 0);
+        let mut dents = 0;
+        for _ in 0..20_000 {
+            let (face, i, j) = spots.column();
+            let (i, j) = (i.min(grid.cells() - 3), j.min(grid.cells() - 3));
             // Along i and along j.
             for d in [(1, 0), (0, 1)] {
                 let h = |t: i32| {
@@ -2154,13 +2182,15 @@ mod tests {
                     )
                 };
                 let second = (h(0) - 2 * h(1) + h(2)).abs();
-                worst = worst.max(second);
-                steps += usize::from(second >= 100);
+                worst = worst.max((second, (face, i, j)));
+                steps += usize::from(second >= 150);
+                dents += usize::from(second >= 20);
             }
         }
         assert!(
-            steps == 0,
-            "{steps} steps, worst second difference {worst} mm"
+            steps <= 4 && worst.0 < 400,
+            "{steps} steps, worst second difference and where: {worst:?}"
         );
+        assert!(dents <= 400, "{dents} of 40000 samples dent smooth ground");
     }
 }

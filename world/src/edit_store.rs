@@ -21,71 +21,123 @@
 //! publish an edited world) copies shard pointers, and an edit copies only
 //! the shards, columns and bricks it touches. A recorded change keeps the
 //! columns it replaced, which is how sealing is undone.
-use crate::edits::{center_half, meets, BrushOp, Cube, FaceBrush, Meets, SHAPE_BALL};
+use crate::edits::{meets, BrushOp, Cube, FaceBrush, Meets, SHAPE_BALL};
 use crate::grid::{Grid, VolumeMap, VolumePoints, BRICK};
+use crate::smooth::{CELL, EDIT_FAR};
 use glam::{DVec3, IVec3};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-/// A cell's baked edit (packed: state in bits 0..2, material in 8..16).
+/// A cell's baked edit: the least and most distance to the surface the
+/// brushes leave its sample ([`crate::smooth`]), and the material they set.
+/// A brush removing it leaves at most minus its depth in the brush, one
+/// adding it at least that depth, so any history is one pair of bounds.
+///
+/// Packed as the lower bound over `-EDIT_FAR` in bits 0..11, the upper one
+/// under `EDIT_FAR` in 11..22, whether a material is set in 22, the material
+/// in 24..32: 0 is unchanged. A block world's brushes hold a cell or do not,
+/// so its bounds are the extremes: air, or solid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CellEdit(pub u16);
+pub struct CellEdit(pub u32);
+
+const _: () = assert!(2 * EDIT_FAR < 1 << 11);
 
 impl CellEdit {
     pub const UNCHANGED: Self = Self(0);
-    pub const AIR: Self = Self(1);
-    pub(crate) const SOLID: u16 = 2;
-    const PAINT: u16 = 3;
+    const HAS_MATERIAL: u32 = 1 << 22;
 
-    pub fn solid(material: u32) -> Self {
-        Self(Self::SOLID | ((material as u16 & 0xff) << 8))
+    fn of(least: i32, most: i32, material: Option<u32>) -> Self {
+        Self(
+            (least + EDIT_FAR) as u32
+                | ((EDIT_FAR - most) as u32) << 11
+                | material.map_or(0, |m| Self::HAS_MATERIAL | (m & 0xff) << 24),
+        )
     }
-    pub fn paint(material: u32) -> Self {
-        Self(Self::PAINT | ((material as u16 & 0xff) << 8))
+    /// The bounds the brushes leave the sample's distance.
+    pub fn bounds(self) -> [i32; 2] {
+        [
+            (self.0 & 0x7ff) as i32 - EDIT_FAR,
+            EDIT_FAR - (self.0 >> 11 & 0x7ff) as i32,
+        ]
     }
-    pub fn state(self) -> u16 {
-        self.0 & 3
-    }
-    pub fn material(self) -> u32 {
-        u32::from(self.0 >> 8)
+    /// The material the brushes set, if any did.
+    pub fn material(self) -> Option<u32> {
+        (self.0 & Self::HAS_MATERIAL != 0).then_some(self.0 >> 24)
     }
     pub fn is_unchanged(self) -> bool {
-        self.state() == 0
+        self.0 == 0
+    }
+    /// Whether the edits alone decide the cell: solid or air.
+    pub fn solid(self) -> Option<bool> {
+        let [least, most] = self.bounds();
+        (least > 0).then_some(true).or((most < 0).then_some(false))
     }
 
-    /// This edit followed by a brush `op` with `material`.
-    pub fn then(self, op: BrushOp, material: u32) -> Self {
+    /// This edit followed by a brush `op` with `material` that holds the
+    /// sample `depth` deep (negative: outside it).
+    pub fn then(self, op: BrushOp, material: u32, depth: i32) -> Self {
+        let [least, most] = self.bounds();
+        let inside = depth > 0;
         match op {
-            BrushOp::Remove => Self::AIR,
-            BrushOp::Add => Self::solid(material),
-            BrushOp::Paint => match self.state() {
-                0 | Self::PAINT => Self::paint(material),
-                Self::SOLID => Self::solid(material),
-                _ => Self::AIR,
-            },
+            BrushOp::Remove => Self::of(
+                least.min(-depth),
+                most.min(-depth),
+                self.material().filter(|_| !inside),
+            ),
+            BrushOp::Add => Self::of(
+                least.max(depth),
+                most.max(depth),
+                if inside {
+                    Some(material)
+                } else {
+                    self.material()
+                },
+            ),
+            BrushOp::Paint if inside && most > 0 => Self::of(least, most, Some(material)),
+            BrushOp::Paint | BrushOp::Fell => self,
         }
     }
 
-    /// This edit followed by `later` (composition of baked edits).
-    #[cfg(test)]
-    fn then_edit(self, later: Self) -> Self {
-        match later.state() {
-            0 => self,
-            1 => Self::AIR,
-            Self::SOLID => later,
-            _ => self.then(BrushOp::Paint, later.material()),
-        }
+    /// The canonical `(distance, material)` of a sample after this edit,
+    /// given the terrain's (material 0 on a solid cell: the terrain rule).
+    pub fn apply(self, distance: i32, material: u32) -> (i32, u32) {
+        let [least, most] = self.bounds();
+        let distance = distance.max(least).min(most);
+        let material = self.material().unwrap_or(material);
+        (distance, if distance > 0 { material } else { 0 })
     }
 
-    /// The canonical `(kind, material)` of a cell after this edit, given the
-    /// terrain's (material 0 on a solid cell: the terrain rule).
-    pub fn apply(self, kind: u32, material: u32) -> (u32, u32) {
-        match self.state() {
-            0 => (kind, material),
-            1 => (0, 0),
-            Self::SOLID => (1, self.material()),
-            _ if kind == 1 => (1, self.material()),
-            _ => (0, 0),
+    /// [`Self::apply`] to a block's kind (1 solid).
+    pub fn apply_kind(self, kind: u32, material: u32) -> (u32, u32) {
+        let (distance, material) = self.apply(if kind == 1 { 1 } else { -1 }, material);
+        (u32::from(distance > 0), material)
+    }
+
+    /// The edit of the same sample one level coarser: distances are in the
+    /// level's cells. A bound no brush set stays none.
+    fn halved(self) -> Self {
+        let half = |v: i32, none: i32| {
+            if v == none {
+                v
+            } else {
+                v.signum() * ((v.abs() + 1) / 2)
+            }
+        };
+        let [least, most] = self.bounds();
+        Self::of(
+            half(least, -EDIT_FAR),
+            half(most, EDIT_FAR),
+            self.material(),
+        )
+    }
+
+    /// Unchanged, air, solid or painted (recoloured if solid).
+    fn state(self) -> usize {
+        match self.solid() {
+            Some(false) => 1,
+            Some(true) => 2,
+            None if self.is_unchanged() => 0,
+            None => 3,
         }
     }
 
@@ -95,25 +147,20 @@ impl CellEdit {
     pub fn majority(children: [Self; 8]) -> Self {
         let mut counts = [0u8; 4];
         for c in children {
-            counts[c.state() as usize] += 1;
+            counts[c.state()] += 1;
         }
         if counts[0] >= 4 {
             return Self::UNCHANGED;
         }
-        let state = (1..4u16)
-            .max_by_key(|&s| (counts[s as usize], 4 - s))
+        let state = (1..4)
+            .max_by_key(|&s| (counts[s], 4 - s))
             .expect("three states");
-        if state == 1 {
-            return Self::AIR;
-        }
-        let mut best = (0u8, 0u32);
-        for c in children.iter().filter(|c| c.state() == state) {
-            let n = children.iter().filter(|o| **o == *c).count() as u8;
-            if n > best.0 || (n == best.0 && c.material() < best.1) {
-                best = (n, c.material());
-            }
-        }
-        Self(state | ((best.1 as u16) << 8))
+        let alike = |c: &Self| children.iter().filter(|o| *o == c).count();
+        children
+            .into_iter()
+            .filter(|c| c.state() == state)
+            .max_by_key(|c| (alike(c), std::cmp::Reverse(c.material())))
+            .expect("the state was counted")
     }
 }
 
@@ -121,7 +168,8 @@ impl CellEdit {
 pub const BRICK_CELLS: usize = (BRICK * BRICK * BRICK) as usize;
 
 /// One 8x8x8 brick of a level's cells, indexed `x + 8 (y + 8 z)` with
-/// `(x, y, z)` the cell's `(i, j, k)` modulo 8.
+/// `(x, y, z)` the cell's `(i, j, k)` modulo 8, to change it; the store
+/// keeps it as [`Packed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Brick {
     pub cells: [CellEdit; BRICK_CELLS],
@@ -141,6 +189,108 @@ impl Brick {
     }
     pub fn is_unchanged(&self) -> bool {
         self.cells.iter().all(|c| c.is_unchanged())
+    }
+    /// The cells a brush of `op` and `material` reaches after it.
+    fn take(&mut self, reach: &Reach, op: BrushOp, material: u32) {
+        match reach {
+            Reach::Cells(mask) => {
+                for (z, &bits) in mask.iter().enumerate() {
+                    let mut bits = bits;
+                    while bits != 0 {
+                        let cell = &mut self.cells[z * 64 + bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                        *cell = cell.then(op, material, EDIT_FAR);
+                    }
+                }
+            }
+            Reach::Depths(depths) => {
+                for (cell, &depth) in self.cells.iter_mut().zip(depths.iter()) {
+                    *cell = cell.then(op, material, i32::from(depth));
+                }
+            }
+        }
+    }
+}
+
+/// A stored brick: the distinct edits of its cells, then each cell's place
+/// among them in 0, 1, 2, 4 or 8 bits. Most bricks are one side of a brush's
+/// surface or the other (76 bytes, not 2 KB), or all inside it (one edit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packed(Arc<[u32]>);
+
+impl Packed {
+    fn of(brick: &Brick) -> Self {
+        let mut edits: Vec<CellEdit> = Vec::with_capacity(4);
+        let mut last = 0;
+        let places: [u8; BRICK_CELLS] = std::array::from_fn(|c| {
+            let cell = brick.cells[c];
+            // Neighbours are mostly alike.
+            if edits.get(last) != Some(&cell) {
+                last = edits.iter().position(|e| *e == cell).unwrap_or_else(|| {
+                    edits.push(cell);
+                    edits.len() - 1
+                });
+            }
+            last as u8
+        });
+        let bits = Self::bits(edits.len());
+        if bits == 32 {
+            return Self(std::iter::once(0).chain(brick.cells.map(|c| c.0)).collect());
+        }
+        let mut words = vec![0u32; 1 + edits.len() + BRICK_CELLS * bits / 32];
+        words[0] = edits.len() as u32;
+        for (word, edit) in words[1..].iter_mut().zip(&edits) {
+            *word = edit.0;
+        }
+        if bits > 0 {
+            let places = places.chunks_exact(32 / bits);
+            for (word, places) in words[1 + edits.len()..].iter_mut().zip(places) {
+                *word = places
+                    .iter()
+                    .rev()
+                    .fold(0, |w, p| (w << bits) | u32::from(*p));
+            }
+        }
+        Self(words.into())
+    }
+    /// Bits a cell of a brick with `edits` distinct ones (32: the edits
+    /// themselves, their count written as 0).
+    fn bits(edits: usize) -> usize {
+        match edits {
+            1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            5..=16 => 4,
+            17..=256 => 8,
+            _ => 32,
+        }
+    }
+    /// Cell `index`'s edit.
+    pub fn cell(&self, index: usize) -> CellEdit {
+        let edits = self.0[0] as usize;
+        let bits = Self::bits(edits);
+        CellEdit(match bits {
+            0 => self.0[1],
+            32 => self.0[1 + index],
+            _ => {
+                let word = self.0[1 + edits + index * bits / 32];
+                let place = (word >> (index * bits % 32)) & ((1 << bits) - 1);
+                self.0[1 + place as usize]
+            }
+        })
+    }
+    pub fn unpack(&self) -> Brick {
+        Brick {
+            cells: std::array::from_fn(|c| self.cell(c)),
+        }
+    }
+    /// The edit of every cell, when they have the same.
+    pub fn uniform(&self) -> Option<CellEdit> {
+        (self.0[0] == 1).then(|| CellEdit(self.0[1]))
+    }
+    /// What tells this brick from others while it is held.
+    pub fn id(&self) -> usize {
+        self.0.as_ptr() as usize
     }
 }
 
@@ -173,6 +323,15 @@ impl BrickKey {
             bk: self.bk.div_euclid(2),
         }
     }
+    fn in_column(column: ColumnKey, bk: i32) -> Self {
+        Self {
+            face: column.face,
+            level: column.level,
+            bi: column.ci,
+            bj: column.cj,
+            bk,
+        }
+    }
     /// The column holding this brick.
     pub fn column(self) -> ColumnKey {
         ColumnKey {
@@ -195,7 +354,7 @@ pub struct ColumnKey {
 }
 
 /// A column's stored bricks by height (`bk`), sorted.
-pub type Column = Vec<(i32, Arc<Brick>)>;
+pub type Column = Vec<(i32, Packed)>;
 
 const SHARDS: usize = 64;
 
@@ -273,7 +432,7 @@ impl EditStore {
     pub fn column(&self, key: &ColumnKey) -> Option<&Arc<Column>> {
         self.shards[shard_of(key)].get(key)
     }
-    pub fn brick(&self, key: &BrickKey) -> Option<&Arc<Brick>> {
+    pub fn brick(&self, key: &BrickKey) -> Option<&Packed> {
         let column = self.column(&key.column())?;
         column
             .binary_search_by_key(&key.bk, |(bk, _)| *bk)
@@ -283,10 +442,10 @@ impl EditStore {
     /// The baked edit of a level cell.
     pub fn cell(&self, face: u8, level: u32, i: i32, j: i32, k: i32) -> CellEdit {
         self.brick(&BrickKey::of_cell(face, level, i, j, k))
-            .map_or(CellEdit::UNCHANGED, |b| b.cells[Brick::index(i, j, k)])
+            .map_or(CellEdit::UNCHANGED, |b| b.cell(Brick::index(i, j, k)))
     }
     /// Every stored brick (any order).
-    pub fn bricks(&self) -> impl Iterator<Item = (BrickKey, &Arc<Brick>)> + '_ {
+    pub fn bricks(&self) -> impl Iterator<Item = (BrickKey, &Packed)> + '_ {
         self.shards
             .iter()
             .flat_map(|shard| shard.iter())
@@ -310,13 +469,16 @@ impl EditStore {
     pub fn set(&mut self, key: BrickKey, brick: Option<Brick>) {
         self.set_column(
             key.column(),
-            vec![(key.bk, brick.filter(|b| !b.is_unchanged()).map(Arc::new))],
+            vec![(
+                key.bk,
+                brick.filter(|b| !b.is_unchanged()).map(|b| Packed::of(&b)),
+            )],
         );
     }
 
     /// Store bricks of one column by height (`None` removes one; none may
     /// be unchanged).
-    fn set_column(&mut self, column_key: ColumnKey, bricks: Vec<(i32, Option<Arc<Brick>>)>) {
+    fn set_column(&mut self, column_key: ColumnKey, bricks: Vec<(i32, Option<Packed>)>) {
         let shard = Arc::make_mut(&mut self.shards[shard_of(&column_key)]);
         if let Some(recording) = &mut self.recording {
             recording
@@ -380,21 +542,96 @@ impl EditStore {
         }
     }
 
-    /// Bake a brush resolved on one face into the base level, with the
-    /// exact containment test generation uses. Returns the base bricks it
-    /// changed.
-    pub fn bake(&mut self, grid: &Grid, fb: &FaceBrush, op: BrushOp) -> Vec<BrickKey> {
-        let (lo, hi) = brush_box(grid, fb, 0);
-        self.bake_box(grid, fb, op, 0, lo, hi)
+    /// Bake brushes, each resolved on one face, into the cells of `level`
+    /// in order, with the exact containment test generation uses: the base
+    /// level, or a large brush's bake level (one whose cells it spans at
+    /// most `BAKE_RADIUS_HALF` half cells of; coarser ones follow by
+    /// majority). Columns are baked side by side, each taking the brushes
+    /// over it at once, so a brick many of them reach is written once.
+    /// Returns the bricks changed.
+    pub fn bake(
+        &mut self,
+        grid: &Grid,
+        level: u32,
+        brushes: &[(&FaceBrush, BrushOp)],
+    ) -> Vec<BrickKey> {
+        let boxed: Vec<_> = brushes
+            .iter()
+            .map(|(fb, op)| (Footprint::new(grid, fb), *op, brush_box(grid, fb, level)))
+            .collect();
+        let mut columns: FxHashMap<ColumnKey, Vec<u32>> = FxHashMap::default();
+        for (at, (footprint, _, (lo, hi))) in boxed.iter().enumerate() {
+            for (ci, cj) in box_columns(*lo, *hi) {
+                let column = ColumnKey {
+                    face: footprint.fb.face(),
+                    level: level as u8,
+                    ci,
+                    cj,
+                };
+                columns.entry(column).or_default().push(at as u32);
+            }
+        }
+        let columns: Vec<_> = columns.into_iter().collect();
+        let store = &*self;
+        let built = par_map(&columns, 1, |(column, over)| {
+            let stored = store.column(column);
+            let mut bricks: Vec<(i32, Brick)> = Vec::new();
+            for &at in over {
+                let (footprint, op, (lo, hi)) = &boxed[at as usize];
+                let stack = box_stack(*lo, *hi, column.ci, column.cj);
+                for (s, reach) in stack.bricks.iter().zip(footprint.reach(level, &stack)) {
+                    let Some(reach) = reach else { continue };
+                    let at = bricks
+                        .iter()
+                        .position(|(bk, _)| *bk == s.bk)
+                        .unwrap_or_else(|| {
+                            let old = stored.and_then(|c| {
+                                let at = c.binary_search_by_key(&s.bk, |(bk, _)| *bk).ok()?;
+                                Some(c[at].1.unpack())
+                            });
+                            bricks.push((s.bk, old.unwrap_or_default()));
+                            bricks.len() - 1
+                        });
+                    bricks[at].1.take(&reach, *op, footprint.fb.material());
+                }
+            }
+            bricks
+                .into_iter()
+                .map(|(bk, brick)| (bk, (!brick.is_unchanged()).then(|| Packed::of(&brick))))
+                .collect::<Vec<_>>()
+        });
+        let mut changed = Vec::new();
+        for ((column, _), bricks) in columns.iter().zip(built) {
+            if !bricks.is_empty() {
+                changed.extend(
+                    bricks
+                        .iter()
+                        .map(|(bk, _)| BrickKey::in_column(*column, *bk)),
+                );
+                self.set_column(*column, bricks);
+            }
+        }
+        changed
+    }
+
+    /// Make air of base cells, by brick. Returns the bricks changed.
+    pub fn carve(&mut self, bricks: &[(BrickKey, Mask)]) -> Vec<BrickKey> {
+        for (key, cells) in bricks {
+            let mut brick = self.brick(key).map(Packed::unpack).unwrap_or_default();
+            brick.take(&Reach::Cells(*cells), BrushOp::Remove, 0);
+            self.set(*key, Some(brick));
+        }
+        bricks.iter().map(|(key, _)| *key).collect()
     }
 
     /// The cells of `level` brush `fb` holds, by brick: what baking it at
-    /// that level ([`Self::bake`] at the base level, [`Self::bake_at`]
-    /// above) changes. Bricks it holds no cell of are left out.
+    /// that level ([`Self::bake`]) changes. Bricks it holds no cell of are left out.
     pub fn held(grid: &Grid, fb: &FaceBrush, level: u32) -> Vec<(BrickKey, Mask)> {
         let (lo, hi) = brush_box(grid, fb, level);
         let footprint = Footprint::new(grid, fb);
-        let stacks = box_stacks(lo, hi);
+        let stacks: Vec<Stack> = box_columns(lo, hi)
+            .map(|(bi, bj)| box_stack(lo, hi, bi, bj))
+            .collect();
         let face = fb.face();
         par_map(&stacks, 1, |stack| {
             stack
@@ -425,13 +662,17 @@ impl EditStore {
     /// under the store: see [`crate::planet`]). Returns the bricks changed.
     pub fn apply_over(&mut self, grid: &Grid, fb: &FaceBrush, op: BrushOp) -> Vec<BrickKey> {
         let face = fb.face();
-        let r = fb.extent_cells();
+        let margin = grid.brush_margin(0);
+        let r = fb.extent_cells() + margin;
         let b = i64::from(BRICK);
         let ci = i64::from(fb.center[0]) / 2;
         let cj = i64::from(fb.center[1]) / 2;
         let (ci0, ci1) = ((ci - r).div_euclid(b), (ci + r).div_euclid(b));
         let (cj0, cj1) = ((cj - r).div_euclid(b), (cj + r).div_euclid(b));
-        let (k0, k1) = (i64::from(fb.k_lo) / 2 - 1, i64::from(fb.k_hi) / 2 + 1);
+        let (k0, k1) = (
+            i64::from(fb.k_lo) / 2 - 1 - margin,
+            i64::from(fb.k_hi) / 2 + 1 + margin,
+        );
         let in_range = |c: &ColumnKey| {
             c.face == face
                 && c.level == 0
@@ -489,36 +730,6 @@ impl EditStore {
         self.bake_stacks(&Footprint::new(grid, fb), 0, &stacks, op)
     }
 
-    /// Bake a large brush at `level` directly (its bake level: a level whose
-    /// cells it spans at most `BAKE_RADIUS_HALF` half cells of; coarser ones
-    /// follow by majority). Each cell of `level` whose centre it holds takes
-    /// the brush after its baked edit. Returns the bricks it changed.
-    pub fn bake_at(
-        &mut self,
-        grid: &Grid,
-        fb: &FaceBrush,
-        op: BrushOp,
-        level: u32,
-    ) -> Vec<BrickKey> {
-        let (lo, hi) = brush_box(grid, fb, level);
-        self.bake_box(grid, fb, op, level, lo, hi)
-    }
-
-    /// Bake `fb` into every cell of `level` inside the inclusive cell box
-    /// `[lo, hi]` whose centre it holds. Returns the bricks it changed.
-    #[allow(clippy::too_many_arguments)]
-    fn bake_box(
-        &mut self,
-        grid: &Grid,
-        fb: &FaceBrush,
-        op: BrushOp,
-        level: u32,
-        lo: [i64; 3],
-        hi: [i64; 3],
-    ) -> Vec<BrickKey> {
-        self.bake_stacks(&Footprint::new(grid, fb), level, &box_stacks(lo, hi), op)
-    }
-
     /// Apply a brush to the cells of each stack it holds (the stacks built
     /// side by side); bricks it holds no cell of are left alone. Returns the
     /// bricks it reached.
@@ -541,25 +752,16 @@ impl EditStore {
             };
             let stored = store.column(&column);
             let mut bricks = Vec::new();
-            for (s, mask) in stack.bricks.iter().zip(footprint.held(level, stack)) {
-                if mask == [0; 8] {
-                    continue;
-                }
+            for (s, reach) in stack.bricks.iter().zip(footprint.reach(level, stack)) {
+                let Some(reach) = reach else { continue };
                 let old = stored.and_then(|c| {
                     c.binary_search_by_key(&s.bk, |(bk, _)| *bk)
                         .ok()
                         .map(|at| &c[at].1)
                 });
-                let mut brick = old.map_or_else(Brick::default, |b| (**b).clone());
-                for (z, &bits) in mask.iter().enumerate() {
-                    let mut bits = bits;
-                    while bits != 0 {
-                        let cell = &mut brick.cells[z * 64 + bits.trailing_zeros() as usize];
-                        bits &= bits - 1;
-                        *cell = cell.then(op, material);
-                    }
-                }
-                bricks.push((s.bk, (!brick.is_unchanged()).then(|| Arc::new(brick))));
+                let mut brick = old.map_or_else(Brick::default, Packed::unpack);
+                brick.take(&reach, op, material);
+                bricks.push((s.bk, (!brick.is_unchanged()).then(|| Packed::of(&brick))));
             }
             (column, bricks)
         });
@@ -568,24 +770,21 @@ impl EditStore {
             if bricks.is_empty() {
                 continue;
             }
-            changed.extend(bricks.iter().map(|(bk, _)| BrickKey {
-                face,
-                level: level as u8,
-                bi: column.ci,
-                bj: column.cj,
-                bk: *bk,
-            }));
+            changed.extend(
+                bricks
+                    .iter()
+                    .map(|(bk, _)| BrickKey::in_column(column, *bk)),
+            );
             self.set_column(column, bricks);
         }
         changed
     }
 
-    /// Rebuild the coarser levels above changed bricks (of any level), up to
-    /// `levels` (exclusive). A coarse cell whose children are mostly
+    /// Rebuild `grid`'s coarser levels above changed bricks (of any level). A coarse cell whose children are mostly
     /// unchanged keeps its own edit: a large brush baked at its level
     /// directly. Returns every brick of every level that changed.
-    pub fn rebuild_coarse(&mut self, changed: Vec<BrickKey>, levels: u32) -> Vec<BrickKey> {
-        let levels = levels.max(1) as usize;
+    pub fn rebuild_coarse(&mut self, changed: Vec<BrickKey>, grid: &Grid) -> Vec<BrickKey> {
+        let (levels, smooth) = (grid.levels().max(1) as usize, grid.is_smooth());
         // Bricks that changed, by level: each level's are built after the
         // level under it, so a coarse brick reads its children's new cells.
         let mut changed_at: Vec<Vec<BrickKey>> = vec![Vec::new(); levels];
@@ -603,10 +802,10 @@ impl EditStore {
             // Bricks of one level are independent: built side by side.
             let store = &*self;
             let built = par_map(&targets, COARSE_PER_TASK, |&key| {
-                let brick = store.coarsen(key);
+                let brick = store.coarsen(key, smooth);
                 let same = store
                     .brick(&key)
-                    .map_or(brick.is_unchanged(), |old| **old == brick);
+                    .map_or(brick.is_unchanged(), |old| old.unpack() == brick);
                 (key, (!same).then_some(brick))
             });
             let mut next = std::mem::take(&mut changed_at[level]);
@@ -625,13 +824,15 @@ impl EditStore {
         all
     }
 
-    /// A coarse brick from the eight finer bricks under it.
-    fn coarsen(&self, key: BrickKey) -> Brick {
+    /// A coarse brick from the eight finer bricks under it: each cell the
+    /// majority of its children, or in a `smooth` world the child whose
+    /// sample is its own.
+    fn coarsen(&self, key: BrickKey, smooth: bool) -> Brick {
         let mut out = Brick::default();
-        let own = self.brick(&key);
+        let own = self.brick(&key).map(Packed::unpack);
         // Child brick `c` (bits x, y, z) holds the children of the coarse
         // cells whose coordinates have bit 2 set as `c` has.
-        let children: [Option<&Arc<Brick>>; 8] = std::array::from_fn(|c| {
+        let children: [Option<Brick>; 8] = std::array::from_fn(|c| {
             let at = |v: i32, bit: usize| v * 2 + ((c >> bit) & 1) as i32;
             self.brick(&BrickKey {
                 face: key.face,
@@ -640,28 +841,35 @@ impl EditStore {
                 bj: at(key.bj, 1),
                 bk: at(key.bk, 2),
             })
+            .map(Packed::unpack)
         });
         for z in 0..BRICK {
             for y in 0..BRICK {
                 for x in 0..BRICK {
                     let index = Brick::index(x, y, z);
-                    let Some(brick) = children[(x / 4 + 2 * (y / 4) + 4 * (z / 4)) as usize] else {
+                    let Some(brick) = &children[(x / 4 + 2 * (y / 4) + 4 * (z / 4)) as usize]
+                    else {
                         // No edited child: half or more are unchanged.
-                        out.cells[index] = own.map_or(CellEdit::UNCHANGED, |b| b.cells[index]);
+                        out.cells[index] =
+                            own.as_ref().map_or(CellEdit::UNCHANGED, |b| b.cells[index]);
                         continue;
                     };
-                    let cell = std::array::from_fn(|c| {
+                    let child = |c: usize| {
                         let (dx, dy, dz) = ((c & 1) as i32, ((c >> 1) & 1) as i32, (c >> 2) as i32);
                         brick.cells[Brick::index(x * 2 + dx, y * 2 + dy, z * 2 + dz)]
-                    });
-                    // Children only gain edits (undo restores bricks), so a
-                    // majority of unchanged children means the cell's own
-                    // edit came at this level.
-                    let majority = CellEdit::majority(cell);
-                    out.cells[index] = if majority.is_unchanged() {
-                        own.map_or(CellEdit::UNCHANGED, |b| b.cells[index])
+                    };
+                    // Children only gain edits (undo restores bricks), so
+                    // unchanged children mean the cell's own edit came at
+                    // this level.
+                    let from_children = if smooth {
+                        child(0).halved()
                     } else {
-                        majority
+                        CellEdit::majority(std::array::from_fn(child))
+                    };
+                    out.cells[index] = if from_children.is_unchanged() {
+                        own.as_ref().map_or(CellEdit::UNCHANGED, |b| b.cells[index])
+                    } else {
+                        from_children
                     };
                 }
             }
@@ -681,14 +889,15 @@ impl EditStore {
         self.column(&key)?.iter().rev().find_map(|(bk, brick)| {
             (0..BRICK)
                 .rev()
-                .find(|&z| brick.cells[Brick::index(i, j, z)].state() == CellEdit::SOLID)
+                .find(|&z| brick.cell(Brick::index(i, j, z)).solid() == Some(true))
                 .map(|z| bk * BRICK + z + 1)
         })
     }
 }
 
-/// The inclusive box of `level` cells brush `fb` may hold (clipped to its
-/// face): the cells a bake at that level visits.
+/// The inclusive box of `level` cells brush `fb` may hold, or in a smooth
+/// world come near ([`Grid::brush_margin`]), clipped to its face: the cells a
+/// bake at that level visits.
 fn brush_box(grid: &Grid, fb: &FaceBrush, level: u32) -> ([i64; 3], [i64; 3]) {
     // At the base level its extent; above, one cell more for rounding.
     let r = if level == 0 {
@@ -698,9 +907,11 @@ fn brush_box(grid: &Grid, fb: &FaceBrush, level: u32) -> ([i64; 3], [i64; 3]) {
     };
     let ci = (i64::from(fb.center[0]) / 2) >> level;
     let cj = (i64::from(fb.center[1]) / 2) >> level;
+    let margin = grid.brush_margin(level) >> level;
+    let r = r + margin;
     let (k0, k1) = (
-        (i64::from(fb.k_lo) / 2 >> level) - 1,
-        (i64::from(fb.k_hi) / 2 >> level) + 1,
+        (i64::from(fb.k_lo) / 2 >> level) - 1 - margin,
+        (i64::from(fb.k_hi) / 2 >> level) + 1 + margin,
     );
     let ([i0, i1], [j0, j1]) = (
         clamp_to_face(grid, level, ci - r, ci + r),
@@ -709,42 +920,52 @@ fn brush_box(grid: &Grid, fb: &FaceBrush, level: u32) -> ([i64; 3], [i64; 3]) {
     ([i0, j0, k0], [i1, j1, k1])
 }
 
-/// The brick stacks of the inclusive cell box `[lo, hi]`, each clipped to
-/// the box.
-fn box_stacks(lo: [i64; 3], hi: [i64; 3]) -> Vec<Stack> {
+/// The `level` cells whose samples lie between two heights (half base cells),
+/// but for rounding at the ends.
+fn cells_between(
+    points: &VolumePoints,
+    [lo, hi]: [f64; 2],
+    level: u32,
+) -> std::ops::RangeInclusive<i32> {
+    let [offset, ..] = points.sample_half([0; 3], level).map(f64::from);
+    let cell = |h: f64| (h - offset) / f64::from(level + 1).exp2();
+    cell(lo).ceil() as i32..=cell(hi).floor() as i32
+}
+
+/// The brick columns of the inclusive cell box `[lo, hi]`.
+fn box_columns(lo: [i64; 3], hi: [i64; 3]) -> impl Iterator<Item = (i32, i32)> {
+    let empty = (0..3).any(|axis| lo[axis] > hi[axis]);
+    let span = |axis: usize| {
+        let at = |v: i64| v.div_euclid(i64::from(BRICK)) as i32;
+        at(lo[axis])..=if empty { i32::MIN } else { at(hi[axis]) }
+    };
+    let (across, along) = (span(0), span(1));
+    along.flat_map(move |bj| across.clone().map(move |bi| (bi, bj)))
+}
+
+/// The bricks of column `(bi, bj)` in the inclusive cell box `[lo, hi]`,
+/// clipped to it.
+fn box_stack(lo: [i64; 3], hi: [i64; 3], bi: i32, bj: i32) -> Stack {
     let b = i64::from(BRICK);
     // The box's cells of brick coordinate `v` on `axis`, in brick cells.
-    let clip = |axis: usize, v: i64| {
-        [
-            (lo[axis] - v * b).clamp(0, b),
-            (hi[axis] + 1 - v * b).clamp(0, b),
-        ]
+    let clip = |axis: usize, v: i32| {
+        let at = i64::from(v) * b;
+        [(lo[axis] - at).clamp(0, b), (hi[axis] + 1 - at).clamp(0, b)]
     };
-    let (blo, bhi) = (lo.map(|v| v.div_euclid(b)), hi.map(|v| v.div_euclid(b)));
-    let mut stacks = Vec::new();
-    for bj in blo[1]..=bhi[1] {
-        for bi in blo[0]..=bhi[0] {
-            let bricks: Vec<StackBrick> = (blo[2]..=bhi[2])
-                .map(|bk| StackBrick {
-                    bk: bk as i32,
-                    z: clip(2, bk),
-                    cull: false,
-                })
-                .filter(|s| s.z[0] < s.z[1])
-                .collect();
-            let (x, y) = (clip(0, bi), clip(1, bj));
-            if x[0] < x[1] && y[0] < y[1] && !bricks.is_empty() {
-                stacks.push(Stack {
-                    bi: bi as i32,
-                    bj: bj as i32,
-                    x,
-                    y,
-                    bricks,
-                });
-            }
-        }
+    Stack {
+        bi,
+        bj,
+        x: clip(0, bi),
+        y: clip(1, bj),
+        bricks: (lo[2].div_euclid(b) as i32..=hi[2].div_euclid(b) as i32)
+            .map(|bk| StackBrick {
+                bk,
+                z: clip(2, bk),
+                cull: false,
+            })
+            .filter(|s| s.z[0] < s.z[1])
+            .collect(),
     }
-    stacks
 }
 
 /// The inclusive cell range `[lo, hi]` of `level` clipped to the face (not
@@ -753,12 +974,21 @@ fn clamp_to_face(grid: &Grid, level: u32, lo: i64, hi: i64) -> [i64; 2] {
     if grid.shape() == crate::grid::Shape::InfinitePlane {
         return [lo, hi];
     }
-    [lo.max(0), hi.min(i64::from(grid.cells() >> level) - 1)]
+    // A smooth world's samples end on the face's edge, one past its cells.
+    let last = i64::from(grid.cells() >> level) - i64::from(!grid.is_smooth());
+    [lo.max(0), hi.min(last)]
 }
 
 /// A brick's cells a brush holds, one bit per cell: word `z`, bit `x + 8 y`
 /// (the cell's brick index is `64 z` plus the bit).
 pub type Mask = [u64; 8];
+
+/// What a brush does to a brick: the cells it holds, or in a smooth world
+/// how deep each sample lies in it.
+enum Reach {
+    Cells(Mask),
+    Depths(Box<[i16; BRICK_CELLS]>),
+}
 
 /// One brick column's share of a brush's cells: its cell columns `x`, `y`
 /// in `[from, to)` (brick cells) and the bricks of the column to fill.
@@ -820,6 +1050,73 @@ impl<'a> Footprint<'a> {
         }
     }
 
+    /// What the brush does to each brick of `stack` (cells of `level`);
+    /// `None` where it does nothing.
+    fn reach(&self, level: u32, stack: &Stack) -> Vec<Option<Reach>> {
+        if self.grid.is_smooth() {
+            return self.depths(level, stack);
+        }
+        self.held(level, stack)
+            .into_iter()
+            .map(|mask| (mask != [0; 8]).then_some(Reach::Cells(mask)))
+            .collect()
+    }
+
+    /// How deep in the brush each sample of `stack`'s box lies
+    /// ([`FaceBrush::depth`]); past the box, and two cells outside the brush,
+    /// nothing reads it.
+    fn depths(&self, level: u32, stack: &Stack) -> Vec<Option<Reach>> {
+        let face = self.fb.face();
+        let depth = |i: i32, j: i32, k: i32, column: IVec3| {
+            self.fb.depth(
+                self.points.sample_half([i, j, k], level),
+                || self.points.at(column, k, level),
+                level,
+                self.grid,
+            )
+        };
+        let (bi, bj) = (stack.bi * BRICK, stack.bj * BRICK);
+        let middle = self.points.column(face, bi + 4, bj + 4, level);
+        // The farthest sample of a brick from its middle one, and the depth
+        // under which a brush leaves a sample alone.
+        const SPREAD: i32 = 8 * CELL;
+        let mut out: Vec<Option<Reach>> = stack
+            .bricks
+            .iter()
+            .map(|s| {
+                let at_middle = depth(bi + 4, bj + 4, s.bk * BRICK + 4, middle);
+                (at_middle > -(SPREAD + 2 * CELL))
+                    .then(|| Reach::Depths(Box::new([-EDIT_FAR as i16; BRICK_CELLS])))
+            })
+            .collect();
+        let within = |[lo, hi]: [i64; 2]| lo as i32..hi as i32;
+        for y in within(stack.y) {
+            for x in within(stack.x) {
+                let mut column = None;
+                for (s, reach) in stack.bricks.iter().zip(&mut out) {
+                    let Some(Reach::Depths(depths)) = reach else {
+                        continue;
+                    };
+                    for z in within(s.z) {
+                        let (i, j, k) = (bi + x, bj + y, s.bk * BRICK + z);
+                        let column =
+                            *column.get_or_insert_with(|| self.points.column(face, i, j, level));
+                        let d = depth(i, j, k, column);
+                        depths[Brick::index(x, y, z)] =
+                            if d < -2 * CELL { -EDIT_FAR } else { d } as i16;
+                    }
+                }
+            }
+        }
+        for reach in &mut out {
+            if matches!(reach, Some(Reach::Depths(d)) if d.iter().all(|&d| i32::from(d) == -EDIT_FAR))
+            {
+                *reach = None;
+            }
+        }
+        out
+    }
+
     /// The cells of each brick of `stack` (cells of `level`) the brush
     /// holds.
     fn held(&self, level: u32, stack: &Stack) -> Vec<Mask> {
@@ -860,6 +1157,11 @@ impl<'a> Footprint<'a> {
                     continue;
                 }
                 let bit = 1u64 << (x + 8 * y);
+                // Its cells well inside a ball, without a test each.
+                let inside = match test {
+                    ColumnTest::Ball { inner, .. } => cells_between(&self.points, inner, level),
+                    _ => 1..=0,
+                };
                 for ((mask, s), _) in masks
                     .iter_mut()
                     .zip(&stack.bricks)
@@ -867,7 +1169,8 @@ impl<'a> Footprint<'a> {
                     .filter(|(_, tested)| **tested)
                 {
                     for z in s.z[0]..s.z[1] {
-                        if self.holds(&test, face, i, j, s.bk * BRICK + z as i32, level) {
+                        let k = s.bk * BRICK + z as i32;
+                        if inside.contains(&k) || self.holds(&test, face, i, j, k, level) {
                             mask[z as usize] |= bit;
                         }
                     }
@@ -881,11 +1184,7 @@ impl<'a> Footprint<'a> {
     /// test.
     #[inline]
     fn holds(&self, test: &ColumnTest, face: u8, i: i32, j: i32, k: i32, level: u32) -> bool {
-        let centre = [
-            center_half(i, level),
-            center_half(j, level),
-            center_half(k, level),
-        ];
+        let centre = self.points.sample_half([i, j, k], level);
         match *test {
             ColumnTest::Empty => false,
             ColumnTest::Exact => self
@@ -973,59 +1272,72 @@ fn par_map<T: Sync, R: Send>(
 mod tests {
     use super::*;
 
+    /// A small deterministic generator of shares.
+    fn random() -> impl FnMut() -> f64 {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// One edit holds a sample's whole history: applied to the terrain's
+    /// distance it gives what the brushes do one after another, at any depth
+    /// in each (blocks: wholly inside).
     #[test]
     fn cell_edits_compose_like_brushes_applied_in_order() {
         use BrushOp::*;
-        // Every sequence of up to three brushes over air and solid terrain:
-        // the baked edit applied to the terrain equals the brushes replayed.
-        let ops = [(Remove, 0), (Add, 7), (Add, 9), (Paint, 4), (Paint, 5)];
-        let replay = |seq: &[(BrushOp, u32)], kind: u32| {
-            let (mut k, mut m) = (kind, 0);
-            for &(op, mat) in seq {
+        let mut next = random();
+        for round in 0..20_000 {
+            let blocks = round % 2 == 0;
+            let mut depth = |far: i32| {
+                let d = (next() * 2.0 - 1.0) * f64::from(far);
+                crate::smooth::signed(d as f32, d > 0.0, far)
+            };
+            let natural = if blocks {
+                depth(1)
+            } else {
+                depth(crate::smooth::FAR)
+            };
+            let mut edit = CellEdit::UNCHANGED;
+            let mut replayed = (natural, 0);
+            let mut history = Vec::new();
+            for step in 0..1 + round % 5 {
+                let op = [Remove, Add, Paint][(depth(300) + 300) as usize % 3];
+                let depth = if blocks { EDIT_FAR } else { depth(40) };
+                let material = 1 + step;
+                edit = edit.then(op, material, depth);
+                let (mut distance, mut m) = replayed;
                 match op {
-                    Remove => (k, m) = (0, 0),
-                    Add => (k, m) = (1, mat),
-                    Paint => {
-                        if k == 1 {
-                            m = mat
-                        }
-                    }
+                    Remove => distance = distance.min(-depth),
+                    Add => distance = distance.max(depth),
+                    Paint | Fell => {}
                 }
-            }
-            (k, m)
-        };
-        let mut seqs: Vec<Vec<(BrushOp, u32)>> = vec![vec![]];
-        for _ in 0..3 {
-            let mut next = Vec::new();
-            for s in &seqs {
-                for &o in &ops {
-                    let mut t = s.clone();
-                    t.push(o);
-                    next.push(t);
+                if distance < 0 {
+                    m = 0;
+                } else if depth > 0 {
+                    m = material;
                 }
+                replayed = (distance, m);
+                history.push((op, depth, material));
             }
-            seqs.extend(next);
-        }
-        for seq in &seqs {
-            let edit = seq
-                .iter()
-                .fold(CellEdit::UNCHANGED, |e, &(op, m)| e.then(op, m));
-            for kind in [0, 1] {
+            assert_eq!(
+                edit.apply(natural, 0),
+                replayed,
+                "{history:?} over {natural}"
+            );
+            if blocks {
+                let kind = |d: i32| u32::from(d > 0);
                 assert_eq!(
-                    edit.apply(kind, 0),
-                    replay(seq, kind),
-                    "{seq:?} over kind {kind}"
+                    edit.apply_kind(kind(natural), 0),
+                    (kind(replayed.0), replayed.1)
                 );
-            }
-            // Splitting the sequence anywhere and composing the halves agrees.
-            for cut in 0..=seq.len() {
-                let a = seq[..cut]
-                    .iter()
-                    .fold(CellEdit::UNCHANGED, |e, &(op, m)| e.then(op, m));
-                let b = seq[cut..]
-                    .iter()
-                    .fold(CellEdit::UNCHANGED, |e, &(op, m)| e.then(op, m));
-                assert_eq!(a.then_edit(b), edit, "{seq:?} cut at {cut}");
+                assert_eq!(
+                    edit.solid().is_some(),
+                    edit.apply(1, 0).0 == edit.apply(-1, 0).0
+                );
             }
         }
     }
@@ -1033,8 +1345,9 @@ mod tests {
     #[test]
     fn coarse_cells_take_the_majority() {
         let u = CellEdit::UNCHANGED;
-        let a = CellEdit::AIR;
-        let s = CellEdit::solid(3);
+        let a = u.then(BrushOp::Remove, 0, EDIT_FAR);
+        let solid = |m| u.then(BrushOp::Add, m, EDIT_FAR);
+        let s = solid(3);
         assert_eq!(
             CellEdit::majority([a, a, a, a, u, u, u, u]),
             u,
@@ -1046,10 +1359,7 @@ mod tests {
             a,
             "air wins ties"
         );
-        assert_eq!(
-            CellEdit::majority([s, s, s, s, s, CellEdit::solid(4), u, u]),
-            s
-        );
+        assert_eq!(CellEdit::majority([s, s, s, s, s, solid(4), u, u]), s);
     }
 
     /// Cell by cell over the box a bake visits, with the containment test
@@ -1064,14 +1374,16 @@ mod tests {
         base: bool,
     ) -> Vec<BrickKey> {
         let face = fb.face();
-        let r = if base {
-            fb.extent_cells()
-        } else {
-            (fb.extent_cells() >> level) + 1
-        };
+        let margin = grid.brush_margin(level) >> level;
+        let r = margin
+            + if base {
+                fb.extent_cells()
+            } else {
+                (fb.extent_cells() >> level) + 1
+            };
         let ci = (i64::from(fb.center[0]) / 2) >> level;
         let cj = (i64::from(fb.center[1]) / 2) >> level;
-        let n = i64::from(grid.cells() >> level);
+        let n = i64::from(grid.cells() >> level) + i64::from(grid.is_smooth());
         let clamp = |lo: i64, hi: i64| {
             if grid.shape() == crate::grid::Shape::InfinitePlane {
                 (lo, hi)
@@ -1082,30 +1394,34 @@ mod tests {
         let (i0, i1) = clamp(ci - r, ci + r);
         let (j0, j1) = clamp(cj - r, cj + r);
         let (k0, k1) = (
-            (i64::from(fb.k_lo) / 2 >> level) - 1,
-            (i64::from(fb.k_hi) / 2 >> level) + 1,
+            (i64::from(fb.k_lo) / 2 >> level) - 1 - margin,
+            (i64::from(fb.k_hi) / 2 >> level) + 1 + margin,
         );
         let mut touched: FxHashMap<BrickKey, Brick> = FxHashMap::default();
         for k in k0..=k1 {
             for j in j0..=j1 {
                 for i in i0..=i1 {
                     let (i, j, k) = (i as i32, j as i32, k as i32);
-                    let centre = [
-                        center_half(i, level),
-                        center_half(j, level),
-                        center_half(k, level),
-                    ];
-                    if !fb.contains(centre, || grid.volume_point(face, i, j, k, level)) {
+                    let centre = [i, j, k].map(|v| grid.sample_half(v, level));
+                    let point = || grid.volume_point(face, i, j, k, level);
+                    let depth = if grid.is_smooth() {
+                        fb.depth(centre, point, level, grid)
+                    } else if fb.contains(centre, point) {
+                        EDIT_FAR
+                    } else {
+                        -EDIT_FAR
+                    };
+                    if depth < -2 * CELL {
                         continue;
                     }
                     let key = BrickKey::of_cell(face, level, i, j, k);
                     let brick = touched.entry(key).or_insert_with(|| {
                         store
                             .brick(&key)
-                            .map_or_else(Brick::default, |b| (**b).clone())
+                            .map_or_else(Brick::default, Packed::unpack)
                     });
                     let cell = &mut brick.cells[Brick::index(i, j, k)];
-                    *cell = cell.then(op, fb.material());
+                    *cell = cell.then(op, fb.material(), depth);
                 }
             }
         }
@@ -1125,9 +1441,13 @@ mod tests {
         op: BrushOp,
     ) -> Vec<BrickKey> {
         let face = fb.face();
-        let (r, b) = (fb.extent_cells(), i64::from(BRICK));
+        let margin = grid.brush_margin(0);
+        let (r, b) = (fb.extent_cells() + margin, i64::from(BRICK));
         let (ci, cj) = (i64::from(fb.center[0]) / 2, i64::from(fb.center[1]) / 2);
-        let (k0, k1) = (i64::from(fb.k_lo) / 2 - 1, i64::from(fb.k_hi) / 2 + 1);
+        let (k0, k1) = (
+            i64::from(fb.k_lo) / 2 - 1 - margin,
+            i64::from(fb.k_hi) / 2 + 1 + margin,
+        );
         let map = grid.volume_map();
         let keys: Vec<BrickKey> = store
             .bricks()
@@ -1143,7 +1463,7 @@ mod tests {
             .collect();
         let mut changed = Vec::new();
         for key in keys {
-            let mut brick = (**store.brick(&key).unwrap()).clone();
+            let mut brick = store.brick(&key).unwrap().unpack();
             let whole = meets(
                 fb,
                 Cube::brick([key.bi.into(), key.bj.into(), key.bk.into()], 0),
@@ -1156,17 +1476,25 @@ mod tests {
                     for x in 0..BRICK {
                         let (i, j, k) =
                             (key.bi * BRICK + x, key.bj * BRICK + y, key.bk * BRICK + z);
-                        let centre = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
-                        let held = match whole {
-                            Meets::Outside => false,
-                            Meets::Contains => true,
-                            Meets::Crosses => {
-                                fb.contains(centre, || grid.volume_point(face, i, j, k, 0))
+                        let centre = [i, j, k].map(|v| grid.sample_half(v, 0));
+                        let point = || grid.volume_point(face, i, j, k, 0);
+                        let depth = if grid.is_smooth() {
+                            fb.depth(centre, point, 0, grid)
+                        } else {
+                            let held = match whole {
+                                Meets::Outside => false,
+                                Meets::Contains => true,
+                                Meets::Crosses => fb.contains(centre, point),
+                            };
+                            if held {
+                                EDIT_FAR
+                            } else {
+                                -EDIT_FAR
                             }
                         };
-                        if held {
+                        if depth >= -2 * CELL {
                             let cell = &mut brick.cells[Brick::index(i, j, k)];
-                            *cell = cell.then(op, fb.material());
+                            *cell = cell.then(op, fb.material(), depth);
                             any = true;
                         }
                     }
@@ -1183,7 +1511,7 @@ mod tests {
     fn sorted(store: &EditStore) -> Vec<(BrickKey, Brick)> {
         let mut bricks: Vec<_> = store
             .bricks()
-            .map(|(key, brick)| (key, (**brick).clone()))
+            .map(|(key, brick)| (key, brick.unpack()))
             .collect();
         bricks.sort_unstable_by_key(|(key, _)| *key);
         bricks
@@ -1192,24 +1520,30 @@ mod tests {
     /// Bakes by column lines and whole bricks change exactly the cells the
     /// containment test holds, cell by cell: balls of every size (baked at
     /// the base level, at their bake level and over baked cells), boxes,
-    /// on a sphere, at its face edges and on planes.
+    /// on a sphere, at its face edges and on planes, blocks and smooth.
     #[test]
     fn bakes_match_the_cell_by_cell_containment_test() {
         use crate::edits::{Brush, BrushShape};
-        use crate::grid::Shape;
+        use crate::grid::{Shape, Surface};
         let grids = [
             Grid::new(6_371_000.0, 0.1).unwrap(),
             Grid::new(1_737_000.0, 0.5).unwrap(),
             Grid::plane(Shape::Plane, 4096.0, 0.1).unwrap(),
             Grid::plane(Shape::InfinitePlane, 0.0, 0.25).unwrap(),
         ];
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f64 / (1u64 << 53) as f64
-        };
+        let grids = grids
+            .iter()
+            .chain(&grids)
+            .enumerate()
+            .map(|(n, grid)| {
+                grid.with_surface(if n < 4 {
+                    Surface::Blocks
+                } else {
+                    Surface::Smooth
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut next = random();
         for (g, grid) in grids.iter().enumerate() {
             let n = f64::from(grid.cells());
             let s = grid.voxel_size();
@@ -1265,14 +1599,14 @@ mod tests {
                 for fb in &resolved {
                     let (mut a, mut b) = if fb.radius_half <= crate::planet::BAKE_RADIUS_HALF {
                         (
-                            fast.bake(grid, fb, op),
+                            fast.bake(grid, 0, &[(fb, op)]),
                             bake_cell_by_cell(&mut exact, grid, fb, op, 0, true),
                         )
                     } else {
                         let level = crate::planet::bake_level(fb);
                         let mut a = fast.apply_over(grid, fb, op);
                         let mut b = apply_over_cell_by_cell(&mut exact, grid, fb, op);
-                        a.extend(fast.bake_at(grid, fb, op, level));
+                        a.extend(fast.bake(grid, level, &[(fb, op)]));
                         b.extend(bake_cell_by_cell(&mut exact, grid, fb, op, level, false));
                         (a, b)
                     };

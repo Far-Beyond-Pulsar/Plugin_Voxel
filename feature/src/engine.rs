@@ -2,170 +2,61 @@
 //! the shaders: the terrain program composed with the world helpers, checked
 //! against the CPU field.
 use crate::planet::Planet;
+use crate::shape::BlockShapes;
 use crate::terrain::TerrainProgram;
-use crate::volume::{VolumeTransform, VoxelVolume};
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, IVec4, Vec3};
-use std::sync::{Arc, Mutex};
+use glam::IVec4;
 use wgpu::util::DeviceExt;
-
-/// The voxel volumes a scene shows, as its content publishes them each
-/// frame under [`VOXEL_FRAME`] (a Pulsar voxel terrain's runtime, a Helio
-/// example host). The pass draws them from the active camera's eye.
-#[derive(Clone)]
-pub struct PlanetFrame {
-    /// The volumes shown: a planet, moons, planes, small free volumes. The
-    /// first is the primary one (foliage grows on it, GI probes trace it).
-    pub volumes: Vec<VolumeFrame>,
-    /// Direction towards the sun (world frame).
-    pub sun: Vec3,
-}
 
 /// Where scene content publishes its voxel volumes for the voxel feature's
 /// pass ([`helio_core::PayloadContract`]).
 pub const VOXEL_FRAME: helio_core::PayloadContract<PlanetFrame> =
     helio_core::PayloadContract::new("voxel.frame");
 
-impl PlanetFrame {
-    /// A frame of one world at the origin (its own frame is the world's).
-    pub fn single(planet: Arc<Planet>, sun: Vec3) -> Self {
-        Self {
-            volumes: vec![VolumeFrame::new(VoxelVolume::new(
-                0,
-                planet,
-                VolumeTransform::IDENTITY,
-            ))],
-            sun,
-        }
-    }
-
-    /// The frame's first volume's world, if any.
-    pub fn planet(&self) -> Option<&Arc<Planet>> {
-        self.volumes.first().map(|v| &v.volume.planet)
-    }
-}
-
-/// A volume of a frame: the world and where it is, how it looks, the chunks
-/// a save kept of its edits, and what its owner asks of the drawn world.
-#[derive(Clone)]
-pub struct VolumeFrame {
-    pub volume: VoxelVolume,
-    /// Chunks a save kept of the volume's edits: a volume built for exactly
-    /// those edits restores them by copy instead of generating them (others
-    /// are refused, [`crate::chunks::ChunkWorld::load_kept`]).
-    pub kept: Option<Arc<crate::chunks::KeptChunks>>,
-    /// The owner's art settings (none: the terrain generator's own).
-    pub appearance: Option<TerrainAppearance>,
-    /// How smooth its surfaces are lit, 0 to 1, over whichever appearance
-    /// is shown (`TerrainAppearance::smoothing`).
-    pub smoothing: f32,
-    /// What the owner asks of the drawn world, and where the answers go.
-    pub requests: VolumeRequests,
-}
-
-impl VolumeFrame {
-    pub fn new(volume: VoxelVolume) -> Self {
-        Self {
-            volume,
-            kept: None,
-            appearance: None,
-            smoothing: 0.0,
-            requests: VolumeRequests::default(),
-        }
-    }
-}
-
-/// A volume owner's questions about the drawn world, published with every
-/// frame until answered: each is answered once, into `answers`.
-#[derive(Clone, Default)]
-pub struct VolumeRequests {
-    /// The drawn surface under rays from a camera's eye.
-    pub picks: Vec<PickRequest>,
-    /// Pack the volume's resident edited chunks for a save (a request id;
-    /// a newer id asks again).
-    pub keep: Option<u64>,
-    /// The owner's inbox.
-    pub answers: Option<Arc<VolumeAnswers>>,
-}
-
-/// A request for the first terrain hit drawn along a ray from a camera's
-/// eye (world frame), answered a frame or two later by the pass whose
-/// camera is at that eye ([`VolumeAnswer::Pick`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PickRequest {
-    pub id: u64,
-    pub origin: DVec3,
-    pub direction: DVec3,
-}
-
-/// The answer to a [`PickRequest`]: the first terrain hit along that
-/// pixel's ray as drawn, or `None` (sky, loading, a mesh in front:
-/// terrain behind meshes is not traced).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PickResult {
-    pub id: u64,
-    pub hit: Option<PickHit>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PickHit {
-    /// The volume hit (`VoxelVolume::id`); `cell` is in its frame.
-    pub volume: u64,
-    /// From the eye along the pixel's ray.
-    pub distance: f64,
-    /// The level cell drawn there: at level 0 the exact voxel.
-    pub cell: crate::grid::Cell,
-    pub level: u32,
-    /// How the ray entered the cell: `2 axis + 1` stepping up axis (i, j,
-    /// k), `2 axis` stepping down it (`Hit::axis` and its side in chunk_draw.wgsl); `None`
-    /// when it started inside. See [`crate::Planet::drawn_hit`].
-    pub entered: Option<u32>,
-    /// The material drawn there: the cell's own where edits set it, else
-    /// its leaf's surface or subsurface material.
-    pub material: u32,
-}
-
-/// What the pass answers a volume's owner.
-#[derive(Clone)]
-pub enum VolumeAnswer {
-    Pick(PickResult),
-    /// The resident edited chunks of the world shown, for keep request
-    /// `id`: valid for that world's edits
-    /// ([`crate::chunks::ChunkWorld::kept_chunks`]).
-    Kept {
-        id: u64,
-        planet: Arc<Planet>,
-        chunks: crate::chunks::KeptChunks,
-    },
-}
-
-/// A volume owner's inbox: the pass pushes answers, the owner takes them.
-#[derive(Default)]
-pub struct VolumeAnswers(Mutex<Vec<VolumeAnswer>>);
-
-impl VolumeAnswers {
-    pub fn push(&self, answer: VolumeAnswer) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(answer);
-    }
-
-    pub fn take(&self) -> Vec<VolumeAnswer> {
-        std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-}
-
+pub use crate::frame::{
+    MaterialFace, MaterialTextures, PickHit, PickRequest, PickResult, PlanetFrame, VolumeAnswers,
+    VolumeFrame, VolumeRequests, NO_MATERIAL_ROW,
+};
 pub use crate::terrain::{MaterialAppearance, TerrainAppearance, MATERIALS};
 
+// `NO_MATERIAL_ROW` is a row of the materials' table to the shaders.
+const _: () = assert!(NO_MATERIAL_ROW == helio_mats::GpuMaterial::NO_TEXTURE);
+
+/// `VoxelFaces` of chunk_draw.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct FacesGpu {
+    /// Top, side, bottom: linear colour, material row bits.
+    face: [FaceGpu; 3],
+    tile_m: f32,
+    scatter: u32,
+    _pad: [u32; 2],
+}
+
+/// `VoxelFace` of chunk_draw.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct FaceGpu {
+    colour: [f32; 3],
+    row: u32,
+}
+
+/// `VoxelMaterials` of chunk_draw.wgsl: a volume's materials
+/// ([`material_table`]).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ChunkMaterials {
+    rows: [helio_mats::MaterialRow; MATERIALS],
+    faces: [FacesGpu; MATERIALS],
+    variation: [VariationGpu; MATERIALS],
+    detail: [f32; 4],
+    /// `BlockShapes::packed`.
+    pub(crate) shapes: [u32; MATERIALS / 4],
+}
+
 /// `VoxelVariation` of chunk_draw.wgsl: how the voxel terrain varies a
-/// material over the land (its dry, middle and lush patch tints of the
-/// material's base colour; `tints[0][3]` 1: it varies).
+/// material over the land (dry, middle and lush patch tints of its faces'
+/// colours; `tints[f][3]` 1: face f varies).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct VariationGpu {
@@ -175,17 +66,14 @@ pub(crate) struct VariationGpu {
 /// The voxel materials of `appearance`: each id's material as an ordinary
 /// material row (the materials' [`helio_mats::MaterialRow`]: linear base
 /// colour, roughness, emission as the colour times its strength, and two-
-/// sided foliage for a material that lets light through), the voxel's own
-/// variation of it (patch tints), its detail weights and its shape weights
-/// (x: smoothing). sRGB is public, so colours convert once, not per pixel.
+/// sided foliage for a material that lets light through), what its faces
+/// show (`textures`), the voxel's own variation of it (patch tints) and its
+/// detail weights, and its blocks' `shapes`. sRGB is public, so colours convert once, not per pixel.
 pub(crate) fn material_table(
     appearance: &TerrainAppearance,
-) -> (
-    [helio_mats::MaterialRow; MATERIALS],
-    [VariationGpu; MATERIALS],
-    [f32; 4],
-    [f32; 4],
-) {
+    textures: &[MaterialTextures],
+    shapes: &BlockShapes,
+) -> Box<ChunkMaterials> {
     let clean = |v: f32| {
         if v.is_finite() {
             v.clamp(0.0, 1.0)
@@ -215,12 +103,10 @@ pub(crate) fn material_table(
             base,
             emission,
         );
+        // A leaf's transmission is a multiple of its colour, not a share of
+        // the light: keep it up to the row's bound (the frame's surface
+        // bounds the light through by energy).
         let transmission = if m.transmission.is_finite() {
-            // The transmission is a leaf's: a multiple of its colour, not a
-            // share (a dark leaf passes several times it — the reference
-            // foliage's 1.1 to 2.8), kept to the row's bound; the frame's
-            // `surface_transmission_bound` bounds the light through by
-            // energy, not the colour.
             m.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX)
         } else {
             0.0
@@ -231,34 +117,59 @@ pub(crate) fn material_table(
             row
         }
     });
+    let shown = |id: usize| textures.iter().find(|t| t.material as usize == id);
+    let faces = std::array::from_fn(|id| {
+        let m = &appearance.materials[id];
+        let own = linear([m.colour[0], m.colour[1], m.colour[2]]);
+        let shown = shown(id);
+        FacesGpu {
+            face: std::array::from_fn(|f| match shown.map(|t| t.faces[f]) {
+                Some(face) => FaceGpu {
+                    colour: face.colour.map_or(own, |c| c.map(clean)),
+                    row: face.row,
+                },
+                None => FaceGpu {
+                    colour: own,
+                    row: NO_MATERIAL_ROW,
+                },
+            }),
+            tile_m: shown.map_or(0.0, |t| t.tile_m.max(0.0)),
+            scatter: shown.is_some_and(|t| t.scatter).into(),
+            _pad: [0; 2],
+        }
+    });
     let variation = std::array::from_fn(|id| {
         let m = &appearance.materials[id];
         let base = linear([m.colour[0], m.colour[1], m.colour[2]]);
-        let mut tints = [[0.0; 4]; 3];
-        if let Some(patches) = m.patches {
-            // A patch colour as a tint of the base colour (a channel the
-            // base lacks stays black).
-            tints = patches.map(|patch| {
-                let patch = linear(patch);
-                let tint = |c: usize| {
-                    if base[c] > 0.0 {
-                        patch[c] / base[c]
-                    } else {
-                        0.0
-                    }
-                };
-                [tint(0), tint(1), tint(2), 0.0]
-            });
-            tints[0][3] = 1.0;
+        let Some(patches) = m.patches else {
+            return VariationGpu::default();
+        };
+        // A patch colour as a tint of the material's colour (a channel the
+        // colour lacks stays black).
+        let mut tints = patches.map(|patch| {
+            let patch = linear(patch);
+            let tint = |c: usize| {
+                if base[c] > 0.0 {
+                    patch[c] / base[c]
+                } else {
+                    0.0
+                }
+            };
+            [tint(0), tint(1), tint(2), 0.0]
+        });
+        for (f, tint) in tints.iter_mut().enumerate() {
+            let same = shown(id).is_none_or(|t| t.faces[f].row == t.faces[0].row);
+            tint[3] = f32::from(u8::from(same));
         }
         VariationGpu { tints }
     });
-    (
+    Box::new(ChunkMaterials {
         rows,
+        faces,
         variation,
-        appearance.detail.map(clean),
-        [clean(appearance.smoothing), 0.0, 0.0, 0.0],
-    )
+        detail: appearance.detail.map(clean),
+        shapes: shapes.packed(),
+    })
 }
 
 /// `World` of world.wgsl: the grid mapping.
@@ -335,7 +246,7 @@ pub(crate) struct RegionPool {
     /// Regions being made off the frame ([`Self::reserve`]), and those made
     /// and not yet in the pool.
     making: rustc_hash::FxHashSet<[u32; 2]>,
-    made: std::sync::Arc<std::sync::Mutex<Vec<([u32; 2], Vec<u32>)>>>,
+    made: std::sync::Arc<crate::region_makers::Made>,
 }
 
 impl RegionPool {
@@ -474,19 +385,40 @@ impl RegionPool {
     /// Have regions `keys` made off the frame if they are not resident
     /// (a footprint the frame may reach: its regions come together).
     pub(crate) fn request(&mut self, keys: &[[u32; 2]]) {
-        let Some(source) = self.source.clone() else {
+        for &k in keys {
+            if !self.resident.contains_key(&k) {
+                self.make(k);
+            }
+        }
+    }
+
+    /// Whether `planet`'s ground over base cell `cell` answers at once.
+    /// Otherwise its regions are being made off the frame. (Regions on the
+    /// GPU that the planet no longer keeps are not made for this pool again:
+    /// those few it makes when asked.)
+    pub(crate) fn is_made(&mut self, planet: &crate::Planet, cell: crate::grid::Cell) -> bool {
+        let column = crate::terrain::Column {
+            face: cell.face,
+            i: cell.i,
+            j: cell.j,
+            level: 0,
+        };
+        if planet.field().is_made(column) {
+            return true;
+        }
+        let keys = self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
+        self.request(&keys);
+        self.resident(&keys)
+    }
+
+    /// Have region `key` made off the frame ([`crate::region_makers`]),
+    /// unless it is being made.
+    fn make(&mut self, key: [u32; 2]) {
+        let Some(source) = &self.source else {
             return;
         };
-        for &k in keys {
-            if self.resident.contains_key(&k) || !self.making.insert(k) {
-                continue;
-            }
-            let (source, made, words) = (source.clone(), self.made.clone(), self.words);
-            rayon::spawn(move || {
-                let mut w = vec![0u32; words];
-                source.0.region(k, &mut w[..source.0.words()]);
-                made.lock().unwrap_or_else(|e| e.into_inner()).push((k, w));
-            });
+        if self.making.insert(key) {
+            crate::region_makers::make(source.clone(), key, self.words, &self.made);
         }
     }
 
@@ -496,13 +428,13 @@ impl RegionPool {
     }
 
     /// Whether regions `keys` are all resident, kept through `frame` if
-    /// so. Missing ones are made off the frame (the thread pool) and enter
+    /// so. Missing ones are made off the frame and enter
     /// the pool on a later call: a footprint waits for its regions instead
     /// of the frame making them.
     pub(crate) fn reserve(&mut self, keys: &[[u32; 2]], frame: u64) -> bool {
-        let Some(source) = self.source.clone() else {
+        if self.source.is_none() {
             return true;
-        };
+        }
         self.admit(frame);
         let mut ready = true;
         for &k in keys {
@@ -511,14 +443,7 @@ impl RegionPool {
                 continue;
             }
             ready = false;
-            if self.making.insert(k) {
-                let (source, made, words) = (source.clone(), self.made.clone(), self.words);
-                rayon::spawn(move || {
-                    let mut w = vec![0u32; words];
-                    source.0.region(k, &mut w[..source.0.words()]);
-                    made.lock().unwrap_or_else(|e| e.into_inner()).push((k, w));
-                });
-            }
+            self.make(k);
         }
         ready
     }
@@ -595,15 +520,18 @@ pub fn validation_sources() -> Vec<(String, String)> {
         .field(&grid, 1)
         .expect("Earth terrain");
     let program = crate::terrain::TerrainField::program(&field);
-    [(false, false), (true, false), (false, true), (true, true)]
+    let bodies = crate::bodies::draw_source(false);
+    let textured = crate::chunks::scene::scene_source(&bodies, 64);
+    let bodies = [
+        ("voxel bodies".to_owned(), bodies),
+        ("voxel bodies (scene materials)".to_owned(), textured),
+    ];
+    Form::ALL
         .into_iter()
-        .flat_map(|(plane, wide64)| {
-            let form = format!(
-                "{}{}",
-                if plane { "plane" } else { "sphere" },
-                if wide64 { ", int64" } else { "" }
-            );
-            crate::chunks::shader_sources(plane, &program, wide64, wide64)
+        .flat_map(|world| [(world, false), (world, true)])
+        .flat_map(|(world, wide64)| {
+            let form = format!("{world}{}", if wide64 { ", int64" } else { "" });
+            crate::chunks::shader_sources(world, &program, wide64, wide64)
                 .into_iter()
                 .flat_map(|(label, source)| {
                     // The draw again with the scene materials (and their
@@ -615,11 +543,110 @@ pub fn validation_sources() -> Vec<(String, String)> {
                             crate::chunks::scene::scene_source(&source, 64),
                         )
                     });
-                    [Some((label.to_string(), source)), textured].into_iter().flatten()
+                    [Some((label.to_string(), source)), textured]
+                        .into_iter()
+                        .flatten()
                 })
                 .map(move |(label, source)| (format!("{label} ({form})"), source))
         })
+        .chain(bodies)
         .collect()
+}
+
+/// The worlds whose shaders compile alike: spheres or planes, of blocks or
+/// smooth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub plane: bool,
+    pub smooth: bool,
+    /// Some of its blocks are no cubes (`helio_voxel_world::shape`): only
+    /// drawing differs, and only such a world's walks pay for it.
+    pub shaped: bool,
+}
+
+impl Form {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::new(false, false, false),
+        Self::new(true, false, false),
+        Self::new(false, true, false),
+        Self::new(true, true, false),
+        Self::new(false, false, true),
+        Self::new(true, false, true),
+    ];
+    const fn new(plane: bool, smooth: bool, shaped: bool) -> Self {
+        Self {
+            plane,
+            smooth,
+            shaped,
+        }
+    }
+    pub fn of(grid: &crate::grid::Grid) -> Self {
+        Self::new(grid.is_plane(), grid.is_smooth(), grid.is_shaped())
+    }
+    /// Columns (and layers) of samples a chunk of 64 cells has a side: a
+    /// smooth world's cells have a sample on every corner.
+    pub const fn samples(self) -> u64 {
+        if self.smooth {
+            65
+        } else {
+            64
+        }
+    }
+    /// Brick columns of 8x8 columns that hold them, a side.
+    pub const fn bricks(self) -> u32 {
+        self.samples().div_ceil(8) as u32
+    }
+    /// Columns a footprint keeps: its chunks', and in a smooth world one more
+    /// each way, for their slopes.
+    pub const fn tile_columns(self) -> u64 {
+        let side = self.tile_side();
+        side * side
+    }
+    const fn tile_side(self) -> u64 {
+        self.samples() + 2 * self.apron()
+    }
+    const fn apron(self) -> u64 {
+        self.smooth as u64
+    }
+    /// Words of a detail job's scratch (`cell_materials`): a block world's
+    /// cell materials, column tops and leaves with cells left, or a smooth
+    /// world's samples (chunk_smooth.wgsl).
+    pub const fn job_words(self) -> u64 {
+        let columns = if self.smooth { 65 * 65 } else { 64 * 64 };
+        columns * self.cell_words()
+    }
+    const fn cell_words(self) -> u64 {
+        if self.smooth {
+            3 + 17 + 17
+        } else {
+            16 + 2
+        }
+    }
+    /// The WGSL constants of these sizes (chunk_generate.wgsl).
+    pub(crate) fn generation_constants(self) -> String {
+        format!(
+            "const SAMPLES: i32 = {};\nconst BRICKS: u32 = {}u;\nconst APRON: i32 = {};\nconst TILE_SIDE: i32 = {};\nconst TILE_COLUMNS: u32 = {}u;\nconst CELL_WORDS: u32 = {}u;\n",
+            self.samples(),
+            self.bricks(),
+            self.apron(),
+            self.tile_side(),
+            self.tile_columns(),
+            self.cell_words(),
+        )
+    }
+    /// Its place in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        self.plane as usize + 2 * self.smooth as usize + 4 * self.shaped as usize
+    }
+}
+
+impl std::fmt::Display for Form {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.smooth { "smooth " } else { "" })?;
+        f.write_str(if self.shaped { "shaped " } else { "" })?;
+        f.write_str(if self.plane { "plane" } else { "sphere" })
+    }
 }
 
 /// The noise library with its wide region (`// wide:begin` .. `// wide:end`)
@@ -645,7 +672,7 @@ fn hardware_wide(noise: &str) -> String {
 /// (group 0, bindings 1, 16, 40 and 41); the volume layer reads `volumes`
 /// (binding 18).
 pub(crate) fn terrain_source(
-    plane: bool,
+    form: Form,
     program: &TerrainProgram,
     wide64: bool,
     generation: bool,
@@ -657,7 +684,6 @@ pub(crate) fn terrain_source(
         String::from(noise)
     };
     s.push_str(helio_voxel_world::wgsl::WORLD);
-    s.push_str(include_str!("../shaders/material_state.wgsl"));
     s.push_str(&program.wgsl);
     if !program.wgsl.contains("fn terrain_climate") {
         // No climate (`TerrainField::climate`).
@@ -668,14 +694,9 @@ pub(crate) fn terrain_source(
             crate::terrain::DEFAULT_CLIMATE[1]
         ));
     }
-    if !program.wgsl.contains("fn terrain_erosion") {
-        // No erosion (`TerrainField::erosion`).
-        s.push_str("fn terrain_erosion(p: vec3<i32>) -> vec2<i32> { return vec2<i32>(0, i32(0x80000000u)); }
-");
-    }
     if !program.wgsl.contains("fn terrain_drainage") {
         // No drainage (`TerrainField::drainage`).
-        s.push_str("fn terrain_drainage(p: vec3<i32>) -> vec4<i32> { return vec4<i32>(0, 0, 0x7fffffff, 0); }
+        s.push_str("fn terrain_drainage(p: vec3<i32>, level: u32) -> vec4<i32> { return vec4<i32>(0, 0, 0x7fffffff, 0); }
 ");
     }
     if !program.wgsl.contains("fn terrain_cave_gate") {
@@ -683,6 +704,7 @@ pub(crate) fn terrain_source(
         s.push_str("fn terrain_cave_gate(surface: u32, height: i32) -> i32 { return 256; }\n");
     }
     // The volume layer (`docs/volumes.md`), reading the `volumes` uniform.
+    s.push_str(helio_voxel_world::wgsl::SMOOTH);
     s.push_str(helio_voxel_world::wgsl::VOLUMES);
     s.push_str(&column_source(program, generation));
     s.push_str(
@@ -717,8 +739,15 @@ fn terrain_region_word(slot: u32, i: u32) -> u32 {{
 }}
 "
     ));
-    // World shape: 0 sphere, 1 plane.
-    s.push_str(&format!("const SHAPE: u32 = {};\nconst PLANE_FACE: u32 = 2u;\nfn is_plane() -> bool {{ return SHAPE == 1u; }}\n", if plane { "1u" } else { "0u" }));
+    // World shape: 0 sphere, 1 plane; whether its samples are the cells'
+    // corners (`grid::Surface`), and whether some of its blocks are no cubes,
+    // which only materials past the built-in ones may be.
+    s.push_str(&format!(
+        "const SHAPES: bool = {};\nconst OWN_MATERIALS: u32 = {}u;\n",
+        form.shaped,
+        crate::terrain::material::COUNT
+    ));
+    s.push_str(&format!("const SHAPE: u32 = {};\nconst PLANE_FACE: u32 = 2u;\nfn is_plane() -> bool {{ return SHAPE == 1u; }}\nconst SMOOTH: bool = {};\n", if form.plane { "1u" } else { "0u" }, form.smooth));
     s
 }
 
@@ -935,43 +964,52 @@ pub fn verify_field(
     planet: &Planet,
     samples: u32,
 ) -> Result<(), String> {
+    use rayon::prelude::*;
     let grid = *planet.grid();
     let field = planet.field();
-    let mut rng = 0x1234_5678u64;
-    let mut next = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
+    // Each sample draws from a sequence of its own.
+    let draws = |of: u64| {
+        let mut rng = (of + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng >> 11
+        }
     };
     let volumes = planet.volumes();
-    // The volume's draws come from a sequence of their own, so the
-    // columns are the same as without volumes.
-    let mut vrng = 0x9E37_79B9_7F4A_7C15u64;
-    let mut vnext = || {
-        vrng ^= vrng << 13;
-        vrng ^= vrng >> 7;
-        vrng ^= vrng << 17;
-        vrng
-    };
-    let mut columns = Vec::new();
-    let mut volume = Vec::new();
-    for s in 0..samples {
-        let level = (next() % u64::from(grid.levels())) as u32;
-        let cells = (grid.cells() >> level).max(1) as u64;
+    // Samples share places, a few hundred each, one place after another: worn
+    // ground comes in tiles, which a place of its own for each sample would
+    // all make, and which are kept for a while only. A quarter of the places
+    // lie on a face's edge.
+    const PER_PLACE: u32 = 512;
+    let whole = grid.cells().max(1) as u64;
+    let place = |n: u32| -> (i32, [i32; 2]) {
+        let mut next = draws(u64::from(n) << 32);
         let face = if grid.is_plane() {
             i32::from(crate::grid::PLANE_FACE)
         } else {
             (next() % 6) as i32
         };
-        let (i, j) = if s % 4 == 0 {
-            (
-                (next() % 2) as i32 * (cells as i32 - 1),
-                (next() % cells) as i32,
-            )
+        let along = (next() % whole) as i32;
+        let across = if n % 4 == 0 {
+            (next() % 2) as i32 * (whole as i32 - 1)
         } else {
-            ((next() % cells) as i32, (next() % cells) as i32)
+            (next() % whole) as i32
         };
+        (face, [across, along])
+    };
+    let sample = |s: u32| {
+        let mut next = draws(u64::from(s));
+        let level = (next() % u64::from(grid.levels())) as u32;
+        let last = (grid.cells() >> level).max(1) as i32 - 1;
+        let (face, at) = place(s / PER_PLACE);
+        // As far as a level's chunks go around an eye.
+        let reach = (64 << level).min((1_500.0 / grid.voxel_size()) as i64) >> level;
+        let [i, j] = at.map(|at| {
+            let off = (next() % (2 * reach as u64 + 1)) as i32 - reach as i32;
+            ((at >> level) + off).clamp(0, last)
+        });
         // A layer near the top, and a slope for the cliff shapes (eighths).
         let column = crate::terrain::Column {
             face: face as u8,
@@ -980,42 +1018,38 @@ pub fn verify_field(
             level,
         };
         let top = crate::terrain::top_cells(&grid, field.height(column), level);
-        columns.push([face, i, j, level as i32]);
-        volume.push([(vnext() % 64) as i32, top + (vnext() % 81) as i32 - 40]);
-        // Every third sample, a cell of a cave primitive as well, at a
-        // level that resolves it.
-        let Some(v) = volumes.filter(|v| v.caves() && s % 3 == 1) else {
-            continue;
-        };
-        let regions = (grid.cells() >> v.region_shift()).max(1) as u64;
-        for _ in 0..16 {
-            let (ri, rj) = ((vnext() % regions) as i32, (vnext() % regions) as i32);
-            let network = planet.cave_network(face as u8, ri, rj);
-            if network.is_empty() {
-                continue;
-            }
-            let p = network[(vnext() % network.len() as u64) as usize];
-            let deepest = v
-                .deepest_level(p.flags & crate::volumes::CHAMBER != 0)
-                .max(0) as u64;
-            let level = (vnext() % (deepest + 1)) as u32;
-            let t = (vnext() % 17) as i64;
-            let at = |n: usize| p.a[n] + (p.b[n] - p.a[n]) * t / 16;
-            let reach = i64::from(p.r) * ((vnext() % 5) as i64 - 2) / 2;
-            let spread = i64::from(p.rv) * ((vnext() % 7) as i64 - 3) / 2;
-            columns.push([
-                face,
-                ((at(0) + reach) >> 2 >> level) as i32,
-                ((at(1) - reach) >> 2 >> level) as i32,
-                level as i32,
-            ]);
-            volume.push([
-                (vnext() % 64) as i32,
-                ((at(2) + spread) >> 2 >> level) as i32,
-            ]);
-            break;
-        }
-    }
+        let near = (
+            [face, i, j, level as i32],
+            [(next() % 64) as i32, top + (next() % 81) as i32 - 40],
+        );
+        // Every third sample, a cell of a cave primitive about the place as
+        // well, at a level that resolves it.
+        let cave = volumes.filter(|v| v.caves() && s % 3 == 1).and_then(|v| {
+            let last = (grid.cells() >> v.region_shift()).max(1) as i32 - 1;
+            (0..16).find_map(|_| {
+                let [ri, rj] = at
+                    .map(|at| ((at >> v.region_shift()) + (next() % 3) as i32 - 1).clamp(0, last));
+                let network = planet.cave_network(face as u8, ri, rj);
+                let p = network.get((next() % network.len().max(1) as u64) as usize)?;
+                let deepest = v
+                    .deepest_level(p.flags & crate::volumes::CHAMBER != 0)
+                    .max(0) as u64;
+                let level = (next() % (deepest + 1)) as u32;
+                let t = (next() % 17) as i64;
+                let on = |n: usize| p.a[n] + (p.b[n] - p.a[n]) * t / 16;
+                let reach = i64::from(p.r) * ((next() % 5) as i64 - 2) / 2;
+                let spread = i64::from(p.rv) * ((next() % 7) as i64 - 3) / 2;
+                let cell = |v: i64| (v >> 2 >> level) as i32;
+                Some((
+                    [face, cell(on(0) + reach), cell(on(1) - reach), level as i32],
+                    [(next() % 64) as i32, cell(on(2) + spread)],
+                ))
+            })
+        });
+        std::iter::once(near).chain(cave)
+    };
+    let (columns, volume): (Vec<[i32; 4]>, Vec<[i32; 2]>) =
+        (0..samples).into_par_iter().flat_map_iter(sample).unzip();
     verify_cells(device, queue, planet, &columns, &volume)
 }
 
@@ -1091,12 +1125,11 @@ fn verify_cells(
         .iter()
         .map(|v| IVec4::new(v[0], v[1], 0, 0))
         .collect();
-    let samples = inputs.len() as u32;
     let module = helio_core::shader::module(
         device,
         "terrain verification",
         &verify_source(
-            grid.is_plane(),
+            Form::of(&grid),
             &program,
             device.features().contains(wgpu::Features::SHADER_INT64),
         ),
@@ -1135,145 +1168,154 @@ fn verify_cells(
         wgpu::BufferUsages::UNIFORM,
     );
     let tables = tables_buffer(device, &program);
-    // Every region the columns read, resident at once: theirs and their
-    // cave networks' reference ground.
-    let keys: Vec<[u32; 2]> = {
-        let probe = RegionPool::new(device, &program, 0);
-        let mut keys = Vec::new();
-        for c in columns {
-            let (face, level) = (c[0] as u8, c[3] as u32);
-            keys.extend(probe.keys(&grid, face, level, [c[1], c[1]], [c[2], c[2]]));
-            let base = |a: i32| [a << level, ((a + 1) << level) - 1];
-            if let Some(v) = planet.volumes() {
-                if let Some((i, j)) = v.ground_columns(level, base(c[1]), base(c[2])) {
-                    keys.extend(probe.keys(&grid, face, v.reference_level(), i, j));
+    // A few places' columns at once: the regions of all of them would pass
+    // a buffer's limit.
+    const BATCH: usize = 2048;
+    let batches = columns.len().div_ceil(BATCH);
+    (0..batches).try_for_each(|batch| {
+        let of = batch * BATCH..columns.len().min((batch + 1) * BATCH);
+        let (columns, inputs) = (&columns[of.clone()], &inputs[of.clone()]);
+        let (extra, volume) = (&extra[of.clone()], &volume[of]);
+        let samples = inputs.len() as u32;
+        // Every region the columns read, resident at once: theirs and their
+        // cave networks' reference ground.
+        let keys: Vec<[u32; 2]> = {
+            let probe = RegionPool::new(device, &program, 0);
+            let mut keys = Vec::new();
+            for c in columns {
+                let (face, level) = (c[0] as u8, c[3] as u32);
+                keys.extend(probe.keys(&grid, face, level, [c[1], c[1]], [c[2], c[2]]));
+                let base = |a: i32| [a << level, ((a + 1) << level) - 1];
+                if let Some(v) = planet.volumes() {
+                    if let Some((i, j)) = v.ground_columns(level, base(c[1]), base(c[2])) {
+                        keys.extend(probe.keys(&grid, face, v.reference_level(), i, j));
+                    }
                 }
             }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        keys
-    };
-    let mut regions = RegionPool::new(device, &program, keys.len());
-    regions.reserve_now(&keys, 0);
-    regions.flush(queue);
-    let ins = init(
-        "verify inputs",
-        bytemuck::cast_slice(&inputs),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let ext = init(
-        "verify extra",
-        bytemuck::cast_slice(&extra),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let vol = init(
-        "verify volume",
-        bytemuck::cast_slice(&volume),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let bytes = u64::from(samples) * 16;
-    let out = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("verify out"),
-        size: bytes.max(8),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("verify readback"),
-        size: bytes.max(8),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    fn binding(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-        wgpu::BindGroupEntry {
-            binding,
-            resource: b.as_entire_binding(),
-        }
-    }
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("terrain verification"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            binding(1, &world),
-            binding(16, &terrain),
-            binding(18, &volumes_uniform),
-            binding(20, &ins),
-            binding(21, &ext),
-            binding(22, &out),
-            binding(23, &vol),
-            binding(40, &tables),
-            binding(41, regions.buffer()),
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(samples.div_ceil(64), 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&out, 0, &read, 0, bytes.max(8));
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    read.slice(..)
-        .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| e.to_string())?;
-    rx.recv()
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let data = read
-        .slice(..)
-        .get_mapped_range()
-        .map_err(|e| e.to_string())?;
-    let gpu: &[[i32; 4]] = bytemuck::cast_slice(&data[..bytes as usize]);
-    for (((a, e), v), g) in inputs.iter().zip(&extra).zip(&volume).zip(gpu) {
-        let level = a.w as u32;
-        let face = a.x as u8;
-        let p = grid.domain_point(face, a.y, a.z, level);
-        let column = crate::terrain::Column {
-            face,
-            i: a.y,
-            j: a.z,
-            level,
+            keys.sort_unstable();
+            keys.dedup();
+            keys
         };
-        let height = field.height(column);
-        let q = grid.volume_point(face, a.y, a.z, v.y, level);
-        let surface = field.surface(column, height) & 0xff;
-        let cell = verify_cell(planet, face, a.y, a.z, level, v.x, v.y, height);
-        let climate = field.climate(q, e.x);
-        let worn = field.erosion(q);
-        let drains = field.drainage(q);
-        let cpu = [
-            height,
-            field.ground_material(p, surface, e.x, e.y, e.z, e.w) as i32,
-            cell[0] + cell[1] * 2 + cell[2] * 64,
-            (q.x ^ q.y ^ q.z)
-                .wrapping_add(surface as i32 * 7919)
-                .wrapping_add(climate.0.wrapping_mul(524_287))
-                .wrapping_add(climate.1.wrapping_mul(8_191))
-                .wrapping_add(worn.0.wrapping_mul(3))
-                .wrapping_add(worn.1.wrapping_mul(5))
-                .wrapping_add(drains[0].wrapping_mul(17))
-                .wrapping_add(drains[1].wrapping_mul(19))
-                .wrapping_add(drains[2].wrapping_mul(23))
-                .wrapping_add(drains[3].wrapping_mul(29)),
-        ];
-        if *g != cpu {
-            return Err(format!(
-                "column {a} with inputs {e}, volume {v}: GPU {g:?}, CPU {cpu:?}"
-            ));
+        let mut regions = RegionPool::new(device, &program, keys.len());
+        regions.reserve_now(&keys, 0);
+        regions.flush(queue);
+        let ins = init(
+            "verify inputs",
+            bytemuck::cast_slice(inputs),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let ext = init(
+            "verify extra",
+            bytemuck::cast_slice(extra),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let vol = init(
+            "verify volume",
+            bytemuck::cast_slice(volume),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let bytes = u64::from(samples) * 16;
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("verify out"),
+            size: bytes.max(8),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("verify readback"),
+            size: bytes.max(8),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        fn binding(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: b.as_entire_binding(),
+            }
         }
-    }
-    Ok(())
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain verification"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                binding(1, &world),
+                binding(16, &terrain),
+                binding(18, &volumes_uniform),
+                binding(20, &ins),
+                binding(21, &ext),
+                binding(22, &out),
+                binding(23, &vol),
+                binding(40, &tables),
+                binding(41, regions.buffer()),
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(samples.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, bytes.max(8));
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let data = read
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| e.to_string())?;
+        let gpu: &[[i32; 4]] = bytemuck::cast_slice(&data[..bytes as usize]);
+        let differs = |n: usize| {
+            let (a, e, v, g) = (&inputs[n], &extra[n], &volume[n], &gpu[n]);
+            let level = a.w as u32;
+            let face = a.x as u8;
+            let p = grid.domain_point(face, a.y, a.z, level);
+            let column = crate::terrain::Column {
+                face,
+                i: a.y,
+                j: a.z,
+                level,
+            };
+            let height = field.height(column);
+            let q = grid.volume_point(face, a.y, a.z, v.y, level);
+            let surface = field.surface(column, height) & 0xff;
+            let cell = verify_cell(planet, face, a.y, a.z, level, v.x, v.y, height);
+            let climate = field.climate(q, e.x);
+            let drains = field.drainage(q, level + grid.level_offset());
+            let cpu = [
+                height,
+                field.ground_material(p, surface, e.x, e.y, e.z, e.w) as i32,
+                cell[0] + cell[1] * 2 + cell[2] * 64,
+                (q.x ^ q.y ^ q.z)
+                    .wrapping_add(surface as i32 * 7919)
+                    .wrapping_add(climate.0.wrapping_mul(524_287))
+                    .wrapping_add(climate.1.wrapping_mul(8_191))
+                    .wrapping_add(drains[0].wrapping_mul(17))
+                    .wrapping_add(drains[1].wrapping_mul(19))
+                    .wrapping_add(drains[2].wrapping_mul(23))
+                    .wrapping_add(drains[3].wrapping_mul(29)),
+            ];
+            (*g != cpu)
+                .then(|| format!("column {a} with inputs {e}, volume {v}: GPU {g:?}, CPU {cpu:?}"))
+        };
+        use rayon::prelude::*;
+        (0..inputs.len())
+            .into_par_iter()
+            .find_map_first(differs)
+            .map_or(Ok(()), Err)
+    })
 }
 
 /// The terrain verification shader of [`verify_field`]: the terrain half
-/// and a kernel comparing columns, volume cells and the climate, erosion
-/// and drainage at them.
-pub(crate) fn verify_source(plane: bool, program: &TerrainProgram, wide64: bool) -> String {
+/// and a kernel comparing columns, volume cells and the climate and
+/// drainage at them.
+pub(crate) fn verify_source(form: Form, program: &TerrainProgram, wide64: bool) -> String {
     let kernel = "
 @group(0) @binding(20) var<storage, read> verify_in: array<vec4<i32>>;
 @group(0) @binding(21) var<storage, read> verify_extra: array<vec4<i32>>;
@@ -1287,14 +1329,14 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
     let cliff = volume_cliff(p, slope, level);
     var solid = k < top;
     if cliff.rise > 0 && k >= top - cliff.cells && k < top + cliff.cells {
-        solid = volume_cliff_solid(cliff, volume_point(face, i, j, k, level), height, k, level);
+        solid = volume_cliff_over(cliff, volume_point(face, i, j, k, level), height, k, level) > 0;
     }
     var covering = 0;
     if volumes_caves() && i32(level) <= cave_deepest_level(true) {
-        let half = (1 << level) >> 1u;
+        let half = sample_offset(level) >> 1u;
         let base = vec2<i32>((i << level) + half, (j << level) + half);
         let origin = vec2<i32>(i << level, j << level);
-        let x = 2 << level;
+        let x = 2 * sample_offset(level);
         let reference = u32(volumes.head.z);
         let r = base >> vec2<u32>(volume_region_shift());
         for (var o = 0; o < 3; o++) {
@@ -1310,7 +1352,7 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
             let net = volume_network(face, region.x, region.y, ground, origin);
             for (var n = 0u; n < net.count; n++) {
                 let c = net.prims[n];
-                if cave_resolved(c, level) && cave_covers(c, x, x) {
+                if cave_resolved(c, level) && cave_covers(c, x, x, level) {
                     covering += 1;
                     if solid && volume_carves(c, x, x, origin, k, level, height) { solid = false; }
                 }
@@ -1334,15 +1376,14 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
     let cell = verify_cell(u32(a.x), a.y, a.z, level, v.x, v.y, height, p);
     let surface = u32(column.y) & 0xffu;
     let climate = terrain_climate(q, e.x);
-    let worn = terrain_erosion(q);
-    let drains = terrain_drainage(q);
+    let drains = terrain_drainage(q, level + u32(world.grid.w));
     verify_out[id.x] = vec4<i32>(height, i32(ground_material(p, surface, e.x, e.y, e.z, e.w)),
         cell.x + cell.y * 2 + cell.z * 64, (q.x ^ q.y ^ q.z) + i32(surface) * 7919
             + climate.x * 524287 + climate.y * 8191
-            + worn.x * 3 + worn.y * 5 + drains.x * 17 + drains.y * 19 + drains.z * 23 + drains.w * 29);
+            + drains.x * 17 + drains.y * 19 + drains.z * 23 + drains.w * 29);
 }
 ";
-    terrain_source(plane, program, wide64, false) + kernel
+    terrain_source(form, program, wide64, false) + kernel
 }
 
 /// [`verify_field`]'s cell: solid, the primitives over it, the cliff's rise.
@@ -1365,24 +1406,15 @@ fn verify_cell(
     let cliff = v.cliff(grid.domain_point(face, i, j, level), slope, level);
     let mut solid = k < top;
     if cliff.rise > 0 && k >= top - cliff.cells && k < top + cliff.cells {
-        solid = v.cliff_solid(
-            &cliff,
-            grid.volume_point(face, i, j, k, level),
-            height,
-            k,
-            level,
-        );
+        let q = grid.volume_point(face, i, j, k, level);
+        solid = v.cliff_over(&cliff, q, height, k, level) > 0;
     }
     let mut covering = 0;
     if v.caves() && level as i32 <= v.deepest_level(true) {
-        let half = (1 << level) >> 1;
-        let (x, y) = (
-            crate::volumes::q2_center(i, level),
-            crate::volumes::q2_center(j, level),
-        );
-        for (ri, rj) in v.owners((i << level) + half, (j << level) + half) {
+        let (x, y) = (grid.sample_q2(i, level), grid.sample_q2(j, level));
+        for (ri, rj) in v.owners(grid.sample_base(i, level), grid.sample_base(j, level)) {
             for p in planet.cave_network(face, ri, rj).iter() {
-                if v.resolved(p, level) && p.covers(x, y, v.roughness()) {
+                if v.resolved(p, level) && p.covers(x, y, v.roughness(), v.margin(level)) {
                     covering += 1;
                     if solid && v.carves(p, x, y, k, level, height) {
                         solid = false;
@@ -1414,31 +1446,70 @@ mod wide_tests {
     }
 
     #[test]
+    fn material_table_keeps_a_leafs_transmission_up_to_the_row_bound() {
+        let mut appearance = crate::terrain::TerrainAppearance::default();
+        appearance.materials[1].transmission = 2.4;
+        appearance.materials[2].transmission = 70.0;
+        appearance.materials[3].transmission = f32::NAN;
+        let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
+        assert_eq!(rows[0].transmission(), 0.0, "an opaque material stays opaque");
+        assert_eq!(rows[1].transmission(), 2.4);
+        assert_eq!(rows[2].transmission(), helio_mats::TRANSMISSION_MAX);
+        assert_eq!(rows[3].transmission(), 0.0, "not a number is no transmission");
+    }
+
+    #[test]
     fn material_table_encodes_and_clamps_metallic() {
         let mut appearance = crate::terrain::TerrainAppearance::default();
         appearance.materials[1].metallic = 0.75;
         appearance.materials[2].metallic = 2.5;
         appearance.materials[3].metallic = f32::NAN;
-        let (rows, _, _, _) = super::material_table(&appearance);
+        let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
         assert_eq!(rows[0].roughness_metallic[1], 0.0);
         assert_eq!(rows[1].roughness_metallic[1], 0.75);
         assert_eq!(rows[2].roughness_metallic[1], 1.0);
         assert_eq!(rows[3].roughness_metallic[1], 0.0);
     }
 
+    /// A face with a mean colour of its own shows it, one without the
+    /// material's; the patches vary the top and the faces of its ground.
     #[test]
-    fn material_table_keeps_a_leafs_transmission_up_to_the_row_bound() {
-        // The reference foliage's leaves pass 1.1 to 2.8 times their colour:
-        // the table keeps them (the frame's surface bounds the light through
-        // by energy), and only the row's bound caps them.
-        let mut appearance = crate::terrain::TerrainAppearance::default();
-        appearance.materials[1].transmission = 2.4;
-        appearance.materials[2].transmission = 70.0;
-        appearance.materials[3].transmission = f32::NAN;
-        let (rows, _, _, _) = super::material_table(&appearance);
-        assert_eq!(rows[0].transmission(), 0.0, "an opaque material stays opaque");
-        assert_eq!(rows[1].transmission(), 2.4);
-        assert_eq!(rows[2].transmission(), helio_mats::TRANSMISSION_MAX);
-        assert_eq!(rows[3].transmission(), 0.0, "not a number is no transmission");
+    fn faces_take_their_textures_mean_and_vary_with_their_own_ground() {
+        use super::{MaterialFace, MaterialTextures, NO_MATERIAL_ROW};
+        use crate::terrain::material::{GRASS, SNOW};
+        let appearance = crate::terrain::TerrainAppearance::default();
+        let turf = MaterialFace {
+            row: 7,
+            colour: Some([0.1, 0.2, 0.05]),
+        };
+        let soil = MaterialFace {
+            row: 8,
+            colour: None,
+        };
+        let table = super::material_table(
+            &appearance,
+            &[MaterialTextures {
+                material: GRASS,
+                faces: [turf, soil, turf],
+                tile_m: 2.0,
+                scatter: true,
+            }],
+            &super::BlockShapes::default(),
+        );
+        let grass = &table.faces[GRASS as usize];
+        assert_eq!(grass.face.map(|f| f.row), [7, 8, 7]);
+        assert_eq!(grass.face[0].colour, [0.1, 0.2, 0.05]);
+        assert_eq!(
+            grass.face[1].colour[..],
+            table.rows[GRASS as usize].base_color[..3]
+        );
+        assert_eq!((grass.tile_m, grass.scatter), (2.0, 1));
+        assert_eq!(
+            table.variation[GRASS as usize].tints.map(|t| t[3]),
+            [1.0, 0.0, 1.0]
+        );
+        let snow = &table.faces[SNOW as usize];
+        assert_eq!(snow.face.map(|f| f.row), [NO_MATERIAL_ROW; 3]);
+        assert_eq!(table.variation[SNOW as usize].tints[0][3], 0.0);
     }
 }

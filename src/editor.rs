@@ -1,17 +1,20 @@
 //! What the voxel plugin registers for the editor (the `editor` feature):
 //! its tool modes, the sculpt stroke, the save hook, the generator
-//! follow-up, the terrain's camera framing and the inspector's editors of
-//! its feature lists.
+//! follow-up, the terrain's picking and camera framing, and the inspector's
+//! editors of its feature and material lists.
 
+use engine_backend::scene::pick::PickRegistration;
 use ui_level_editor::extend::{
-    CameraFraming, Interaction, PropertyFollowUp, SaveHook, ToolModeRegistration,
+    CameraFraming, Interaction, PropertyFollowUp, SaveHook, StarterContent, ToolModeRegistration,
 };
-use voxel_editor::level_editor;
+use voxel_editor::{ground_textures, level_editor};
 
-// The terrain's feature lists edit as reflected lists (one card per entry).
+// The terrain's feature and material lists edit as reflected lists (one card per entry).
 // A type attachment (no origin): it stays with the types it hints.
 ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureSpawn);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureGrowth);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelMaterial);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelBlockShape);
 
 /// Everything the voxel plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -44,11 +47,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         finish: level_editor::finish_stroke,
     });
 
-    // A level save first folds old edits into the journals' bases and keeps
-    // the renderer's chunks of the edits.
+    // A level save first writes the new edits into the files beside it.
     p.add(SaveHook {
         origin: p.origin(),
-        id: "voxel.journals",
+        id: "voxel.edits",
         before_save: level_editor::before_save,
     });
 
@@ -60,7 +62,35 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         follow: level_editor::generator_changed,
     });
 
+    // ── Content ─────────────────────────────────────────────────────────────
+
+    // Tools > Starter Content: the ground textures the ready-made worlds
+    // show, as scene materials of the project.
+    p.add(StarterContent {
+        origin: p.origin(),
+        id: ground_textures::PACK,
+        title: "Ground Textures (CC0 Poly Haven)",
+        description: "Grass, soil, sand, rock, snow and moon dust, for voxel terrain and meshes",
+        license: "CC0 1.0",
+        license_url: "https://creativecommons.org/publicdomain/zero/1.0/",
+        files: ground_textures::FILES,
+        max_bytes: ground_textures::MAX_BYTES,
+        destination: ground_textures::PROJECT_DIR,
+        order: 10,
+        install: ground_textures::install,
+    });
+
     // ── Viewport ────────────────────────────────────────────────────────────
+
+    // A click on its ground picks a voxel world, from however far.
+    p.add(PickRegistration {
+        origin: p.origin(),
+        name: "voxel.terrain",
+        shape: level_editor::terrain_shape,
+        hit: Some(level_editor::terrain_hit),
+        triangles: None,
+        sub_objects: None,
+    });
 
     // Framing a voxel world over its ground.
     p.add(CameraFraming {

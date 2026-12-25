@@ -8,7 +8,7 @@
 //! World Settings migrates it; settings, post-process, TSR mode, idle and
 //! settling rules, pointer queue), so a capture is what a user sees. It
 //! links the roots of the kinds a voxel world composes; a level using
-//! another kind (meshes, water) renders without it here. A view is captured when the
+//! another kind (meshes) renders without it here. A view is captured when the
 //! renderer goes idle (`render_frame` returns `None`): residency and TSR
 //! have settled and the editor would hold that frame on screen.
 //!
@@ -22,14 +22,18 @@
 //! - `view:<height m>:<pitch deg>[:<yaw deg>]`: the camera that high above
 //!   the ground below the level's camera, settled, captured
 //!   (`view_<n>.png`).
-//! - `fly:<metres>:<seconds>`: fly forward that far at the camera's height,
-//!   capturing every second (`fly_<n>_<t>.png`), then settle and capture.
+//! - `from:<x>:<y>:<z>:<pitch deg>[:<yaw deg>]`: the camera at a place of the
+//!   world, as the editor states it, settled, captured (`from_<n>.png`).
+//! - `fly:<metres>:<seconds>[:<frames>]`: fly forward that far at the
+//!   camera's height, capturing every second or every that many frames
+//!   (`fly_<n>_<t>.png`), then settle and capture.
 //! - `drag:<op>:<radius m>:<frames>[:<material>[:<tool>]]`: a left-button
 //!   drag stroke across the view through the editor's pointer queue (op:
 //!   dig, build, paint; tool: stamp, flatten, smooth), then release, settle
 //!   and capture; logs per-frame times and the edits the journal gained.
-//! - `world:<earth|moon|desert|blocks>`: a ready-made voxel world added to
-//!   the level as the editor's Create Voxel Terrain does
+//! - `world:<earth|moon|desert|volcanic|ice|red_desert|islands|blocks>`: a
+//!   ready-made voxel world added to the level as the editor's Create Voxel
+//!   Terrain does
 //!   (`voxel_component::presets`), its camera the level's; applied before the
 //!   first frame wherever the step stands.
 //! - `set:<group>.<key>=<value>`: a project setting (`rendering.features.edit::<helio_pass_foliage_place::FoliageSettings>().range =200`;
@@ -45,13 +49,31 @@
 //!   frame limit ends the run with exit code 3 and no capture.
 //! - `debug:<mode>`: later views render the renderer's debug view `mode`
 //!   (the toolbar's view mode: 0 lit, 26 the voxel sun's visibility).
+//! - `grid:<0|1>`: the editor's grid in later views.
 //! - `at:<x>:<y>:<z>`: later views are placed over this direction from the
 //!   planet's centre (an editor session's `eye` from its logs).
 //! - `down:<metres>`: move the camera that far down the local vertical (into
 //!   a pit just dug: no lift to the generated ground), settled, captured.
+//! - `sun:<degrees a second>`: in later frames the level's sun turns about
+//!   the world's Y at that rate (a frame is 1/60 s of it).
+//! - `play[:<longest step>]`: in later frames the level plays: its systems
+//!   and components run before each frame as a game runs them, physics
+//!   included (rocks turn, what a dig leaves hanging falls). A frame steps
+//!   them by the time it took, that many seconds at most (0.1): on a slow
+//!   machine a short one shows every frame of what a fast one shows.
+//! - `dig:<x>:<y>:<z>:<radius>`: a cube of that half size out of the
+//!   ground, as a script digs.
+//! - `hold:<seconds>[:<capture every>]`: the view held for that long in
+//!   real time, its frames' times, and a capture every that many seconds
+//!   (`hold_<n>_<t>.png`).
 //! - `profile:<seconds>`: the view held (the camera nudged a millimetre
 //!   every other frame, so the editor keeps rendering): the graph's GPU
 //!   time, and by pass.
+//! - `compare:<pairs>:<seconds>`: what the ground textures cost: the view
+//!   held as `profile` does, by turns with them and without for that long
+//!   each, `pairs` times. Each pass's fastest tenth of frames of either is
+//!   compared, which other programs on the GPU (a remote desktop) leave
+//!   alone.
 //! - `stress:<ascent|descent|cruise|orbit|dive|turn>:<seconds>[:<sample>[:<speed>[:<altitude>]]]`: a flight in real
 //!   time (the path follows the wall clock, as the editor's camera does:
 //!   a slow frame moves it further) from the camera's ground: from 2 m to
@@ -75,12 +97,17 @@ use fog_plugin as _;
 use foliage_plugin as _;
 use gi_plugin as _;
 use lights_plugin as _;
+use materials_plugin as _;
+use physics_plugin as _;
 use post_plugin as _;
 use sky_plugin as _;
+use water_plugin as _;
 
 use engine_backend::subsystems::render::{
     EditorCameraState, HelioRenderer, PendingPointerEvent, ToolRay,
 };
+use pulsar_events::{EventHub, FlushPoint};
+use pulsar_world_registry::{ComponentRuntimeState, tick_live_components};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -132,12 +159,18 @@ struct Harness {
     view: wgpu::TextureView,
     size: [u32; 2],
     out: PathBuf,
-    csv: std::fs::File,
+    csv: engine_fs::FsWriter,
     step: String,
     frame: u64,
     /// The `still` step: a settled view goes idle, so a view that does not
     /// is not captured.
     still: bool,
+    /// Degrees the sun turns a frame (the `sun` step).
+    sun_turn: f32,
+    /// What plays the level (the `play` step).
+    play: Option<(ComponentRuntimeState, EventHub, Instant)>,
+    /// The longest a frame steps it (s): a slow machine plays slower.
+    play_step: f32,
     /// Submitted frames not yet done on the GPU.
     in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -156,7 +189,23 @@ impl Harness {
                 std::thread::yield_now();
             }
         }
+        if self.sun_turn != 0.0 {
+            let mut scene = self.scene.write();
+            let owner = voxel_component::runtime::scene_sun_owner(&scene.world);
+            if let Some(mut t) =
+                owner.and_then(|sun| scene.world.get_mut::<pulsar_scene_model::Transform>(sun))
+            {
+                t.get_mut().rotation[1] += self.sun_turn;
+            }
+        }
         let started = Instant::now();
+        if let Some((state, events, last)) = &mut self.play {
+            let seconds = last.elapsed().as_secs_f32().min(self.play_step);
+            *last = started;
+            let world = &mut self.scene.write().world;
+            tick_live_components(world, events, seconds, 1, state);
+            events.flush(FlushPoint::AfterSystems);
+        }
         let submitted = self.renderer.render_frame(
             &self.device,
             &self.queue,
@@ -231,6 +280,7 @@ impl Harness {
                 self.step,
                 self.voxel_word("resident_chunks")
             );
+            self.csv.flush().ok();
             std::process::exit(3);
         }
         times
@@ -369,10 +419,8 @@ impl Harness {
             at(1.0)
         );
         println!(
-            "HARNESS {label}: memory heap {:.0} MB, kept chunks {} ({:.0} MB), resident chunks {}",
+            "HARNESS {label}: memory heap {:.0} MB, resident chunks {}",
             HEAP_LIVE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
-            self.voxel_word("kept_chunks"),
-            self.voxel_stat("kept_bytes") / 1048576.0,
             self.voxel_word("resident_chunks"),
         );
         // The device's own allocations (wgpu's allocator): what is in GPU
@@ -423,7 +471,12 @@ impl Harness {
         );
     }
 
-    /// The chunk pass's `name=value` from its diagnostics (NaN: none).
+    /// A GPU time (ms) of the chunk pass's diagnostics (`name=Some(value)`).
+    fn voxel_time(&self, name: &str) -> Option<f64> {
+        let word = self.voxel_word(name);
+        word.strip_prefix("Some(")?.strip_suffix(')')?.parse().ok()
+    }
+
     /// A word of the chunk pass's diagnostics line (`name=word`).
     fn voxel_word(&self, name: &str) -> String {
         let key = format!(" {name}=");
@@ -437,16 +490,9 @@ impl Harness {
             .unwrap_or_default()
     }
 
+    /// The chunk pass's `name=value` from its diagnostics (NaN: none).
     fn voxel_stat(&self, name: &str) -> f64 {
-        let key = format!(" {name}=");
-        self.renderer
-            .diagnostics()
-            .iter()
-            .find_map(|line| {
-                let at = line.find(&key)? + key.len();
-                line[at..].split(' ').next()?.parse().ok()
-            })
-            .unwrap_or(f64::NAN)
+        self.voxel_word(name).parse().unwrap_or(f64::NAN)
     }
 
     /// The editor camera at `position` looking along `forward` (world).
@@ -460,6 +506,51 @@ impl Harness {
                 yaw,
                 pitch,
             });
+    }
+
+    /// The looks the first terrain gives its ground.
+    fn ground_materials(&self) -> Vec<voxel_component::VoxelMaterial> {
+        self.scene
+            .read()
+            .world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .next()
+            .map(|(_, terrain)| terrain.materials.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_ground_materials(&self, materials: &[voxel_component::VoxelMaterial]) {
+        let world = &mut self.scene.write().world;
+        let terrain = world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .next()
+            .map(|(entity, _)| entity);
+        if let Some(mut terrain) = terrain
+            .and_then(|entity| world.get_mut::<voxel_component::VoxelTerrainComponent>(entity))
+        {
+            terrain.materials = materials.to_vec();
+        }
+    }
+
+    fn dig(&self, center: [f64; 3], radius: f64) {
+        let world = &mut self.scene.write().world;
+        let terrain = world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .next()
+            .map(|(entity, _)| entity);
+        let edit = helio_voxel_data::VoxelBrushEdit {
+            center,
+            radius,
+            shape: helio_voxel_data::VoxelBrushShape::Cube,
+            op: helio_voxel_data::VoxelBrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        };
+        match terrain.map(|it| voxel_component::world::append_edits(world, it, vec![edit])) {
+            Some(Ok(())) => println!("HARNESS dig {center:?} {radius} m"),
+            Some(Err(error)) => println!("HARNESS dig: {error}"),
+            None => println!("HARNESS dig: no terrain"),
+        }
     }
 
     fn edits(&self) -> usize {
@@ -495,7 +586,7 @@ fn main() {
             .expect("<level> <out dir> [width height] [steps...]"),
     );
     let out = PathBuf::from(args.get(1).expect("<out dir>"));
-    std::fs::create_dir_all(&out).expect("create the output directory");
+    engine_fs::virtual_fs::create_dir_all(&out).expect("create the output directory");
     let numeric = |i: usize| args.get(i).and_then(|v| v.parse::<u32>().ok());
     let (size, first_step) = match (numeric(2), numeric(3)) {
         (Some(w), Some(h)) => ([w, h], 4),
@@ -518,7 +609,7 @@ fn main() {
     let project = std::path::absolute(&level).ok().and_then(|level| {
         level
             .ancestors()
-            .find(|dir| dir.join(pulsar_plugins::PROJECT_FILE).is_file())
+            .find(|dir| engine_fs::virtual_fs::is_file(&dir.join(pulsar_plugins::PROJECT_FILE)))
             .map(Path::to_path_buf)
     });
     println!("HARNESS project: {project:?}");
@@ -640,11 +731,13 @@ fn main() {
     // The pipeline the level names, migrated, as the editor's World Settings
     // reads it (a level that names none runs the old default, the default
     // pipelines plugin's deferred graph).
-    let pipeline = std::fs::read_to_string(&level).ok().and_then(|json| {
-        engine_backend::subsystems::render::helio_renderer::pipelines::render_pipeline_of_level(
-            &json,
-        )
-    });
+    let pipeline = engine_fs::virtual_fs::read_to_string(&level)
+        .ok()
+        .and_then(|json| {
+            engine_backend::subsystems::render::helio_renderer::pipelines::render_pipeline_of_level(
+                &json,
+            )
+        });
     println!("HARNESS pipeline: {pipeline:?}");
     renderer.editor_mailbox().set_render_pipeline(pipeline);
     if still {
@@ -672,9 +765,10 @@ fn main() {
         format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
-    let csv = std::fs::File::create(out.join("frames.csv")).expect("frames.csv");
+    let csv = engine_fs::virtual_fs::open_write(&out.join("frames.csv")).expect("frames.csv");
     let mut h = Harness {
         device,
         queue,
@@ -688,6 +782,9 @@ fn main() {
         step: "start".into(),
         frame: 0,
         still,
+        sun_turn: 0.0,
+        play: None,
+        play_step: 0.1,
         in_flight: Default::default(),
     };
     writeln!(h.csv, "frame,step,ms,rendered,phases").ok();
@@ -724,8 +821,19 @@ fn main() {
                 h.report(&format!("view {height} m pitch {pitch}"), &times);
                 h.capture(&format!("view_{n}"));
             }
+            "from" => {
+                h.renderer.editor_mailbox().queue_camera(EditorCameraState {
+                    position: [1, 2, 3].map(|i| number(i, 0.0)),
+                    yaw: number(5, 0.0).to_radians() as f32,
+                    pitch: number(4, 0.0).to_radians() as f32,
+                });
+                let times = h.settle(20_000);
+                h.report("from", &times);
+                h.capture(&format!("from_{n}"));
+            }
             "fly" => {
                 let (metres, seconds) = (number(1, 200.0), number(2, 4.0));
+                let every = number(3, 60.0).max(1.0) as usize;
                 let camera = h.camera();
                 let frames = (seconds * 60.0) as usize;
                 let start = glam::DVec3::from_array(camera.position);
@@ -745,8 +853,8 @@ fn main() {
                     if let Some(ms) = h.frame() {
                         times.push(ms);
                     }
-                    if f % 60 == 30 {
-                        h.capture(&format!("fly_{n}_{}", f / 60));
+                    if f % every == every / 2 {
+                        h.capture(&format!("fly_{n}_{}", f / every));
                     }
                 }
                 h.report(&format!("fly {metres} m in {seconds} s"), &times);
@@ -775,6 +883,7 @@ fn main() {
                     shape: helio_voxel_data::VoxelBrushShape::Sphere,
                     radius,
                     material,
+                    form: None,
                     single_block: false,
                     tool,
                 };
@@ -838,6 +947,46 @@ fn main() {
                 h.renderer.editor_mailbox().set_viewport_debug_mode(mode);
                 println!("HARNESS debug view {mode}");
             }
+            "sun" => {
+                h.sun_turn = number(1, 0.0) as f32 / 60.0;
+                println!("HARNESS sun turns {} degrees a second", h.sun_turn * 60.0);
+            }
+            "play" => {
+                let events = EventHub::new();
+                pulsar_world_registry::register_component_events(&events).expect("events");
+                h.play = Some((ComponentRuntimeState::default(), events, Instant::now()));
+                h.play_step = number(1, 0.1) as f32;
+                // The game has begun: what is dug from here on is dug in it.
+                h.frame();
+                println!("HARNESS plays");
+            }
+            "dig" => {
+                let center = [1, 2, 3].map(|i| number(i, 0.0));
+                h.dig(center, number(4, 1.0));
+            }
+            "hold" => {
+                let (seconds, every) = (number(1, 5.0), number(2, f64::INFINITY));
+                let camera = h.camera();
+                let mailbox = h.renderer.editor_mailbox();
+                let (started, mut times, mut shots) = (Instant::now(), Vec::new(), 0);
+                while started.elapsed().as_secs_f64() < seconds {
+                    let mut nudged = camera;
+                    nudged.position[1] += (times.len() % 2) as f64 * 1e-3;
+                    mailbox.queue_camera(nudged);
+                    times.extend(h.frame());
+                    if started.elapsed().as_secs_f64() > f64::from(shots) * every {
+                        h.capture(&format!("hold_{n}_{shots}"));
+                        shots += 1;
+                    }
+                }
+                h.report(&format!("hold {seconds} s"), &times);
+                println!("HARNESS hold: {} edits", h.edits());
+            }
+            "grid" => {
+                h.renderer
+                    .editor_mailbox()
+                    .set_viewport_grid(number(1, 1.0) != 0.0);
+            }
             "at" => {
                 direction =
                     glam::DVec3::new(number(1, 0.0), number(2, 1.0), number(3, 0.0)).normalize();
@@ -858,6 +1007,9 @@ fn main() {
                 let mut passes: std::collections::BTreeMap<&'static str, (f64, u32)> =
                     Default::default();
                 let mut totals = Vec::new();
+                // The chunk pass's own: its seeds and traces, its shading
+                // normals and sky samples, its sky denoiser.
+                let mut chunks = ["draw_ms", "shade_ms", "denoise_ms"].map(|part| (part, vec![]));
                 let started = Instant::now();
                 let mut k = 0u32;
                 let mut next_memory = 0.0;
@@ -873,6 +1025,9 @@ fn main() {
                     if t >= next_memory {
                         next_memory += 60.0;
                         h.memory_line(&format!("profile t={t:.0}s frame={k}"));
+                    }
+                    for (part, times) in &mut chunks {
+                        times.extend(h.voxel_time(part));
                     }
                     if let Some((total, by)) = h.renderer.gpu_timings() {
                         totals.push(f64::from(total));
@@ -899,6 +1054,65 @@ fn main() {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                let of_chunks = chunks.map(|(part, mut times)| {
+                    times.sort_by(f64::total_cmp);
+                    let p50 = times.get(times.len() / 2).copied().unwrap_or(f64::NAN);
+                    format!("{part} {p50:.2}")
+                });
+                println!("HARNESS profile: VoxelChunks p50: {}", of_chunks.join(", "));
+            }
+            "compare" => {
+                let (pairs, seconds) = (number(1, 5.0) as u32, number(2, 6.0));
+                let camera = h.camera();
+                let mailbox = h.renderer.editor_mailbox();
+                let textured = h.ground_materials();
+                // By pass: its times without the textures and with them.
+                let mut passes: std::collections::BTreeMap<&'static str, [Vec<f32>; 2]> =
+                    Default::default();
+                let mut k = 0u32;
+                for turn in 0..pairs * 2 {
+                    let with = turn as usize % 2;
+                    h.set_ground_materials(if with == 1 { &textured } else { &[] });
+                    let started = Instant::now();
+                    let hold = 3.0 + seconds;
+                    while started.elapsed().as_secs_f64() < hold {
+                        let mut nudged = camera;
+                        nudged.position[1] += f64::from(k % 2) * 1e-3;
+                        k += 1;
+                        mailbox.queue_camera(nudged);
+                        h.frame();
+                        let Some((total, by)) = h.renderer.gpu_timings() else {
+                            continue;
+                        };
+                        // What came with the change settles first.
+                        if started.elapsed().as_secs_f64() > 3.0 {
+                            passes.entry("whole frame").or_default()[with].push(total);
+                            for (name, ms) in by {
+                                passes.entry(name).or_default()[with].push(ms);
+                            }
+                        }
+                    }
+                }
+                let mut rows: Vec<(&str, [f32; 2], usize)> = passes
+                    .iter_mut()
+                    .map(|(name, times)| {
+                        let fast = times.each_mut().map(|t| {
+                            t.sort_by(f32::total_cmp);
+                            t.get(t.len() / 10).copied().unwrap_or(0.0)
+                        });
+                        (*name, fast, times[0].len().min(times[1].len()))
+                    })
+                    .collect();
+                rows.sort_by(|a, b| (b.1[1] - b.1[0]).total_cmp(&(a.1[1] - a.1[0])));
+                println!("HARNESS compare: GPU ms, plain -> textured, the fastest tenth");
+                for (name, [plain, shown], frames) in rows {
+                    if plain.max(shown) >= 0.05 {
+                        println!(
+                            "HARNESS compare {name}: {plain:.3} -> {shown:.3} ({:+.3}), {frames} frames",
+                            shown - plain
+                        );
+                    }
+                }
             }
             "stress" => {
                 let mode = parts.get(1).copied().unwrap_or("descent").to_string();
@@ -955,9 +1169,9 @@ fn main() {
                 h.look(position, look);
                 h.settle(3000);
                 let mut csv = String::from(
-                    "t,altitude_m,ms,coarse,worst_px,switch_px,generated,budget,waiting,fading,plan_age,plan_ms,worst\n",
+                    "t,altitude_m,ms,coarse,worst_px,scale,generated,budget,waiting,fading,plan_age,plan_ms,worst\n",
                 );
-                let (mut times, mut coarse, mut worst, mut switches) =
+                let (mut times, mut coarse, mut worst, mut scales) =
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 let mut samples = Vec::new();
                 // The render thread's milliseconds by phase, over the flight.
@@ -976,22 +1190,17 @@ fn main() {
                     for &(name, phase_ms) in h.renderer.last_frame_phases() {
                         phases.entry(name).or_default().push(f64::from(phase_ms));
                     }
-                    let (c, w, sw) = (
+                    let (c, w, scale) = (
                         h.voxel_stat("coarse"),
                         h.voxel_stat("worst_px"),
-                        h.voxel_stat("switch_px"),
+                        h.voxel_stat("scale"),
                     );
                     let work = [
-                        "generated",
-                        "budget",
-                        "waiting",
-                        "fading",
-                        "plan_age",
-                        "plan_ms",
+                        "chunks", "budget", "waiting", "fading", "plan_age", "plan_ms",
                     ]
                     .map(|k| h.voxel_stat(k));
                     csv += &format!(
-                        "{t:.4},{:.1},{ms:.2},{c:.4},{w:.3},{sw:.3},{},{},{},{},{},{},{}
+                        "{t:.4},{:.1},{ms:.2},{c:.4},{w:.3},{scale:.3},{},{},{},{},{},{},{}
 ",
                         position.length() - ground,
                         work[0],
@@ -1008,41 +1217,40 @@ fn main() {
                     }
                     coarse.push(c);
                     worst.push(w);
-                    if sw > 0.0 {
-                        switches.push(sw);
-                    }
+                    scales.push(scale);
                     captured = t >= samples.len() as f64 * sample;
                     if captured {
                         h.capture(&format!("stress_{n}_{:02}", samples.len()));
                         samples.push((position, look));
                     }
                 }
-                std::fs::write(h.out.join(format!("stress_{n}.csv")), csv).expect("stress csv");
+                engine_fs::virtual_fs::write_file(
+                    &h.out.join(format!("stress_{n}.csv")),
+                    csv.as_bytes(),
+                )
+                .expect("stress csv");
                 h.report(&format!("stress {mode} {seconds} s"), &times);
                 let sorted = |v: &[f64]| {
                     let mut v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
                     v.sort_by(f64::total_cmp);
                     v
                 };
-                let (w, sw) = (sorted(&worst), sorted(&switches));
+                let (w, scale) = (sorted(&worst), sorted(&scales));
                 let at = |v: &[f64], q: f64| {
                     v.get(((v.len().max(1) - 1) as f64 * q).round() as usize)
                         .copied()
                         .unwrap_or(f64::NAN)
                 };
                 println!(
-                    "HARNESS stress {mode}: frames over 33 ms {} | coarse mean {:.4} | worst px p50 {:.2} p95 {:.2} max {:.2} | switches {}, px p95 {:.2} max {:.2}, over 1.5 px {}, over 3 px {}",
+                    "HARNESS stress {mode}: frames over 33 ms {} | coarse mean {:.4} | worst px p50 {:.2} p95 {:.2} max {:.2} | scale p95 {:.2} max {:.2}",
                     times.iter().filter(|&&ms| ms > 33.3).count(),
                     coarse.iter().filter(|c| c.is_finite()).sum::<f64>()
                         / coarse.len().max(1) as f64,
                     at(&w, 0.5),
                     at(&w, 0.95),
                     at(&w, 1.0),
-                    sw.len(),
-                    at(&sw, 0.95),
-                    at(&sw, 1.0),
-                    sw.iter().filter(|&&x| x > 1.5).count(),
-                    sw.iter().filter(|&&x| x > 3.0).count()
+                    at(&scale, 0.95),
+                    at(&scale, 1.0)
                 );
                 let mut by_phase: Vec<(&str, f64, f64)> = phases
                     .iter_mut()
@@ -1093,4 +1301,5 @@ fn main() {
             other => panic!("unknown step {other}"),
         }
     }
+    h.csv.finish().expect("frames.csv");
 }

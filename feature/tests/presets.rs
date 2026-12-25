@@ -5,12 +5,12 @@
 //!
 //! Needs a device: the graphs build their passes for real. Without one the
 //! test skips.
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
-use helio_core::{GpuCameraUniforms, PassDeclaration};
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_core::GpuCameraUniforms;
+use helio_pass_foliage_place::FOLIAGE_PLACE;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
@@ -134,12 +134,6 @@ impl Fixtures {
     }
 }
 
-fn passes(graph: &helio_core::RenderGraph) -> Vec<PassDeclaration> {
-    (0..graph.pass_count())
-        .filter_map(|index| graph.pass_declaration(index))
-        .collect()
-}
-
 #[test]
 fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
     let Some(mut fixtures) = Fixtures::new() else {
@@ -149,40 +143,35 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
     fixtures.config = fixtures
         .config
         .clone()
-        .with_tsr_quality(helio::TsrQuality::Quality)
         .with_feature(helio_pass_voxel_planet::VoxelSettings::default());
     for preset in [Preset::Deferred, Preset::DeferredFxaa] {
         let graph = fixtures.build(preset);
         let chunks = graph
-            .find_pass::<ChunkPass>()
+            .offered(VOXEL_CHUNKS)
             .unwrap_or_else(|| panic!("{}: the terrain's pass", preset.name()));
-        let place = graph
-            .find_pass::<helio_pass_foliage_place::FoliagePlacePass>()
-            .expect("foliage placement");
+        let place = graph.offered(FOLIAGE_PLACE).expect("foliage placement");
+        // It grows there once the terrain holds a world.
+        let ground = chunks.lock().foliage_ground();
         assert!(
-            Arc::ptr_eq(place.ground(), &chunks.foliage_ground()),
-            "{}: foliage does not grow on the terrain's ground",
+            place
+                .lock()
+                .offered_grounds()
+                .first(|offered| std::ptr::eq(offered, &*ground))
+                .is_some(),
+            "{}: foliage is not offered the terrain's ground",
             preset.name()
         );
     }
-    // Under TSR the terrain's rotating sun samples are integrated.
-    let graph = fixtures.build(Preset::Deferred);
-    let tsr = passes(&graph)
-        .into_iter()
-        .find(|pass| pass.type_name == "helio_pass_tsr::TsrPass")
-        .expect("TSR");
-    let reads: HashSet<&str> = tsr.reads.iter().map(|read| read.name).collect();
-    assert!(reads.contains(helio_pass_tsr::STOCHASTIC_MASK));
     // The forward preset has no G-buffer to draw into.
     assert!(fixtures
         .build(Preset::Forward)
-        .find_pass::<ChunkPass>()
+        .offered(VOXEL_CHUNKS)
         .is_none());
     // Without the voxel feature, no preset knows the terrain.
     assert!(
         helio_mesh_host::presets::preset(helio_presets::Preset::Deferred)
             .build(fixtures.context())
-            .find_pass::<ChunkPass>()
+            .offered(VOXEL_CHUNKS)
             .is_none()
     );
 }

@@ -12,9 +12,9 @@ use helio::{
 use helio_pass_foliage_place::host_rows::FoliageTypeComponent;
 use helio_pass_foliage_place::{
     pack_kind_and_flags, unpack_blade, FoliageKind, FoliagePlacePass, GpuBladeInstance,
-    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState,
+    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState, FOLIAGE_PLACE,
 };
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, RayHit};
@@ -41,6 +41,11 @@ struct Harness {
     renderer: helio::Renderer,
     scene: pulsar_scenedb::SceneDb,
     view: wgpu::TextureView,
+    /// The foliage types, and whether every frame writes their rows again
+    /// as they are: what a game's moving objects do to rows joined from
+    /// them.
+    types: Vec<pulsar_scenedb::Entity>,
+    rewrites: bool,
 }
 
 /// A blade as placed: its type and its root in world (planet) coordinates.
@@ -90,6 +95,7 @@ impl Harness {
             scene
                 .world
                 .attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
+            let mut types = Vec::new();
             // Grass on grass, and a type keyed to sand (never seen on grass).
             for (ground, density) in [(material::GRASS, 8.0), (material::SAND, 8.0)] {
                 let mut t = GpuFoliageType {
@@ -109,6 +115,7 @@ impl Harness {
                     e,
                     FoliageTypeComponent::from(helio_pass_foliage_place::FoliageTypeRow::from(t)),
                 );
+                types.push(e);
             }
             let mut config = RendererConfig::new(SIZE[0], SIZE[1], wgpu::TextureFormat::Rgba8Unorm);
             config
@@ -155,6 +162,7 @@ impl Harness {
                 format: config.surface_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = target.create_view(&Default::default());
             Some(Self {
@@ -163,6 +171,8 @@ impl Harness {
                 renderer,
                 scene,
                 view,
+                types,
+                rewrites: false,
             })
         })
     }
@@ -183,6 +193,10 @@ impl Harness {
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         for _ in 0..frames {
+            for &e in self.types.iter().filter(|_| self.rewrites) {
+                let row = *self.scene.world.get::<FoliageTypeComponent>(e).unwrap();
+                self.scene.world.insert(e, row);
+            }
             self.scene.world.flush_gpu_mirror(&self.queue);
             self.renderer.render(&camera, &self.view).unwrap();
             self.device
@@ -197,7 +211,13 @@ impl Harness {
     /// generate: the wait is by that signal, never a count of frames.
     fn settle(&mut self, planet: &Arc<Planet>, eye: DVec3, forward: DVec3, extra: usize) {
         let started = std::time::Instant::now();
-        while !self.renderer.find_pass::<ChunkPass>().unwrap().settled() {
+        while !self
+            .renderer
+            .offered(VOXEL_CHUNKS)
+            .unwrap()
+            .lock()
+            .settled()
+        {
             assert!(
                 started.elapsed().as_secs() < 900,
                 "the planet pass never settled"
@@ -234,14 +254,15 @@ impl Harness {
     fn blades(&self, eye: DVec3) -> (Vec<Blade>, usize) {
         let origin = self.renderer.world_origin();
         let eye_in_frame = (eye - origin).as_vec3();
-        let place = self.renderer.find_pass::<FoliagePlacePass>().unwrap();
+        let placement = self.renderer.offered(FOLIAGE_PLACE).unwrap();
+        let place = placement.lock();
         let bands = *place.bands();
         let tiles: Vec<GpuFoliageTile> =
             bytemuck::cast_slice(&self.read(&place.tile_table)).to_vec();
         let frames: Vec<GpuTileFrame> =
             bytemuck::cast_slice(&self.read(&place.tile_frames)).to_vec();
         let arena: Vec<GpuBladeInstance> =
-            bytemuck::cast_slice(&self.read(place.blade_arena.get())).to_vec();
+            bytemuck::cast_slice(&self.read(&place.blade_arena)).to_vec();
         let mut out = Vec::new();
         let mut resident = 0;
         for (slot, (tile, frame)) in tiles.iter().zip(&frames).enumerate() {
@@ -443,27 +464,76 @@ fn foliage_grows_on_the_voxel_ground() {
         sorted(again) == sorted(blades.clone()),
         "blades changed under a still camera"
     );
-    // Placed again against the same ground: the same tufts (in any order).
+    // The same types written again every frame: the grass stays. (In a game
+    // it was placed anew each frame, and none was ever there.)
+    h.rewrites = true;
+    h.run(&shared, eye, forward, 20);
+    h.rewrites = false;
+    let (written, _) = h.blades(eye);
+    assert!(
+        sorted(written) == sorted(blades.clone()),
+        "blades went when their types were written again"
+    );
+    // Placed again against the same ground: the same tufts (in any order),
+    // each blade within a step of its packed height. That is a 16-bit float
+    // about its tile's middle, so up to 2 mm where a tile rises 4 m, and a
+    // hit's last bits (its walk may start elsewhere, or cross the ground at
+    // another level) can fall on either side of a step.
+    const HEIGHT_STEP: f64 = 0.002;
     {
         let link = h
             .renderer
-            .find_pass::<ChunkPass>()
+            .offered(VOXEL_CHUNKS)
             .unwrap()
+            .lock()
             .foliage_ground();
         link.push_changes([[eye - DVec3::splat(30.0), eye + DVec3::splat(30.0)]]);
     }
     h.run(&shared, eye, forward, 12);
     let (replaced, _) = h.blades(eye);
-    let (replaced, before) = (sorted(replaced), sorted(blades.clone()));
-    let moved = replaced.iter().zip(&before).filter(|(a, b)| a != b).count();
+    assert_eq!(replaced.len(), blades.len(), "blades came or went");
+    let key = |b: &Blade| (b.kind, b.root.to_array().map(f64::to_bits));
+    // What is not there to the bit, before and after.
+    let mut counts = std::collections::HashMap::<_, i32>::new();
+    for b in &replaced {
+        *counts.entry(key(b)).or_default() += 1;
+    }
+    let mut gone = Vec::new();
+    for b in &blades {
+        let n = counts.entry(key(b)).or_default();
+        *n -= 1;
+        if *n < 0 {
+            gone.push(*b);
+        }
+    }
+    let mut came = Vec::new();
+    for b in &replaced {
+        let n = counts.get_mut(&key(b)).unwrap();
+        if *n > 0 {
+            *n -= 1;
+            came.push(*b);
+        }
+    }
+    let mut furthest = 0.0f64;
+    for b in &gone {
+        let (n, d) = came
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == b.kind)
+            .map(|(n, a)| (n, (a.root - b.root).length()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a blade for each that went");
+        came.swap_remove(n);
+        furthest = furthest.max(d);
+    }
     eprintln!(
-        "placed again: {} blades against {}, {moved} differ",
+        "placed again: {} blades, {} not to the bit, the furthest {furthest:.6} m off",
         replaced.len(),
-        before.len()
+        gone.len()
     );
     assert!(
-        replaced == before,
-        "placing the same ground again changed {moved} blades"
+        furthest <= HEIGHT_STEP,
+        "placing the same ground again moved a blade {furthest} m"
     );
 
     // A dig 3 m in front: the blades over it go within a few frames of its chunks.

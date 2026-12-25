@@ -1,8 +1,8 @@
 //! A voxel world's features as the inspector edits them
 //! (`VoxelTerrainComponent::features`): spawns of the engine's flora
-//! (trees, bushes, shrubs, cacti, boulders, craters), each with its rules of
+//! (trees, bushes, shrubs, cacti, boulders, craters, arches, spires), each with its rules of
 //! where it grows. Their serialized form is
-//! `helio_pass_voxel_planet::feature_recipe::FeatureRecipe`'s, field for
+//! `helio_voxel_world::feature_recipe::FeatureRecipe`'s, field for
 //! field: a level saves the recipe, the world grows it with its seed and
 //! voxel size ([`feature_recipe`]).
 //!
@@ -12,8 +12,8 @@
 
 use engine_class_derive::engine_class;
 use helio_component::GroundMaterialList;
-use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
-use helio_pass_voxel_planet::terrain::material;
+use helio_voxel_world::feature_recipe::FeatureRecipe;
+use helio_voxel_world::terrain::material;
 
 /// What a growth grows (`feature_recipe::Form`).
 #[derive(
@@ -43,6 +43,12 @@ pub enum VoxelGrowthForm {
     /// An impact crater Min to Max size across, its rim of Material,
     /// Blocks lumps of Second material thrown out.
     Crater,
+    /// A natural arch of Material, Min to Max size from foot to foot,
+    /// banded with Second material (0: not).
+    Arch,
+    /// A spire of Material, Min to Max size tall, under a block of Second
+    /// material (0: to a point).
+    Spire,
 }
 
 /// A tree's species (`flora::Species`).
@@ -77,12 +83,13 @@ pub struct VoxelFeatureGrowth {
     #[property]
     pub species: VoxelTreeSpecies,
     /// Wood, leaves, body or rim (see the form).
-    #[property(min = 0.0, max = 31.0, step = 1.0)]
+    #[property(min = 0.0, max = 127.0, step = 1.0)]
     pub material: u32,
     /// Leaves, another rock or thrown rocks (see the form; 0: none).
-    #[property(min = 0.0, max = 31.0, step = 1.0, label = "Second material")]
+    #[property(min = 0.0, max = 127.0, step = 1.0, label = "Second material")]
     pub second_material: u32,
-    /// A boulder's size or a crater's diameter, a range.
+    /// A boulder's size, a crater's diameter, an arch's width or a spire's
+    /// height, a range.
     #[property(min = 0.01, max = 1000.0, step = 0.05, label = "Min size (m)")]
     pub min_size_m: f64,
     #[property(min = 0.01, max = 1000.0, step = 0.05, label = "Max size (m)")]
@@ -127,8 +134,8 @@ impl VoxelFeatureGrowth {
         use VoxelGrowthForm::*;
         match name {
             "species" => self.form == Tree,
-            "second_material" => matches!(self.form, Tree | Shrub | Boulder | Crater),
-            "min_size_m" | "max_size_m" => matches!(self.form, Boulder | Crater),
+            "second_material" => !matches!(self.form, Bush | Cactus),
+            "min_size_m" | "max_size_m" => matches!(self.form, Boulder | Crater | Arch | Spire),
             "blocks" => self.form == Crater,
             _ => true,
         }
@@ -297,7 +304,7 @@ impl PartialEq for VoxelFeatureSpawn {
 impl helio_component::components::reflected_list::ReflectedListItem for VoxelFeatureSpawn {
     const CLASS_NAME: &'static str = "VoxelFeatureSpawn";
     const NOUN: &'static str = "spawn";
-    const MAX_ITEMS: usize = helio_pass_voxel_planet::features::MAX_SPAWNS;
+    const MAX_ITEMS: usize = helio_voxel_world::features::MAX_SPAWNS;
 
     fn title(&self, index: usize) -> String {
         let name = if self.name.is_empty() {
@@ -347,7 +354,7 @@ pub fn feature_spawns(recipe: &FeatureRecipe) -> Vec<VoxelFeatureSpawn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_pass_voxel_planet::feature_recipe::{Growth, SpawnRecipe};
+    use helio_voxel_world::feature_recipe::{Growth, SpawnRecipe};
 
     /// The inspector's spawns are the engine's recipe, field for field:
     /// every preset round-trips, and the defaults agree.

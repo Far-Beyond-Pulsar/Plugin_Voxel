@@ -1,5 +1,6 @@
 //! Tool selection, brush setup, size presets, and stroke guidance.
 
+use super::super::state::terrain_materials;
 use super::super::state::{MAX_RADIUS_M, MIN_RADIUS_M, VoxelSculptDomain, VoxelSculptMode as Mode};
 use super::{
     materials_panel::{material_color, material_label},
@@ -15,6 +16,7 @@ use ui::{
     input::TextInput,
     v_flex,
 };
+use voxel_component::VoxelBlockForm;
 use voxel_component::data::VoxelBrushShape;
 
 impl VoxelSculptPanel {
@@ -130,6 +132,28 @@ impl VoxelSculptPanel {
                 button.ghost()
             });
         }
+        let mut forms = h_flex().flex_wrap().gap_1();
+        for (id, key, form) in [
+            ("voxel_form_cube", "WholeBlock", None),
+            ("voxel_form_slab", "Slab", Some(VoxelBlockForm::Slab)),
+            ("voxel_form_stairs", "Stairs", Some(VoxelBlockForm::Stairs)),
+            (
+                "voxel_form_corner_stairs",
+                "CornerStairs",
+                Some(VoxelBlockForm::CornerStairs),
+            ),
+            ("voxel_form_panel", "Panel", Some(VoxelBlockForm::Panel)),
+            ("voxel_form_post", "Post", Some(VoxelBlockForm::Post)),
+        ] {
+            let key = format!("LevelEditor.VoxelPanel.{key}");
+            let label = t!(key.as_str()).to_string();
+            let button = self.button(id, label, cx, move |v| v.form = form);
+            forms = forms.child(if brush.form == form {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
         let precise = Checkbox::new("voxel_single_block")
             .label(t!("LevelEditor.Voxel.SingleBlock").to_string())
             .checked(brush.single_block)
@@ -198,6 +222,18 @@ impl VoxelSculptPanel {
                     .child(t!("LevelEditor.VoxelPanel.SingleBlockHint").to_string()),
             )
             .child(shapes)
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.BlockForm").to_string()),
+            )
+            .child(forms)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t!("LevelEditor.VoxelPanel.BlockFormHint").to_string()),
+            )
             .child(div().text_xs().child(t!(size_key).to_string()))
             .child(radius);
         if self.radius_error {
@@ -278,6 +314,7 @@ impl VoxelSculptPanel {
             .child(reset)
             .into_any_element();
 
+        let materials = terrain_materials(&self.state.read());
         let material = v_flex()
             .gap_2()
             .child(
@@ -288,9 +325,13 @@ impl VoxelSculptPanel {
                         div()
                             .size(px(28.))
                             .rounded(px(4.))
-                            .bg(material_color(brush.material)),
+                            .bg(material_color(&materials, brush.material)),
                     )
-                    .child(div().text_sm().child(material_label(brush.material))),
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(material_label(&materials, brush.material)),
+                    ),
             )
             .child(
                 div()

@@ -1,44 +1,44 @@
-//! A voxel terrain's dependents follow it: edits belong to the ground they
-//! were made on, and a world's sky and haze are its air. [`VoxelWorldSync`]
+//! A voxel terrain's dependents follow it: edits belong to the grid they
+//! are on, and a world's sky and haze are its air. [`VoxelWorldSync`]
 //! keeps both in step from the scene's change journals; the terrains'
 //! scene subsystem ([`crate::runtime::VoxelWorlds`]) polls it.
 
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 
-use crate::world::{WorldSource, entity_source};
+use crate::world::{WorldSource, entity_grid, entity_source};
 use crate::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelWorldShape};
-use helio_pass_voxel_planet::grid::Shape;
+use helio_voxel_world::fingerprint::grid_fingerprint;
+use helio_voxel_world::grid::Shape;
 
-/// Edits belong to the terrain they were made on: a terrain whose form,
-/// generator, seed, settings or features changed drops the edits made on
-/// the old one (and saves without them). Returns how many edits were
-/// dropped.
+/// Put every terrain's edits on its grid (form, size, voxel size): a
+/// terrain resized since sets the edits of its old grid aside and has back
+/// those of the new one; no other setting touches them
+/// (`VoxelEditJournal::on_grid`). Returns how many terrains' edits changed.
 pub fn sync_edit_journals(world: &mut World) -> usize {
-    let stale: Vec<(Entity, u64)> = attachments::enabled_components::<VoxelTerrainComponent>(world)
+    let moved: Vec<(Entity, u64)> = attachments::enabled_components::<VoxelTerrainComponent>(world)
         .filter(|(_, _, component)| !component.generator.id.is_empty())
         .filter_map(|(instance, _, component)| {
-            let fingerprint = entity_source(world, instance, component)
-                .ok()?
-                .fingerprint();
-            (component.edits.terrain() != fingerprint).then_some((instance, fingerprint))
+            let grid = grid_fingerprint(&entity_grid(world, instance, component).ok()?);
+            (component.edits.grid() != grid).then_some((instance, grid))
         })
         .collect();
-    let mut dropped = 0;
-    for (entity, fingerprint) in stale {
-        if let Some(mut terrain) = world.get_mut::<VoxelTerrainComponent>(entity) {
-            let count = terrain.edits.made_on(fingerprint);
-            if count > 0 {
-                tracing::info!(
-                    "Voxel terrain {}: its ground changed; {count} edits made on the old ground were dropped",
-                    entity.bits()
-                );
-                terrain.source_revision = terrain.source_revision.wrapping_add(1);
-            }
-            dropped += count;
+    let mut changed = 0;
+    for (entity, grid) in moved {
+        if let Some(mut terrain) = world.get_mut::<VoxelTerrainComponent>(entity)
+            && terrain.edits.on_grid(grid)
+        {
+            tracing::info!(
+                "Voxel terrain {}: its size changed; {} edits on it, {} set aside for its other sizes",
+                entity.bits(),
+                terrain.edits.len(),
+                terrain.edits.set_aside(),
+            );
+            terrain.source_revision = terrain.source_revision.wrapping_add(1);
+            changed += 1;
         }
     }
-    dropped
+    changed
 }
 
 /// The form of a terrain's world: its shape, radius and plane size in
@@ -144,9 +144,8 @@ fn terrain_forms(
 
 /// Keeps voxel worlds' dependents in step with them when a terrain, its
 /// layer settings, an atmosphere or a fog changed (change cursors, so
-/// frames that change none cost nothing): edits made on ground a terrain no
-/// longer has are dropped ([`sync_edit_journals`]) and skies and hazes
-/// follow their terrain ([`sync_air_to_terrains`]).
+/// frames that change none cost nothing): edits are those of the terrain's
+/// grid ([`sync_edit_journals`]) and skies and hazes follow their terrain ([`sync_air_to_terrains`]).
 pub struct VoxelWorldSync {
     cursors: Vec<pulsar_scenedb::ChangeCursor>,
     /// The world revision at the last poll; a smaller one means the world
@@ -176,9 +175,9 @@ impl VoxelWorldSync {
         }
     }
 
-    /// Drops edits made on ground a terrain no longer has and moves skies
-    /// and hazes onto their terrain, when anything they depend on changed
-    /// since the last poll. Returns how many edits were dropped.
+    /// Puts edits on their terrain's grid and moves skies and hazes onto
+    /// their terrain, when anything they depend on changed since the last
+    /// poll. Returns how many terrains' edits changed.
     pub fn poll(&mut self, world: &mut World) -> usize {
         if world.revision() < self.revision {
             *self = Self::new(world);
@@ -195,7 +194,7 @@ impl VoxelWorldSync {
             return 0;
         }
         self.synced = true;
-        let dropped = sync_edit_journals(world);
+        let moved = sync_edit_journals(world);
         sync_air_to_terrains(world);
         // Its own writes are not changes to answer next poll (an overflow
         // leaves the cursor at the newest entry all the same).
@@ -203,6 +202,6 @@ impl VoxelWorldSync {
             self.scratch.clear();
             let _ = world.read_changes(cursor, &mut self.scratch);
         }
-        dropped
+        moved
     }
 }

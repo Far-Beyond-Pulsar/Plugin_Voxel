@@ -1,11 +1,15 @@
 //! Canonical editable voxel world (a planet or a plane): recipe, exact cell
 //! queries and ray casts.
-use crate::edit_store::{ColumnKey, EditStore, StoreUndo};
-use crate::edits::{apply, center_half, Brush, EditLog, FaceBrush, ALL_LAYERS};
+use crate::edit_store::{BrickKey, ColumnKey, EditStore, StoreUndo};
+use crate::edits::{apply, apply_depths, Brush, BrushOp, EditLog, FaceBrush, ALL_LAYERS};
 use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, Placement, PlacementStore};
-use crate::grid::{face_axes, Cell, Grid, Shape};
+use crate::grid::{face_axes, Cell, Grid, Shape, Surface, BRICK};
+pub use crate::shape::{BlockShape, BlockShapes};
+use crate::skyline::Open;
+use crate::skyline::{Additions, FINEST};
+use crate::smooth::{self, Corners};
 use crate::terrain::{self, material, Column, TerrainField, TerrainSource, HEIGHT_ONE};
-use crate::volumes::{q2_center, Primitive, VolumeColumn, VolumeLayer, CLIFF_LEVELS, SITES};
+use crate::volumes::{Primitive, VolumeColumn, VolumeLayer, CLIFF_LEVELS, SITES};
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -14,6 +18,9 @@ use std::sync::{Arc, Mutex};
 
 pub const RECIPE_VERSION: u32 = 2;
 pub const EARTH_RADIUS: f64 = 6_371_000.0;
+/// How many of the cells a long ray walks lie between it and where it
+/// started, at least ([`Planet::long_ray`]).
+const LONG_CELLS: f64 = 256.0;
 
 /// Serialized authoring recipe: the world's form and its terrain generator.
 /// Edits are stored separately (see `journal`).
@@ -23,6 +30,8 @@ pub struct PlanetRecipe {
     pub version: u32,
     /// Sphere (planet), finite plane or infinite plane.
     pub shape: Shape,
+    /// Blocks, or smooth ground.
+    pub surface: Surface,
     /// Planet radius (spheres).
     pub radius_m: f64,
     /// Edge length of a finite plane, centred on the origin.
@@ -38,6 +47,7 @@ impl Default for PlanetRecipe {
         Self {
             version: RECIPE_VERSION,
             shape: Shape::Sphere,
+            surface: Surface::Blocks,
             radius_m: EARTH_RADIUS,
             plane_size_m: 4_096.0,
             voxel_size_m: 0.1,
@@ -49,8 +59,7 @@ impl Default for PlanetRecipe {
 
 impl PlanetRecipe {
     /// Fingerprint of the ground this recipe makes (form, voxel size,
-    /// generator, seed and settings, the settings compared as JSON values):
-    /// edits belong to it (`VoxelEditJournal::made_on`).
+    /// generator, seed and settings, the settings compared as JSON values).
     pub fn fingerprint(&self) -> u64 {
         let settings: serde_json::Value =
             serde_json::from_str(&self.terrain.settings).unwrap_or(serde_json::Value::Null);
@@ -62,6 +71,7 @@ impl PlanetRecipe {
         let key = serde_json::json!([
             self.version,
             self.shape,
+            self.surface,
             radius,
             plane,
             self.voxel_size_m,
@@ -84,10 +94,11 @@ impl PlanetRecipe {
     /// The grid of the world this recipe makes, without generating it: what
     /// an edit is resolved against before its world is built.
     pub fn grid(&self) -> Result<Grid, String> {
-        match self.shape {
+        let grid = match self.shape {
             Shape::Sphere => Grid::new(self.radius_m, self.voxel_size_m),
             shape => Grid::plane(shape, self.plane_size_m, self.voxel_size_m),
-        }
+        }?;
+        Ok(grid.with_surface(self.surface))
     }
 }
 
@@ -148,6 +159,9 @@ const CHANGES_COLUMNS_KEPT: usize = 1 << 20;
 /// baked over its bake level's cells, and joins `large`, which is applied
 /// under the store. Every cell then reads `recent(baked(large(terrain)))`,
 /// the brushes in their order.
+///
+/// A [`BrushOp::Fell`] is no shape but the cells of a piece: it is sealed as
+/// it is applied, with every brush before it, and never among `recent`.
 ///
 /// Memory is bounded by the edits' effect, not their count: sealed brushes
 /// leave only their baked cells (and large ones their analytic record), a
@@ -276,6 +290,13 @@ impl Edits {
         }
         Some(out)
     }
+    fn keep_undo(&mut self, seal: SealUndo) {
+        let undo_seals = Arc::make_mut(&mut self.undo_seals);
+        undo_seals.push_back(Arc::new(seal));
+        if undo_seals.len() > UNDO_SEALS {
+            undo_seals.pop_front();
+        }
+    }
     fn record(&mut self, brush: &Brush) {
         self.recent_hash
             .push(crate::edits::brush_hash(self.hash(), brush));
@@ -295,29 +316,6 @@ impl Edits {
                 kept -= old.columns.len();
             }
         }
-    }
-    /// Edits from their layers (a snapshot): `large` and `baked` hold the
-    /// first `sealed.0` brushes of a history with hash `sealed.1`, `recent`
-    /// the rest. Nothing of it is undoable.
-    pub(crate) fn from_parts(
-        grid: &Grid,
-        large: &[Brush],
-        baked: EditStore,
-        sealed: (usize, u64),
-        recent: &[Brush],
-    ) -> Result<Self, String> {
-        let mut edits = Edits {
-            large: Self::log(grid, large.iter().copied())?,
-            baked,
-            recent: Self::log(grid, recent.iter().copied())?,
-            sealed_count: sealed.0,
-            sealed_hash: sealed.1,
-            ..Default::default()
-        };
-        for brush in recent {
-            edits.record(brush);
-        }
-        Ok(edits)
     }
     /// A recent log holding `brushes`.
     fn log(grid: &Grid, brushes: impl Iterator<Item = Brush>) -> Result<EditLog, String> {
@@ -349,14 +347,92 @@ pub struct RayHit {
     pub normal: DVec3,
 }
 
-/// A base cell as [`Planet::sample_brick`] gives it: its `kind` and
-/// `material` as `Planet::sample_kind` (features included), and whether
-/// its ground (`Matter::Ground`) is solid.
+/// A base cell as [`Planet::sample_brick`] gives it: its `material` as
+/// `Planet::sample_kind`, and its distance to the surface ([`crate::smooth`]:
+/// solid over 0; a block's is [`smooth::FAR`] or minus it) with the features
+/// and without them (`Matter::Ground`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrickCell {
-    pub kind: u32,
+    pub all: i8,
+    pub ground: i8,
     pub material: u32,
-    pub ground: bool,
+}
+
+impl BrickCell {
+    /// 0 air, 1 solid, features included.
+    pub fn kind(&self) -> u32 {
+        u32::from(self.all > 0)
+    }
+}
+
+/// What a ray's walk finds in a cell ([`Planet::walk_cells`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// Nothing: the ray passes.
+    Clear,
+    /// Nothing, nor in the cells around it: the ray passes them all in one
+    /// step.
+    Open(Open),
+    /// A solid block: the ray ends where it enters.
+    Solid,
+    /// A block of another shape than a cube: the ray ends where it enters
+    /// what of the cell it fills.
+    Shaped(BlockShape),
+    /// A smooth world's cell with ground in it: its corners' distances.
+    Ground(Corners),
+}
+
+impl Seen {
+    pub fn block(shape: BlockShape) -> Self {
+        if shape.is_cube() {
+            Self::Solid
+        } else {
+            Self::Shaped(shape)
+        }
+    }
+    pub fn of(corners: Corners) -> Self {
+        if corners.iter().all(|&c| c < 0) {
+            Self::Clear
+        } else {
+            Self::Ground(corners)
+        }
+    }
+}
+
+/// The columns a walk is in: a block's own, or the four around a smooth cell.
+#[derive(Default)]
+struct SeenColumns([Option<RayColumn>; 4], Option<Nearby>);
+
+/// The features near a walk: the boxes `[low, high)` (base cells along `i`,
+/// `j` and `k`) of those that may reach a tile of level columns.
+struct Nearby {
+    /// The tile: face, level, and its place in tiles.
+    tile: [i32; 4],
+    boxes: Vec<[[i32; 3]; 2]>,
+}
+
+/// Level columns along a [`Nearby`] tile's side, as a shift.
+const NEARBY_TILE: u32 = 3;
+
+/// Where face coordinates `at` are in `cell`: its own [0, 1] coordinates.
+pub(crate) fn within(cell: Cell, at: [f64; 3]) -> DVec3 {
+    let low = DVec3::new(cell.i.into(), cell.j.into(), cell.k.into());
+    (DVec3::from_array(at) - low).clamp(DVec3::ZERO, DVec3::ONE)
+}
+
+/// The cells a ray at `cell` leaves in one step, `[low, high)` along each
+/// axis: that one, or those of the `open` air around it, on a face of `n`
+/// cells.
+fn passed(cell: Cell, open: Option<Open>, n: i32) -> ([i32; 3], [i32; 3]) {
+    let Some(Open { level, layers }) = open else {
+        return (
+            [cell.i, cell.j, cell.k],
+            [cell.i + 1, cell.j + 1, cell.k + 1],
+        );
+    };
+    let low = [cell.i, cell.j].map(|v| (v >> level) << level);
+    let high = low.map(|v| (i64::from(v) + (1 << level)).min(i64::from(n)) as i32);
+    ([low[0], low[1], layers[0]], [high[0], high[1], layers[1]])
 }
 
 /// How a ray's cell walk ended (`Planet::walk_cells`).
@@ -367,6 +443,12 @@ pub enum Walked {
     Miss,
     /// Stopped this far along, where the walk's source could not tell.
     Stopped(f64),
+}
+
+/// A feature's cell in a smooth world, a block among distances: its material,
+/// or air it cleared.
+fn featured(feature: Option<u32>) -> (i32, u32) {
+    feature.map_or((-smooth::FAR, 0), |material| (smooth::FAR, material))
 }
 
 /// What a CPU query of the world counts as solid.
@@ -380,10 +462,57 @@ pub enum Matter {
     Ground,
 }
 
+/// The features around some columns ([`Planet::standing`]), in the order in
+/// which they are placed: where two meet, the last decides.
+#[derive(Clone, Debug, Default)]
+pub struct Standing(Vec<Placement>);
+
+impl Standing {
+    /// What they make of base column `(i, j)`: from a layer up, `None` where
+    /// they leave the terrain, `Some(None)` air.
+    fn column(
+        &self,
+        features: &CompiledFeatures,
+        face: u8,
+        i: i32,
+        j: i32,
+    ) -> (i32, Vec<Option<Option<u32>>>) {
+        let over: Vec<_> = self
+            .0
+            .iter()
+            .filter(|p| p.face == face)
+            .filter_map(|p| {
+                let stamp = &features.stamps[p.stamp as usize];
+                let at = |k: i32| p.local([i - p.i, k - p.k, j - p.j]);
+                let [x, _, z] = at(p.k);
+                let inside = |v: i32, axis: usize| {
+                    (stamp.lo[axis]..stamp.lo[axis] + stamp.size[axis]).contains(&v)
+                };
+                let first = p.k + stamp.lo[1];
+                (inside(x, 0) && inside(z, 2)).then_some((stamp, at, first..first + stamp.size[1]))
+            })
+            .collect();
+        let first = over.iter().map(|(.., layers)| layers.start).min();
+        let end = over.iter().map(|(.., layers)| layers.end).max();
+        let (Some(first), Some(end)) = (first, end) else {
+            return (0, Vec::new());
+        };
+        let mut made = vec![None; (end - first) as usize];
+        for (stamp, at, layers) in over {
+            for k in layers {
+                if let Some(v) = stamp.at(at(k)) {
+                    made[(k - first) as usize] = Some(v);
+                }
+            }
+        }
+        (first, made)
+    }
+}
+
 pub struct Planet {
     /// Shared by copies (with features, hundreds of kilobytes).
     recipe: Arc<PlanetRecipe>,
-    /// `record::recipe_fingerprint` of the recipe, once: a recipe with
+    /// `fingerprint::recipe_fingerprint` of the recipe, once: a recipe with
     /// features serializes to hundreds of kilobytes (renderers compare it
     /// every frame).
     fingerprint: u64,
@@ -395,10 +524,14 @@ pub struct Planet {
     edit_top: f64,
     /// Lowest radius any remove brush reaches.
     edit_bottom: f64,
+    /// How high add brushes built, by area.
+    additions: Additions,
     /// Column heights and feature placements: functions of the terrain
     /// alone, so every copy of the world (a snapshot) shares them.
     heights: Arc<TerrainCache<(u8, i32, i32, u32), i32>>,
     features: Arc<CompiledFeatures>,
+    /// The form of each material's blocks (a block world's).
+    shapes: BlockShapes,
     placements: Arc<TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>>,
     /// The field's volume layer (`docs/volumes.md`), its regions' cave
     /// networks and the volume columns queries read (functions of the
@@ -481,7 +614,9 @@ impl<K: std::hash::Hash + Eq, V: Clone> TerrainCache<K, V> {
 /// Sharded, short-locked view of `Planet::placements` for [`FeatureEval`]:
 /// locks are held only for hash-map lookups/inserts, never across terrain or
 /// candidate evaluation.
-struct ShardedPlacements<'a>(&'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>);
+struct ShardedPlacements<'a>(
+    &'a TerrainCache<(u32, u8, i32, i32), (Option<Placement>, Option<bool>)>,
+);
 
 impl PlacementStore for ShardedPlacements<'_> {
     fn get(&mut self, key: &(u32, u8, i32, i32)) -> Option<(Option<Placement>, Option<bool>)> {
@@ -515,8 +650,10 @@ impl Clone for Planet {
             revision: self.revision,
             edit_top: self.edit_top,
             edit_bottom: self.edit_bottom,
+            additions: self.additions.clone(),
             heights: Arc::clone(&self.heights),
             features: Arc::clone(&self.features),
+            shapes: self.shapes.clone(),
             placements: Arc::clone(&self.placements),
             volumes: self.volumes.clone(),
             networks: Arc::clone(&self.networks),
@@ -544,7 +681,7 @@ impl Planet {
         )?);
         let volumes = field.volumes().filter(|v| v.caves() || v.cliffs()).cloned();
         Ok(Self {
-            fingerprint: crate::record::recipe_fingerprint(&recipe),
+            fingerprint: crate::fingerprint::recipe_fingerprint(&recipe),
             recipe: Arc::new(recipe),
             grid,
             field,
@@ -552,18 +689,32 @@ impl Planet {
             revision: 0,
             edit_top: 0.0,
             edit_bottom: f64::INFINITY,
+            additions: Additions::default(),
             heights: Default::default(),
             features,
+            shapes: BlockShapes::default(),
             placements: Default::default(),
             volumes,
             networks: Default::default(),
             volume_columns: Default::default(),
         })
     }
+    /// The form of each material's blocks.
+    pub fn shapes(&self) -> &BlockShapes {
+        &self.shapes
+    }
+    /// Gives the materials' blocks other forms. A smooth world has no blocks.
+    pub fn set_shapes(&mut self, shapes: BlockShapes) {
+        if !self.grid.is_smooth() && self.shapes != shapes {
+            self.grid = self.grid.with_shapes(!shapes.all_cubes());
+            self.shapes = shapes;
+            self.revision += 1;
+        }
+    }
     pub fn recipe(&self) -> &PlanetRecipe {
         &self.recipe
     }
-    /// The recipe's fingerprint (`record::recipe_fingerprint`).
+    /// The recipe's fingerprint (`fingerprint::recipe_fingerprint`).
     pub fn recipe_fingerprint(&self) -> u64 {
         self.fingerprint
     }
@@ -593,11 +744,14 @@ impl Planet {
             FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
                 .coarse_cell(face, level, i, j, k)
         };
-        // Far forms stand in for the spawns a level does not draw; level 0
-        // draws them all (`CompiledFeatures::far_cover`), so it reads no
-        // ground.
-        if near.is_some() || level == 0 {
-            return near;
+        near.or_else(|| self.far_features_at(level, face, i, j, k))
+    }
+    /// What the far forms make of level cell `(i, j, k)`: they stand in for
+    /// the spawns a level does not draw. Level 0 draws them all
+    /// (`CompiledFeatures::far_cover`), so it reads no ground.
+    fn far_features_at(&self, level: u32, face: u8, i: i32, j: i32, k: i32) -> Option<Option<u32>> {
+        if level == 0 {
+            return None;
         }
         let ground = features::ground(
             &self.grid,
@@ -612,12 +766,56 @@ impl Planet {
             .far_cover(&self.grid, &*self.field, face, level, i, j, ground)
             .and_then(|cover| CompiledFeatures::far_cell(level, k, cover))
     }
+    /// [`Self::features_of`] a walk's next cell: `nearby` lists what stands
+    /// around it once for a tile of columns, so a cell none of it reaches
+    /// costs a few comparisons.
+    fn features_on_way(
+        &self,
+        nearby: &mut Option<Nearby>,
+        matter: Matter,
+        level: u32,
+        cell: Cell,
+    ) -> Option<Option<u32>> {
+        if self.features.is_empty() || matter == Matter::Ground {
+            return None;
+        }
+        let Cell { face, i, j, k } = cell;
+        let tile = [
+            i32::from(face),
+            level as i32,
+            i >> NEARBY_TILE,
+            j >> NEARBY_TILE,
+        ];
+        if nearby.as_ref().is_none_or(|n| n.tile != tile) {
+            let across = |v: i32| [v, v + 1].map(|v| v << (NEARBY_TILE + level));
+            let standing = self.standing(face, across(tile[2]), across(tile[3]));
+            let boxes = standing.0.iter().map(|p| {
+                let ([i0, i1], [j0, j1]) = p.footprint(&self.features);
+                let stamp = &self.features.stamps[p.stamp as usize];
+                let low = p.k + stamp.lo[1];
+                [[i0, j0, low], [i1, j1, low + stamp.size[1]]]
+            });
+            *nearby = Some(Nearby {
+                tile,
+                boxes: boxes.collect(),
+            });
+        }
+        let low = [i, j, k].map(|v| v << level);
+        let reached = nearby.iter().flat_map(|n| &n.boxes).any(|[from, to]| {
+            (0..3).all(|axis| from[axis] < low[axis] + (1 << level) && low[axis] < to[axis])
+        });
+        if reached {
+            self.features_at(level, face, i, j, k)
+        } else {
+            self.far_features_at(level, face, i, j, k)
+        }
+    }
     /// Layers features stand over the ground at most.
-    fn features_above(&self) -> i32 {
+    pub(crate) fn features_above(&self) -> i32 {
         self.features_above_of(Matter::All)
     }
     /// [`Self::features_above`] of `matter`: none when features pass.
-    fn features_above_of(&self, matter: Matter) -> i32 {
+    pub(crate) fn features_above_of(&self, matter: Matter) -> i32 {
         if self.features.is_empty() || matter == Matter::Ground {
             0
         } else {
@@ -634,23 +832,14 @@ impl Planet {
     pub fn edits(&self) -> &Edits {
         &self.edits
     }
-    /// Conservative radial bounds of the edits: the top of every addition
-    /// and the bottom of every removal.
-    pub(crate) fn edit_bounds(&self) -> (f64, f64) {
-        (self.edit_top, self.edit_bottom)
-    }
-    /// Replace the edits (a loaded snapshot) with their bounds.
-    pub(crate) fn restore_edits(&mut self, edits: Edits, (top, bottom): (f64, f64)) {
-        self.edits = edits;
-        self.edit_top = top;
-        self.edit_bottom = bottom;
-        self.revision += 1;
-    }
     /// Increments with every applied or undone edit.
     pub fn revision(&self) -> u64 {
         self.revision
     }
     pub fn apply(&mut self, brush: Brush) -> Result<u32, String> {
+        if brush.op == BrushOp::Fell {
+            return self.fell(brush);
+        }
         self.edits.recent.push(&self.grid, brush)?;
         self.edits.record(&brush);
         let id = (self.edits.len() - 1) as u32;
@@ -662,6 +851,57 @@ impl Planet {
         Ok(id)
     }
 
+    /// Seals the brushes before a [`BrushOp::Fell`] and it, by itself: it
+    /// is cells, not a shape.
+    fn fell(&mut self, brush: Brush) -> Result<u32, String> {
+        self.seal_all()?;
+        let before = self.edits.baked_state();
+        let large = self.edits.large.clone();
+        let store = self.bake(&[brush])?;
+        let edits = &mut self.edits;
+        let hash = crate::edits::brush_hash(edits.sealed_hash, &brush);
+        (edits.sealed_count, edits.sealed_hash) = (edits.sealed_count + 1, hash);
+        let columns = changed_columns(&store, &edits.baked);
+        edits.keep_undo(SealUndo {
+            brushes: vec![(brush, hash)],
+            store,
+            large,
+            before,
+        });
+        edits.changed(before, columns, true);
+        self.revision += 1;
+        Ok((self.edits.len() - 1) as u32)
+    }
+
+    /// Apply `brushes` in order. A long list (a level's edits) seals all but
+    /// the latest [`RECENT_BRUSHES`] at once: each brick they reach is
+    /// written once, and none of those is undone after.
+    pub fn apply_all(&mut self, brushes: &[Brush]) -> Result<(), String> {
+        let bulk = brushes.len().saturating_sub(RECENT_BRUSHES);
+        let (sealed, recent) = brushes.split_at(if bulk > UNDO_SEALS * SEAL_BATCH {
+            bulk
+        } else {
+            0
+        });
+        if !sealed.is_empty() {
+            self.seal_all()?;
+            let before = self.edits.baked_state();
+            let store = self.bake(sealed)?;
+            let edits = &mut self.edits;
+            edits.sealed_count += sealed.len();
+            edits.sealed_hash = sealed
+                .iter()
+                .fold(edits.sealed_hash, |h, b| crate::edits::brush_hash(h, b));
+            edits.undo_seals = Default::default();
+            let columns = changed_columns(&store, &edits.baked);
+            edits.changed(before, columns, true);
+        }
+        for brush in recent {
+            self.apply(*brush)?;
+        }
+        Ok(())
+    }
+
     /// Bake `brushes` into the baked store in order (large ones over the
     /// cells already baked, at their bake level and into the large layer):
     /// what the store replaced.
@@ -670,26 +910,39 @@ impl Planet {
             .iter()
             .map(|b| b.resolve(&self.grid))
             .collect::<Result<_, _>>()?;
-        let edits = &mut self.edits;
-        edits.baked.begin_record();
+        self.edits.baked.begin_record();
         let mut changed = Vec::new();
-        for (brush, faces) in brushes.iter().zip(&resolved) {
-            if faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF) {
-                for fb in faces {
-                    changed.extend(edits.baked.bake(&self.grid, fb, brush.op));
+        let small = |(brush, faces): &(&Brush, &[FaceBrush])| {
+            brush.op != BrushOp::Fell && faces.iter().all(|fb| fb.radius_half <= BAKE_RADIUS_HALF)
+        };
+        let all: Vec<(&Brush, &[FaceBrush])> =
+            brushes.iter().zip(resolved.iter().map(|f| &**f)).collect();
+        for run in all.chunk_by(|a, b| small(a) && small(b)) {
+            if small(&run[0]) {
+                let run: Vec<_> = run
+                    .iter()
+                    .flat_map(|(brush, faces)| faces.iter().map(|fb| (fb, brush.op)))
+                    .collect();
+                changed.extend(self.bake_from(0, &run));
+                continue;
+            }
+            // Every large brush is a run of its own.
+            for (brush, faces) in run {
+                if brush.op == BrushOp::Fell {
+                    let (cell, _) = self.grid.locate(DVec3::from_array(brush.center));
+                    if let Some(piece) = self.loose_at(cell, crate::fall::MAX_LOOSE) {
+                        changed.extend(self.edits.baked.carve(&piece.bricks));
+                    }
+                    continue;
                 }
-            } else {
-                for fb in faces {
+                for fb in *faces {
+                    let edits = &mut self.edits;
                     changed.extend(edits.baked.apply_over(&self.grid, fb, brush.op));
-                    changed.extend(
-                        edits
-                            .baked
-                            .bake_at(&self.grid, fb, brush.op, bake_level(fb)),
-                    );
+                    changed.extend(self.bake_from(bake_level(fb), &[(fb, brush.op)]));
                 }
-                edits
+                self.edits
                     .large
-                    .push(&self.grid, *brush)
+                    .push(&self.grid, **brush)
                     .expect("resolved above");
             }
         }
@@ -697,8 +950,32 @@ impl Planet {
             self.reach(brush);
         }
         let edits = &mut self.edits;
-        edits.baked.rebuild_coarse(changed, self.grid.levels());
+        edits.baked.rebuild_coarse(changed, &self.grid);
         Ok(edits.baked.end_record())
+    }
+
+    /// Bake `brushes` into the cells of `level`. A smooth world's coarser
+    /// samples lie farther from a brush than the finer bricks around it
+    /// reach, so there each level the brushes show at reads them itself;
+    /// what is too small for a level still comes from the finer ones
+    /// (`EditStore::rebuild_coarse`).
+    fn bake_from(&mut self, level: u32, brushes: &[(&FaceBrush, BrushOp)]) -> Vec<BrickKey> {
+        let baked = &mut self.edits.baked;
+        let mut changed = baked.bake(&self.grid, level, brushes);
+        if self.grid.is_smooth() {
+            for coarse in level + 1..self.grid.levels() {
+                let shown: Vec<_> = brushes
+                    .iter()
+                    .copied()
+                    .filter(|(fb, _)| fb.active(coarse))
+                    .collect();
+                if shown.is_empty() {
+                    break;
+                }
+                changed.extend(baked.bake(&self.grid, coarse, &shown));
+            }
+        }
+        changed
     }
 
     /// The edits' bounds grown over `brush`.
@@ -707,8 +984,14 @@ impl Planet {
         let reach = brush.radius * 1.7321 + brush.height + self.grid.voxel_size();
         let centre = self.grid.radial(DVec3::from_array(brush.center));
         match brush.op {
-            crate::edits::BrushOp::Add => self.edit_top = self.edit_top.max(centre + reach),
-            crate::edits::BrushOp::Remove => {
+            BrushOp::Add => {
+                self.edit_top = self.edit_top.max(centre + reach);
+                // (One that does not resolve was refused.)
+                for face in brush.resolve(&self.grid).into_iter().flatten() {
+                    self.additions.add(&self.grid, &face);
+                }
+            }
+            BrushOp::Remove | BrushOp::Fell => {
                 self.edit_bottom = self.edit_bottom.min(centre - reach)
             }
             _ => {}
@@ -751,16 +1034,12 @@ impl Planet {
         edits.sealed_hash = *hashes.last().unwrap_or(&edits.sealed_hash);
         edits.recent = Edits::log(&self.grid, brushes[n..].iter().copied())?;
         let columns = changed_columns(&store, &edits.baked);
-        let undo_seals = Arc::make_mut(&mut edits.undo_seals);
-        undo_seals.push_back(Arc::new(SealUndo {
+        edits.keep_undo(SealUndo {
             brushes: brushes[..n].iter().copied().zip(hashes).collect(),
             store,
             large,
             before,
-        }));
-        if undo_seals.len() > UNDO_SEALS {
-            undo_seals.pop_front();
-        }
+        });
         edits.changed(before, columns, false);
         Ok(())
     }
@@ -787,7 +1066,10 @@ impl Planet {
             .splice(0..0, undo.brushes.iter().map(|(_, h)| *h));
         (edits.sealed_count, edits.sealed_hash) = (undo.before.sealed, undo.before.hash);
         let columns = changed_columns(&undone, &edits.baked);
-        edits.changed(before, columns, false);
+        // Its brushes show the same from the recent ones, but for one that
+        // only shows baked.
+        let world = undo.brushes.iter().any(|(b, _)| b.op == BrushOp::Fell);
+        edits.changed(before, columns, world);
         Some(())
     }
     /// Conservative bound on terrain surface height above the datum (m).
@@ -820,6 +1102,9 @@ impl Planet {
     /// (`VolumeLayer::bounds`).
     pub fn volume_bounds(&self) -> (i32, i32) {
         self.volumes.as_ref().map_or((0, 0), VolumeLayer::bounds)
+    }
+    pub(crate) fn additions(&self) -> &Additions {
+        &self.additions
     }
     /// The world's volume layer (`docs/volumes.md`), if it has caves or
     /// cliff shapes.
@@ -863,13 +1148,19 @@ impl Planet {
         let mut c = VolumeColumn {
             height,
             top,
-            x: q2_center(i, level),
-            y: q2_center(j, level),
+            x: self.grid.sample_q2(i, level),
+            y: self.grid.sample_q2(j, level),
             ..Default::default()
         };
+        if self.grid.is_smooth() {
+            let slope = self.column_slope(face, i, j, level);
+            c.scale = smooth::height_scale(slope[0], slope[1], self.cell_mm(level));
+        }
         if let Some(v) = &self.volumes {
-            let half = (1 << level) >> 1;
-            let (bi, bj) = ((i << level) + half, (j << level) + half);
+            let (bi, bj) = (
+                self.grid.sample_base(i, level),
+                self.grid.sample_base(j, level),
+            );
             if v.cliffs() && level < CLIFF_LEVELS {
                 let slope = self.material_slope(face, bi, bj);
                 c.cliff = v.cliff(self.grid.domain_point(face, i, j, level), slope, level);
@@ -877,17 +1168,17 @@ impl Planet {
                 c.above = c.cliff.cells;
             }
             if v.caves() && level as i32 <= v.deepest_level(true) {
-                let rough = v.roughness();
+                let (rough, margin) = (v.roughness(), v.margin(level));
                 for (ri, rj) in v.owners(bi, bj) {
                     for p in self.cave_network(face, ri, rj).iter() {
-                        if v.resolved(p, level) && p.covers(c.x, c.y, rough) {
+                        if v.resolved(p, level) && p.covers(c.x, c.y, rough, margin) {
                             c.primitives.push(*p);
                         }
                     }
                 }
                 let deepest = v.max_depth_cells(level);
                 for p in &c.primitives {
-                    let low = p.z_range(rough).0.div_euclid(4i64 << level) as i32;
+                    let low = p.z_range(rough, margin).0.div_euclid(4i64 << level) as i32;
                     c.below = c.below.max((top - low).clamp(0, deepest));
                 }
             }
@@ -895,6 +1186,81 @@ impl Planet {
         let c = Arc::new(c);
         self.volume_columns.insert(key, Arc::clone(&c), 1 << 18);
         c
+    }
+    /// The height differences (mm) of the samples two level cells apart
+    /// around level column `(i, j)`, on each axis (one apart at the face's
+    /// edges, doubled): a smooth world's slope.
+    fn column_slope(&self, face: u8, i: i32, j: i32, level: u32) -> [i32; 2] {
+        let last = if self.grid.shape() == Shape::InfinitePlane {
+            i32::MAX
+        } else {
+            self.grid.cells() >> level
+        };
+        let span = |v: i32| {
+            let first = if last == i32::MAX { i32::MIN } else { 0 };
+            [
+                v.saturating_sub(1).max(first),
+                v.saturating_add(1).min(last),
+            ]
+        };
+        let across = |[lo, hi]: [i32; 2], height: &dyn Fn(i32) -> i32| {
+            height(hi).wrapping_sub(height(lo)) * (2 / (hi - lo).max(1))
+        };
+        [
+            across(span(i), &|i| self.column_height(face, i, j, level)),
+            across(span(j), &|j| self.column_height(face, i, j, level)),
+        ]
+    }
+    /// A level cell's height (mm).
+    fn cell_mm(&self, level: u32) -> i32 {
+        (self.grid.layer_mm() << level) as i32
+    }
+    /// Distance of level cell `k`'s sample of a column in a smooth world to
+    /// the ground, its cliffs' overhangs included, its caves not
+    /// (`ground_distance` in chunk_smooth.wgsl).
+    fn ground_distance(
+        &self,
+        c: &VolumeColumn,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        level: u32,
+    ) -> i32 {
+        if let Some(v) = &self.volumes {
+            if c.cliff.rise > 0 && k >= c.top - c.cliff.cells && k < c.top + c.cliff.cells {
+                let q = self.grid.volume_point(face, i, j, k, level);
+                let over = v.cliff_over(&c.cliff, q, c.height, k, level);
+                return smooth::signed(over as f32 * c.scale, over > 0, smooth::FAR);
+            }
+        }
+        smooth::ground(c.height, k.wrapping_mul(self.cell_mm(level)), c.scale)
+    }
+    /// Generated distance of level cell `k`'s sample of a column in a smooth
+    /// world, before edits ([`crate::smooth`], `smooth_columns_main`).
+    pub fn column_distance(
+        &self,
+        c: &VolumeColumn,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        level: u32,
+    ) -> i32 {
+        let mut distance = self.ground_distance(c, face, i, j, k, level);
+        let Some(v) = &self.volumes else {
+            return distance;
+        };
+        if k < c.top - c.below || k >= c.top + c.above {
+            return distance;
+        }
+        for p in &c.primitives {
+            if distance == -smooth::FAR {
+                break;
+            }
+            distance = smooth::carve(distance, v.carve_depth(p, c.x, c.y, k, level, c.height));
+        }
+        distance
     }
     /// Generated kind of level cell `k` of a column before edits (0 air,
     /// 1 solid): the heightfield, its cliff shape and its caves
@@ -908,6 +1274,9 @@ impl Planet {
         k: i32,
         level: u32,
     ) -> u32 {
+        if self.grid.is_smooth() {
+            return u32::from(self.column_distance(c, face, i, j, k, level) > 0);
+        }
         let Some(v) = &self.volumes else {
             return terrain::terrain_kind(c.top, k);
         };
@@ -916,13 +1285,8 @@ impl Planet {
         }
         let mut solid = k < c.top;
         if c.cliff.rise > 0 && k >= c.top - c.cliff.cells && k < c.top + c.cliff.cells {
-            solid = v.cliff_solid(
-                &c.cliff,
-                self.grid.volume_point(face, i, j, k, level),
-                c.height,
-                k,
-                level,
-            );
+            let q = self.grid.volume_point(face, i, j, k, level);
+            solid = v.cliff_over(&c.cliff, q, c.height, k, level) > 0;
         }
         if solid
             && c.primitives
@@ -984,6 +1348,7 @@ impl Planet {
     /// The brushes of `log` that can change level cell `(i, j, k)` (`k`
     /// `None`: any cell of the column), in order.
     fn face_brushes(
+        &self,
         log: &EditLog,
         face: u8,
         i: i32,
@@ -991,7 +1356,13 @@ impl Planet {
         k: Option<i32>,
         level: u32,
     ) -> Vec<FaceBrush> {
-        let range = |v: i32| [i64::from(v) << level, ((i64::from(v) + 1) << level) - 1];
+        let margin = self.grid.brush_margin(level);
+        let range = |v: i32| {
+            [
+                (i64::from(v) << level) - margin,
+                ((i64::from(v) + 1) << level) - 1 + margin,
+            ]
+        };
         log.query(face, range(i), range(j), k.map_or(ALL_LAYERS, range), level)
             .into_iter()
             .map(|(id, index)| log.resolved(id).faces[index as usize])
@@ -1007,7 +1378,7 @@ impl Planet {
         k: Option<i32>,
         level: u32,
     ) -> Vec<FaceBrush> {
-        let mut brushes = Self::face_brushes(&self.edits.large, face, i, j, k, level);
+        let mut brushes = self.face_brushes(&self.edits.large, face, i, j, k, level);
         brushes.retain(|fb| level < bake_level(fb));
         brushes
     }
@@ -1026,17 +1397,17 @@ impl Planet {
         k: i32,
         matter: Matter,
     ) -> (u32, u32) {
+        if self.grid.is_smooth() {
+            let (distance, material) = self.sample_distance(level, face, i, j, k, matter);
+            return (u32::from(distance > 0), material);
+        }
         let kind = self.generated_kind(face, i, j, k, level);
         let features = match matter {
             Matter::All => self.features_at(level, face, i, j, k),
             Matter::Ground => None,
         };
         let (kind, material) = features::apply(features, kind, 0);
-        let center = [
-            center_half(i, level),
-            center_half(j, level),
-            center_half(k, level),
-        ];
+        let center = [i, j, k].map(|v| self.grid.sample_half(v, level));
         let point = || self.grid.volume_point(face, i, j, k, level);
         let large = self.large_brushes(face, i, j, Some(k), level);
         let (kind, material) = apply(large.into_iter(), center, point, kind, material);
@@ -1044,14 +1415,93 @@ impl Planet {
             .edits
             .baked
             .cell(face, level, i, j, k)
-            .apply(kind, material);
+            .apply_kind(kind, material);
         apply(
-            Self::face_brushes(&self.edits.recent, face, i, j, Some(k), level).into_iter(),
+            self.face_brushes(&self.edits.recent, face, i, j, Some(k), level)
+                .into_iter(),
             center,
             point,
             kind,
             material,
         )
+    }
+    /// Canonical `(distance, material)` of a smooth world's sample
+    /// ([`crate::smooth`]): solid over 0, and material 0 there means
+    /// "terrain rule".
+    pub fn sample_distance(
+        &self,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        matter: Matter,
+    ) -> (i32, u32) {
+        let mut column = None;
+        self.distance_in(&mut column, level, face, i, j, k, matter)
+    }
+    /// [`Self::sample_distance`], what its column reads looked up once.
+    fn distance_in(
+        &self,
+        column: &mut Option<RayColumn>,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        matter: Matter,
+    ) -> (i32, u32) {
+        let features = || self.features_of(matter, level, face, i, j, k);
+        self.distance_given(column, level, face, i, j, k, features)
+    }
+    /// What the features of `matter` make of a level cell.
+    fn features_of(
+        &self,
+        matter: Matter,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+    ) -> Option<Option<u32>> {
+        match matter {
+            Matter::All => self.features_at(level, face, i, j, k),
+            Matter::Ground => None,
+        }
+    }
+    /// [`Self::distance_in`] where `features` says what they make of the cell.
+    fn distance_given(
+        &self,
+        column: &mut Option<RayColumn>,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        features: impl FnOnce() -> Option<Option<u32>>,
+    ) -> (i32, u32) {
+        let c = self.ray_column(column, level, face, i, j);
+        let natural = features()
+            .map(featured)
+            .unwrap_or_else(|| (self.column_distance(&c.volume, face, i, j, k, level), 0));
+        self.edited_distance(c, k, natural)
+    }
+    /// A smooth world's sample at `k` of column `c` after the edits over
+    /// `natural`.
+    fn edited_distance(&self, c: &RayColumn, k: i32, natural: (i32, u32)) -> (i32, u32) {
+        let (face, i, j, level) = c.key;
+        let sample = [i, j, k].map(|v| self.grid.sample_half(v, level));
+        let point = || self.grid.volume_point(face, i, j, k, level);
+        let edited = |brushes: &[FaceBrush], (distance, material): (i32, u32)| {
+            let brushes = brushes.iter().copied();
+            apply_depths(
+                brushes, sample, point, level, &self.grid, distance, material,
+            )
+        };
+        let (distance, material) = edited(&c.large, natural);
+        let baked = self.edits.baked.cell(face, level, i, j, k);
+        let (distance, material) = edited(&c.recent, baked.apply(distance, material));
+        (distance.clamp(-smooth::FAR, smooth::FAR), material)
     }
     /// Every base cell of the `n`^3 brick at `origin` of `face` (index
     /// `((dj * n) + di) * n + dk`) as [`Self::sample_kind`] and
@@ -1085,52 +1535,121 @@ impl Planet {
             };
             let mut cache = ShardedPlacements(&self.placements);
             FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
-                .brick(
-                face,
-                origin,
-                n,
-                &mut features,
-            );
+                .brick(face, origin, n, &mut features);
         }
+        let edited = self.edited_in(face, origin, n);
+        // A smooth world's samples keep distances two cells over the ground.
+        let over = (self.overhang_height() / self.grid.voxel_size()).ceil() as i32
+            + self.grid.brush_margin(0) as i32;
         let mut out = Vec::with_capacity(cells);
         for j in j0..j0 + n {
             for i in i0..i0 + n {
-                let large = self.large_brushes(face, i, j, None, 0);
-                let recent = Self::face_brushes(&self.edits.recent, face, i, j, None, 0);
                 let column = (((j - j0) * n + (i - i0)) * n) as usize;
-                let volume = self.volume_column(face, i, j, 0);
+                // Over the ground and any overhang: the features alone.
+                if !edited && k0 >= self.column_top(face, i, j, 0) + over {
+                    out.extend((column..column + n as usize).map(|c| {
+                        let (distance, material) = features[c].map_or((-smooth::FAR, 0), featured);
+                        BrickCell {
+                            all: distance as i8,
+                            ground: -smooth::FAR as i8,
+                            material,
+                        }
+                    }));
+                    continue;
+                }
+                let mut looked_up = None;
+                let c = self.ray_column(&mut looked_up, 0, face, i, j);
                 for k in k0..k0 + n {
-                    let generated = self.column_kind(&volume, face, i, j, k, 0);
                     // Base cells have no far cover (`features_at`).
                     let cell_features = features[column + (k - k0) as usize];
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    if self.grid.is_smooth() {
+                        let natural = self.column_distance(&c.volume, face, i, j, k, 0);
+                        let ground = self.edited_distance(c, k, (natural, 0));
+                        let (all, material) = cell_features
+                            .map_or(ground, |f| self.edited_distance(c, k, featured(f)));
+                        out.push(BrickCell {
+                            all: all as i8,
+                            ground: ground.0 as i8,
+                            material,
+                        });
+                        continue;
+                    }
+                    let generated = self.column_kind(&c.volume, face, i, j, k, 0);
+                    let center = [i, j, k].map(|v| self.grid.sample_half(v, 0));
                     let point = || self.grid.volume_point(face, i, j, k, 0);
                     let baked = self.edits.baked.cell(face, 0, i, j, k);
                     let edited = |(kind, material): (u32, u32)| {
                         let (kind, material) =
-                            apply(large.iter().copied(), center, point, kind, material);
-                        let (kind, material) = baked.apply(kind, material);
-                        apply(recent.iter().copied(), center, point, kind, material)
+                            apply(c.large.iter().copied(), center, point, kind, material);
+                        let (kind, material) = baked.apply_kind(kind, material);
+                        apply(c.recent.iter().copied(), center, point, kind, material)
                     };
                     let ground = edited((generated, 0));
                     let (kind, material) = match cell_features {
                         None => ground,
                         some => edited(features::apply(some, generated, 0)),
                     };
+                    let block = |kind| (if kind == 1 { smooth::FAR } else { -smooth::FAR }) as i8;
                     out.push(BrickCell {
-                        kind,
+                        all: block(kind),
+                        ground: block(ground.0),
                         material,
-                        ground: ground.0 == 1,
                     });
                 }
             }
         }
         out
     }
+    /// Whether an edit may touch the `n`^3 base cells at `origin` of `face`.
+    fn edited_in(&self, face: u8, origin: [i32; 3], n: i32) -> bool {
+        let margin = self.grid.brush_margin(0);
+        let range = |a: usize| {
+            [
+                i64::from(origin[a]) - margin,
+                i64::from(origin[a] + n - 1) + margin,
+            ]
+        };
+        let bricks = |a: usize| origin[a].div_euclid(BRICK)..=(origin[a] + n - 1).div_euclid(BRICK);
+        [&self.edits.large, &self.edits.recent]
+            .iter()
+            .any(|log| !log.query(face, range(0), range(1), range(2), 0).is_empty())
+            || bricks(0).any(|ci| {
+                bricks(1).any(|cj| {
+                    let key = ColumnKey {
+                        face,
+                        level: 0,
+                        ci,
+                        cj,
+                    };
+                    self.edits.baked.column(&key).is_some()
+                })
+            })
+    }
     /// [`Self::kind`] for cells walked by a ray: the column's top and
     /// brushes are looked up once per column, not per cell.
     fn kind_in(&self, column: &mut Option<RayColumn>, cell: Cell, matter: Matter) -> u32 {
         self.kind_at(column, 0, cell.face, cell.i, cell.j, cell.k, matter)
+    }
+    /// What walks read of level column `(i, j)`, kept in `column` while they
+    /// stay in it.
+    fn ray_column<'a>(
+        &self,
+        column: &'a mut Option<RayColumn>,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+    ) -> &'a RayColumn {
+        let key = (face, i, j, level);
+        if column.as_ref().is_none_or(|c| c.key != key) {
+            *column = Some(RayColumn {
+                key,
+                volume: self.volume_column(face, i, j, level),
+                large: self.large_brushes(face, i, j, None, level),
+                recent: self.face_brushes(&self.edits.recent, face, i, j, None, level),
+            });
+        }
+        column.as_ref().expect("filled above")
     }
     /// Canonical kind of level cell `(i, j, k)` (as [`Self::sample_kind`]),
     /// for walks: the column's height and brushes are looked up once per
@@ -1148,21 +1667,26 @@ impl Planet {
         k: i32,
         matter: Matter,
     ) -> u32 {
-        let key = (face, i, j, level);
-        if column.as_ref().is_none_or(|c| c.key != key) {
-            *column = Some(RayColumn {
-                key,
-                volume: self.volume_column(face, i, j, level),
-                large: self.large_brushes(face, i, j, None, level),
-                recent: Self::face_brushes(&self.edits.recent, face, i, j, None, level),
-            });
+        let features = || self.features_of(matter, level, face, i, j, k);
+        self.kind_given(column, level, face, i, j, k, features)
+    }
+    /// [`Self::kind_at`] where `features` says what they make of the cell.
+    fn kind_given(
+        &self,
+        column: &mut Option<RayColumn>,
+        level: u32,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        features: impl FnOnce() -> Option<Option<u32>>,
+    ) -> u32 {
+        if self.grid.is_smooth() {
+            let (distance, _) = self.distance_given(column, level, face, i, j, k, features);
+            return u32::from(distance > 0);
         }
-        let c = column.as_ref().expect("filled above");
-        let center = [
-            center_half(i, level),
-            center_half(j, level),
-            center_half(k, level),
-        ];
+        let c = self.ray_column(column, level, face, i, j);
+        let center = [i, j, k].map(|v| self.grid.sample_half(v, level));
         let mut q = None;
         let point = || self.grid.volume_point(face, i, j, k, level);
         let mut decided = |brushes: &[FaceBrush]| {
@@ -1175,18 +1699,14 @@ impl Planet {
         if let Some(kind) = decided(&c.recent) {
             return kind;
         }
-        match self.edits.baked.cell(face, level, i, j, k).state() {
-            1 => return 0,
-            crate::edit_store::CellEdit::SOLID => return 1,
-            _ => {}
+        if let Some(solid) = self.edits.baked.cell(face, level, i, j, k).solid() {
+            return u32::from(solid);
         }
         if let Some(kind) = decided(&c.large) {
             return kind;
         }
-        if matter == Matter::All {
-            if let Some(v) = self.features_at(level, face, i, j, k) {
-                return u32::from(v.is_some());
-            }
+        if let Some(v) = features() {
+            return u32::from(v.is_some());
         }
         self.column_kind(&c.volume, face, i, j, k, level)
     }
@@ -1216,7 +1736,8 @@ impl Planet {
                 .min(46_340);
             (((di * di + dj * dj).isqrt() as i32) << (16 - LEVEL)) / 32_768
         };
-        let (ri, rj) = (i * 2 + 1 - 16, j * 2 + 1 - 16);
+        let from = self.grid.sample_offset(0) - self.grid.sample_offset(LEVEL);
+        let (ri, rj) = (i * 2 + from, j * 2 + from);
         let (ai, aj) = (ri >> 5, rj >> 5);
         let (wi, wj) = (ri - (ai << 5), rj - (aj << 5));
         ((32 - wi) * (32 - wj) * block(ai, aj)
@@ -1238,14 +1759,152 @@ impl Planet {
             .0
             == 1
     }
+    /// Whether point `p` is in solid `matter`: in a solid block, or under a
+    /// smooth world's surface.
+    pub fn solid_point(&self, p: DVec3, matter: Matter) -> bool {
+        let (cell, at) = self.grid.locate(p);
+        match self.seen(&mut SeenColumns::default(), cell, matter) {
+            Seen::Clear | Seen::Open(_) => false,
+            Seen::Solid => true,
+            Seen::Shaped(shape) => shape.holds(within(cell, at)),
+            Seen::Ground(corners) => smooth::holds(&corners, cell, at),
+        }
+    }
+    /// The material that an edit or a feature gave base cell `cell`, or
+    /// [`material::AIR`]; `None` where it is the land's own
+    /// ([`Self::terrain_material`]).
+    pub fn given_material(&self, cell: Cell) -> Option<u32> {
+        match self.sample_kind(0, cell.face, cell.i, cell.j, cell.k) {
+            (0, _) => Some(material::AIR),
+            (_, 0) => None,
+            (_, given) => Some(given),
+        }
+    }
     /// Resolved material of a base cell (0 for air).
     pub fn material(&self, cell: Cell) -> u32 {
-        let (kind, material) = self.sample_kind(0, cell.face, cell.i, cell.j, cell.k);
-        match kind {
-            0 => material::AIR,
-            _ if material != 0 => material,
-            _ => self.terrain_material(cell),
+        self.given_material(cell)
+            .unwrap_or_else(|| self.terrain_material(cell))
+    }
+    /// The solid runs `[bottom, top)` of base column `(i, j)`, in layers from
+    /// the lowest up: its ground and edits, features left out. The first has
+    /// no bottom (`None`). Only the layers the volume or an edit can change
+    /// are sampled, so a column costs its caves and edits, not its height.
+    pub fn solid_runs(&self, face: u8, i: i32, j: i32) -> Vec<(Option<i32>, i32)> {
+        self.solid_runs_with(&Standing::default(), face, i, j)
+    }
+    /// The features that may stand over base columns `[i0, i1)` x `[j0, j1)`
+    /// of `face`, listed once for [`Self::solid_runs_with`].
+    pub fn standing(&self, face: u8, i: [i32; 2], j: [i32; 2]) -> Standing {
+        if self.features.is_empty() {
+            return Standing::default();
         }
+        let top = |f: u8, i: i32, j: i32| {
+            let height = self.column_height(f, i, j, 0);
+            features::ground(&self.grid, &*self.field, f, i, j, 0, height)
+        };
+        let mut cache = ShardedPlacements(&self.placements);
+        let mut features =
+            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache);
+        let spawns = 0..features.features.spawns.len();
+        Standing(
+            spawns
+                .flat_map(|s| features.placements_near(s, face, i, j))
+                .collect(),
+        )
+    }
+    /// [`Self::solid_runs`] with the features of `standing`, which has to
+    /// have been listed around the column: what a body meets in it
+    /// (`Matter::All`).
+    pub fn solid_runs_with(
+        &self,
+        standing: &Standing,
+        face: u8,
+        i: i32,
+        j: i32,
+    ) -> Vec<(Option<i32>, i32)> {
+        let halves = self.halves(standing, Cell::new(face, i, j, 0), None);
+        let whole = |(bottom, top): (Option<i32>, i32)| (bottom.map(|b| b / 2), top / 2);
+        halves.into_iter().map(whole).collect()
+    }
+    /// [`Self::solid_runs_with`] at a point of the column (`at`, its own
+    /// [0, 1] coordinates), in half layers, two to a cell: what the shapes of
+    /// its blocks leave open there is left out.
+    pub fn solid_halves_with(
+        &self,
+        standing: &Standing,
+        column: Cell,
+        at: [f64; 2],
+    ) -> Vec<(Option<i32>, i32)> {
+        self.halves(standing, column, self.grid.is_shaped().then_some(at))
+    }
+    /// The solid half layers of `column`: of whole cells, or of their shapes
+    /// at a point of it.
+    fn halves(
+        &self,
+        standing: &Standing,
+        Cell { face, i, j, .. }: Cell,
+        at: Option<[f64; 2]>,
+    ) -> Vec<(Option<i32>, i32)> {
+        let volume = self.volume_column(face, i, j, 0);
+        let mut sampled = vec![(volume.top - volume.below, volume.top + volume.above)];
+        // What the features make of the layers from `first` up.
+        let (first, featured) = standing.column(&self.features, face, i, j);
+        if !featured.is_empty() {
+            sampled.push((first, first + featured.len() as i32));
+        }
+        let features = |k: i32| {
+            let layer = usize::try_from(k - first).ok()?;
+            *featured.get(layer)?
+        };
+        for brush in self
+            .large_brushes(face, i, j, None, 0)
+            .iter()
+            .chain(&self.face_brushes(&self.edits.recent, face, i, j, None, 0))
+        {
+            // Half cells, a cell's centre at an odd one.
+            sampled.push((brush.k_lo.div_euclid(2), brush.k_hi.div_euclid(2) + 1));
+        }
+        let key = BrickKey::of_cell(face, 0, i, j, 0).column();
+        if let Some(bricks) = self.edits.baked.column(&key) {
+            sampled.extend(bricks.iter().map(|(k, _)| (k * BRICK, (k + 1) * BRICK)));
+        }
+        sampled.sort_unstable();
+
+        let mut runs: Vec<(Option<i32>, i32)> = Vec::new();
+        // Joins the solid half layers `[bottom, top)` to the runs.
+        let mut solid = |bottom: Option<i32>, top: i32| match runs.last_mut() {
+            Some(run) if bottom.is_some_and(|bottom| bottom <= run.1) => run.1 = run.1.max(top),
+            _ => runs.push((bottom, top)),
+        };
+        let mut column = None;
+        // Where no edit and no volume reaches, the heightfield decides.
+        let mut done = None;
+        for (low, high) in sampled {
+            let low = done.map_or(low, |done: i32| low.max(done));
+            if low >= high {
+                continue;
+            }
+            let natural = low.min(volume.top);
+            if done.is_none_or(|done| done < natural) {
+                solid(done.map(|done| 2 * done), 2 * natural);
+            }
+            for k in low..high {
+                if self.kind_given(&mut column, 0, face, i, j, k, || features(k)) == 1 {
+                    let [low, high] = at.map_or([0, 2], |[x, y]| {
+                        let shape = self.shapes.of(self.material(Cell::new(face, i, j, k)));
+                        shape.run(x, y).map(|end| (2.0 * end) as i32)
+                    });
+                    if low < high {
+                        solid(Some(2 * k + low), 2 * k + high);
+                    }
+                }
+            }
+            done = Some(high);
+        }
+        if done.is_none_or(|done| done < volume.top) {
+            solid(done.map(|done| 2 * done), 2 * volume.top);
+        }
+        runs
     }
     /// The terrain's own top over base column `(i, j)`: one over its highest
     /// solid cell, caves and overhangs included, edits and features
@@ -1278,10 +1937,19 @@ impl Planet {
         // cliff's voxels are not one column's colour.
         let q = self.grid.volume_point(cell.face, cell.i, cell.j, cell.k, 0);
         let top_height = self.column_height(cell.face, cell.i, cell.j, 0);
-        // Depth counts from the generated top: overhangs and the rock
-        // around caves lie below it.
-        let generated = self.generated_top(cell.face, cell.i, cell.j, 0);
-        let depth = (generated - 1 - cell.k).max(0);
+        let depth = if self.grid.is_smooth() {
+            // A sample near the ground is its surface, however steep.
+            let c = self.volume_column(cell.face, cell.i, cell.j, 0);
+            match self.ground_distance(&c, cell.face, cell.i, cell.j, cell.k, 0) {
+                ..=smooth::SKIN => 0,
+                _ => (c.top - 1 - cell.k).max(0),
+            }
+        } else {
+            // Depth counts from the generated top: overhangs and the rock
+            // around caves lie below it.
+            let generated = self.generated_top(cell.face, cell.i, cell.j, 0);
+            (generated - 1 - cell.k).max(0)
+        };
         let surface = self.field.surface(
             crate::terrain::Column {
                 face: cell.face,
@@ -1295,36 +1963,18 @@ impl Planet {
             .ground_material(q, surface, top_height, depth, slope, cell.k)
             & material::ID
     }
-    /// Exact base-grid ray cast. Stops at the first cell for which `stop`
-    /// returns true given its kind. `max_distance` may be infinite; the ray
-    /// is clipped to the world's shell (or slab and edges on a plane).
-    pub fn raycast_with(
-        &self,
-        origin: DVec3,
-        direction: DVec3,
-        max_distance: f64,
-        stop: impl Fn(u32) -> bool,
-    ) -> Option<RayHit> {
-        let mut column = None;
-        match self.walk_cells(origin, direction, max_distance, |cell| {
-            Some(stop(self.kind_in(&mut column, cell, Matter::All)))
-        }) {
-            Walked::Hit(hit) => Some(hit),
-            Walked::Miss | Walked::Stopped(_) => None,
-        }
-    }
     /// The exact base-grid walk of a ray, clipped to the world's shell (or
     /// slab and edges on a plane): `visit` is given each cell in order and
-    /// says whether the ray hits it (`Some(true)`), passes it
-    /// (`Some(false)`) or cannot tell (`None`, which stops the walk there).
-    /// What [`Self::raycast_with`] walks, over any source of cells (cached
-    /// query bricks: `crate::queries`).
+    /// says what the ray meets there, or cannot tell (`None`, which stops the
+    /// walk there). `max_distance` may be infinite. What [`Self::raycast`]
+    /// walks, over any source of cells (cached query bricks:
+    /// `crate::queries`). It is told how far along the ray enters the cell.
     pub fn walk_cells(
         &self,
         origin: DVec3,
         direction: DVec3,
         max_distance: f64,
-        mut visit: impl FnMut(Cell) -> Option<bool>,
+        mut visit: impl FnMut(Cell, f64) -> Option<Seen>,
     ) -> Walked {
         if self.grid.is_plane() {
             return self.walk_plane(origin, direction, max_distance, visit);
@@ -1349,12 +1999,14 @@ impl Planet {
         let mut previous = cell;
         let mut normal = -d;
         let n = grid.cells();
+        let ol = origin.length();
         for _ in 0..4_000_000 {
             if t > limit {
                 return Walked::Miss;
             }
-            match visit(cell) {
-                Some(true) => {
+            let (mut ground, mut shaped, mut open) = (None, None, None);
+            match visit(cell, t) {
+                Some(Seen::Solid) => {
                     return Walked::Hit(RayHit {
                         cell,
                         previous,
@@ -1362,15 +2014,21 @@ impl Planet {
                         normal,
                     })
                 }
-                Some(false) => {}
+                Some(Seen::Clear) => {}
+                Some(Seen::Open(air)) => open = Some(air),
+                Some(Seen::Shaped(shape)) => shaped = Some(shape),
+                Some(Seen::Ground(corners)) => ground = Some(corners),
                 None => return Walked::Stopped(t),
             }
+            // The cells the ray leaves at once, `[lo, hi)` along each axis:
+            // its own, or the open ones around it.
+            let (lo, hi) = passed(cell, open, n);
             let [fn_, fa, fb] = face_axes(cell.face);
             let mut best = f64::INFINITY;
             let mut step = (0usize, 0i32, DVec3::ZERO);
-            for (axis, (u, index)) in [(fa, cell.i), (fb, cell.j)].into_iter().enumerate() {
-                for (offset, dir) in [(1, 1), (0, -1)] {
-                    let angle = grid.angle(f64::from(index + offset));
+            for (axis, u) in [fa, fb].into_iter().enumerate() {
+                for (wall, dir) in [(hi[axis], 1), (lo[axis], -1)] {
+                    let angle = grid.angle(f64::from(wall));
                     let m = u * angle.cos() - fn_ * angle.sin();
                     let dm = d.dot(m);
                     // Leaving through the upper plane needs dm > 0, lower dm < 0.
@@ -1387,9 +2045,12 @@ impl Planet {
                     }
                 }
             }
-            let r_lo = grid.layer_radius(f64::from(cell.k));
-            let r_hi = r_lo + s;
-            let ol = origin.length();
+            let r_lo = grid.layer_radius(f64::from(lo[2]));
+            let r_hi = match hi[2] {
+                // The sky.
+                i32::MAX => outer.max(ol + limit) + s,
+                top => r_lo + f64::from(top - lo[2]) * s,
+            };
             let c_lo = (ol - r_lo) * (ol + r_lo);
             let disc_lo = b * b - c_lo;
             let mut radial = None;
@@ -1426,11 +2087,37 @@ impl Planet {
             if !best.is_finite() {
                 return Walked::Miss;
             }
+            if let Some(corners) = ground {
+                let span = [t, best.max(t)];
+                if let Some(hit) = self.ground_hit(cell, previous, &corners, origin, d, span) {
+                    return Walked::Hit(hit);
+                }
+            }
+            if let Some(shape) = shaped {
+                let ray = (origin, d, [t, best.max(t)]);
+                if let Some(hit) = self.shape_hit(cell, previous, shape, ray, normal) {
+                    return Walked::Hit(hit);
+                }
+            }
             previous = cell;
             t = best.max(t);
             normal = step.2;
             let (axis, dir, _) = step;
             let mut next = cell;
+            if open.is_some() {
+                // Where it leaves the open cells: on the side it leaves by,
+                // the last of them, the others by its point there.
+                let at = grid.locate(origin + d * t).0;
+                let at = if at.face == cell.face {
+                    [at.i, at.j, at.k]
+                } else {
+                    [cell.i, cell.j, at.k]
+                };
+                let mut last: [i32; 3] = std::array::from_fn(|a| at[a].clamp(lo[a], hi[a] - 1));
+                last[axis] = if dir > 0 { hi[axis] - 1 } else { lo[axis] };
+                next = Cell::new(cell.face, last[0], last[1], last[2]);
+                previous = next;
+            }
             match axis {
                 0 => next.i += dir,
                 1 => next.j += dir,
@@ -1439,11 +2126,113 @@ impl Planet {
             if !(0..n).contains(&next.i) || !(0..n).contains(&next.j) {
                 // Radial layers are shared by all faces; only (face, i, j) change.
                 next = grid.locate(origin + d * (t + eps.max(t * 1e-12))).0;
-                next.k = cell.k;
+                next.k = previous.k;
             }
             cell = next;
         }
         Walked::Miss
+    }
+    /// Where a ray from `origin` along `d`, inside smooth `cell` over the
+    /// distances `span`, meets the surface its `corners` blend to.
+    fn ground_hit(
+        &self,
+        cell: Cell,
+        previous: Cell,
+        corners: &Corners,
+        origin: DVec3,
+        d: DVec3,
+        span: [f64; 2],
+    ) -> Option<RayHit> {
+        let local = |t: f64| {
+            Some(within(
+                cell,
+                self.grid.face_coords(cell.face, origin + d * t)?,
+            ))
+        };
+        let (a, b) = (local(span[0])?, local(span[1])?);
+        let share = smooth::cross(corners, a, b)?;
+        let distance = span[0] + (span[1] - span[0]) * share;
+        let normal = self.outward(cell, smooth::gradient(corners, a.lerp(b, share)));
+        Some(RayHit {
+            cell,
+            previous,
+            distance,
+            normal: normal.unwrap_or(-d),
+        })
+    }
+    /// Where a ray from `origin` along `d`, inside `cell` over the distances
+    /// `span`, meets its block of `shape`; `entered` is the normal of the side
+    /// it came into the cell by.
+    fn shape_hit(
+        &self,
+        cell: Cell,
+        previous: Cell,
+        shape: BlockShape,
+        (origin, d, span): (DVec3, DVec3, [f64; 2]),
+        entered: DVec3,
+    ) -> Option<RayHit> {
+        let local = |t: f64| {
+            Some(within(
+                cell,
+                self.grid.face_coords(cell.face, origin + d * t)?,
+            ))
+        };
+        let entry = shape.enter(local(span[0])?, local(span[1])?)?;
+        let normal = entry.face.and_then(|(axis, up)| {
+            let mut inward = DVec3::ZERO;
+            inward[axis] = if up { 1.0 } else { -1.0 };
+            self.outward(cell, inward)
+        });
+        // On a face inside its cell, what is built there goes over that face.
+        let over = entry.face.and_then(|(axis, up)| self.over(cell, axis, up));
+        let previous = over.unwrap_or(previous);
+        Some(RayHit {
+            cell,
+            previous,
+            distance: span[0] + (span[1] - span[0]) * entry.share,
+            normal: normal.unwrap_or(entered),
+        })
+    }
+    /// The open cell before `cell` for what moves along `axis` (`up` it),
+    /// none across a face's edge.
+    fn over(&self, cell: Cell, axis: usize, up: bool) -> Option<Cell> {
+        let mut at = [cell.i, cell.j, cell.k];
+        at[axis] += if up { -1 } else { 1 };
+        let within = |v: &i32| (0..self.grid.cells()).contains(v);
+        let on_face = self.grid.is_plane() || at[..2].iter().all(within);
+        let next = Cell::new(cell.face, at[0], at[1], at[2]);
+        (on_face && !self.solid(next)).then_some(next)
+    }
+    /// What a ray over solid `matter` finds in `cell`.
+    fn seen(&self, columns: &mut SeenColumns, cell: Cell, matter: Matter) -> Seen {
+        if self.grid.is_smooth() {
+            return Seen::of(self.corners(columns, 0, cell, matter));
+        }
+        if self.clear(columns, 0, cell, matter) {
+            Seen::Clear
+        } else if self.shapes.all_cubes() {
+            Seen::Solid
+        } else {
+            Seen::block(self.shapes.of(self.material(cell)))
+        }
+    }
+    /// A smooth world's distances at the corners of `cell` of `level`. The four columns
+    /// around it are still the next cell's when a walk rises or falls.
+    fn corners(
+        &self,
+        columns: &mut SeenColumns,
+        level: u32,
+        cell: Cell,
+        matter: Matter,
+    ) -> Corners {
+        let samples = smooth::corner_cells(cell);
+        let SeenColumns(columns, nearby) = columns;
+        std::array::from_fn(|c| {
+            let Cell { face, i, j, k } = samples[c];
+            let features = || self.features_on_way(nearby, matter, level, samples[c]);
+            self.distance_given(&mut columns[c & 3], level, face, i, j, k, features)
+                .0
+        })
     }
     /// Cartesian cell walk on a plane grid, clipped to the slab between the
     /// lowest and highest solid layers and to the plane's edges.
@@ -1452,7 +2241,7 @@ impl Planet {
         origin: DVec3,
         direction: DVec3,
         max_distance: f64,
-        mut visit: impl FnMut(Cell) -> Option<bool>,
+        mut visit: impl FnMut(Cell, f64) -> Option<Seen>,
     ) -> Walked {
         let grid = &self.grid;
         let d = direction.normalize();
@@ -1498,14 +2287,16 @@ impl Planet {
                 0
             }
         });
-        let mut next: [f64; 3] = std::array::from_fn(|axis| {
+        // Where the ray leaves layer `index` of an axis.
+        let after = |axis: usize, index: i64| {
             if step[axis] == 0 {
                 f64::INFINITY
             } else {
-                let boundary = idx[axis] as f64 + if step[axis] > 0 { 1.0 } else { 0.0 };
+                let boundary = index as f64 + if step[axis] > 0 { 1.0 } else { 0.0 };
                 (boundary - o[axis]) / v[axis]
             }
-        });
+        };
+        let mut next: [f64; 3] = std::array::from_fn(|axis| after(axis, idx[axis]));
         let delta: [f64; 3] = std::array::from_fn(|axis| {
             if step[axis] == 0 {
                 f64::INFINITY
@@ -1530,8 +2321,9 @@ impl Planet {
                 return Walked::Miss;
             }
             let cell = cell_of(idx);
-            match visit(cell) {
-                Some(true) => {
+            let (mut ground, mut shaped) = (None, None);
+            match visit(cell, t) {
+                Some(Seen::Solid) => {
                     return Walked::Hit(RayHit {
                         cell,
                         previous,
@@ -1539,9 +2331,44 @@ impl Planet {
                         normal,
                     })
                 }
-                Some(false) => {}
+                Some(Seen::Clear) => {}
+                Some(Seen::Open(air)) => {
+                    // To the last of the open cells the ray is in: each axis
+                    // goes on from the wall before it leaves them.
+                    let (low, high) = passed(cell, Some(air), grid.cells());
+                    let wall = |axis: usize| match step[axis] {
+                        0 => f64::INFINITY,
+                        1 => (f64::from(high[axis]) - o[axis]) / v[axis],
+                        _ => (f64::from(low[axis]) - o[axis]) / v[axis],
+                    };
+                    let walls = [wall(0), wall(1), wall(2)];
+                    let leaves = walls[0].min(walls[1]).min(walls[2]).max(t);
+                    let on = at(leaves);
+                    for axis in (0..3).filter(|&axis| step[axis] != 0) {
+                        let (low, high) = (i64::from(low[axis]), i64::from(high[axis]) - 1);
+                        let last = if walls[axis] <= leaves {
+                            if step[axis] > 0 {
+                                high
+                            } else {
+                                low
+                            }
+                        } else {
+                            (on[axis].floor() as i64).clamp(low, high)
+                        };
+                        // Never back: a floor rounded behind the walk.
+                        idx[axis] = if step[axis] > 0 {
+                            last.max(idx[axis])
+                        } else {
+                            last.min(idx[axis])
+                        };
+                        next[axis] = after(axis, idx[axis]);
+                    }
+                }
+                Some(Seen::Shaped(shape)) => shaped = Some(shape),
+                Some(Seen::Ground(corners)) => ground = Some(corners),
                 None => return Walked::Stopped(t),
             }
+            let cell = cell_of(idx);
             let axis = if next[0] <= next[1] && next[0] <= next[2] {
                 0
             } else if next[1] <= next[2] {
@@ -1549,6 +2376,18 @@ impl Planet {
             } else {
                 2
             };
+            if let Some(corners) = ground {
+                let span = [t, next[axis]];
+                if let Some(hit) = self.ground_hit(cell, previous, &corners, origin, d, span) {
+                    return Walked::Hit(hit);
+                }
+            }
+            if let Some(shape) = shaped {
+                let ray = (origin, d, [t, next[axis]]);
+                if let Some(hit) = self.shape_hit(cell, previous, shape, ray, normal) {
+                    return Walked::Hit(hit);
+                }
+            }
             previous = cell;
             t = next[axis];
             next[axis] += delta[axis];
@@ -1562,7 +2401,7 @@ impl Planet {
     }
     /// Ray cast that stops at solid cells (terrain and additions).
     pub fn raycast(&self, origin: DVec3, direction: DVec3, max_distance: f64) -> Option<RayHit> {
-        self.raycast_with(origin, direction, max_distance, |kind| kind == 1)
+        self.raycast_of(origin, direction, max_distance, Matter::All)
     }
     /// [`Self::raycast`] at solid `matter`.
     pub fn raycast_of(
@@ -1572,9 +2411,95 @@ impl Planet {
         max_distance: f64,
         matter: Matter,
     ) -> Option<RayHit> {
-        let mut column = None;
-        match self.walk_cells(origin, direction, max_distance, |cell| {
-            Some(self.kind_in(&mut column, cell, matter) == 1)
+        let mut columns = SeenColumns::default();
+        let mut skips = self.skips();
+        match self.walk_cells(origin, direction, max_distance, |cell, _| {
+            let open = self.open_around(&mut skips, FINEST, cell, matter);
+            Some(open.map_or_else(|| self.seen(&mut columns, cell, matter), Seen::Open))
+        }) {
+            Walked::Hit(hit) => Some(hit),
+            Walked::Miss | Walked::Stopped(_) => None,
+        }
+    }
+    /// [`Self::raycast_of`] for a ray of any length (a shot, a line of sight):
+    /// the exact cell where it ends, but past [`LONG_CELLS`] cells it finds
+    /// its way by the level whose cells are that small a part of the
+    /// distance, as a view from there is drawn. So it may pass what is thinner
+    /// than that (0.4 % of the distance), and costs about the same number of
+    /// cells for each doubling of its length.
+    pub fn long_ray(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        matter: Matter,
+    ) -> Option<RayHit> {
+        let near = self.grid.voxel_size() * LONG_CELLS;
+        let coarsest = self.grid.levels() - 1;
+        let mut skips = self.skips();
+        let mut columns: Vec<SeenColumns> = Vec::new();
+        columns.resize_with(coarsest as usize + 1, SeenColumns::default);
+        // The cell of each level last found to hold something.
+        let mut held: Vec<Option<Cell>> = vec![None; coarsest as usize + 1];
+        match self.walk_cells(origin, direction, max_distance, |cell, t| {
+            let wide = ((t / near).max(1.0).log2() as u32).min(coarsest);
+            let open = self.open_around(&mut skips, FINEST.max(wide + 1), cell, matter);
+            if let Some(open) = open {
+                return Some(Seen::Open(open));
+            }
+            for level in (1..=wide).rev() {
+                let around =
+                    Cell::new(cell.face, cell.i >> level, cell.j >> level, cell.k >> level);
+                let at = level as usize;
+                if held[at] == Some(around) {
+                    continue;
+                }
+                // A cell of air over it as well: a crest the level leaves out
+                // is lower than that.
+                let under = Cell {
+                    k: around.k - 1,
+                    ..around
+                };
+                if self.clear(&mut columns[at], level, around, matter)
+                    && self.clear(&mut columns[at], level, under, matter)
+                {
+                    let low = around.k << level;
+                    return Some(Seen::Open(Open {
+                        level,
+                        layers: [low, low + (1 << level)],
+                    }));
+                }
+                held[at] = Some(around);
+            }
+            Some(self.seen(&mut columns[0], cell, matter))
+        }) {
+            Walked::Hit(hit) => Some(hit),
+            Walked::Miss | Walked::Stopped(_) => None,
+        }
+    }
+    /// Whether nothing of `matter` shows in `cell` of `level`.
+    fn clear(&self, columns: &mut SeenColumns, level: u32, cell: Cell, matter: Matter) -> bool {
+        if self.grid.is_smooth() {
+            let corners = self.corners(columns, level, cell, matter);
+            return corners.iter().all(|&c| c < 0);
+        }
+        let Cell { face, i, j, k } = cell;
+        let SeenColumns([column, ..], nearby) = columns;
+        let features = || self.features_on_way(nearby, matter, level, cell);
+        self.kind_given(column, level, face, i, j, k, features) != 1
+    }
+    /// [`Self::raycast_of`] through every cell on its way.
+    #[cfg(test)]
+    pub(crate) fn raycast_cell_by_cell(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        matter: Matter,
+    ) -> Option<RayHit> {
+        let mut columns = SeenColumns::default();
+        match self.walk_cells(origin, direction, max_distance, |cell, _| {
+            Some(self.seen(&mut columns, cell, matter))
         }) {
             Walked::Hit(hit) => Some(hit),
             Walked::Miss | Walked::Stopped(_) => None,
@@ -1602,15 +2527,9 @@ impl Planet {
         let (mut hit, mut previous) = (g.locate(at + half).0, g.locate(at - half).0);
         if level == 0 {
             hit = cell;
-            if let Some(code) = entered {
-                let step = if code & 1 == 1 { -1 } else { 1 };
-                let mut before = [cell.i, cell.j, cell.k];
-                before[(code >> 1) as usize] += step;
-                // Across a face edge the walk's neighbour is on another face.
-                if (0..2).all(|a| (0..g.cells()).contains(&before[a])) || g.is_plane() {
-                    previous = Cell::new(cell.face, before[0], before[1], before[2]);
-                }
-            }
+            // Across a face edge the walk's neighbour is on another face.
+            let over = |code: u32| self.over(cell, (code >> 1) as usize, code & 1 == 1);
+            previous = entered.and_then(over).unwrap_or(previous);
         }
         RayHit {
             cell: hit,
@@ -1635,11 +2554,36 @@ impl Planet {
     pub fn surface_point_of(&self, p: DVec3, clearance: f64, matter: Matter) -> DVec3 {
         let g = &self.grid;
         let (cell, _) = g.locate(g.at_radial(p, g.radius()));
-        let (face, i, j) = (cell.face, cell.i, cell.j);
-        let mut column = None;
-        // Fills the column's height and brushes.
-        self.kind_in(&mut column, Cell::new(face, i, j, 0), matter);
-        let c = column.as_ref().expect("filled above");
+        if g.is_smooth() {
+            // The highest ground of the cell's four samples, then the
+            // surface between them under `p`.
+            let top = (0..4)
+                .map(|c| self.solid_top(cell.face, cell.i + (c & 1), cell.j + (c >> 1), matter))
+                .max()
+                .expect("four samples");
+            let above = g.layer_radius(f64::from(top + 1));
+            let from = g.at_radial(p, above);
+            let height = self
+                .raycast_of(from, -g.up(from), f64::INFINITY, matter)
+                .map_or(above, |hit| above - hit.distance);
+            return g.at_radial(p, height + clearance);
+        }
+        let top = self.solid_top(cell.face, cell.i, cell.j, matter);
+        g.at_radial(p, g.layer_radius(f64::from(top)) + clearance)
+    }
+    /// One over the highest layer of base column `(i, j)` that can be solid:
+    /// its generated `top`, the features over it, an Add brush or a baked
+    /// solid cell.
+    fn solid_ceiling(
+        &self,
+        column: &mut Option<RayColumn>,
+        face: u8,
+        i: i32,
+        j: i32,
+        top: i32,
+        matter: Matter,
+    ) -> i32 {
+        let c = self.ray_column(column, 0, face, i, j);
         let added = c
             .large
             .iter()
@@ -1653,34 +2597,23 @@ impl Planet {
             .baked
             .solid_top(face, 0, i, j)
             .unwrap_or(i32::MIN);
-        let mut k = (self.generated_top(face, i, j, 0) + self.features_above_of(matter))
-            .max(added)
-            .max(baked);
+        (top + self.features_above_of(matter)).max(added).max(baked)
+    }
+    /// One over the highest solid base cell of column `(i, j)`.
+    fn solid_top(&self, face: u8, i: i32, j: i32, matter: Matter) -> i32 {
+        let g = &self.grid;
+        let mut column = None;
+        let top = self.generated_top(face, i, j, 0);
+        let mut k = self.solid_ceiling(&mut column, face, i, j, top, matter);
         let floor = ((self.inner_radius() - g.radius()) / g.voxel_size()).floor() as i32;
         while k > floor && self.kind_in(&mut column, Cell::new(face, i, j, k - 1), matter) != 1 {
             k -= 1;
         }
-        g.at_radial(p, g.layer_radius(f64::from(k)) + clearance)
-    }
-    /// Distance from `eye` to the nearest possible solid cell, conservative.
-    pub fn air_clearance(&self, eye: DVec3) -> f64 {
-        let r = self.grid.radial(eye);
-        let above_outer = r - self.outer_radius();
-        if above_outer > 0.0 {
-            return above_outer;
-        }
-        let (cell, _) = self.grid.locate(eye);
-        let top = self.column_top(cell.face, cell.i, cell.j, 0);
-        let ground = (f64::from(cell.k - top - self.features_above()) * self.grid.voxel_size()
-            - self.overhang_height())
-        .max(0.0);
-        // Additions stand above the generated ground: a near plane a
-        // quarter of the height over it clipped a wall built beside the eye.
-        self.addition_clearance(eye, cell, ground)
+        k
     }
     /// `limit`, or less where an addition (an Add brush or a baked solid
     /// cell) may lie within `limit` of `eye`, conservatively.
-    fn addition_clearance(&self, eye: DVec3, cell: Cell, limit: f64) -> f64 {
+    pub(crate) fn addition_clearance(&self, eye: DVec3, cell: Cell, limit: f64) -> f64 {
         let g = &self.grid;
         if limit <= 0.0 || self.edit_top < g.radial(eye) - limit {
             return limit;
@@ -1754,63 +2687,268 @@ impl Planet {
         }
         clearance
     }
-    /// Height of `eye` above the ground directly below it, along the local
-    /// vertical: the generated ground's top over open terrain, and the floor
-    /// of the hollow below the eye in the air of a pit, tunnel or cave under
-    /// that top (negative when buried in solid rock). Unlike
-    /// [`Self::air_clearance`] this is not a bound on the distance to all
-    /// terrain: it is the altitude a camera or vehicle moves by.
-    ///
-    /// The hollow's floor is found by a walk down the column whose stride
-    /// grows with the distance walked (a step per 1/16 of it, so about a
-    /// hundred cells to 400 m), refined to the exact air-to-solid layer;
-    /// a solid slab thinner than the stride there can be stepped over.
-    pub fn ground_height(&self, eye: DVec3) -> f64 {
-        self.ground_height_of(eye, Matter::All)
-    }
-    /// [`Self::ground_height`] over the solid `matter`.
-    pub fn ground_height_of(&self, eye: DVec3, matter: Matter) -> f64 {
+    /// The floor below known-air layer `air` of base column `(i, j)`,
+    /// starting at the probe `k` below it (`k < air`), as a height above
+    /// it: a walk down whose stride grows with the distance walked (a step
+    /// per 1/16 of it, so about a hundred cells to 400 m), refined to the
+    /// exact air-to-solid layer. A solid slab thinner than the stride there
+    /// can be stepped over (a cave roof or floor, a floating block).
+    fn ground_below(
+        &self,
+        start: Cell,
+        air: i32,
+        height: f64,
+        matter: Matter,
+        column: &mut Option<RayColumn>,
+    ) -> f64 {
         const REACH: i32 = 4096;
         let g = &self.grid;
-        let (cell, _) = g.locate(eye);
-        // The generated top: overhang lips and cave mouths included.
-        let top = self.generated_top(cell.face, cell.i, cell.j, 0);
-        let height = g.height(eye);
-        let mut column = None;
+        let s = g.voxel_size();
+        let floor = ((self.inner_radius() - g.radius()) / s).floor() as i32;
+        let (face, i, j) = (start.face, start.i, start.j);
+        let mut k = start.k;
         let solid = |column: &mut Option<RayColumn>, k: i32| {
-            self.kind_in(column, Cell::new(cell.face, cell.i, cell.j, k), matter) == 1
+            self.kind_in(column, Cell::new(face, i, j, k), matter) == 1
         };
-        if cell.k >= top {
-            // Over the terrain: features may stand on it.
-            let mut k = (top + self.features_above_of(matter)).min(cell.k);
-            while k > top && !solid(&mut column, k - 1) {
-                k -= 1;
-            }
-            return height - f64::from(k) * g.voxel_size();
-        }
-        if solid(&mut column, cell.k) {
-            return height - f64::from(top) * g.voxel_size();
-        }
-        let floor = ((self.inner_radius() - g.radius()) / g.voxel_size()).floor() as i32;
-        let (mut air, mut k) = (cell.k, cell.k - 1);
-        while k > floor && cell.k - k <= REACH {
-            if solid(&mut column, k) {
+        let mut air = air;
+        let start_air = air;
+        while k > floor && start_air - k <= REACH {
+            if solid(column, k) {
                 // Air at `air`, solid at `k`: the topmost solid layer between.
                 let mut lo = k;
                 while air - lo > 1 {
                     let mid = (air + lo) / 2;
-                    if solid(&mut column, mid) {
+                    if solid(column, mid) {
                         lo = mid;
                     } else {
                         air = mid;
                     }
                 }
-                return height - f64::from(lo + 1) * g.voxel_size();
+                return height - f64::from(lo + 1) * s;
             }
             air = k;
-            k -= 1 + (cell.k - k) / 16;
+            k -= 1 + (start_air - k) / 16;
         }
-        height - f64::from(air) * g.voxel_size()
+        height - f64::from(air) * s
+    }
+    /// Height of `eye` above the ground directly below it, along the local
+    /// vertical: the surface as edited over open terrain, the floor of the
+    /// hollow below the eye in the air of a pit, tunnel or cave, and
+    /// additions standing above either (negative when buried in solid
+    /// rock). Unlike [`Self::eye_clearance`] this is not a bound on the
+    /// distance to all terrain: it is the altitude a camera or vehicle
+    /// moves by.
+    ///
+    /// A dug surface is found whether the eye is inside the hollow or above
+    /// its old, generated top. The floor is found by a walk down the column
+    /// whose stride grows with the distance walked (a step per 1/16 of it,
+    /// so about a hundred cells to 400 m), refined to the exact
+    /// air-to-solid layer; a solid slab thinner than the stride there can be
+    /// stepped over.
+    pub fn ground_height(&self, eye: DVec3) -> f64 {
+        self.ground_height_of(eye, Matter::All)
+    }
+    /// [`Self::ground_height`] over the solid `matter`.
+    pub fn ground_height_of(&self, eye: DVec3, matter: Matter) -> f64 {
+        let g = &self.grid;
+        let (cell, _) = g.locate(eye);
+        let (face, i, j) = (cell.face, cell.i, cell.j);
+        // The generated top: overhang lips and cave mouths included.
+        let top = self.generated_top(face, i, j, 0);
+        let height = g.height(eye);
+        let s = g.voxel_size();
+        let mut column = None;
+        let solid = |column: &mut Option<RayColumn>, k: i32| {
+            self.kind_in(column, Cell::new(face, i, j, k), matter) == 1
+        };
+        if cell.k >= top {
+            // At or over the generated top: features and additions may
+            // stand on it, and a dig may have taken the surface away.
+            let ceiling = self.solid_ceiling(&mut column, face, i, j, top, matter);
+            let mut k = ceiling.min(cell.k);
+            while k > top && !solid(&mut column, k - 1) {
+                k -= 1;
+            }
+            if k > top {
+                return height - f64::from(k) * s;
+            }
+            // No solid above the generated top. The surface itself may be
+            // edited: a dig leaves air where the generated top's cell was.
+            if solid(&mut column, top - 1) {
+                return height - f64::from(top) * s;
+            }
+            return self.ground_below(
+                Cell::new(face, i, j, top - 2),
+                top - 1,
+                height,
+                matter,
+                &mut column,
+            );
+        }
+        if solid(&mut column, cell.k) {
+            return height - f64::from(top) * s;
+        }
+        self.ground_below(
+            Cell::new(face, i, j, cell.k - 1),
+            cell.k,
+            height,
+            matter,
+            &mut column,
+        )
+    }
+    /// The normal of the ground's surface at `point`, edits included: out of
+    /// the solid, in the world. Unlike [`Self::material_slope`] (the
+    /// generated heightfield's slope) a dug pit, a built wall, a cave and a
+    /// feature all shape it. Zero where there is no surface near (inside
+    /// solid rock, in open air).
+    ///
+    /// In a smooth world it is the distance's difference half a cell each
+    /// way, as the ground is shaded. In a block world, whose faces have only
+    /// their own normals ([`RayHit::normal`]), it is that of the surface the
+    /// blocks approximate: the gradient of their density, each solid cell's
+    /// centre weighted by a quadratic B-spline over the 3x3x3 cells around
+    /// `point`. It is the face's own where the ground is flat and rounds
+    /// edges, steps and corners over about a cell.
+    pub fn smooth_normal(&self, point: DVec3) -> DVec3 {
+        self.smooth_normal_of(point, Matter::All)
+    }
+    /// [`Self::smooth_normal`] over the solid `matter`.
+    pub fn smooth_normal_of(&self, point: DVec3, matter: Matter) -> DVec3 {
+        let (cell, at) = self.grid.locate(point);
+        let gradient = if self.grid.is_smooth() {
+            self.distance_gradient(cell, at, matter)
+        } else {
+            self.density_gradient(cell, at, matter)
+        };
+        self.outward(cell, gradient).unwrap_or(DVec3::ZERO)
+    }
+    /// Gradient, per cell along the axes of `cell`'s face, of a smooth
+    /// world's distance at grid coordinates `at`: its difference half a cell
+    /// each way (one way at the face's edge, where the samples end).
+    fn distance_gradient(&self, cell: Cell, at: [f64; 3], matter: Matter) -> DVec3 {
+        let n = f64::from(self.grid.cells());
+        let mut columns: [SeenColumns; 5] = Default::default();
+        DVec3::from_array(std::array::from_fn(|axis| {
+            let side = |way: f64| {
+                let mut p = at;
+                p[axis] += way;
+                if axis < 2 {
+                    p[axis] = p[axis].clamp(0.0, n);
+                }
+                p
+            };
+            let ends = [side(-0.5), side(0.5)];
+            let values = [0, 1].map(|end| {
+                let p = ends[end];
+                let low = |v: f64, last: f64| v.floor().min(last) as i32;
+                let c = Cell::new(
+                    cell.face,
+                    low(p[0], n - 1.0),
+                    low(p[1], n - 1.0),
+                    low(p[2], f64::MAX),
+                );
+                // Up and down keep to the columns of the point's own cell.
+                let columns = &mut columns[if axis == 2 { 4 } else { axis * 2 + end }];
+                let corners = self.corners(columns, 0, c, matter);
+                let own = DVec3::from_array(p) - DVec3::new(c.i.into(), c.j.into(), c.k.into());
+                smooth::blend(&corners, own)
+            });
+            (values[1] - values[0]) / (ends[1][axis] - ends[0][axis])
+        }))
+    }
+    /// Gradient, per cell along the axes of `cell`'s face, of the density of
+    /// a block world's solid cells at grid coordinates `at` in `cell`.
+    fn density_gradient(&self, cell: Cell, at: [f64; 3], matter: Matter) -> DVec3 {
+        let base = [cell.i, cell.j, cell.k];
+        let [wx, wy, wz] = [0, 1, 2].map(|axis| {
+            [-1, 0, 1].map(|n| spline_weights(at[axis] - (f64::from(base[axis] + n) + 0.5)))
+        });
+        let mut gradient = DVec3::ZERO;
+        for (i, x) in (cell.i - 1..).zip(wx) {
+            for (j, y) in (cell.j - 1..).zip(wy) {
+                let mut column = None;
+                for (k, z) in (cell.k - 1..).zip(wz) {
+                    if self.kind_near(&mut column, cell.face, i, j, k, matter) == 1 {
+                        gradient += DVec3::new(x.1 * y.0 * z.0, x.0 * y.1 * z.0, x.0 * y.0 * z.1);
+                    }
+                }
+            }
+        }
+        gradient
+    }
+    /// The way out of the solid whose density or distance grows by
+    /// `gradient` per cell along the axes of `cell`: a covector, to the world
+    /// by the cell frame's inverse transposed (a planet's cells are skewed
+    /// towards its cube's corners). `None` where it is flat.
+    fn outward(&self, cell: Cell, gradient: DVec3) -> Option<DVec3> {
+        let [i0, i1, i2] = self.cell_frame_rows(cell);
+        let out = -(gradient.x * i0 + gradient.y * i1 + gradient.z * i2);
+        (gradient.length_squared() > 1e-12)
+            .then(|| out.try_normalize())
+            .flatten()
+    }
+    /// The rows of the inverse of base cell `cell`'s frame: the mapping from
+    /// cell coordinates (i, j, k) to the world (`chunk_draw.wgsl`'s
+    /// `cell_frame` at an exact level). Its inverse transposed maps a
+    /// cell-space gradient to the world.
+    fn cell_frame_rows(&self, cell: Cell) -> [DVec3; 3] {
+        let g = &self.grid;
+        let [n, a, b] = face_axes(cell.face);
+        let s = g.voxel_size();
+        if g.is_plane() {
+            return [a / s, b / s, n / s];
+        }
+        let u = g.angle(f64::from(cell.i) + 0.5).tan();
+        let v = g.angle(f64::from(cell.j) + 0.5).tan();
+        let w = n + a * u + b * v;
+        let len = w.length();
+        let dir = w / len;
+        let delta = g.delta();
+        let radius = g.layer_radius(f64::from(cell.k) + 0.5);
+        let mx = (a - dir * dir.dot(a)) * (radius * (1.0 + u * u) * delta / len);
+        let my = (b - dir * dir.dot(b)) * (radius * (1.0 + v * v) * delta / len);
+        let mz = dir * s;
+        let det = mx.dot(my.cross(mz));
+        [my.cross(mz) / det, mz.cross(mx) / det, mx.cross(my) / det]
+    }
+    /// Canonical kind of base cell `(face, i, j, k)`, across a face edge
+    /// resolving the cell holding the extended cell's centre: the same cell
+    /// the walk's neighbour is.
+    fn kind_near(
+        &self,
+        column: &mut Option<RayColumn>,
+        face: u8,
+        i: i32,
+        j: i32,
+        k: i32,
+        matter: Matter,
+    ) -> u32 {
+        let g = &self.grid;
+        if g.is_plane() || ((0..g.cells()).contains(&i) && (0..g.cells()).contains(&j)) {
+            return self.kind_at(column, 0, face, i, j, k, matter);
+        }
+        let centre = g.position(
+            face,
+            [f64::from(i) + 0.5, f64::from(j) + 0.5, f64::from(k) + 0.5],
+        );
+        let (cell, _) = g.locate(centre);
+        self.kind_at(column, 0, cell.face, cell.i, cell.j, cell.k, matter)
+    }
+}
+
+/// The quadratic B-spline kernel at distance `x` (cells): its value and
+/// slope. It spans three cells, so a point in a cell meets exactly that cell
+/// and its neighbours, and its sum over a lattice is 1 (a flat face keeps
+/// its normal), with a continuous slope.
+fn spline_weights(x: f64) -> (f64, f64) {
+    let a = x.abs();
+    if a < 0.5 {
+        (0.75 - a * a, -2.0 * x)
+    } else if a < 1.5 {
+        let u = 1.5 - a;
+        (0.5 * u * u, -x.signum() * u)
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -1821,6 +2959,130 @@ mod tests {
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
+    }
+
+    /// A column's runs are its solid cells, whatever made them: the natural
+    /// ground with its caves, brushes still recent, baked or large.
+    #[test]
+    fn solid_runs_are_the_solid_cells() {
+        for surface in [Surface::Blocks, Surface::Smooth] {
+            let recipe = PlanetRecipe {
+                surface,
+                ..PlanetRecipe::default()
+            };
+            runs_are_the_solid_cells(Planet::new(recipe.clone()).unwrap(), Matter::Ground);
+            // A forest, dug into as the ground is.
+            let features =
+                crate::feature_recipe::FeatureRecipe::earth().grow(recipe.voxel_size_m, 7);
+            let forest = Planet::new(PlanetRecipe { features, ..recipe }).unwrap();
+            runs_are_the_solid_cells(forest, Matter::All);
+        }
+    }
+
+    /// A slab's column ends half a cell up, a stair's where it is asked, and
+    /// under a slab hung from a block there is room.
+    #[test]
+    fn solid_halves_follow_the_blocks_shapes() {
+        let mut planet = planet();
+        let (slab, stairs, hung) = (100, 101, 102);
+        planet.set_shapes(BlockShapes::new([
+            (slab, BlockShape::SLAB),
+            (stairs, BlockShape::STAIRS),
+            (hung, BlockShape::SLAB.flipped()),
+        ]));
+        let (face, middle) = (2, planet.grid().cells() / 2);
+        let top = planet.generated_top(face, middle, middle, 0) + 40;
+        for (up, material) in [(0, slab), (2, stairs), (4, hung), (5, material::STONE)] {
+            let at = Cell::new(face, middle, middle, top + up);
+            planet
+                .apply(Brush {
+                    center: planet.grid().cell_center(at).to_array(),
+                    radius: planet.grid().voxel_size() * 0.5,
+                    shape: BrushShape::Cube,
+                    op: BrushOp::Add,
+                    material,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        let column = Cell::new(face, middle, middle, 0);
+        for (x, step) in [(0.2, 1), (0.8, 2)] {
+            let runs = planet.solid_halves_with(&Standing::default(), column, [x, 0.3]);
+            let above: Vec<_> = runs
+                .iter()
+                .filter_map(|(bottom, end)| Some((bottom.as_ref()? - 2 * top, end - 2 * top)))
+                .filter(|(bottom, _)| *bottom >= 0)
+                .collect();
+            assert_eq!(above, [(0, 1), (4, 4 + step), (9, 12)]);
+        }
+    }
+
+    fn runs_are_the_solid_cells(mut planet: Planet, matter: Matter) {
+        let (voxel, face) = (planet.grid().voxel_size(), 2u8);
+        let middle = planet.grid().cells() / 2;
+        let top = planet.generated_top(face, middle, middle, 0);
+        // More brushes than stay recent, over and under the ground, small
+        // and larger than what bakes into cells.
+        let mut rng = 1u32;
+        let mut random = |n: i32| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as i32 % (2 * n + 1) - n
+        };
+        for n in 0..RECENT_BRUSHES as i32 * 2 {
+            let at = Cell::new(
+                face,
+                middle + random(20),
+                middle + random(20),
+                top + random(60),
+            );
+            planet
+                .apply(Brush {
+                    center: planet.grid().cell_center(at).to_array(),
+                    radius: voxel
+                        * if n % 40 == 0 {
+                            40.0
+                        } else {
+                            f64::from(2 + n % 9)
+                        },
+                    shape: if n % 3 == 0 {
+                        BrushShape::Cube
+                    } else {
+                        BrushShape::Sphere
+                    },
+                    op: if n % 2 == 0 {
+                        BrushOp::Remove
+                    } else {
+                        BrushOp::Add
+                    },
+                    material: material::STONE,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        let mut split = 0;
+        let near = |v: i32| [v - 30, v + 31];
+        let (standing, layers) = match matter {
+            Matter::Ground => (Standing::default(), 400),
+            Matter::All => (planet.standing(face, near(middle), near(middle)), 150),
+        };
+        assert_eq!(standing.0.is_empty(), matter == Matter::Ground);
+        for (di, dj) in (0..400).map(|n| (n % 20 * 3 - 30, n / 20 * 3 - 30)) {
+            let (i, j) = (middle + di, middle + dj);
+            let runs = planet.solid_runs_with(&standing, face, i, j);
+            split += usize::from(runs.len() > 1);
+            assert!(runs.windows(2).all(|w| Some(w[0].1) < w[1].0), "{runs:?}");
+            for k in top - layers..top + layers {
+                let in_run = runs
+                    .iter()
+                    .any(|&(low, high)| low.is_none_or(|low| low <= k) && k < high);
+                let solid = planet.solid_of(Cell::new(face, i, j, k), matter);
+                assert_eq!(
+                    in_run, solid,
+                    "column {i} {j}, layer {k}, top {top}: {runs:?}"
+                );
+            }
+        }
+        assert!(split > 50, "only {split} columns had more than one run");
     }
 
     /// Over a feature (a tree on Earth), every query of all matter stops at
@@ -1835,8 +3097,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let (g, face) = (planet.grid(), 2u8);
-        let c0 = g.cells() / 2;
+        let g = planet.grid();
         let top = |f: u8, i: i32, j: i32| {
             features::ground(
                 g,
@@ -1850,15 +3111,23 @@ mod tests {
         };
         let mut cache = crate::features::PlacementCache::default();
         let mut eval = FeatureEval::new(&*planet.features, g, planet.field(), &top, &mut cache);
-        // A feature's solid cell over the terrain, in the column of its anchor.
-        let (cell, ground) = (0..planet.features.spawns.len())
-            .flat_map(|s| eval.placements_near(s, face, [c0, c0 + 4000], [c0, c0 + 4000]))
-            .find_map(|p| {
+        // A feature's solid cell over the terrain, in the column of its
+        // anchor, wherever on the planet one grows.
+        let mut spots = terrain::Spots::new(g, 40, 40, 3);
+        let kinds = planet.features.spawns.len();
+        let (face, cell, ground) = (0..40)
+            .map(|_| spots.column())
+            .flat_map(|(f, i, j)| (0..kinds).map(move |s| (s, f, i, j)))
+            .flat_map(|(s, f, i, j)| {
+                let near = eval.placements_near(s, f, [i, i + 1000], [j, j + 1000]);
+                near.into_iter().map(move |p| (f, p))
+            })
+            .find_map(|(face, p)| {
                 let ground = planet.terrain_top(face, p.i, p.j);
                 (ground..ground + 400)
                     .map(|k| Cell::new(face, p.i, p.j, k))
                     .find(|c| matches!(planet.features_at(0, face, c.i, c.j, c.k), Some(Some(_))))
-                    .map(|c| (c, ground))
+                    .map(|c| (face, c, ground))
             })
             .expect("a feature over the terrain");
         assert!(
@@ -1991,7 +3260,10 @@ mod tests {
                     "{dir} {h}: {measured}"
                 );
                 // A conservative clearance never exceeds it.
-                assert!(p.air_clearance(eye) <= measured + p.grid().voxel_size());
+                assert!(
+                    p.eye_clearance(eye, crate::eye::Made::Wait).metres
+                        <= measured + p.grid().voxel_size()
+                );
             }
         }
     }
@@ -2091,12 +3363,12 @@ mod tests {
     /// edited: inside a dig, over its floor; additions count only where
     /// they are.
     #[test]
-    fn air_clearance_counts_additions() {
+    fn eye_clearance_counts_additions() {
         let mut p = heightfield(PlanetRecipe::default());
         let g = *p.grid();
         let up = DVec3::new(-0.3, 1.0, 0.4).normalize();
         let eye = p.surface_point(up, 40.0);
-        assert!(p.air_clearance(eye) > 30.0);
+        assert!(p.eye_clearance(eye, crate::eye::Made::Wait).metres > 30.0);
         let side = up.any_orthonormal_vector();
         let wall = eye + side * 8.0;
         p.apply(Brush {
@@ -2108,7 +3380,7 @@ mod tests {
             height: 0.0,
         })
         .unwrap();
-        let near = p.air_clearance(eye);
+        let near = p.eye_clearance(eye, crate::eye::Made::Wait).metres;
         assert!(near <= 2.0 + 1e-9, "a ball 2 m away: {near} m");
         // Sealed into the store, small additions still count.
         let mut q = heightfield(PlanetRecipe::default());
@@ -2125,9 +3397,46 @@ mod tests {
             .unwrap();
         }
         assert!(q.edits().sealed_len() > 0);
-        let near = q.air_clearance(eye);
+        let near = q.eye_clearance(eye, crate::eye::Made::Wait).metres;
         assert!(near <= 8.0, "a sealed column 8 m away: {near} m");
         let _ = g;
+    }
+
+    /// Beside a slope the ground comes nearer than the ground below: the
+    /// clearance is no more than the distance to a solid cell up the slope.
+    #[test]
+    fn eye_clearance_sees_the_ground_beside_it() {
+        let p = Planet::new(PlanetRecipe {
+            radius_m: 1_737_000.0,
+            terrain: crate::layers::TerrainLayers::moon().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let g = *p.grid();
+        let (mut steep, mut worst) = (0, 0.0f64);
+        for n in 0..4000 {
+            let (z, a) = (
+                1.0 - (f64::from(n) + 0.5) / 2000.0,
+                f64::from(n) * 2.399_963,
+            );
+            let s = (1.0 - z * z).sqrt();
+            let up = DVec3::new(s * a.cos(), z, s * a.sin());
+            let side = up.any_orthonormal_vector();
+            let foot = p.surface_point(up, 0.0);
+            let beside = p.surface_point(foot + side * 20.0, 0.0);
+            if g.height(beside) - g.height(foot) < 20.0 {
+                continue;
+            }
+            steep += 1;
+            let eye = foot + up * (g.height(beside) - g.height(foot));
+            worst = worst
+                .max(p.eye_clearance(eye, crate::eye::Made::Wait).metres / eye.distance(beside));
+        }
+        assert!(steep >= 5, "{steep} steep places");
+        assert!(
+            worst <= 1.2,
+            "clearance {worst} times the distance to the slope"
+        );
     }
 
     /// In a dug pit the camera's altitude is its height above the pit's
@@ -2163,6 +3472,107 @@ mod tests {
         assert!((p.ground_height(open) - 3.0).abs() < 0.2);
         let buried = p.surface_point((up + side * 0.001).normalize(), -5.0);
         assert!(p.ground_height(buried) < -4.0);
+    }
+
+    /// From above a dig, the ground is the pit's floor, not the old
+    /// generated surface (`#2356`): recent, and once sealed.
+    #[test]
+    fn ground_height_from_above_a_dig_is_height_above_its_floor() {
+        let mut p = heightfield(PlanetRecipe::default());
+        let g = *p.grid();
+        let up = DVec3::new(0.2, 1.0, -0.1).normalize();
+        let ground = p.surface_point(up, 0.0);
+        // A flat-bottomed pit 4 m deep, 12 m across, under the eye.
+        let floor = g.radial(ground) - 4.0;
+        p.apply(Brush {
+            center: g.at_radial(up, floor + 2.0).to_array(),
+            radius: 6.0,
+            shape: BrushShape::Cube,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 2.0,
+        })
+        .unwrap();
+        let eye = g.at_radial(up, g.radial(ground) + 10.0);
+        let want = {
+            let floor = p.surface_point_of(eye, 0.0, Matter::Ground);
+            g.radial(eye) - g.radial(floor)
+        };
+        assert!(want > 13.0, "{want} m above the pit's floor");
+        let h = p.ground_height_of(eye, Matter::Ground);
+        assert!(
+            (h - want).abs() <= g.voxel_size() * 1.01,
+            "recent dig: {h} against {want}"
+        );
+        p.seal_all().unwrap();
+        assert!(p.edits().sealed_len() > 0);
+        let h = p.ground_height_of(eye, Matter::Ground);
+        assert!(
+            (h - want).abs() <= g.voxel_size() * 1.01,
+            "sealed dig: {h} against {want}"
+        );
+    }
+
+    /// The smooth CPU normal reads the cells as edited: flat ground's
+    /// vertical beside a fresh pit leans into the pit (`#2356`).
+    #[test]
+    fn smooth_normal_sees_a_dug_pit() {
+        let mut p = Planet::new(PlanetRecipe {
+            shape: Shape::Plane,
+            plane_size_m: 128.0,
+            terrain: crate::layers::TerrainLayers::flat_at(3.3).source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let ground = p.surface_point(DVec3::ZERO, 0.0);
+        let point = DVec3::new(-0.05, ground.y, 0.0);
+        let before = p.smooth_normal(point);
+        assert!((before - DVec3::Y).length() < 0.05, "flat ground: {before}");
+        let floor = ground.y - 4.0;
+        p.apply(Brush {
+            center: DVec3::new(4.0, floor + 2.0, 0.0).to_array(),
+            radius: 4.0,
+            shape: BrushShape::Cube,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 2.0,
+        })
+        .unwrap();
+        let after = p.smooth_normal(point);
+        assert!((after.length() - 1.0).abs() < 1e-9, "{after}");
+        assert!(after.y > 0.5, "{after}");
+        assert!(after.x > 0.05, "the normal leans into the pit: {after}");
+        assert!((after - before).length() > 0.1, "{before} -> {after}");
+    }
+
+    /// The smooth normal on the planet's curved cells reads a dig beside
+    /// the point and maps it to world axes through the cell frame.
+    #[test]
+    fn smooth_normal_on_a_planet_sees_a_dig() {
+        let mut p = heightfield(PlanetRecipe::default());
+        let g = *p.grid();
+        let up = DVec3::new(0.2, 1.0, -0.1).normalize();
+        let ground = p.surface_point(up, 0.0);
+        let side = up.any_orthonormal_vector();
+        let point = ground + side * 0.05;
+        let before = p.smooth_normal_of(point, Matter::Ground);
+        assert!((before.length() - 1.0).abs() < 1e-9, "normal: {before}");
+        let floor = g.radial(ground) - 4.0;
+        p.apply(Brush {
+            center: (g.at_radial(up, floor + 2.0) + side * 4.0).to_array(),
+            radius: 4.0,
+            shape: BrushShape::Cube,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 2.0,
+        })
+        .unwrap();
+        let after = p.smooth_normal_of(point, Matter::Ground);
+        assert!((after.length() - 1.0).abs() < 1e-9, "normal: {after}");
+        assert!(
+            after.dot(side) > before.dot(side) + 0.1,
+            "leaning into the dig: {before} -> {after}"
+        );
     }
 
     #[test]
@@ -2340,7 +3750,7 @@ mod tests {
             for j in j0..j0 + 40 {
                 for k in top - 24..top + 16 {
                     let kind = p.generated_kind(face, i, j, k, 0);
-                    let center = [center_half(i, 0), center_half(j, 0), center_half(k, 0)];
+                    let center = [i, j, k].map(|v| p.grid.sample_half(v, 0));
                     let expected = apply(
                         faces.iter().copied(),
                         center,
@@ -2413,11 +3823,7 @@ mod tests {
         for i in ci - reach..=ci + reach {
             for j in cj - reach..=cj + reach {
                 for k in ck - reach..=ck + reach {
-                    let center = [
-                        center_half(i, level),
-                        center_half(j, level),
-                        center_half(k, level),
-                    ];
+                    let center = [i, j, k].map(|v| p.grid.sample_half(v, level));
                     let point = || g.volume_point(face, i, j, k, level);
                     let natural = unedited.sample_kind(level, face, i, j, k);
                     let want = apply(faces.iter().copied(), center, point, natural.0, natural.1);

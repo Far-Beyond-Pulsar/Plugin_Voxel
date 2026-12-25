@@ -61,6 +61,11 @@ use serde::{Deserialize, Serialize};
 /// Most stamps a set holds, and most spawns (the GPU's tables).
 pub const MAX_STAMPS: usize = 256;
 pub const MAX_SPAWNS: usize = 32;
+/// Materials a spawn's surface mask tells apart: every one there can be.
+const SURFACES: u32 = u128::BITS;
+const _: () = assert!(crate::terrain::MATERIALS <= SURFACES as usize);
+/// Words a spawn has in [`CompiledFeatures::gpu_words`].
+const SPAWN_WORDS: usize = 26;
 /// Widest spacing (placements pack their anchor's offset in a square in 10
 /// bits), and the levels it makes near (`(2 << level) <= spacing` at most).
 pub const MAX_SPACING: u32 = 1024;
@@ -260,7 +265,7 @@ pub struct CompiledSpawn {
     pub field_threshold: i32,
     pub seed: u32,
     /// Surface materials as a bit mask (0: any).
-    pub surfaces: u64,
+    pub surfaces: u128,
     /// Ground top layers it grows between, and how many layers they wander
     /// by noise of what shift (0: none; `CompiledSpawn::wander`).
     pub tops: [i32; 2],
@@ -314,6 +319,12 @@ impl CompiledSpawn {
         let (t, m) = field.climate(p, ground.wrapping_mul(grid.layer_mm() as i32));
         t >= lo && t <= hi && m >= wet & 0xffff && m <= (wet >> 16) & 0xffff
     }
+
+    /// Whether it grows on ground of `material`.
+    fn grows_on(&self, material: i32) -> bool {
+        self.surfaces == 0
+            || u32::try_from(material).is_ok_and(|id| id < SURFACES && self.surfaces >> id & 1 != 0)
+    }
 }
 
 /// A world's features compiled for evaluation (CPU and GPU).
@@ -328,6 +339,9 @@ pub struct CompiledFeatures {
     /// any footprint keeps, and the most candidate blocks they span.
     pub levels: Vec<LevelLayout>,
     pub stride: usize,
+    /// Columns of samples a footprint's chunks have a side: one past its 64
+    /// cells' in a smooth world.
+    columns: i64,
     pub blocks: usize,
 }
 
@@ -427,11 +441,11 @@ impl CompiledFeatures {
             if s.stamps.len() > 128 {
                 return Err(format!("spawn {} has more than 128 stamps", s.name));
             }
-            let mut surfaces = 0u64;
+            let mut surfaces = 0u128;
             for &m in &s.surfaces {
-                if m >= 64 {
+                if m >= SURFACES {
                     return Err(format!(
-                        "spawn {} surface material {m} is not under 64",
+                        "spawn {} surface material {m} is not under {SURFACES}",
                         s.name
                     ));
                 }
@@ -539,6 +553,7 @@ impl CompiledFeatures {
             above: above.max(0),
             below: below.max(0),
             levels: Vec::new(),
+            columns: 64 + i64::from(grid.is_smooth()),
             stride: 0,
             blocks: 0,
         };
@@ -578,6 +593,22 @@ impl CompiledFeatures {
             .rev()
             .find(|&s| self.drawn(s, level))
             .map_or(0, |s| s + 1)
+    }
+
+    /// The tallest canopy `level` stands for with a far form where the level
+    /// below draws the stamps (layers; 0: none): how far a forest's top falls
+    /// between its trees when `level` is refined.
+    pub fn canopy_refined(&self, level: u32) -> i32 {
+        if level == 0 {
+            return 0;
+        }
+        (0..self.spawns.len())
+            .filter(|&s| !self.drawn(s, level) && self.drawn(s, level - 1))
+            .map(|s| &self.spawns[s])
+            .filter(|s| s.far_material != 0)
+            .map(|s| s.far_height)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The far form over level column `(i, j)` of `face` (`level` > 0),
@@ -626,7 +657,7 @@ impl CompiledFeatures {
             {
                 continue;
             }
-            if sp.surfaces != 0 && (surface >= 64 || sp.surfaces & (1 << surface) == 0) {
+            if !sp.grows_on(surface) {
                 continue;
             }
             if sp.field_shift > 0 {
@@ -668,7 +699,7 @@ impl CompiledFeatures {
     /// after another.
     fn layout(&self, level: u32) -> LevelLayout {
         let near = self.near(level);
-        let width = 64i64 << level;
+        let width = self.columns << level;
         let mut spawns = vec![SquareGrid::default(); near];
         let mut margins = vec![0i64; near];
         for s in (0..near).rev() {
@@ -718,7 +749,7 @@ impl CompiledFeatures {
 
     /// The set as `chunk_generate.wgsl` reads it (`feature_*`): a header
     /// (spawn count, where spawns, stamps and levels start, the footprint
-    /// stride), 24 words a spawn, 16 a stamp (its box's lowest offset,
+    /// stride), 26 words a spawn, 16 a stamp (its box's lowest offset,
     /// reach, size, part count, where its parts start), `4 (1 + MAX_SPAWNS)`
     /// a near level (the spawns whose placements it keeps, the mask of those
     /// it draws, its squares, then each spawn's offset, side, margin), then
@@ -726,7 +757,7 @@ impl CompiledFeatures {
     pub fn gpu_words(&self) -> Vec<u32> {
         const HEADER: usize = 8;
         let spawns_at = HEADER;
-        let stamps_at = spawns_at + 24 * self.spawns.len();
+        let stamps_at = spawns_at + SPAWN_WORDS * self.spawns.len();
         let levels_at = stamps_at + 16 * self.stamps.len();
         let mut data = levels_at + 4 * (1 + MAX_SPAWNS) * NEAR_LEVELS as usize;
         let mut w = vec![0u32; data];
@@ -745,7 +776,7 @@ impl CompiledFeatures {
         };
         for (n, sp) in self.spawns.iter().enumerate() {
             let list = put(&mut tail, &sp.stamps);
-            let r = &mut w[spawns_at + 24 * n..spawns_at + 24 * n + 24];
+            let r = &mut w[spawns_at + SPAWN_WORDS * n..][..SPAWN_WORDS];
             r.copy_from_slice(&[
                 sp.spacing as u32,
                 sp.reach as u32,
@@ -772,6 +803,8 @@ impl CompiledFeatures {
                 sp.climate.map_or(i32::MIN, |c| c[0]) as u32,
                 sp.climate.map_or(i32::MAX, |c| c[1]) as u32,
                 sp.climate.map_or(0xffff_0000, |c| c[2] as u32),
+                (sp.surfaces >> 64) as u32,
+                (sp.surfaces >> 96) as u32,
             ]);
         }
         for (n, st) in self.stamps.iter().enumerate() {
@@ -854,7 +887,7 @@ impl CompiledFeatures {
         if !sp.grows_at(grid, field, face, i, j, ground) {
             return None;
         }
-        if sp.surfaces != 0 && (surface >= 64 || sp.surfaces & (1 << surface) == 0) {
+        if !sp.grows_on(surface) {
             return None;
         }
         let v = hash3(gx, gy, i32::from(face), sp.seed ^ 0xc2b2_ae35);
@@ -1201,6 +1234,29 @@ mod tests {
             above > 100 && below > 100,
             "{above} grow past the limit, {below} bare short of it"
         );
+    }
+
+    /// A spawn's surface mask holds every material there can be, in the words
+    /// `chunk_generate.wgsl`'s `spawn_surface` reads.
+    #[test]
+    fn a_spawn_grows_on_any_material_there_is() {
+        let grid = Grid::new(crate::planet::EARTH_RADIUS, 0.1).unwrap();
+        for material in 1..crate::terrain::MATERIALS as u32 {
+            let set = FeatureSet {
+                stamps: stamps(),
+                spawns: vec![Spawn {
+                    stamps: vec![0],
+                    surfaces: vec![material],
+                    ..Spawn::default()
+                }],
+            };
+            let words = CompiledFeatures::new(&set, &grid, 7).unwrap().gpu_words();
+            let spawn = &words[words[1] as usize..][..SPAWN_WORDS];
+            let mask = [6, 7, 24, 25].map(|word| spawn[word]);
+            let mut expected = [0; 4];
+            expected[material as usize / 32] = 1 << (material % 32);
+            assert_eq!(mask, expected, "material {material}");
+        }
     }
 
     /// A compiled stamp answers from its box first: every cell in it and

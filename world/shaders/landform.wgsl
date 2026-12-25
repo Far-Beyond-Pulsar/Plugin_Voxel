@@ -16,7 +16,7 @@ struct TerrainConstants {
     stack: vec4<i32>,  // layer count, erosion amplitude sum, domain radius, warp octaves
     materials: vec4<i32>, // rules style: rule count, fallback material; coarsest erosion octave's shift (-1: none)
     // Planet maps (`planet_maps::MAP_HEADER`): lookups and the climate.
-    maps: array<vec4<i32>, 5>,
+    maps: array<vec4<i32>, 4>,
     layers: array<StackLayer, 8>,
     octaves: array<LandformOctave, 64>,
     rules: array<MaterialRule, 16>,
@@ -50,11 +50,6 @@ const LAYER_RIVERS: u32 = 11u;
 // `landform::ALLUVIUM`).
 const RIVER_BED: u32 = 0x80u;
 const ALLUVIUM: u32 = 0x81u;
-const ALLUVIUM_DEPTH: i32 = 1000;
-
-fn landform_smooth_max(a: i32, b: i32, k: i32) -> i32 {
-    return -landform_smooth_min(-a, -b, k);
-}
 
 // `landform::terrace`: terraces of `step` height units, rising over the last
 // `riser_q10` / 1024 of each step.
@@ -103,6 +98,7 @@ fn ridge_display_support(shift: u32, effective_level: u32) -> i32 {
 }
 
 const LANDFORM_GRAD_SHIFT: u32 = 18u; // landform::GRAD_SHIFT
+const LANDFORM_RIDGE_STEEPEST: i32 = 0x1fffffff; // landform::RIDGE_STEEPEST
 const LANDFORM_STRIPES: i32 = 2;
 
 fn landform_per_span(d: i32, shift: u32) -> i32 {
@@ -135,6 +131,12 @@ fn landform_base(c: i32, floor: i32, lowland: i32) -> i32 {
 // Land weight and deep-sea fade (`land_masks`).
 fn landform_land(c: i32) -> vec2<i32> {
     return vec2<i32>(clamp(c * 3, 0, FINE_ONE), clamp(FINE_ONE + c * 2, FINE_ONE / 8, FINE_ONE));
+}
+
+// `landform_land` of ground a Rivers layer wears to height `h`
+// (`relief_masks`).
+fn landform_relief_masks(h: i32) -> vec2<i32> {
+    return vec2<i32>(clamp(h, 0, 1 << 17u) << 7u, max(FINE_ONE + clamp(h, -(1 << 21u), 0) * 8, FINE_ONE / 8));
 }
 
 fn landform_masked(mask: u32, x: i32, lw: vec2<i32>) -> i32 {
@@ -340,8 +342,11 @@ fn landform_ridge(l: u32, o: LandformOctave, nd: vec4<i32>, tracked: bool, gain:
     let v = mul_fine(rr, lf_weight[l]);
     if tracked {
         // The crest's sign flip is softened over |n| < 1/4.
-        let dr = mul_fine3(landform_per_span3(-nd.yzw, o.shift), clamp(n * 4, -FINE_ONE, FINE_ONE));
-        let dv = mul_fine3(mul_fine3(dr, r) * 2, lf_weight[l]) + mul_fine3(lf_dweight[l], rr);
+        let steepest = vec3<i32>(LANDFORM_RIDGE_STEEPEST >> (max(LANDFORM_GRAD_SHIFT, o.shift) - o.shift));
+        let d = clamp(nd.yzw, -steepest, steepest);
+        let dr = mul_fine3(landform_per_span3(-d, o.shift), clamp(n * 4, -FINE_ONE, FINE_ONE));
+        let sum = mul_fine3(mul_fine3(dr, r) * 2, lf_weight[l]) + mul_fine3(lf_dweight[l], rr);
+        let dv = clamp(sum, vec3<i32>(-LANDFORM_RIDGE_STEEPEST), vec3<i32>(LANDFORM_RIDGE_STEEPEST));
         lf_dweight[l] = mul_fine3(dv * 2, soft_inside(v * 2, FINE_ONE / 4, FINE_ONE - 1));
         lf_dvalue[l] += mul_fine3(dv, o.amplitude);
     }
@@ -556,6 +561,10 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             if erosion { lf_dregion[l] = landform_macro3(40u + l * 3u); }
         }
     }
+    // The ground a Rivers layer wears, and its slope: gullies run down it.
+    let worn = terrain.maps[1].z != 0 && landform_layer_count() != 0u && terrain.layers[0].kind == LAYER_RIVERS;
+    var ground: ReliefGround;
+    if worn { ground = relief_ground(p, level); }
     var eroded = 0;
     var deroded = vec3<i32>(0);
     var ejecta = 0;
@@ -630,7 +639,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
                 steer = gq + vec3<i32>(
                     mul_fine(gq.x, jx.x) + mul_fine(gq.y, jy.x) + mul_fine(gq.z, jz.x),
                     mul_fine(gq.x, jx.y) + mul_fine(gq.y, jy.y) + mul_fine(gq.z, jz.y),
-                    mul_fine(gq.x, jx.z) + mul_fine(gq.y, jy.z) + mul_fine(gq.z, jz.z));
+                    mul_fine(gq.x, jx.z) + mul_fine(gq.y, jy.z) + mul_fine(gq.z, jz.z)) + ground.slope;
                 steered = true;
             }
             let e = landform_erosion(terrain.layers[l].a, o, p, steer + deroded, up);
@@ -647,7 +656,9 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
     }
     // Compose the layers in stack order.
     let c = landform_continent().x;
-    let lw = landform_land(c);
+    var lw = landform_land(c);
+    // Valley floors and river beds are smooth ground (Q16).
+    var calm = 65536;
     var h = 0;
     var basin = 0;
     var river_bed = false;
@@ -656,21 +667,15 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         let layer = terrain.layers[l];
         var x = 0;
         if layer.kind == LAYER_RIVERS {
-            // The worn terrain (`terrain_erosion`), then valleys and channels
-            // along the river segments (`map_carve`).
-            if (terrain.maps[0].x & MAP_FLAG_EROSION) != 0 {
-                let e = terrain_erosion(p);
-                let worn = h + e.x;
-                h = landform_smooth_max(worn, e.y, terrain.maps[4].z);
-                alluvium = e.y > worn + ALLUVIUM_DEPTH;
+            // The ground the rivers wear, which replaces what lies below
+            // them in the stack; the masks of the layers above follow it.
+            if worn {
+                h = ground.height;
+                lw = landform_relief_masks(h);
+                calm = 65536 - ((ground.ground * 7) >> 3u);
+                river_bed = ground.channel;
+                alluvium = ground.ground >= 32768;
             }
-            let carved = map_carve(p, level, h);
-            h = carved.x;
-            river_bed = river_bed || carved.y != 0;
-            // The streams below the maps' texels (`map_streams`).
-            let streams = map_streams(p, level, h);
-            h = streams.x;
-            river_bed = river_bed || streams.y != 0;
             continue;
         }
         if layer.kind == LAYER_CONTINENTS {
@@ -694,6 +699,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             continue;
         } else if layer.kind >= LAYER_HILLS && layer.kind <= LAYER_CRATERS {
             x = lf_value[l];
+            if layer.kind != LAYER_HILLS && layer.kind != LAYER_CRATERS { x = mul_shr_signed(x, calm, 16u); }
         }
         h += landform_masked(layer.mask, x, lw);
     }
@@ -727,238 +733,13 @@ fn landform_snowline(t0: i32) -> i32 {
 // The Earthlike snowline's spread by moisture and its rock band (`landform::SNOW_*`).
 const SNOW_WET: i32 = 750000;
 const SNOW_BAND: i32 = 500000;
+const SHORE: i32 = 3000;
+const SILT: i32 = -40000;
 
 // Strata altitude (mm): layers undulate +-8 m over ~100 m, so cuts through
 // them never show flat rings (`strata` in landform.rs).
 fn landform_strata(p: vec3<i32>, altitude: i32) -> i32 {
     return altitude + scale_q16(noise(p, 13u, bitcast<u32>(terrain.header.w) ^ 0x9B05688Cu), 8000);
-}
-
-// Material noise is defined in the fixed 1.25 cm domain unit.
-// Four samples per lattice spacing retain contrast; below two samples the
-// unresolved octave contributes its coverage instead of aliased class noise.
-fn material_noise_support(shift: u32, pixel: f32) -> f32 {
-    if pixel <= 0.0 { return 1.0; }
-    let wavelength = 0.0125 * f32(1u << shift);
-    return 1.0 - smoothstep(wavelength * 0.25, wavelength * 0.5, pixel);
-}
-
-// Empirical CDF of the project's integer noise on cube-face/plane slices:
-// 1.2M samples, four seeds, three axes. The normalized two-octave sum agrees
-// within 0.0035 coverage at these knots; this is an appearance approximation.
-// Same measured noise distribution as snow, plus its piecewise-linear
-// integral. This permits a box convolution without new noise samples.
-const MATERIAL_NOISE_CDF = array<f32, 33>(0.00000000, 0.00000250, 0.00002000, 0.00006917, 0.00032333, 0.00097500, 0.00300250, 0.00770250, 0.01944750, 0.04330750, 0.07070667, 0.10610750, 0.16352167, 0.23430250, 0.31787500, 0.40675833, 0.50058917, 0.59367667, 0.68297667, 0.76579917, 0.83619500, 0.89390500, 0.92928833, 0.95633250, 0.98046750, 0.99220417, 0.99696000, 0.99898750, 0.99968417, 0.99994000, 0.99998250, 0.99999750, 1.00000000);
-const MATERIAL_NOISE_AREA = array<f32, 33>(0.0000000000, 0.0000012500, 0.0000125000, 0.0000570850, 0.0002533350, 0.0009025000, 0.0028912500, 0.0082437500, 0.0218187500, 0.0531962500, 0.1102033350, 0.1986104200, 0.3334250050, 0.5323370900, 0.8084258400, 1.1707425050, 1.6244162550, 2.1715491750, 2.8098758450, 3.5342637650, 4.3352608500, 5.2003108500, 6.1119075150, 7.0547179300, 8.0231179300, 9.0094537650, 10.0040358500, 11.0020096000, 12.0013454350, 13.0011575200, 14.0011187700, 15.0011087700, 16.0011075200);
-
-fn material_noise_integral(value: f32) -> f32 {
-    let x = clamp(value / 4096.0 + 16.0, 0.0, 32.0);
-    let i = min(u32(x), 31u);
-    let t = x - f32(i);
-    return 4096.0 * (MATERIAL_NOISE_AREA[i] + MATERIAL_NOISE_CDF[i] * t
-        + 0.5 * (MATERIAL_NOISE_CDF[i + 1u] - MATERIAL_NOISE_CDF[i]) * t * t)
-        + max(value - 65536.0, 0.0);
-}
-
-// Integral of the unresolved phase CDF, conditioned on natural rock exposure.
-// The CDF is an appearance approximation; canonical integer IDs never use it.
-fn rock_phase_integral(value: f32, noise_scale: f32, cutoff: f32, cut_cdf: f32, cutoff_integral: f32) -> f32 {
-    let x = max(value / noise_scale, cutoff);
-    return noise_scale * max(material_noise_integral(x) - cutoff_integral
-        - cut_cdf * (x - cutoff), 0.0) / (1.0 - cut_cdf);
-}
-
-// Stable integration in the rare upper CDF tail. Its tiny probability cannot
-// be recovered by subtracting the two large integrated CDF values in f32.
-fn weathered_tail_interval(index: u32, cut: f32, lo: f32, hi: f32) -> vec2<f32> {
-    let left = max(-65536.0 + f32(index) * 4096.0, cut);
-    let right = -65536.0 + f32(index + 1u) * 4096.0;
-    if left >= right { return vec2<f32>(0.0); }
-    let density = MATERIAL_NOISE_CDF[index + 1u] - MATERIAL_NOISE_CDF[index];
-    let start = max(left, lo);
-    let end = min(right, hi);
-    let linear = max(end - start, 0.0) * 0.5
-        * (clamp((start - lo) / (hi - lo), 0.0, 1.0) + clamp((end - lo) / (hi - lo), 0.0, 1.0));
-    let saturated = max(right - max(left, hi), 0.0);
-    return density * vec2<f32>(linear + saturated, right - left);
-}
-// A restrained world-space coating on exposed natural rock, independent of
-// geological IDs. Reuse the outcrop samples; unresolved noise contributes the
-// conditional mean of a linear weathering ramp instead of altitude contours.
-fn weathered_stone_coverage(resolved: f32, deviation: f32, cutoff: f32) -> f32 {
-    let lower = -16384.0;
-    let upper = 16384.0;
-    var mean = clamp((resolved - lower) / (upper - lower), 0.0, 1.0);
-    if deviation > 0.0 {
-        let lo = (lower - resolved) / deviation;
-        let hi = (upper - resolved) / deviation;
-        if hi <= max(cutoff, -65536.0) { return 0.65; }
-        if lo >= 65536.0 { return 0.35; }
-        let cut = clamp(cutoff, -65536.0, 65536.0);
-        if cut >= 49152.0 && cut < 65536.0 {
-            let tail = weathered_tail_interval(28u, cut, lo, hi)
-                + weathered_tail_interval(29u, cut, lo, hi)
-                + weathered_tail_interval(30u, cut, lo, hi)
-                + weathered_tail_interval(31u, cut, lo, hi);
-            return 0.35 + 0.30 * clamp(tail.x / tail.y, 0.0, 1.0);
-        }
-        let cut_cdf = material_noise_cdf(cut);
-        if cut_cdf < 1.0 {
-            let cut_integral = material_noise_integral(cut);
-            let area = rock_phase_integral(upper - resolved, deviation, cut, cut_cdf, cut_integral)
-                - rock_phase_integral(lower - resolved, deviation, cut, cut_cdf, cut_integral);
-            mean = clamp(1.0 - area / (upper - lower), 0.0, 1.0);
-        }
-    }
-    return 0.35 + 0.30 * mean;
-}
-
-fn rock_box_cdf(value: f32, left: f32, width: f32,
-    noise_scale: f32, cutoff: f32, cut_cdf: f32, cutoff_integral: f32) -> f32 {
-    if noise_scale <= 0.0 { return clamp((value - left) / width, 0.0, 1.0); }
-    let width_q16 = width / noise_scale;
-    let hi = (value - left) / noise_scale;
-    let lo = hi - width_q16;
-    // Saturated endpoints need no CDF primitive, including wide boxes.
-    if hi <= max(cutoff, -65536.0) { return 0.0; }
-    if lo >= 65536.0 { return 1.0; }
-    if width_q16 <= 4096.0 {
-        // A narrow box meets at most one CDF knot. Integrate its local
-        // trapezoids instead of cancelling two large cumulative areas.
-        let a = max(lo, cutoff);
-        let split = min((floor(a / 4096.0) + 1.0) * 4096.0, hi);
-        let fa = max(material_noise_cdf(a) - cut_cdf, 0.0) / (1.0 - cut_cdf);
-        let fs = max(material_noise_cdf(split) - cut_cdf, 0.0) / (1.0 - cut_cdf);
-        let fh = max(material_noise_cdf(hi) - cut_cdf, 0.0) / (1.0 - cut_cdf);
-        return clamp(0.5 * ((fa + fs) * (split - a) + (fs + fh) * (hi - split)) / width_q16, 0.0, 1.0);
-    }
-    return clamp((rock_phase_integral(value - left, noise_scale, cutoff, cut_cdf, cutoff_integral)
-        - rock_phase_integral(value - left - width, noise_scale, cutoff, cut_cdf, cutoff_integral)) / width, 0.0, 1.0);
-}
-
-fn rock_band_coverage(phase: f32, span: f32, deviation: f32, cutoff: f32) -> f32 {
-    let noise_scale = deviation * (3000.0 / 65536.0);
-    if noise_scale <= 0.0 {
-        if span <= 0.0 { return select(0.0, 1.0, fract(phase / 9000.0) < 0.5); }
-        if span < 1.0 {
-            // Centre on the nearest band boundary before adding a tiny span.
-            // Avoid cancelling a sub-mm pixel against a 4.5 m global phase.
-            let p = phase - floor(phase / 9000.0) * 9000.0;
-            if p < 2250.0 || p >= 6750.0 {
-                let edge = select(p, p - 9000.0, p >= 6750.0);
-                return clamp(0.5 + edge / span, 0.0, 1.0);
-            }
-            return clamp(0.5 - (p - 4500.0) / span, 0.0, 1.0);
-        }
-        let lo = phase - span * 0.5;
-        let hi = phase + span * 0.5;
-        let lo_period = floor(lo / 9000.0);
-        let hi_period = floor(hi / 9000.0);
-        let measure = 4500.0 * (hi_period - lo_period)
-            + min(hi - hi_period * 9000.0, 4500.0)
-            - min(lo - lo_period * 9000.0, 4500.0);
-        return clamp(measure / span, 0.0, 1.0);
-    }
-    let cut_cdf = material_noise_cdf(cutoff);
-    if cut_cdf > 0.999 { return -1.0; }
-    // The empirical noise has bounded support. Conditioning only truncates
-    // its lower end; a support box inside one band has exact 0/1 coverage.
-    let noise_low = max(cutoff, -65536.0);
-    let radial_width = max(span, 0.0);
-    if radial_width + noise_scale * (65536.0 - noise_low) < 4500.0 {
-        let lower = phase + noise_scale * noise_low - radial_width * 0.5;
-        let upper = phase + noise_scale * 65536.0 + radial_width * 0.5;
-        let lower_band = floor(lower / 4500.0);
-        if lower_band == floor(upper / 4500.0) {
-            return select(0.0, 1.0, (i32(lower_band) & 1) == 0);
-        }
-    }
-    if span <= 0.0 || (span < min(1.0, noise_scale * 65.536) && noise_scale > 0.0) {
-        let first = i32(floor((phase - 4000.0) / 9000.0));
-        var coverage = 0.0;
-        for (var b = first; b < first + 3; b++) {
-            let lo = max((f32(b) * 9000.0 - phase) / noise_scale, cutoff);
-            let hi = max((f32(b) * 9000.0 + 4500.0 - phase) / noise_scale, cutoff);
-            coverage += (material_noise_cdf(hi) - material_noise_cdf(lo)) / (1.0 - cut_cdf);
-        }
-        return clamp(coverage, 0.0, 1.0);
-    }
-    // Whole 9 m periods have exactly half light stone, for any noise phase.
-    // Only a remainder below 9 m needs integration: bounded even at orbit.
-    let whole = floor(span / 9000.0) * 9000.0;
-    let remainder = max(span - whole, 0.0);
-    if remainder < 0.01 && whole > 0.0 { return 0.5; }
-    // A partial period differs from its half-coverage mean by at most
-    // min(r, period-r)/2. Positive mixtures of noise phases, including
-    // conditional ones, keep that bound. Skip integration below 1/1024
-    // absolute coverage error; the near/resolved path stays exact.
-    if min(remainder, 9000.0 - remainder) <= span * (1.0 / 512.0) { return 0.5; }
-    let start = phase - span * 0.5;
-    let left = start - floor(start / 9000.0) * 9000.0;
-    let first = i32(floor((left - 4000.0) / 9000.0));
-    var cutoff_integral = 0.0;
-    if remainder / noise_scale > 4096.0 {
-        // Identical for all eight endpoints; narrow boxes never use it.
-        cutoff_integral = material_noise_integral(cutoff);
-    }
-    var coverage = 0.0;
-    for (var b = first; b < first + 4; b++) {
-        let lo = f32(b) * 9000.0;
-        coverage += rock_box_cdf(lo + 4500.0, left, remainder, noise_scale, cutoff, cut_cdf, cutoff_integral)
-            - rock_box_cdf(lo, left, remainder, noise_scale, cutoff, cut_cdf, cutoff_integral);
-    }
-    return clamp((whole * 0.5 + remainder * coverage) / span, 0.0, 1.0);
-}
-
-fn material_noise_cdf(value: f32) -> f32 {
-    let cdf = MATERIAL_NOISE_CDF;
-    let x = clamp(value / 65536.0 * 16.0 + 16.0, 0.0, 32.0);
-    let i = min(u32(x), 31u);
-    return mix(cdf[i], cdf[i + 1u], x - f32(i));
-}
-
-fn snow_material_coverage(resolved: f32, deviation: f32, threshold: f32,
-    altitude: i32, dry: bool, depth: i32) -> vec4<f32> {
-    let snow = material_noise_cdf((threshold - resolved) / deviation);
-    let rock = 1.0 - snow;
-    if dry { return vec4<f32>(snow, rock, 0.0, 0.0); }
-    if material_weathered_skin {
-        let stone = rock * weathered_stone_coverage(resolved, deviation, (threshold - resolved) / deviation);
-        let dirt = select(0.0, rock * 0.125, depth < 1);
-        let remaining = select(1.0, 0.875, depth < 1);
-        return vec4<f32>(snow, stone * remaining, (rock - stone) * remaining, dirt);
-    }
-    // Integrate the existing alternating 4.5m stone bands too: replacing
-    // unresolved snow with a single rock colour would bias their mean.
-    // Radial support filters exposed rock conditioned on this snow threshold;
-    // snow probability itself keeps the existing outcrop-noise coverage.
-    let band_weight = smoothstep(1.125, 2.25, material_radial_span);
-    var filtered_stone = -1.0;
-    if band_weight > 0.0 {
-        let phase = f32(rem_floor(altitude, 9000)) + resolved * (3000.0 / 65536.0);
-        let coverage = rock_band_coverage(phase, material_radial_span * 1000.0,
-            deviation, (threshold - resolved) / deviation);
-        if coverage >= 0.0 { filtered_stone = rock * coverage; }
-    }
-    var stone = 0.0;
-    if band_weight < 1.0 || filtered_stone < 0.0 {
-        let mean_altitude = f32(altitude) + resolved * (3000.0 / 65536.0);
-        let first = i32(floor((mean_altitude - 4000.0) / 4500.0));
-        for (var b = first; b < first + 4; b++) {
-            if (b & 1) != 0 { continue; }
-            let lo = max(threshold, (f32(b) * 4500.0 - f32(altitude)) * (65536.0 / 3000.0));
-            let hi = (f32(b + 1) * 4500.0 - f32(altitude)) * (65536.0 / 3000.0);
-            if hi > lo {
-                stone += material_noise_cdf((hi - resolved) / deviation)
-                    - material_noise_cdf((lo - resolved) / deviation);
-            }
-        }
-    }
-    stone = clamp(stone, 0.0, rock);
-    if filtered_stone >= 0.0 { stone = mix(stone, filtered_stone, band_weight); }
-    let dirt = select(0.0, rock * 0.125, depth < 1);
-    let remaining = select(1.0, 0.875, depth < 1);
-    return vec4<f32>(snow, stone * remaining, (rock - stone) * remaining, dirt);
 }
 
 // Material of a solid ground cell by material style (`ground_material`).
@@ -990,10 +771,6 @@ fn ground_rules(surface: u32, top_height: i32, slope: i32) -> u32 {
 
 // `ground_material` of a cell of a column whose `ground_rules` are `rules`.
 fn column_ground_material(rules: u32, p: vec3<i32>, surface: u32, top_height: i32, depth: i32, slope: i32, layer: i32) -> u32 {
-    material_mix = vec4<f32>(-1.0, 0.0, 0.0, 0.0);
-    material_fleck_base = M_AIR;
-    material_coverage = -1.0;
-    material_coverage_ids = vec2<u32>(M_DARK_STONE, M_STONE);
     if terrain.style.x == 1 { return lunar_material(p, surface, depth, slope, layer); }
     if terrain.style.x == 3 { return rules_material(rules, p, depth, layer); }
     if terrain.style.x == 2 {
@@ -1055,9 +832,19 @@ fn lunar_material(p: vec3<i32>, surface: u32, depth: i32, slope: i32, layer: i32
     return select(M_ANORTHOSITE, M_BASALT, mare);
 }
 
+const ARID: i32 = FINE_ONE / 100 * 18;
+const DRY: i32 = FINE_ONE / 100 * 27;
+
+// How much a slope bares rock (`exposure`).
+fn landform_exposure(slope: i32, ground_wet: i32) -> i32 {
+    let bare = select(0, NOISE_ONE / 6, ground_wet < DRY);
+    return min(clamp(slope - 2, 0, 8) * (NOISE_ONE / 6 + bare / 4) + bare, NOISE_ONE * 3 / 2);
+}
+
 // Earthlike materials (`earthlike_material`).
 fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, slope: i32, layer: i32) -> u32 {
     let dirt = terrain.header.z;
+    let seed = bitcast<u32>(terrain.header.w);
     let steep = slope >= terrain.shape.y;
     let climate = terrain_climate(p, 0);
     let wet = climate.y << 8u;
@@ -1065,27 +852,26 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
     let h = hash3(p.x, p.y, p.z ^ (layer * 0x9e37), 0x2545F491u);
     let altitude = layer * terrain.header.y;
     if surface == RIVER_BED && depth < dirt * 2 {
-        // River beds: gravel and sand over silt (`earthlike_material`).
+        // River beds: gravel and sand over silt.
         if depth == 0 && (h & 3u) == 0u { return M_SAND; }
         return select(M_CLAY, M_GRAVEL, depth < dirt);
     }
-    if top_height < terrain.levels.w {
-        // Low basins: meadow with mud patches of a few metres (position
-        // noise, never aligned with height contours) over silt, gravel and
-        // stone (`earthlike_material`).
-        if depth == 0 {
-            let mud = noise(p, 8u, bitcast<u32>(terrain.header.w) ^ 0x5f356495u);
-            return select(M_GRASS, M_DIRT, mud > NOISE_ONE / 2);
-        }
-        if depth < dirt * 2 {
-            return select(M_CLAY, M_GRAVEL, (h & 3u) == 0u);
-        }
-        return M_STONE;
+    // Patches of ~1.6 km and ~200 m.
+    let broad = noise(p, 17u, seed ^ 0x3C6EF372u);
+    let patch_noise = noise(p, 14u, seed ^ 0x5F356495u);
+    if terrain.levels.w > -2147483647 && top_height < terrain.levels.w + scale_q16(patch_noise, SHORE) && slope < 5 && depth < dirt * 3 {
+        // Shores and the sea's floor: sand and shingle, silt in the deep.
+        if patch_noise > NOISE_ONE / 3 { return M_GRAVEL; }
+        return select(M_CLAY, M_SAND, top_height > SILT);
     }
-    // A wandering snowline (the climate's) over a narrow rock band
-    // (`earthlike_material`).
-    let wander = scale_q16(noise(p, 17u, bitcast<u32>(terrain.header.w) ^ 0x3C6EF372u), SNOW_BAND);
-    let snowline = landform_snowline(climate.x) + mul_fine(SNOW_WET, wet - FINE_ONE / 2) + wander;
+    let alluvium = surface == ALLUVIUM;
+    // Cells mingle over a hundred metres where one cover gives way to
+    // another.
+    let mingle = (i32((h >> 8u) & 0xffu) - 128) * (FINE_ONE / 8192);
+    let ground_wet = wet + 14 * broad + 14 * patch_noise + mingle + select(0, FINE_ONE / 12, alluvium);
+    let arid = ground_wet < ARID;
+    // A wandering snowline (the climate's) over a rock band.
+    let snowline = landform_snowline(climate.x) + mul_fine(SNOW_WET, wet - FINE_ONE / 2) + scale_q16(broad, SNOW_BAND);
     // Alpine weight: 0 below the rockline, NOISE_ONE at the snowline.
     let rockline = snowline - SNOW_BAND;
     let band = SNOW_BAND;
@@ -1093,89 +879,40 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
     // Rock patches (~50 m and ~6 m octaves), also breaking up snow edges.
     // Noise is clamped to +-NOISE_ONE, so below the rockline on gentler slopes no
     // outcrop can reach the rock fringe: skip it (same result).
-    let seed = bitcast<u32>(terrain.header.w);
     var outcrop = -NOISE_ONE;
-    var resolved_outcrop = f32(outcrop);
-    var outcrop_deviation = 0.0;
-    var outcrop_support = 1.0;
-    if alpine > 0 || slope >= 5 {
-        // Preserve the original integer samples and canonical classification.
-        let broad = noise(p, 12u, seed ^ 0x1B56C4E9u);
-        let fine = noise(p, 9u, seed ^ 0x6A09E667u) / 3;
-        outcrop = broad + fine;
-        resolved_outcrop = f32(outcrop);
-        if material_footprint > 1.6 {
-            let broad_support = material_noise_support(12u, material_footprint);
-            let fine_support = material_noise_support(9u, material_footprint);
-            outcrop_support = min(broad_support, fine_support);
-            if outcrop_support < 1.0 {
-                resolved_outcrop = f32(broad) * broad_support + f32(fine) * fine_support;
-                outcrop_deviation = sqrt((1.0 - broad_support * broad_support)
-                    + (1.0 - fine_support * fine_support) / 9.0);
-            }
-            if outcrop_deviation > 0.0 && top_height > snowline && depth < dirt {
-                let resolved = resolved_outcrop;
-                let deviation = outcrop_deviation;
-                // Match truncating integer division at negative slopes too.
-                let q = 6 - slope;
-                let threshold = select(f32((q - 1) * 8192) + 0.5, f32(q * 8192) - 0.5, q > 0);
-                let dry = wet < FINE_ONE / 10 * 3 && !steep;
-                material_mix_ids = vec4<u32>(M_SNOW, select(M_STONE, M_SAND, dry), M_DARK_STONE, M_DIRT);
-                material_mix = snow_material_coverage(resolved, deviation, threshold, altitude, dry, depth);
-            }
-        }
+    if alpine > 0 || slope >= 3 {
+        outcrop = noise(p, 12u, seed ^ 0x1B56C4E9u) + noise(p, 9u, seed ^ 0x6A09E667u) / 3;
     }
     // Snow does not hold on faces steeper than ~37 degrees: rock streaks the snowfields.
     if top_height > snowline && depth < dirt && slope + outcrop / 8192 < 6 { return M_SNOW; }
-    if surface == ALLUVIUM && !steep && depth < dirt * 3 {
-        // Sediment: dry fans of sand and gravel, wet plains of meadow over
-        // soil and silt (`earthlike_material`).
-        if wet < FINE_ONE / 10 * 3 { return select(M_GRAVEL, M_SAND, depth == 0 && (h & 3u) != 0u); }
-        if depth == 0 { return M_GRASS; }
-        return select(M_CLAY, M_DIRT, depth < dirt);
-    }
-    if wet < FINE_ONE / 10 * 3 {
-        if depth < dirt && !steep { return M_SAND; }
-        let band = rem_floor(div_floor(landform_strata(p, altitude), 2100), 5);
-        return select(M_SANDSTONE, M_CLAY, band == 1 || band == 3);
-    }
-    // Rock shows through the turf in the outcrop patches, which grow up the
-    // alpine band below the snowline and on hillsides over ~32 degrees; scree and
-    // bare soil fringe them. Deeper cells keep the strata.
-    var exposed = outcrop + 2 * alpine - NOISE_ONE;
-    if slope >= 5 { exposed += NOISE_ONE / 2; }
-    let gully = i32(surface << 24u) >> 24u;
+    // Rock shows through the soil in the outcrop patches, which grow up the
+    // alpine band below the snowline and with the slope (sooner where little
+    // grows), and on the ribs between gullies; sediment fills their floors
+    // and the valleys'.
+    let gully = select(i32(surface << 24u) >> 24u, 0, alluvium);
+    var exposed = outcrop + 2 * alpine - NOISE_ONE + landform_exposure(slope, ground_wet);
     if slope >= 2 { exposed += gully * (NOISE_ONE / 256); }
-    if steep || (exposed > 0 && depth < dirt) {
-        let rock = select(M_DARK_STONE, M_STONE, (div_floor(altitude + scale_q16(outcrop, 3000), 4500) & 1) == 0);
-        if depth < 1 { material_fleck_base = rock; }
-        // Four samples per 4.5 m band retain its resolved contrast, matching
-        // the noise support gate. No coverage work on fully resolved rock.
-        let band_weight = max(smoothstep(1.125, 2.25, material_radial_span), 1.0 - outcrop_support);
-        // Snow/rock coverage already includes its conditioned stone bands;
-        // the shader consumes that vector instead of this separate metadata.
-        // Natural rock surfaces take their colour variation from the stone's
-        // patches (shade); band coverage filters cuts and buried strata.
-        if material_weathered_skin && depth < dirt {
-        } else if material_footprint > 0.0 && band_weight > 0.0 && material_mix.x < 0.0 {
-            // Exposure conditions the phase distribution on non-steep patches.
-            let exposure = f32(NOISE_ONE - 2 * alpine - select(0, NOISE_ONE / 2, slope >= 5)) + 0.5;
-            let cutoff = select(-65536.0, (exposure - resolved_outcrop) / max(outcrop_deviation, 0.0001), !steep);
-            let phase = f32(rem_floor(altitude, 9000)) + resolved_outcrop * (3000.0 / 65536.0);
-            let coverage = rock_band_coverage(phase, material_radial_span * 1000.0, outcrop_deviation, cutoff);
-            if coverage >= 0.0 {
-                material_coverage = mix(select(0.0, 1.0, rock == M_STONE), coverage, band_weight);
-            }
+    if steep || depth >= dirt * 3 || (exposed > 0 && depth < dirt) {
+        // Dry lowlands stand on banded sandstone in some provinces.
+        if alpine == 0 && wet + 14 * broad < DRY && noise(p, 23u, seed ^ 0x7F4A7C15u) > 0 {
+            let bed = div_floor(landform_strata(p, altitude), 3500);
+            return select(M_SANDSTONE, M_CLAY, (hash3(bed, 0, 0, seed) & 7u) < 2u);
+        }
+        if depth >= dirt * 3 {
+            return select(M_DARK_STONE, M_STONE, (div_floor(landform_strata(p, altitude), 12000) & 1) == 0);
         }
         if depth < 1 && (h & 7u) == 0u { return M_DIRT; }
-        return rock;
+        // Darker faces, fresh or wet, in patches like the outcrops'.
+        return select(M_STONE, M_DARK_STONE, patch_noise + outcrop / 2 < -NOISE_ONE / 8);
     }
     if depth == 0 {
         if exposed > -NOISE_ONE / 16 || (gully < -64 && slope >= 3) { return M_GRAVEL; }
         if exposed > -NOISE_ONE / 8 { return M_DIRT; }
-        return M_GRASS;
+        // Dunes and pans of sand, desert pavement on slopes and between.
+        if arid { return select(M_SAND, M_GRAVEL, slope >= 3 || patch_noise + i32((h >> 16u) & 0x3fffu) > NOISE_ONE * 3 / 8); }
+        return select(M_GRASS, M_DRY_GRASS, ground_wet < DRY);
     }
-    if depth < dirt { return M_DIRT; }
-    if depth < dirt * 3 && (h & 3u) == 0u { return M_GRAVEL; }
-    return select(M_DARK_STONE, M_STONE, (div_floor(landform_strata(p, altitude), 12000) & 1) == 0);
+    if depth < dirt { return select(M_DIRT, M_SAND, arid && slope < 3); }
+    if alluvium { return M_CLAY; }
+    return select(M_DIRT, M_GRAVEL, (h & 3u) == 0u);
 }

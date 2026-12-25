@@ -6,24 +6,28 @@
 //! takes the nearest coarser level resident).
 //!
 //! An epoch is the sun the pages were traced for: their grid's axes (right
-//! and down across the sun, forward from it) and anchor (planet-centred;
-//! texels counted from it, so pages stay put as the eye moves and never
-//! re-snap). When the sun has turned [`TURN`] from the current epoch's, a
-//! new epoch starts and asks for its own pages; readers take the last
-//! epoch's until the new one has every page asked for, then the last is
-//! dropped. A page's texels are kept until the terrain under them changes
-//! (`invalidate`: generated or dug chunks' boxes and moved volumes,
-//! projected along the sun: traced again at once), the cut it was traced
+//! and down across the sun, forward from it) and anchor (texels counted from
+//! it, so pages stay put as the eye moves and never re-snap). It is fixed in
+//! the frame of the volume the eye was nearest when it started ([`EpochGrid`]):
+//! a planet that moves or spins carries its pages along, and its spin is to
+//! them a turning sun. When the sun has turned [`TURN`] from the current
+//! epoch's, or another volume is nearest, a new epoch starts and asks for its
+//! own pages; readers take the last epoch's until the new one has every page
+//! asked for, then the last is dropped. A page's texels are kept until the
+//! terrain under them changes (`invalidate`: generated or dug chunks' boxes;
+//! `place`: the other volumes that moved past the epoch's, where they were
+//! and are; projected along the sun: traced again at once), the cut it was traced
 //! through refines (traced again in the background once the world settles:
 //! a still view's breathing cut never churns), or
 //! nothing asks for it and its physical page is needed.
 
+use crate::volume::VolumeTransform;
 use glam::DVec3;
 use helio_light_api::{
     sun_occlusion_entry, sun_occlusion_entry_physical, sun_occlusion_table_index,
     SunOcclusionEpoch, SunOcclusionFrame, SunOcclusionLevel, SUN_OCCLUSION_ATLAS_PAGES,
-    SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_PHYSICAL, SUN_OCCLUSION_TABLE_WORDS,
-    SUN_OCCLUSION_WINDOW,
+    SUN_OCCLUSION_CHANGED, SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_PHYSICAL,
+    SUN_OCCLUSION_TABLE_WORDS, SUN_OCCLUSION_WINDOW,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -40,8 +44,10 @@ pub(super) const VIEW_PAGES: i32 = 8;
 const VIEW_SHIFT: u32 = VIEW_PAGES.trailing_zeros();
 /// Trace views a frame at most (each culls the drawn chunks and seeds its
 /// rays: the per-view cost), and of those, views of background work (pages
-/// next to fresh requests, pages of a coarser cut).
-pub(super) const MAX_VIEWS: usize = 1;
+/// next to fresh requests, pages of a coarser cut). Multiple foreground
+/// views let distinct clipmap levels stream concurrently within the fixed
+/// [`TRACE_PAGES`] budget during planet descent.
+pub(super) const MAX_VIEWS: usize = 4;
 const BACKGROUND_VIEWS: usize = 1;
 /// Frames a page stays asked for after the last request naming it.
 const ASKED_FRAMES: u64 = 30;
@@ -53,9 +59,30 @@ const KEEP_FRAMES: u64 = 8;
 /// was let lag), and the turn past which the last is dropped at once.
 pub(super) const TURN: f64 = 0.002;
 const JUMP: f64 = 0.05;
+/// How far another volume may move past an epoch's before the pages under it
+/// are traced again (finest texels): under one, no page shows it.
+const STILL: f64 = 0.5;
+/// Texels of a page the ground may lie off what the page was traced through
+/// before rays walk rather than read it: a few are within a read's bias, and
+/// a page traced through a forest's far canopy, or a cut several levels
+/// coarser, holds the trees and slopes drawn since in its shade (dark patches
+/// with a page's straight edges, in a flight, until the view rested).
+const OFF_TEXELS: f64 = 8.0;
 /// Frames a new epoch may take to replace the last before it is dropped
 /// anyway (pages the atlas cannot hold never complete it).
 const HANDOVER_FRAMES: u64 = 120;
+/// Dynamic VSM resolution LOD bias thresholds (fraction of the physical page
+/// atlas): raise `lod_bias` only after [`BIAS_RAISE_HOLD_FRAMES`] consecutive
+/// plans where recent demand (last [`RECENT_DEMAND_FRAMES`] heard frames, not
+/// the 30-frame LRU retention window) exceeds [`ATLAS_HIGH_PAGES`] or hits
+/// `out_of_pages`; relax one level after [`BIAS_HOLD_FRAMES`] calm plans below
+/// [`ATLAS_LOW_PAGES`] so transient camera sweeps and orbit-to-ground descent
+/// never ratchet `lod_bias` up or pin it high.
+const ATLAS_HIGH_PAGES: usize = (SUN_OCCLUSION_PHYSICAL as usize * 3) / 4;
+const ATLAS_LOW_PAGES: usize = (SUN_OCCLUSION_PHYSICAL as usize * 3) / 8;
+const RECENT_DEMAND_FRAMES: u64 = 2;
+const BIAS_RAISE_HOLD_FRAMES: u32 = 5;
+const BIAS_HOLD_FRAMES: u32 = 16;
 
 /// Why a resident page is traced again: the terrain under it changed (at
 /// once), or the cut it was traced through has refined since (in the
@@ -75,21 +102,68 @@ pub(super) struct PageKey {
     pub page: [i32; 2],
 }
 
-/// An epoch's grid: the sun its pages were traced for (`sun`, toward it),
-/// their axes (right, down, forward from the sun) and anchor; its table
-/// slot. What the render thread needs of an epoch to trace and read its
-/// pages (a copy comes with each [`Planned`]).
+/// A volume as the planner sees it in a frame: its index, where it is, and
+/// the radius of the ball it lies in (none: it has no end).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Placed {
+    pub volume: u16,
+    pub transform: VolumeTransform,
+    pub radius: Option<f64>,
+}
+
+/// A box of a volume whose terrain changed, or is drawn finer, in the volume's
+/// own frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChangedBox {
+    pub volume: u16,
+    pub local: [DVec3; 2],
+    /// How far what is drawn there now may lie from what was (m).
+    pub off: f64,
+}
+
+/// The axes of an epoch's pages: the sun they were traced for (`sun`,
+/// toward it), right, down and forward from it, and the anchor.
+#[derive(Clone, Copy, Debug)]
+struct Axes {
+    sun: DVec3,
+    axes: [DVec3; 3],
+    anchor: DVec3,
+}
+
+/// An epoch's grid: the volume it is fixed to and its axes in that volume's
+/// frame (`local`), those axes in the world where the volume is now
+/// ([`Self::place`]: `sun`, `axes`, `anchor`), and its table slot. What the
+/// render thread needs of an epoch to trace and read its pages (a copy
+/// comes with each [`Planned`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EpochGrid {
     pub id: u64,
+    pub volume: u16,
+    local: Axes,
     pub sun: DVec3,
     pub axes: [DVec3; 3],
     pub anchor: DVec3,
+    /// The volume's centre in the world: depths along the sun count from it
+    /// ([`Self::depth`]), so a page's near plane goes where its volume goes.
+    centre: DVec3,
     pub slot: usize,
 }
 
 impl EpochGrid {
-    /// Planet-centred `p` along right and down from the anchor (m).
+    /// The grid where its volume is placed by `t`.
+    pub fn place(&mut self, t: &VolumeTransform) {
+        self.sun = t.dir_to_world(self.local.sun);
+        self.axes = self.local.axes.map(|a| t.dir_to_world(a));
+        self.anchor = t.to_world(self.local.anchor);
+        self.centre = t.position;
+    }
+
+    /// World point `p`'s distance toward the sun from the volume's centre.
+    pub fn depth(&self, p: DVec3) -> f64 {
+        (p - self.centre).dot(self.sun)
+    }
+
+    /// World `p` along right and down from the anchor (m).
     pub fn across(&self, p: DVec3) -> [f64; 2] {
         let d = p - self.anchor;
         [d.dot(self.axes[0]), d.dot(self.axes[1])]
@@ -127,10 +201,49 @@ pub(super) struct Epoch {
     newly: Vec<PageKey>,
     /// The latest frame whose requests were read for it.
     heard: Option<u64>,
+    /// The other volumes as the pages know them, placed from the epoch's
+    /// ([`Self::place`]).
+    others: Vec<Placed>,
+}
+
+/// `t` as seen from `from`'s frame.
+fn relative(from: &VolumeTransform, t: &VolumeTransform) -> VolumeTransform {
+    VolumeTransform::new(
+        from.to_local(t.position),
+        from.rotation.inverse() * t.rotation,
+    )
+}
+
+/// How far the move from `a` to `b` takes any point of a ball of radius
+/// `radius` around the volume's centre, at most (m).
+fn travel(a: &VolumeTransform, b: &VolumeTransform, radius: Option<f64>) -> f64 {
+    let turn = 2.0 * (a.rotation.inverse() * b.rotation).xyz().length();
+    let turned = if turn == 0.0 {
+        0.0
+    } else {
+        turn * radius.unwrap_or(f64::INFINITY)
+    };
+    (b.position - a.position).length() + turned
 }
 
 impl Epoch {
-    fn new(id: u64, sun: DVec3, anchor: DVec3, slot: usize, frame: u64) -> Self {
+    /// An epoch fixed to `volumes`' `volume` (the world where it has none
+    /// such), for the sun toward `sun` (world), anchored at `anchor`
+    /// (world).
+    fn new(
+        id: u64,
+        volume: u16,
+        volumes: &[Placed],
+        sun: DVec3,
+        anchor: DVec3,
+        slot: usize,
+        frame: u64,
+    ) -> Self {
+        let t = volumes
+            .iter()
+            .find(|v| v.volume == volume)
+            .map_or(VolumeTransform::IDENTITY, |v| v.transform);
+        let (sun, anchor) = (t.dir_to_local(sun), t.to_local(anchor));
         let forward = -sun;
         let hint = if forward.y.abs() < 0.9 {
             DVec3::Y
@@ -139,14 +252,32 @@ impl Epoch {
         };
         let right = forward.cross(hint).normalize();
         let up = right.cross(forward);
+        let local = Axes {
+            sun,
+            axes: [right, -up, forward],
+            anchor,
+        };
+        let mut grid = EpochGrid {
+            id,
+            volume,
+            local,
+            sun,
+            axes: local.axes,
+            anchor,
+            centre: DVec3::ZERO,
+            slot,
+        };
+        grid.place(&t);
         Self {
-            grid: EpochGrid {
-                id,
-                sun,
-                axes: [right, -up, forward],
-                anchor,
-                slot,
-            },
+            grid,
+            others: volumes
+                .iter()
+                .filter(|v| v.volume != volume)
+                .map(|v| Placed {
+                    transform: relative(&t, &v.transform),
+                    ..*v
+                })
+                .collect(),
             created: frame,
             resident: FxHashMap::default(),
             asked: FxHashMap::default(),
@@ -154,6 +285,64 @@ impl Epoch {
             newly: Vec::new(),
             heard: None,
         }
+    }
+
+    /// The epoch where its volume is now among `volumes`, and the discs
+    /// across the sun (centre and radius, m from the anchor; no radius:
+    /// everywhere) the other volumes cast on that moved past it by more
+    /// than `still` m, came or went since: where they were and are. The
+    /// pages under them show terrain that is not there.
+    fn place(&mut self, volumes: &[Placed], still: f64) -> Vec<([f64; 2], Option<f64>)> {
+        let mut discs = Vec::new();
+        // Its own volume gone: it stays where it was until the next epoch
+        // takes over.
+        let own = volumes.iter().find(|v| v.volume == self.grid.volume);
+        let mut disc = |local: &Axes, v: &Placed| {
+            let d = v.transform.position - local.anchor;
+            discs.push(([d.dot(local.axes[0]), d.dot(local.axes[1])], v.radius));
+        };
+        let Some(own) = own else {
+            disc(
+                &self.grid.local,
+                &Placed {
+                    volume: self.grid.volume,
+                    transform: VolumeTransform::IDENTITY,
+                    radius: None,
+                },
+            );
+            return discs;
+        };
+        self.grid.place(&own.transform);
+        let local = self.grid.local;
+        self.others.retain(|old| {
+            let here = volumes.iter().any(|v| v.volume == old.volume);
+            if !here {
+                disc(&local, old);
+            }
+            here
+        });
+        for v in volumes.iter().filter(|v| v.volume != own.volume) {
+            let now = Placed {
+                transform: relative(&own.transform, &v.transform),
+                ..*v
+            };
+            match self.others.iter_mut().find(|o| o.volume == v.volume) {
+                // Small moves add up: the pages know it where it was.
+                Some(old)
+                    if old.radius == now.radius
+                        && travel(&old.transform, &now.transform, now.radius) <= still => {}
+                Some(old) => {
+                    disc(&local, old);
+                    disc(&local, &now);
+                    *old = now;
+                }
+                None => {
+                    disc(&local, &now);
+                    self.others.push(now);
+                }
+            }
+        }
+        discs
     }
 
     /// Whether every page asked for is resident and its terrain unchanged.
@@ -243,6 +432,13 @@ pub(super) struct SunPages {
     pub table: Vec<u32>,
     pub dirty_rows: FxHashSet<usize>,
     next_epoch: u64,
+    /// The volumes as last placed ([`Self::place`]).
+    volumes: Vec<Placed>,
+    /// Dynamic minimum clipmap level (VSM resolution LOD bias) keeping the
+    /// active page working set strictly below [`SUN_OCCLUSION_PHYSICAL`].
+    pub lod_bias: u8,
+    bias_pressure_frames: u32,
+    bias_calm_frames: u32,
     pub stats: SunPageStats,
 }
 
@@ -264,6 +460,10 @@ impl SunPages {
             table: vec![0; SUN_OCCLUSION_TABLE_WORDS as usize],
             dirty_rows: FxHashSet::default(),
             next_epoch: 0,
+            volumes: Vec::new(),
+            lod_bias: 0,
+            bias_pressure_frames: 0,
+            bias_calm_frames: 0,
             stats: SunPageStats::default(),
         }
     }
@@ -299,12 +499,47 @@ impl SunPages {
         runs
     }
 
+    /// The volumes placed as in `volumes`: each epoch goes where its own is
+    /// ([`Epoch::place`]), and the pages under a volume that moved past it
+    /// are traced again.
+    pub fn place(&mut self, volumes: &[Placed]) {
+        self.volumes.clear();
+        self.volumes.extend_from_slice(volumes);
+        let still = self.finest * STILL;
+        for e in &mut self.epochs {
+            let discs = e.place(volumes, still);
+            if discs.is_empty() {
+                continue;
+            }
+            for (key, &p) in &e.resident {
+                let m = self.finest * f64::from(key.level).exp2() * f64::from(PAGE);
+                // The page's point nearest the disc's centre lies in it.
+                let under = |(c, radius): &([f64; 2], Option<f64>)| {
+                    radius.is_none_or(|radius| {
+                        let d: [f64; 2] = std::array::from_fn(|i| {
+                            let lo = f64::from(key.page[i]) * m;
+                            c[i] - c[i].clamp(lo, lo + m)
+                        });
+                        d[0] * d[0] + d[1] * d[1] <= radius * radius
+                    })
+                };
+                if discs.iter().any(under) {
+                    self.physical[p as usize].stale = Stale::Changed;
+                    if e.asked.contains_key(key) {
+                        e.todo.insert(*key);
+                    }
+                }
+            }
+        }
+    }
+
     /// The frame's epochs for the sun toward `sun` and the eye at `eye`
-    /// (planet-centred): a new one when the sun turned past [`TURN`] (and
-    /// the last is done) or [`JUMP`], or the eye left the anchor's texel
+    /// (world), nearest volume `primary`: a new one when the sun turned past
+    /// [`TURN`] or another volume is nearest (and the last is done), when
+    /// it turned past [`JUMP`], or the eye left the anchor's texel
     /// range; the last dropped once the current has every page asked for.
     /// Then the pages kept around the eye asked for.
-    pub fn begin(&mut self, frame: u64, eye: DVec3, sun: DVec3) {
+    pub fn begin(&mut self, frame: u64, eye: DVec3, sun: DVec3, primary: u16) {
         let sun = sun.normalize();
         let reach = self.finest * f64::from(1u32 << 30);
         let state = self.current().map(|c| {
@@ -320,7 +555,7 @@ impl SunPages {
                     self.drop_last();
                     true
                 } else {
-                    turn > TURN && self.epochs.len() == 1
+                    (turn > TURN || self.epochs[0].volume != primary) && self.epochs.len() == 1
                 }
             }
         };
@@ -334,14 +569,16 @@ impl SunPages {
             let slot = self.epochs.first().map_or(0, |c| 1 - c.slot);
             let id = self.next_epoch;
             self.next_epoch += 1;
-            self.epochs.insert(0, Epoch::new(id, sun, eye, slot, frame));
+            let epoch = Epoch::new(id, primary, &self.volumes, sun, eye, slot, frame);
+            self.epochs.insert(0, epoch);
         }
         // Every level keeps the 2x2 pages nearest the eye resident whether
         // asked or not (80 pages): what readers without requests (GI hits,
         // fog) find around the eye at their own footprint.
         let finest = self.finest;
+        let min_level = usize::from(self.lod_bias);
         let e = &mut self.epochs[0];
-        for level in 0..LEVELS {
+        for level in min_level..LEVELS {
             let texel = finest * (level as f64).exp2();
             let (t, _) = e.texel_of(eye, texel);
             let page = t.map(|t| (t >> PAGE_SHIFT) as i32);
@@ -405,7 +642,7 @@ impl SunPages {
                 bits &= bits - 1;
                 let index = w * 32 + b;
                 let level = index / per_level;
-                if level >= LEVELS {
+                if level < usize::from(self.lod_bias) || level >= LEVELS {
                     continue;
                 }
                 let at = index % per_level;
@@ -436,15 +673,18 @@ impl SunPages {
         }
     }
 
-    /// Pages whose rays cross any of `boxes` (world) traced again: before
+    /// Pages whose rays cross any of `boxes` traced again: before
     /// others where the terrain changed in them, in the background where
     /// the cut refined (`why`). Each box marks the pages over it
     /// in the levels where it spans at most 2x2 pages and every coarser
     /// one; a finer page is stale when one of its ancestors is marked (the
     /// region marked is at most a page larger than the box at that level).
     /// Hash lookups only: a settle's thousands of boxes a frame against
-    /// thousands of pages stay well under a millisecond.
-    pub fn invalidate(&mut self, boxes: &[[DVec3; 2]], why: Stale) {
+    /// thousands of pages stay well under a millisecond. Those whose ground
+    /// lies more than [`OFF_TEXELS`] off what they hold say so in the table
+    /// until they are ([`SUN_OCCLUSION_CHANGED`]), for rays to walk there
+    /// meanwhile.
+    pub fn invalidate(&mut self, boxes: &[ChangedBox], why: Stale) {
         if boxes.is_empty() {
             return;
         }
@@ -459,10 +699,16 @@ impl SunPages {
             for k in e.resident.keys() {
                 held[usize::from(k.level)] = true;
             }
-            let mut marked: FxHashSet<PageKey> = FxHashSet::default();
+            // How far off the ground is there, at most.
+            let mut marked: FxHashMap<PageKey, f64> = FxHashMap::default();
             // The levels some box's marks start at.
             let mut starts = 0u32;
-            for [lo, hi] in boxes {
+            for b in boxes {
+                // A volume gone since took its pages with it (`place`).
+                let Some(v) = self.volumes.iter().find(|v| v.volume == b.volume) else {
+                    continue;
+                };
+                let [lo, hi] = b.local;
                 // The box's extent across the sun (m from the anchor).
                 let mut r = [
                     f64::INFINITY,
@@ -471,11 +717,11 @@ impl SunPages {
                     f64::NEG_INFINITY,
                 ];
                 for c in 0..8 {
-                    let a = e.across(DVec3::new(
+                    let a = e.across(v.transform.to_world(DVec3::new(
                         if c & 1 == 0 { lo.x } else { hi.x },
                         if c & 2 == 0 { lo.y } else { hi.y },
                         if c & 4 == 0 { lo.z } else { hi.z },
-                    ));
+                    )));
                     r = [
                         r[0].min(a[0]),
                         r[1].min(a[1]),
@@ -497,10 +743,12 @@ impl SunPages {
                     let (x1, y1) = ((r[2] / m).floor() as i32, (r[3] / m).floor() as i32);
                     for y in y0..=y1.min(y0 + 1) {
                         for x in x0..=x1.min(x0 + 1) {
-                            marked.insert(PageKey {
+                            let key = PageKey {
                                 level: level as u8,
                                 page: [x, y],
-                            });
+                            };
+                            let off = marked.entry(key).or_insert(b.off);
+                            *off = off.max(b.off);
                         }
                     }
                 }
@@ -513,19 +761,29 @@ impl SunPages {
             // a coarser level some box starts at.
             for (key, &p) in &e.resident {
                 let k = usize::from(key.level);
-                let hit = std::iter::once(k)
+                let off = std::iter::once(k)
                     .chain((k + 1..LEVELS).filter(|&l| starts >> l & 1 == 1))
-                    .any(|l| {
+                    .filter_map(|l| {
                         let up = (l - k) as u32;
-                        marked.contains(&PageKey {
+                        marked.get(&PageKey {
                             level: l as u8,
                             page: key.page.map(|c| c >> up),
                         })
-                    });
-                if hit {
+                    })
+                    .copied()
+                    .reduce(f64::max);
+                if let Some(off) = off {
                     let stale = &mut self.physical[p as usize].stale;
                     if why == Stale::Changed || *stale == Stale::No {
                         *stale = why;
+                    }
+                    if off > OFF_TEXELS * texel(finest, k) {
+                        let i = sun_occlusion_table_index(e.slot, k, key.page);
+                        let held = sun_occlusion_entry_physical(self.table[i], key.page);
+                        if held == Some(u32::from(p)) {
+                            self.table[i] |= SUN_OCCLUSION_CHANGED;
+                            self.dirty_rows.insert(i / SUN_OCCLUSION_WINDOW as usize);
+                        }
                     }
                     if e.asked.contains_key(key) {
                         e.todo.insert(*key);
@@ -549,11 +807,57 @@ impl SunPages {
             epochs: self.epochs.len(),
             ..Default::default()
         };
+        let prev_out_of_pages = self.stats.out_of_pages;
         let Some(e) = self.epochs.first_mut() else {
             self.stats = stats;
             return Vec::new();
         };
-        e.asked.retain(|_, f| *f + ASKED_FRAMES >= frame);
+        e.asked
+            .retain(|k, f| *f + ASKED_FRAMES >= frame && k.level >= self.lod_bias);
+        // Dynamic VSM resolution LOD bias driven strictly by recent demand
+        // (anchored to `e.heard`, independent of GPU readback latency) rather
+        // than the 30-frame LRU retention window `e.asked`.
+        let ref_frame = e.heard.unwrap_or(frame);
+        let mut recent_by_level = [0usize; LEVELS];
+        let mut recent_total = 0usize;
+        for (k, &f) in &e.asked {
+            if f + RECENT_DEMAND_FRAMES >= ref_frame {
+                recent_by_level[usize::from(k.level)] += 1;
+                recent_total += 1;
+            }
+        }
+        let pressured = recent_total > ATLAS_HIGH_PAGES || prev_out_of_pages;
+        if pressured && usize::from(self.lod_bias) + 1 < LEVELS {
+            self.bias_calm_frames = 0;
+            self.bias_pressure_frames += 1;
+            if self.bias_pressure_frames >= BIAS_RAISE_HOLD_FRAMES {
+                let mut target = self.lod_bias;
+                let mut remaining = recent_total;
+                while usize::from(target) + 1 < LEVELS && remaining > ATLAS_HIGH_PAGES {
+                    remaining = remaining.saturating_sub(recent_by_level[usize::from(target)]);
+                    target += 1;
+                }
+                if prev_out_of_pages && target == self.lod_bias {
+                    target += 1;
+                }
+                self.lod_bias = target;
+                self.bias_pressure_frames = 0;
+                let min_level = self.lod_bias;
+                e.asked.retain(|k, _| k.level >= min_level);
+                e.newly.retain(|k| k.level >= min_level);
+            }
+        } else if self.lod_bias > 0 && recent_total < ATLAS_LOW_PAGES && !prev_out_of_pages {
+            self.bias_pressure_frames = 0;
+            self.bias_calm_frames += 1;
+            if self.bias_calm_frames >= BIAS_HOLD_FRAMES {
+                self.lod_bias -= 1;
+                self.bias_calm_frames = 0;
+            }
+        } else {
+            self.bias_pressure_frames = 0;
+            self.bias_calm_frames = 0;
+        }
+        let lod_bias = self.lod_bias;
         let physical = &self.physical;
         // (class, coarser first, key): 0 missing, 1 changed, 2 next to a
         // fresh request, 3 of a coarser cut.
@@ -571,6 +875,7 @@ impl SunPages {
             }
         }
         let (asked, resident) = (&e.asked, &e.resident);
+        let mut coarse_keys: Vec<PageKey> = Vec::new();
         e.todo.retain(|&key| {
             if !asked.contains_key(&key) {
                 return false;
@@ -585,15 +890,22 @@ impl SunPages {
                     wanted.push((1, std::cmp::Reverse(key.level), key));
                 }
                 Some(Stale::Coarse) => {
-                    if settled {
-                        stats.coarse += 1;
-                        wanted.push((3, std::cmp::Reverse(key.level), key));
-                    }
+                    stats.coarse += 1;
+                    coarse_keys.push(key);
                 }
                 Some(Stale::No) => return false,
             }
             true
         });
+        // Refresh coarse-cut pages only when foreground missing/changed work
+        // is empty (or residency has settled), so refinement refreshes never
+        // starve active camera-descent requests; ortho traces use a
+        // fade-free deterministic cut (`r = -1` in `chunk_draw.wgsl`).
+        if settled || (stats.missing == 0 && stats.stale == 0) {
+            for key in coarse_keys {
+                wanted.push((3, std::cmp::Reverse(key.level), key));
+            }
+        }
         stats.prefetch = near.len();
         wanted.extend(near.into_iter().map(|k| (2, std::cmp::Reverse(k.level), k)));
         // Background work goes by the block with the most of it: a view a
@@ -669,6 +981,7 @@ impl SunPages {
         let rank = |p: u16| {
             let ph = &physical[p as usize];
             let rank = match ph.owner {
+                Some((id, key)) if id == current && key.level < lod_bias => 3,
                 None => 2,
                 Some((id, _)) if id != current => 1,
                 _ => 0,
@@ -681,7 +994,9 @@ impl SunPages {
             (0..SUN_OCCLUSION_PHYSICAL as u16)
                 .filter(|&p| {
                     let ph = &physical[p as usize];
-                    ph.owner.is_none_or(|(id, _)| id != current) || ph.used + KEEP_FRAMES < frame
+                    ph.owner
+                        .is_none_or(|(id, key)| id != current || key.level < lod_bias)
+                        || ph.used + KEEP_FRAMES < frame
                 })
                 .collect()
         };
@@ -803,15 +1118,16 @@ pub(super) fn eye_pages(finest: f64, e: Option<&EpochGrid>, eye: DVec3) -> [[i32
     out
 }
 
-/// The frame for the eye at `eye` (planet-centred): the epochs, the eye in
+/// The frame for the eye at `eye` (world): the epochs, the eye in
 /// each level; and each physical page's near plane relative to the eye
-/// (`nears`: the epoch it was traced for and its planet-centred distance
-/// along that epoch's sun; a point `p` lies `dot(p, forward) - near` past
+/// (`nears`: the epoch it was traced for and its depth there,
+/// [`EpochGrid::depth`]; a point `p` lies `dot(p, forward) - near` past
 /// it). A page of an epoch gone reads 0: no table entry points at it.
 pub(super) fn frame(
     finest: f64,
     epochs: &[EpochGrid],
     nears: &[(u64, f64)],
+    lod_bias: u8,
     eye: DVec3,
 ) -> (SunOcclusionFrame, Vec<f32>) {
     let current_id = epochs.first().map_or(u64::MAX, |e| e.id);
@@ -830,11 +1146,14 @@ pub(super) fn frame(
         ],
         ..Default::default()
     };
-    for (out, e) in frame.epochs.iter_mut().zip(epochs) {
+    for (ei, (out, e)) in frame.epochs.iter_mut().zip(epochs).enumerate() {
         let [right, down, forward] = e.axes.map(|a| a.as_vec3());
+        // `epochs[0].down.w` carries the planner's dynamic minimum clipmap
+        // level (unused by other plugins; read by `chunk_draw.wgsl`).
+        let bias = if ei == 0 { f32::from(lod_bias) } else { 0.0 };
         *out = SunOcclusionEpoch {
             right: right.extend((e.slot + 1) as f32).to_array(),
-            down: down.extend(0.0).to_array(),
+            down: down.extend(bias).to_array(),
             forward: forward.extend(0.0).to_array(),
             levels: std::array::from_fn(|level| {
                 let (t, f) = e.texel_of(eye, texel(finest, level));
@@ -846,7 +1165,7 @@ pub(super) fn frame(
         };
     }
     // Each epoch's sun once, not a search a page.
-    let along: Vec<(u64, f64)> = epochs.iter().map(|e| (e.id, eye.dot(e.sun))).collect();
+    let along: Vec<(u64, f64)> = epochs.iter().map(|e| (e.id, e.depth(eye))).collect();
     let near = nears
         .iter()
         .map(|&(id, near)| {
@@ -860,7 +1179,8 @@ pub(super) fn frame(
 }
 
 /// What the render thread hands the planner after a frame, for the next:
-/// the frame planned for, the eye and the sun toward which, whether the
+/// the frame planned for, the eye and the sun toward which, the volumes
+/// where they are and the one nearest the eye, whether the
 /// residency has settled, the requests read back (what each was asked
 /// against, its words), the boxes whose terrain changed and those drawn
 /// finer since.
@@ -868,10 +1188,12 @@ pub(super) struct PlanJob {
     pub frame: u64,
     pub eye: DVec3,
     pub sun: DVec3,
+    pub volumes: Vec<Placed>,
+    pub primary: u16,
     pub settled: bool,
     pub asked: Vec<(Asking, Vec<u32>)>,
-    pub changes: Vec<[DVec3; 2]>,
-    pub refined: Vec<[DVec3; 2]>,
+    pub changes: Vec<ChangedBox>,
+    pub refined: Vec<ChangedBox>,
 }
 
 /// A frame's plan from the planner's thread: the views to trace (their
@@ -883,6 +1205,7 @@ pub(super) struct Planned {
     pub windows: Vec<Window>,
     pub epochs: Vec<EpochGrid>,
     pub rows: Vec<(usize, Vec<u32>)>,
+    pub lod_bias: u8,
     pub stats: SunPageStats,
     /// Whether its inputs' residency was settled (`PlanJob::settled`): only
     /// such a plan has queued the pages a settled cut traces again.
@@ -920,6 +1243,7 @@ pub(super) struct SunPlanner {
     pub epochs: Vec<EpochGrid>,
     /// Each physical page's epoch and near plane, as last traced.
     nears: Vec<(u64, f64)>,
+    pub lod_bias: u8,
     pub stats: SunPageStats,
     /// Whether the plan taken last was made for a settled residency
     /// ([`Planned::settled`]): its stats then count the pages a settled cut
@@ -953,15 +1277,17 @@ impl SunPlanner {
                         pages.asked(asking, words);
                     }
                     let t0 = clock.elapsed().as_secs_f64() * 1e3;
+                    pages.place(&job.volumes);
                     pages.invalidate(&job.changes, Stale::Changed);
                     pages.invalidate(&job.refined, Stale::Coarse);
                     let t1 = clock.elapsed().as_secs_f64() * 1e3;
-                    pages.begin(job.frame, job.eye, job.sun);
+                    pages.begin(job.frame, job.eye, job.sun, job.primary);
                     let windows = pages.plan(job.frame, job.settled);
                     let planned = Planned {
                         windows,
                         epochs: pages.epochs.iter().map(|e| e.grid).collect(),
                         rows: pages.take_rows(),
+                        lod_bias: pages.lod_bias,
                         stats: pages.stats,
                         settled: job.settled,
                         parts: [t0, t1 - t0, clock.elapsed().as_secs_f64() * 1e3 - t1],
@@ -991,6 +1317,7 @@ impl SunPlanner {
             next: None,
             epochs: Vec::new(),
             nears: vec![(u64::MAX, 0.0); SUN_OCCLUSION_PHYSICAL as usize],
+            lod_bias: 0,
             stats: SunPageStats::default(),
             planned_settled: false,
             spare: Vec::new(),
@@ -1026,7 +1353,7 @@ impl SunPlanner {
 
     /// A frame's inputs for the next plan: on the planner's thread at once
     /// when it is free, else with the frames' after it when it is (their
-    /// requests and boxes together, the latest frame's eye, sun and
+    /// requests and boxes together, the latest frame's eye, sun, volumes and
     /// settling).
     pub fn queue(&mut self, job: PlanJob) {
         if self.stopped {
@@ -1083,6 +1410,7 @@ impl SunPlanner {
         };
         self.in_flight = false;
         self.epochs.clone_from(&planned.epochs);
+        self.lod_bias = planned.lod_bias;
         self.stats = planned.stats;
         self.planned_settled = planned.settled;
         self.spare.append(&mut planned.spent);
@@ -1108,8 +1436,18 @@ impl SunPlanner {
         eye_pages(self.finest, self.current(), eye)
     }
 
+    /// The epochs where their volumes are this frame: `at` gives a volume's
+    /// place (none: it is gone, its epoch stays where it was).
+    pub fn place(&mut self, at: impl Fn(u16) -> Option<VolumeTransform>) {
+        for e in &mut self.epochs {
+            if let Some(t) = at(e.volume) {
+                e.place(&t);
+            }
+        }
+    }
+
     /// `window`'s pages traced this frame through a near plane `near`
-    /// (planet-centred distance along the current epoch's sun).
+    /// deep in the current epoch ([`EpochGrid::depth`]).
     pub fn traced(&mut self, window: &Window, near: f64) {
         let id = self.current().map_or(u64::MAX, |e| e.id);
         for &(_, p) in &window.pages {
@@ -1119,20 +1457,53 @@ impl SunPlanner {
 
     /// The frame for the eye at `eye` ([`frame`]).
     pub fn frame(&self, eye: DVec3) -> (SunOcclusionFrame, Vec<f32>) {
-        frame(self.finest, &self.epochs, &self.nears, eye)
+        frame(self.finest, &self.epochs, &self.nears, self.lod_bias, eye)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::DQuat;
+
+    /// Volume `volume`, a ball of radius `radius` at `position`, turned
+    /// `turn` rad about its axis.
+    fn ball(volume: u16, radius: f64, position: DVec3, turn: f64) -> Placed {
+        Placed {
+            volume,
+            transform: VolumeTransform::new(position, DQuat::from_rotation_z(turn)),
+            radius: Some(radius),
+        }
+    }
+
+    /// Pages placed with a planet of radius 1 km at the origin.
+    fn on_a_planet(voxel: f64) -> SunPages {
+        let mut pages = SunPages::new(voxel);
+        pages.place(&[ball(0, 1000.0, DVec3::ZERO, 0.0)]);
+        pages
+    }
+
+    /// Plans until nothing is left to trace.
+    fn settle(pages: &mut SunPages, frame: u64) {
+        while !pages.plan(frame, true).is_empty() {}
+    }
+
+    /// The current epoch's resident pages traced again at once.
+    fn changed(pages: &SunPages) -> FxHashSet<PageKey> {
+        let e = pages.current().unwrap();
+        e.resident
+            .iter()
+            .filter(|(_, &p)| pages.physical[p as usize].stale == Stale::Changed)
+            .map(|(k, _)| *k)
+            .collect()
+    }
 
     #[test]
     fn pages_asked_are_traced_coarse_first_and_kept() {
-        let mut pages = SunPages::new(0.1);
+        let mut pages = on_a_planet(0.1);
         let eye = DVec3::new(0.0, 1000.0, 0.0);
         let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
-        pages.begin(0, eye, sun);
+        pages.begin(0, eye, sun, 0);
         // The pages around the eye only: coarse first, four a level.
         let views = pages.plan(0, true);
         let traced: usize = views.iter().map(|v| v.pages.len()).sum();
@@ -1153,7 +1524,7 @@ mod tests {
         // Everything asked traced within a few frames, then nothing.
         let mut frame = 1;
         loop {
-            pages.begin(frame, eye, sun);
+            pages.begin(frame, eye, sun, 0);
             let views = pages.plan(frame, true);
             if views.is_empty() {
                 break;
@@ -1179,17 +1550,21 @@ mod tests {
 
     #[test]
     fn changed_boxes_stale_the_pages_over_them() {
-        let mut pages = SunPages::new(0.1);
+        let mut pages = on_a_planet(0.1);
         let eye = DVec3::new(0.0, 1000.0, 0.0);
         let sun = DVec3::Y;
-        pages.begin(0, eye, sun);
+        pages.begin(0, eye, sun, 0);
         while !pages.plan(0, true).is_empty() {}
         let e = pages.current().unwrap();
         // A 1 m box at the eye's column: the coarse pages over it, nothing
         // far away.
         let near: Vec<PageKey> = e.resident.keys().copied().collect();
         pages.invalidate(
-            &[[eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)]],
+            &[ChangedBox {
+                volume: 0,
+                local: [eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)],
+                off: f64::INFINITY,
+            }],
             Stale::Changed,
         );
         let e = pages.current().unwrap();
@@ -1204,15 +1579,46 @@ mod tests {
             .collect();
         assert!(!over.is_empty() && over.iter().all(|k| stale(k)));
         assert!(near.iter().filter(|k| stale(k)).count() <= over.len() * 4);
+        // The table says which until they are traced again.
+        let told = |pages: &SunPages, k: &PageKey| {
+            let slot = pages.current().unwrap().slot;
+            let entry = pages.table[sun_occlusion_table_index(slot, usize::from(k.level), k.page)];
+            assert!(
+                sun_occlusion_entry_physical(entry, k.page).is_some(),
+                "{k:?}"
+            );
+            entry & SUN_OCCLUSION_CHANGED != 0
+        };
+        assert!(near.iter().all(|k| told(&pages, k) == stale(k)));
+        settle(&mut pages, 0);
+        assert!(changed(&pages).is_empty() && !near.iter().any(|k| told(&pages, k)));
+        // Drawn finer, only the pages whose texels are much finer than the
+        // ground moved (a forest's canopy become its trees) say so.
+        let canopy = 12.0;
+        pages.invalidate(
+            &[ChangedBox {
+                volume: 0,
+                local: [eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)],
+                off: canopy,
+            }],
+            Stale::Coarse,
+        );
+        let finest = pages.finest;
+        let wide = |k: &PageKey| texel(finest, usize::from(k.level)) * OFF_TEXELS >= canopy;
+        assert!(over.iter().any(|k| wide(k)) && !over.iter().all(|k| wide(k)));
+        assert!(over.iter().all(|k| told(&pages, k) != wide(k)));
+        assert!(changed(&pages).is_empty());
+        settle(&mut pages, 0);
+        assert!(!near.iter().any(|k| told(&pages, k)));
     }
 
     #[test]
     fn a_turning_sun_hands_over_epochs() {
-        let mut pages = SunPages::new(0.1);
+        let mut pages = on_a_planet(0.1);
         let eye = DVec3::new(0.0, 1000.0, 0.0);
         let mut sun = DVec3::new(0.3, 0.8, 0.4).normalize();
         for frame in 0..400 {
-            pages.begin(frame, eye, sun);
+            pages.begin(frame, eye, sun, 0);
             pages.plan(frame, true);
             let asking = Asking {
                 epoch: pages.current().unwrap().id,
@@ -1241,7 +1647,7 @@ mod tests {
     #[test]
     fn the_planner_thread_plans_what_the_planner_does() {
         let mut thread = SunPlanner::spawn(0.1);
-        let mut local = SunPages::new(0.1);
+        let mut local = on_a_planet(0.1);
         let mut sun = DVec3::new(0.3, 0.8, 0.4).normalize();
         let job = |frame: u64, eye: DVec3, sun: DVec3, asking: Option<Asking>| {
             let mut words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
@@ -1258,14 +1664,27 @@ mod tests {
                 frame,
                 eye,
                 sun,
+                volumes: vec![
+                    ball(0, 1000.0, DVec3::ZERO, frame as f64 * 0.0001),
+                    ball(1, 50.0, DVec3::new(frame as f64, 1100.0, 0.0), 0.0),
+                ],
+                primary: 0,
                 settled: frame > 30,
                 asked: asking.into_iter().map(|a| (a, words.clone())).collect(),
                 changes: if frame % 7 == 0 {
-                    vec![[c, c + DVec3::splat(3.0)]]
+                    vec![ChangedBox {
+                        volume: 0,
+                        local: [c, c + DVec3::splat(3.0)],
+                        off: f64::INFINITY,
+                    }]
                 } else {
                     Vec::new()
                 },
-                refined: vec![[c - DVec3::splat(20.0), c + DVec3::splat(6.4)]],
+                refined: vec![ChangedBox {
+                    volume: 0,
+                    local: [c - DVec3::splat(20.0), c + DVec3::splat(6.4)],
+                    off: 0.2,
+                }],
             }
         };
         let mut asking = None;
@@ -1275,9 +1694,10 @@ mod tests {
             for (a, words) in &j.asked {
                 local.asked(a, words);
             }
+            local.place(&j.volumes);
             local.invalidate(&j.changes, Stale::Changed);
             local.invalidate(&j.refined, Stale::Coarse);
-            local.begin(j.frame, j.eye, j.sun);
+            local.begin(j.frame, j.eye, j.sun, j.primary);
             let windows = local.plan(j.frame, j.settled);
             let rows = local.take_rows();
             thread.queue(j);
@@ -1329,7 +1749,7 @@ mod tests {
         assert!(resident
             .iter()
             .filter(|&&p| thread.nears[p as usize].0 == e.id)
-            .all(|&p| nears[p as usize] == (eye.dot(e.sun) - thread.nears[p as usize].1) as f32));
+            .all(|&p| nears[p as usize] == (e.depth(eye) - thread.nears[p as usize].1) as f32));
     }
 
     /// The planner's CPU in a cruise-like flight (run with --release
@@ -1339,7 +1759,7 @@ mod tests {
     #[ignore]
     fn planner_cpu_in_a_flight() {
         use std::time::Instant;
-        let mut pages = SunPages::new(0.1);
+        let mut pages = on_a_planet(0.1);
         let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
         let mut parts = [0.0f64; 4];
         let nears = vec![(0u64, 0.0f64); SUN_OCCLUSION_PHYSICAL as usize];
@@ -1347,7 +1767,7 @@ mod tests {
         for frame in 0..frames {
             let eye = DVec3::new(frame as f64 * 3.0, 1000.0, frame as f64 * 1.5);
             let t = Instant::now();
-            pages.begin(frame, eye, sun);
+            pages.begin(frame, eye, sun, 0);
             let asking = Asking {
                 epoch: pages.current().unwrap().id,
                 frame,
@@ -1368,7 +1788,7 @@ mod tests {
             let t1 = Instant::now();
             pages.asked(&asking, &words);
             let t2 = Instant::now();
-            let boxes: Vec<[DVec3; 2]> = (0..200)
+            let boxes: Vec<ChangedBox> = (0..200)
                 .map(|i| {
                     let c = eye
                         + DVec3::new(
@@ -1376,7 +1796,11 @@ mod tests {
                             -1000.0,
                             (i / 20) as f64 * 7.0 - 35.0,
                         );
-                    [c, c + DVec3::splat(6.4)]
+                    ChangedBox {
+                        volume: 0,
+                        local: [c, c + DVec3::splat(6.4)],
+                        off: 0.2,
+                    }
                 })
                 .collect();
             pages.invalidate(&boxes, Stale::Coarse);
@@ -1385,7 +1809,7 @@ mod tests {
             let _ = pages.take_rows();
             let t4 = Instant::now();
             let grids: Vec<EpochGrid> = pages.epochs.iter().map(|e| e.grid).collect();
-            let _ = super::frame(pages.finest, &grids, &nears, eye);
+            let _ = super::frame(pages.finest, &grids, &nears, pages.lod_bias, eye);
             let t5 = Instant::now();
             if frame >= frames / 2 {
                 for (p, d) in parts
@@ -1401,5 +1825,275 @@ mod tests {
             "planner ms a frame: asked {:.3} invalidate {:.3} plan {:.3} frame+begin {:.3}; resident {} asked {} missing {} coarse {}",
             parts[0], parts[1], parts[2], parts[3], s.resident, s.asked, s.missing, s.coarse
         );
+    }
+
+    #[test]
+    fn lod_bias_caps_working_set_under_atlas_pressure() {
+        let mut pages = on_a_planet(0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        pages.begin(0, eye, sun, 0);
+        let eye_pages = pages.eye_pages(eye);
+        let epoch = pages.current().unwrap().id;
+        // Ask for 60x60 = 3600 level-0 pages (> ATLAS_HIGH_PAGES = 3072).
+        let mut words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dy in -30i32..30 {
+            for dx in -30i32..30 {
+                let bit = ((WINDOW / 2 + dy) * WINDOW + WINDOW / 2 + dx) as usize;
+                words[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        // Sustained pressure strictly below BIAS_RAISE_HOLD_FRAMES must not raise.
+        for frame in 0..u64::from(BIAS_RAISE_HOLD_FRAMES - 1) {
+            pages.begin(frame, eye, sun, 0);
+            pages.asked(
+                &Asking {
+                    epoch,
+                    frame,
+                    eye_pages,
+                },
+                &words,
+            );
+            pages.plan(frame, false);
+            assert_eq!(
+                pages.lod_bias, 0,
+                "transient pressure must not overshoot lod_bias"
+            );
+        }
+        // On the BIAS_RAISE_HOLD_FRAMES-th consecutive pressured plan, raise to 1.
+        let raise_frame = u64::from(BIAS_RAISE_HOLD_FRAMES - 1);
+        pages.begin(raise_frame, eye, sun, 0);
+        pages.asked(
+            &Asking {
+                epoch,
+                frame: raise_frame,
+                eye_pages,
+            },
+            &words,
+        );
+        pages.plan(raise_frame, false);
+        assert_eq!(pages.lod_bias, 1, "sustained pressure raises lod_bias");
+        assert!(
+            pages.stats.asked <= ATLAS_HIGH_PAGES,
+            "level-0 requests dropped after raising lod_bias: {}",
+            pages.stats.asked
+        );
+        // Relax promptly back to 0 once recent demand drops below ATLAS_LOW_PAGES
+        // (even while older frames' asked entries remain in the 30-frame window).
+        let start = u64::from(BIAS_RAISE_HOLD_FRAMES);
+        let calm_words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for frame in start..=(start + RECENT_DEMAND_FRAMES + u64::from(BIAS_HOLD_FRAMES) + 2) {
+            pages.begin(frame, eye, sun, 0);
+            pages.asked(
+                &Asking {
+                    epoch,
+                    frame,
+                    eye_pages,
+                },
+                &calm_words,
+            );
+            pages.plan(frame, false);
+        }
+        assert_eq!(
+            pages.lod_bias, 0,
+            "calm frames relax lod_bias promptly back to 0"
+        );
+    }
+
+    #[test]
+    fn lod_bias_ignores_stale_30_frame_union_when_recent_demand_is_low() {
+        let mut pages = on_a_planet(0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        pages.begin(0, eye, sun, 0);
+        let eye_pages = pages.eye_pages(eye);
+        let epoch = pages.current().unwrap().id;
+        // Frame 0 sweeps across 3600 level-0 pages (kept for ASKED_FRAMES = 30).
+        let mut big = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dy in -30i32..30 {
+            for dx in -30i32..30 {
+                let bit = ((WINDOW / 2 + dy) * WINDOW + WINDOW / 2 + dx) as usize;
+                big[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        pages.asked(
+            &Asking {
+                epoch,
+                frame: 0,
+                eye_pages,
+            },
+            &big,
+        );
+        pages.plan(0, false);
+        // Subsequent frames ask for only 100 pages (stale 30-frame union stays
+        // > ATLAS_HIGH_PAGES, yet recent demand is well below ATLAS_LOW_PAGES).
+        let mut small = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dy in -5i32..5 {
+            for dx in -5i32..5 {
+                let bit = ((WINDOW / 2 + dy) * WINDOW + WINDOW / 2 + dx) as usize;
+                small[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        for frame in 1..=12u64 {
+            pages.begin(frame, eye, sun, 0);
+            pages.asked(
+                &Asking {
+                    epoch,
+                    frame,
+                    eye_pages,
+                },
+                &small,
+            );
+            pages.plan(frame, false);
+            assert!(!pages.stats.out_of_pages);
+            assert_eq!(
+                pages.lod_bias, 0,
+                "stale LRU entries must not trigger lod_bias on frame {frame}"
+            );
+        }
+    }
+
+    /// A planet that moves and turns takes its pages along: a point of its
+    /// ground keeps its texel and its depth under each page's near plane,
+    /// and nothing is traced again.
+    #[test]
+    fn a_planet_carries_its_pages() {
+        let mut pages = SunPages::new(1.0);
+        let radius = 20_000.0;
+        pages.place(&[ball(0, radius, DVec3::ZERO, 0.0)]);
+        let ground = DVec3::new(300.0, 19_990.0, -200.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        pages.begin(0, DVec3::new(0.0, 20_500.0, 0.0), sun, 0);
+        settle(&mut pages, 0);
+        let before = pages.current().unwrap().grid;
+        let at = VolumeTransform::new(DVec3::new(5e6, -3e5, 1e4), DQuat::from_rotation_z(1.2));
+        pages.place(&[Placed {
+            volume: 0,
+            transform: at,
+            radius: Some(radius),
+        }]);
+        assert!(changed(&pages).is_empty());
+        let after = pages.current().unwrap().grid;
+        let moved = at.to_world(ground);
+        let (a, b) = (before.across(ground), after.across(moved));
+        assert!(
+            (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6,
+            "{a:?} {b:?}"
+        );
+        assert!((before.depth(ground) - after.depth(moved)).abs() < 1e-6);
+        assert!((after.sun - at.dir_to_world(sun)).length() < 1e-12);
+    }
+
+    /// A spin is a turning sun to a planet's pages: they never go stale and
+    /// epochs follow it.
+    #[test]
+    fn a_spinning_planet_hands_over_epochs() {
+        let mut pages = SunPages::new(1.0);
+        let eye = DVec3::new(0.0, 20_500.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        // 0.1 degrees a second, 60 frames a second.
+        let step = 0.1f64.to_radians() / 60.0;
+        for frame in 0..600 {
+            pages.place(&[ball(0, 20_000.0, DVec3::ZERO, frame as f64 * step)]);
+            pages.begin(frame, eye, sun, 0);
+            assert!(changed(&pages).is_empty(), "frame {frame}");
+            pages.plan(frame, true);
+            let asking = Asking {
+                epoch: pages.current().unwrap().id,
+                frame,
+                eye_pages: pages.eye_pages(eye),
+            };
+            pages.asked(&asking, &[]);
+            let turned = pages
+                .current()
+                .unwrap()
+                .sun
+                .dot(sun)
+                .clamp(-1.0, 1.0)
+                .acos();
+            assert!(
+                turned < 4.0 * TURN,
+                "frame {frame}: {turned} {:?}",
+                pages.stats
+            );
+        }
+        assert!(pages.current().unwrap().id > 2);
+    }
+
+    /// Another volume that moves marks the pages under where it was and
+    /// where it is, whatever its size, and no others; one that goes, where
+    /// it was. A move under a texel marks none until such moves add up.
+    #[test]
+    fn a_volume_that_moves_marks_the_pages_it_shades() {
+        let sun = DVec3::Y;
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let planet = ball(0, 1000.0, DVec3::ZERO, 0.0);
+        let far = DVec3::new(5000.0, 3000.0, 0.0);
+        for radius in [3.0, 400.0, 6.4e6] {
+            let mut pages = SunPages::new(1.0);
+            let over = eye + DVec3::Y * (radius + 500.0);
+            pages.place(&[planet, ball(1, radius, far, 0.0)]);
+            pages.begin(0, eye, sun, 0);
+            settle(&mut pages, 0);
+            let shaded = |pages: &SunPages, at: DVec3| {
+                let e = pages.current().unwrap();
+                let c = e.across(at);
+                let under: FxHashSet<PageKey> = e
+                    .resident
+                    .keys()
+                    .filter(|k| {
+                        let m = texel(pages.finest, usize::from(k.level)) * f64::from(PAGE);
+                        let gap = |i: usize| {
+                            let lo = f64::from(k.page[i]) * m;
+                            c[i] - c[i].clamp(lo, lo + m)
+                        };
+                        gap(0).hypot(gap(1)) <= radius
+                    })
+                    .copied()
+                    .collect();
+                under
+            };
+            // Over the eye: every page around it, and those it left.
+            pages.place(&[planet, ball(1, radius, over, 0.0)]);
+            let expected: FxHashSet<PageKey> = &shaded(&pages, far) | &shaded(&pages, over);
+            assert!(!expected.is_empty());
+            assert_eq!(changed(&pages), expected, "radius {radius}");
+            settle(&mut pages, 0);
+            // Less than a texel, then again and again.
+            let still = pages.finest * STILL;
+            let step = DVec3::X * still * 0.4;
+            pages.place(&[planet, ball(1, radius, over + step, 0.0)]);
+            pages.place(&[planet, ball(1, radius, over + step * 2.0, 0.0)]);
+            assert!(changed(&pages).is_empty());
+            pages.place(&[planet, ball(1, radius, over + step * 3.0, 0.0)]);
+            assert!(!changed(&pages).is_empty());
+            settle(&mut pages, 0);
+            pages.place(&[planet]);
+            assert_eq!(changed(&pages), shaded(&pages, over + step * 3.0));
+        }
+    }
+
+    /// The eye nearer another volume: pages fixed to it take over once they
+    /// are traced, and the volume left behind may then move freely.
+    #[test]
+    fn the_nearest_volume_takes_over_the_pages() {
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let mut pages = SunPages::new(1.0);
+        let moon = DVec3::new(9000.0, 0.0, 0.0);
+        let volumes = [ball(0, 1000.0, DVec3::ZERO, 0.0), ball(1, 300.0, moon, 0.5)];
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        pages.place(&volumes);
+        pages.begin(0, eye, sun, 0);
+        settle(&mut pages, 0);
+        let eye = moon + DVec3::Y * 310.0;
+        for frame in 1..=200 {
+            pages.place(&volumes);
+            pages.begin(frame, eye, sun, 1);
+            pages.plan(frame, true);
+        }
+        assert_eq!(pages.epochs.len(), 1);
+        let e = pages.current().unwrap();
+        assert_eq!(e.volume, 1);
+        assert!((e.sun - sun).length() < 1e-12);
     }
 }

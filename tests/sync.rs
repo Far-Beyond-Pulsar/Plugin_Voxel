@@ -1,5 +1,5 @@
 //! A voxel terrain's dependents follow it (`voxel_component::sync`): edits
-//! belong to the ground they were made on, and a world's sky and haze are
+//! belong to the grid they were made on, and a world's sky and haze are
 //! its air. The terrain and the sky and haze it drives are reached by class
 //! name through the world registry, so the plugin and those kinds are
 //! linked through their roots.
@@ -15,10 +15,10 @@ use voxel_component::sync::{VoxelWorldSync, sync_air_to_terrains, sync_edit_jour
 use voxel_component::world::entity_source;
 use voxel_component::{VoxelTerrainComponent, VoxelWorldShape};
 
-/// Edits belong to the ground they were made on: changing the seed or
-/// the layer stack drops them; the form's unused size does not.
+/// Edits stay whatever ground is under them (the seed, the layer stack);
+/// those of another size are set aside, and back with it.
 #[test]
-fn edits_are_dropped_when_the_ground_changes() {
+fn no_setting_loses_an_edit() {
     use voxel_component::{VoxelLayerKind, VoxelTerrainLayer, VoxelTerrainLayersComponent};
     let mut world = World::new();
     let object = world.spawn();
@@ -60,7 +60,7 @@ fn edits_are_dropped_when_the_ground_changes() {
         .get_mut::<VoxelTerrainComponent>(entity)
         .unwrap()
         .edits
-        .push(edit);
+        .push(0, edit);
     // A new journal adopts the terrain it is on.
     assert_eq!(sync_edit_journals(&mut world), 0);
     assert_eq!((edits(&world), projected(&world)), (1, 1));
@@ -73,26 +73,41 @@ fn edits_are_dropped_when_the_ground_changes() {
         0,
         "a planet does not use the plane size"
     );
-    // Another seed: other ground. The projection already shows none.
     world.get_mut::<VoxelTerrainComponent>(entity).unwrap().seed += 1;
-    assert_eq!(projected(&world), 0);
-    assert_eq!(sync_edit_journals(&mut world), 1);
-    assert_eq!(edits(&world), 0);
-    // So does another layer stack.
-    world
-        .get_mut::<VoxelTerrainComponent>(entity)
-        .unwrap()
-        .edits
-        .push(edit);
-    assert_eq!(sync_edit_journals(&mut world), 0);
     world
         .get_mut::<VoxelTerrainLayersComponent>(layers)
         .unwrap()
         .stack
         .layers
         .push(VoxelTerrainLayer::new(VoxelLayerKind::Craters));
+    assert_eq!(sync_edit_journals(&mut world), 0);
+    assert_eq!((edits(&world), projected(&world)), (1, 1));
+    // Another size: positions are elsewhere. The projection shows none
+    // before the journal is on it, and it takes edits of its own.
+    let resize = |world: &mut World, radius: f64| {
+        world
+            .get_mut::<VoxelTerrainComponent>(entity)
+            .unwrap()
+            .planet_radius = radius;
+    };
+    resize(&mut world, 2_000.0);
+    assert_eq!(projected(&world), 0);
     assert_eq!(sync_edit_journals(&mut world), 1);
-    assert_eq!((edits(&world), projected(&world)), (0, 0));
+    assert_eq!(edits(&world), 0);
+    for _ in 0..2 {
+        world
+            .get_mut::<VoxelTerrainComponent>(entity)
+            .unwrap()
+            .edits
+            .push(0, edit);
+    }
+    resize(&mut world, 1_000.0);
+    assert_eq!(projected(&world), 1);
+    assert_eq!(sync_edit_journals(&mut world), 1);
+    assert_eq!((edits(&world), projected(&world)), (1, 1));
+    resize(&mut world, 2_000.0);
+    assert_eq!(sync_edit_journals(&mut world), 1);
+    assert_eq!((edits(&world), projected(&world)), (2, 2));
 }
 
 #[test]
@@ -257,8 +272,8 @@ fn a_worlds_air_preset_makes_its_haze() {
     assert_eq!(sync_air_to_terrains(&mut world), 0);
 }
 
-/// Features are part of the ground: the entry carries their recipe,
-/// and edits made before a change to them are dropped.
+/// Features are part of the ground: the entry carries their recipe, and
+/// edits made before a change to them stay.
 #[test]
 fn features_are_part_of_the_ground() {
     use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
@@ -272,51 +287,53 @@ fn features_are_part_of_the_ground() {
     .unwrap();
     let source =
         |world: &World| entity_source(world, terrain, world.get(terrain).unwrap()).unwrap();
-    let bare = source(&world).fingerprint();
     world
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .features = voxel_component::feature_spawns(&FeatureRecipe::moon());
     let moon = source(&world);
     assert_eq!(moon.features, FeatureRecipe::moon());
-    assert_ne!(moon.fingerprint(), bare);
     let mut sync = VoxelWorldSync::new(&world);
     world
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .edits
-        .push(helio_voxel_data::VoxelBrushEdit {
-            center: [0.0, 1_000.0, 0.0],
-            radius: 1.0,
-            shape: helio_voxel_data::VoxelBrushShape::Sphere,
-            op: helio_voxel_data::VoxelBrushOp::Remove,
-            material: 0,
-            height: Default::default(),
-        });
-    assert_eq!(sync.poll(&mut world), 0, "the journal adopts its ground");
+        .push(
+            0,
+            helio_voxel_data::VoxelBrushEdit {
+                center: [0.0, 1_000.0, 0.0],
+                radius: 1.0,
+                shape: helio_voxel_data::VoxelBrushShape::Sphere,
+                op: helio_voxel_data::VoxelBrushOp::Remove,
+                material: 0,
+                height: Default::default(),
+            },
+        );
+    assert_eq!(sync.poll(&mut world), 0, "the journal adopts its grid");
     world
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .features[0]
         .density = 0.9;
-    assert_eq!(sync.poll(&mut world), 1, "other features are other ground");
+    assert_eq!(sync.poll(&mut world), 0);
+    assert_eq!(
+        world
+            .get::<VoxelTerrainComponent>(terrain)
+            .unwrap()
+            .edits
+            .len(),
+        1
+    );
 }
 
 #[test]
-fn journals_are_checked_only_when_a_terrain_or_its_layers_change() {
-    use voxel_component::{VoxelLayerKind, VoxelTerrainLayer, VoxelTerrainLayersComponent};
+fn a_journal_moved_to_its_grid_is_not_moved_again() {
     let mut world = World::new();
     let object = world.spawn();
     let terrain = pulsar_world_registry::attach_value(
         &mut world,
         object,
         VoxelTerrainComponent::planet(1_000.0),
-    )
-    .unwrap();
-    let layers = pulsar_world_registry::attach_value(
-        &mut world,
-        object,
-        VoxelTerrainLayersComponent::default(),
     )
     .unwrap();
     let mut sync = VoxelWorldSync::new(&world);
@@ -332,16 +349,13 @@ fn journals_are_checked_only_when_a_terrain_or_its_layers_change() {
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .edits
-        .push(edit);
-    assert_eq!(sync.poll(&mut world), 0, "the journal adopts its ground");
+        .push(0, edit);
+    assert_eq!(sync.poll(&mut world), 0, "the journal adopts its grid");
     assert_eq!(sync.poll(&mut world), 0);
-    // Another stack is other ground: its edits go.
     world
-        .get_mut::<VoxelTerrainLayersComponent>(layers)
+        .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
-        .stack
-        .layers
-        .push(VoxelTerrainLayer::new(VoxelLayerKind::Craters));
+        .planet_radius = 2_000.0;
     assert_eq!(sync.poll(&mut world), 1);
     assert_eq!(
         world
@@ -351,12 +365,12 @@ fn journals_are_checked_only_when_a_terrain_or_its_layers_change() {
             .len(),
         0
     );
-    // Dropping them wrote the terrain; the re-check finds nothing more.
+    // Moving it wrote the terrain; the re-check finds nothing more.
     assert_eq!(sync.poll(&mut world), 0);
     world
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .edits
-        .push(edit);
-    assert_eq!(sync.poll(&mut world), 0, "edits on the current ground stay");
+        .push(0, edit);
+    assert_eq!(sync.poll(&mut world), 0, "edits on the current grid stay");
 }

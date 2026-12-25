@@ -1,10 +1,14 @@
 //! What CPU world queries cost on Earth with its features (a measurement,
 //! run with `--ignored --nocapture`).
 
+mod common;
+
+use common::forest;
 use glam::DVec3;
+use helio_voxel_world::eye::Made;
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 use helio_voxel_world::layers::TerrainLayers;
-use helio_voxel_world::{Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe};
+use helio_voxel_world::{Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit};
 use std::time::Instant;
 
 fn earth() -> Planet {
@@ -16,25 +20,6 @@ fn earth() -> Planet {
         ..Default::default()
     })
     .unwrap()
-}
-
-/// A surface point (1.7 m up) under the most feature cells around a few
-/// directions: a forest.
-fn forest(planet: &Planet) -> DVec3 {
-    let mut best = (0, DVec3::ZERO);
-    for t in 0..64 {
-        let a = t as f64 * 0.37;
-        let dir = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
-        let eye = planet.surface_point_of(dir * planet.outer_radius(), 1.7, Matter::Ground);
-        let all = planet.ground_height_of(eye, Matter::All);
-        let ground = planet.ground_height_of(eye, Matter::Ground);
-        let crowns = (ground - all).max(0.0);
-        let score = (crowns * 10.0) as i32;
-        if score > best.0 {
-            best = (score, eye);
-        }
-    }
-    best.1
 }
 
 fn time<T>(what: &str, n: usize, mut f: impl FnMut(usize) -> T) {
@@ -112,8 +97,8 @@ fn query_costs_on_earth() {
     time("ground_height_of, Ground", 200, |i| {
         planet.ground_height_of(eye + forward * i as f64, Matter::Ground)
     });
-    time("air_clearance", 200, |i| {
-        planet.air_clearance(eye + forward * i as f64)
+    time("eye_clearance", 200, |i| {
+        planet.eye_clearance(eye + forward * i as f64, Made::Wait)
     });
     time("surface_point_of, Ground", 200, |i| {
         planet.surface_point_of(eye + forward * i as f64, 0.5, Matter::Ground)
@@ -178,18 +163,18 @@ fn bricks_are_their_cells() {
                     let c = Cell::new(cell.face, origin[0] + di, origin[1] + dj, origin[2] + dk);
                     let cell = brick[index];
                     assert_eq!(
-                        (cell.kind, cell.material),
+                        (cell.kind(), cell.material),
                         planet.sample_kind(0, c.face, c.i, c.j, c.k),
                         "{c:?}"
                     );
                     assert_eq!(
-                        cell.ground,
+                        cell.ground > 0,
                         planet.solid_of(c, Matter::Ground),
                         "{c:?} ground"
                     );
-                    assert_eq!(bare[index].kind == 1, cell.ground, "{c:?} without features");
-                    solid += cell.kind;
-                    features += u32::from((cell.kind == 1) != cell.ground);
+                    assert_eq!(bare[index].all, cell.ground, "{c:?} without features");
+                    solid += cell.kind();
+                    features += u32::from(cell.all != cell.ground);
                 }
             }
         }
@@ -385,4 +370,158 @@ fn a_focus_loads() {
             waits[waits.len() - 1],
         );
     }
+}
+
+/// Long rays (a shot, a line of sight), near the ground and over it.
+#[test]
+#[ignore]
+fn long_ray_cost() {
+    let worlds = [
+        ("earth", earth()),
+        (
+            "desert",
+            Planet::new(PlanetRecipe {
+                terrain: TerrainLayers::desert().source(7),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        (
+            "moon",
+            Planet::new(PlanetRecipe {
+                radius_m: 1_737_400.0,
+                terrain: TerrainLayers::moon().source(7),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    ];
+    for (name, planet) in &worlds {
+        let ground = if *name == "earth" {
+            forest(planet)
+        } else {
+            planet.surface_point(DVec3::new(0.31, 0.9, 0.2).normalize(), 1.7)
+        };
+        let up = planet.grid().up(ground);
+        let side = up.any_orthonormal_vector();
+        for (height, pitch) in [(0.0, 0.0), (60.0, -0.02), (60.0, -0.1), (2000.0, -0.1)] {
+            let eye = ground + up * height;
+            for length in [100.0, 1_000.0, 10_000.0] {
+                let ray = |i: usize| {
+                    let a = i as f64 * 0.7;
+                    let d = side * a.cos() + up.cross(side) * a.sin() + up * pitch;
+                    planet.long_ray(eye, d.normalize(), length, Matter::All)
+                };
+                let what = format!("{name}: {height} m up, slope {pitch}, {length} m");
+                time(&format!("{what}, new ground"), 8, ray);
+                time(&format!("{what}, known ground"), 8, ray);
+            }
+            // Where the cells on the way would have stopped it.
+            let off: Vec<_> = (0..8)
+                .map(|i| {
+                    let a = i as f64 * 0.7;
+                    let d = side * a.cos() + up.cross(side) * a.sin() + up * pitch;
+                    let far = |hit: Option<RayHit>| hit.map_or(5_000.0, |hit| hit.distance);
+                    let exact = far(planet.raycast(eye, d.normalize(), 5_000.0));
+                    let long = far(planet.long_ray(eye, d.normalize(), 5_000.0, Matter::All));
+                    format!("{exact:.1} {:+.2}", long - exact)
+                })
+                .collect();
+            eprintln!("  met at {off:?}");
+        }
+    }
+}
+
+/// What a camera asks of the ground on arriving where nothing was asked
+/// before: its height, whether it is inside, how much air is round it.
+#[test]
+#[ignore]
+fn a_camera_lands_somewhere_new() {
+    for (name, voxel, radius, terrain, features) in [
+        (
+            "earth",
+            0.1,
+            6_371_000.0,
+            TerrainLayers::earth(),
+            FeatureRecipe::earth(),
+        ),
+        (
+            "moon",
+            0.1,
+            1_737_400.0,
+            TerrainLayers::moon(),
+            FeatureRecipe::moon(),
+        ),
+        (
+            "desert",
+            0.1,
+            3_389_500.0,
+            TerrainLayers::desert(),
+            FeatureRecipe::desert(),
+        ),
+    ] {
+        let planet = Planet::new(PlanetRecipe {
+            voxel_size_m: voxel,
+            radius_m: radius,
+            terrain: terrain.source(7),
+            features: features.grow(voxel, 7),
+            ..Default::default()
+        })
+        .unwrap();
+        for height in [2.0, 100.0, 2_000.0] {
+            // Far apart: each is a place of its own.
+            let place = |n: usize, salt: f64| {
+                let a = n as f64 * 0.7 + salt;
+                let on = planet.surface_point_of(
+                    DVec3::new(a.cos(), 0.6, a.sin()).normalize() * radius,
+                    0.0,
+                    Matter::Ground,
+                );
+                on + planet.grid().up(on) * height
+            };
+            let n = 6;
+            time(
+                &format!("{name} {height} m: a place's ground at all"),
+                n,
+                |i| place(i, height * 0.013 + 0.55),
+            );
+            let at: Vec<Vec<DVec3>> = (0..3)
+                .map(|k| {
+                    (0..n)
+                        .map(|i| place(i, height * 0.01 + k as f64 * 0.2))
+                        .collect()
+                })
+                .collect();
+            // An eye there for the first time, as a frame asks, then a worker.
+            let fresh = |i: usize| place_near(&planet, radius, height, i);
+            time(&format!("{name} {height} m: a frame's eye"), n, |i| {
+                (
+                    planet.eye_height(fresh(i), Matter::Ground, Made::Now),
+                    planet.eye_clearance(fresh(i), Made::Now),
+                )
+            });
+            time(&format!("{name} {height} m: a worker's eye"), n, |i| {
+                (
+                    planet.eye_height(fresh(i), Matter::Ground, Made::Wait),
+                    planet.eye_clearance(fresh(i), Made::Wait),
+                )
+            });
+            time(&format!("{name} {height} m: height"), n, |i| {
+                planet.ground_height_of(at[0][i], Matter::Ground)
+            });
+            time(&format!("{name} {height} m: inside"), n, |i| {
+                planet.solid_point(at[1][i], Matter::Ground)
+            });
+            time(&format!("{name} {height} m: air"), n, |i| {
+                planet.eye_clearance(at[2][i], Made::Wait)
+            });
+        }
+    }
+}
+
+/// A place about `height` over the ground, found without making any.
+fn place_near(planet: &Planet, radius: f64, height: f64, n: usize) -> DVec3 {
+    let a = n as f64 * 0.9 + height * 0.003;
+    let up = DVec3::new(a.cos(), -0.7, a.sin()).normalize();
+    planet.grid().at_radial(up, radius + 1_500.0 + height)
 }

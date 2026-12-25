@@ -25,6 +25,7 @@ const M_EJECTA: u32 = 18u;
 const M_BOULDER: u32 = 19u;
 const M_BASALT: u32 = 20u;
 const M_ANORTHOSITE: u32 = 21u;
+const M_DRY_GRASS: u32 = 26u;
 // Ground material flag: a single-voxel fleck that blends into grass once
 // its cell is about a pixel wide.
 const M_SPECK: u32 = 0x100u;
@@ -62,17 +63,23 @@ fn mul_q24(a: u32, r: u32) -> u32 {
     return ((a1 * r1) << 8u) + ((a1 * r0 + a0 * r1) >> 8u) + ((a0 * r0) >> 24u);
 }
 
-// Centre of level cell `i` in half base cells.
-fn center_half(i: i32, level: u32) -> i32 {
-    return (i << (level + 1u)) + (1 << level);
+// How far past its cell's low corner a sample of `level` lies on each axis,
+// in half base cells (`Grid::sample_offset`): a block's middle, or a smooth
+// world's corner itself.
+fn sample_offset(level: u32) -> i32 {
+    return select(1 << level, 0, SMOOTH);
 }
 
-// Level cell centre in half cells of the reference grid (grid independent).
+// Sample of level cell `i` in half base cells (`Grid::sample_half`).
+fn sample_half(i: i32, level: u32) -> i32 {
+    return (i << (level + 1u)) + sample_offset(level);
+}
+
 // Plane domain point in domain units (1.25 cm) relative to the world origin
 // (`grid::plane_domain_point`): scaled by magnitude, symmetric about it.
 fn plane_scaled(x: i32, level: u32) -> i32 {
     let origin = world.grid.z / 2;
-    let v = (x << (level + 1u)) + (1 << level) - (origin << 1u);
+    let v = sample_half(x, level) - (origin << 1u);
     let m = i32(mul_q24(u32(abs(v)), world.scale.x) << 2u);
     return select(m, -m, v < 0);
 }
@@ -83,7 +90,7 @@ fn domain_point(face: u32, i: i32, j: i32, level: u32) -> vec3<i32> {
     }
     let reference = world.grid.x;
     let scale = world.scale.x;
-    let half = 1u << level;
+    let half = u32(sample_offset(level));
     let u = i32(mul_q24((bitcast<u32>(i) << (level + 1u)) + half, scale)) - reference;
     let v = i32(mul_q24((bitcast<u32>(j) << (level + 1u)) + half, scale)) - reference;
     return sphere_point(face_axis(face, 0u) * reference + face_axis(face, 1u) * u + face_axis(face, 2u) * v);
@@ -133,11 +140,11 @@ fn volume_component(p: i32, ratio: i32) -> i32 {
     return select(m, -m, (p < 0) != (ratio < 0));
 }
 
-// Seamless 3D domain point of a level cell centre (`grid::volume_point`):
+// Seamless 3D domain point of a level cell's sample (`grid::volume_point`):
 // the column's domain point scaled by (R + h) / R on a sphere, the height
 // as the vertical axis on a plane. Volumetric terrain samples 3D noise here.
 fn volume_point(face: u32, i: i32, j: i32, k: i32, level: u32) -> vec3<i32> {
-    return volume_point_half(domain_point(face, i, j, level), (k << (level + 1u)) + (1 << level));
+    return volume_point_half(domain_point(face, i, j, level), sample_half(k, level));
 }
 
 // Volume point at half-layer height `h` above the column with domain point `p`.
@@ -151,7 +158,9 @@ fn volume_point_half(p: vec3<i32>, h: i32) -> vec3<i32> {
     return p + vec3<i32>(volume_component(p.x, ratio), volume_component(p.y, ratio), volume_component(p.z, ratio));
 }
 
+// `terrain::top_cells`.
 fn top_cells(height: i32, level: u32) -> i32 {
+    if SMOOTH { return (div_floor(height - 1, world.grid.y) >> level) + 1; }
     return div_floor(height, world.grid.y) >> level;
 }
 

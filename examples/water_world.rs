@@ -27,17 +27,16 @@ use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
 use helio_components::WorldRows;
 use helio_light_host::LightComponent;
 use helio_pass_foliage_place::host_rows::{FoliageTypeComponent, FoliageWindComponent};
-use helio_pass_foliage_place::FoliagePlacePass;
 use helio_pass_foliage_place::{
     pack_kind_and_flags, FoliageKind, FoliageMaterial, GpuFoliageType, FOLIAGE_FLAG_GROUND_COLOUR,
-    FOLIAGE_FLAG_TWO_SIDED,
+    FOLIAGE_FLAG_TWO_SIDED, FOLIAGE_PLACE,
 };
 use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
-use helio_pass_voxel_planet::engine::{PlanetFrame, TerrainAppearance, VOXEL_FRAME};
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
+use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
 use helio_pass_voxel_planet::{Brush, BrushOp, BrushShape, Planet, PlanetRecipe, VolumeTransform};
 use helio_pass_water_sim::host_rows::WaterVolumeComponent;
-use helio_pass_water_sim::{GpuWaterVolume, OceanSpectrum, WaterSimPass, WaterSpraySettings};
+use helio_pass_water_sim::{GpuWaterVolume, OceanSpectrum, WaterSpraySettings, WATER_CONTROL};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,8 +58,6 @@ struct Showcase {
     queue: Arc<wgpu::Queue>,
     renderer: Renderer,
     planet: Arc<Planet>,
-    /// The terrain's look, published with the planet each frame.
-    appearance: TerrainAppearance,
     scene: pulsar_scenedb::SceneDb,
     sun_entity: pulsar_scenedb::Entity,
     /// The water volume and its row: its `sun_direction` is the scene's sun, which
@@ -241,7 +238,7 @@ impl Showcase {
             wind_response: [0.7, 0.4, 0.8],
             interaction_stiffness: 1.0,
             ground_mask: 1 << helio_pass_voxel_planet::terrain::material::GRASS,
-            density_layer: 0,
+            seed: 0,
             kind_and_flags: pack_kind_and_flags(
                 FoliageKind::Blade,
                 FOLIAGE_FLAG_TWO_SIDED | FOLIAGE_FLAG_GROUND_COLOUR,
@@ -297,7 +294,6 @@ impl Showcase {
             WaterVolumeComponent::from(helio_pass_water_sim::WaterVolumeRow::from(water)),
         );
 
-        let appearance = worlds::Preset::Earth.appearance(planet.field().appearance());
         let terrain = helio_pass_voxel_planet::VoxelSettings::default();
         let mut renderer_config = RendererConfig::new(size[0], size[1], format);
         renderer_config
@@ -372,26 +368,26 @@ impl Showcase {
             )),
         );
         scene.world.flush_gpu_mirror(&queue);
-        if let Some(sim) = renderer.find_pass_mut::<WaterSimPass>() {
-            sim.set_shore_map(Some(
-                helio_pass_water_sim::WaterShoreMap::from_terrain(
-                    [0.0, 0.0],
-                    [EXTENT * 2.0, EXTENT * 2.0],
-                    REST_Y,
-                    &helio_pass_voxel_planet::VoxelShoreTerrain {
-                        planet: &planet,
-                        transform: VolumeTransform::default(),
-                        rest_y: REST_Y,
-                    },
-                )
-                .expect("bake shoreline from the edited voxel terrain"),
-            ));
-            sim.set_ocean_rest_height(REST_Y)
-                .expect("match the ocean volume rest plane");
-            // Match `defaultOceanParams()` and the JS Spray defaults exactly.
-            sim.set_wind([0.939_692_6, 0.342_020_15], 9.0);
-            sim.set_ocean_spectrum(OceanSpectrum::default());
-            sim.set_spray_settings(WaterSpraySettings::default());
+        let shore = helio_pass_water_sim::WaterShoreMap::from_terrain(
+            [0.0, 0.0],
+            [EXTENT * 2.0, EXTENT * 2.0],
+            REST_Y,
+            |x, z| {
+                let at = DVec3::new(x, REST_Y, z);
+                helio_pass_voxel_planet::ground_height(&planet, VolumeTransform::default(), at)
+            },
+        )
+        .expect("bake shoreline from the edited voxel terrain");
+        if let Some(water) = renderer.offered(WATER_CONTROL) {
+            water.apply(move |sim| {
+                sim.set_shore_map(Some(shore));
+                sim.set_ocean_rest_height(REST_Y)
+                    .expect("match the ocean volume rest plane");
+                // Match `defaultOceanParams()` and the JS Spray defaults exactly.
+                sim.set_wind([0.939_692_6, 0.342_020_15], 9.0);
+                sim.set_ocean_spectrum(OceanSpectrum::default());
+                sim.set_spray_settings(WaterSpraySettings::default());
+            });
         } else {
             panic!("the default render graph did not build WaterSimPass");
         }
@@ -411,6 +407,7 @@ impl Showcase {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&Default::default());
         let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -498,7 +495,6 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
             queue,
             renderer,
             planet,
-            appearance,
             scene,
             sun_entity,
             water_entity,
@@ -541,8 +537,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
         }
         let (azimuth, elevation) = preset_sun(preset);
         let sun = sun_direction(azimuth, elevation);
-        let mut frame = PlanetFrame::single(self.planet.clone(), sun);
-        frame.volumes[0].appearance = Some(self.appearance);
+        let frame = PlanetFrame::single(self.planet.clone(), sun);
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         let forward = forward.normalize();
@@ -589,6 +584,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.target_view = self.target.create_view(&Default::default());
     }
@@ -744,15 +740,19 @@ impl AppState {
             let terrain_ready =
                 self.showcase
                     .renderer
-                    .find_pass::<ChunkPass>()
-                    .is_some_and(|pass| {
+                    .offered(VOXEL_CHUNKS)
+                    .is_some_and(|chunks| {
+                        let pass = chunks.lock();
                         pass.stats().requests == 0 && pass.stats().coarse_share <= 0.02
                     });
-            let foliage_ready = self
-                .showcase
-                .renderer
-                .find_pass::<FoliagePlacePass>()
-                .is_some_and(|pass| pass.queued_tile_count() == 0 && pass.commands_recorded() > 0);
+            let foliage_ready =
+                self.showcase
+                    .renderer
+                    .offered(FOLIAGE_PLACE)
+                    .is_some_and(|placement| {
+                        let pass = placement.lock();
+                        pass.queued_tile_count() == 0 && pass.commands_recorded() > 0
+                    });
             if terrain_ready && foliage_ready {
                 self.capture_stable_frames += 1;
             } else {
@@ -785,7 +785,8 @@ impl AppState {
         self.showcase.queue.present(frame);
         if capture_now {
             std::fs::create_dir_all(output).expect("create capture output directory");
-            if let Some(foliage) = self.showcase.renderer.find_pass::<FoliagePlacePass>() {
+            if let Some(placement) = self.showcase.renderer.offered(FOLIAGE_PLACE) {
+                let foliage = placement.lock();
                 eprintln!(
                     "WATER_WORLD_FOLIAGE placed_tiles={} queued_tiles={} commands={} counters={:?}",
                     foliage.placed_tile_count(),
@@ -794,7 +795,8 @@ impl AppState {
                     foliage.debug_counters(),
                 );
             }
-            if let Some(chunks) = self.showcase.renderer.find_pass::<ChunkPass>() {
+            if let Some(chunks) = self.showcase.renderer.offered(VOXEL_CHUNKS) {
+                let chunks = chunks.lock();
                 eprintln!("WATER_WORLD_CHUNKS {}", chunks.stats_line());
             }
             self.showcase.save(output, &self.preset);
@@ -1030,14 +1032,15 @@ impl ApplicationHandler for App {
                             KeyCode::Digit3 => state.set_preset("underwater"),
                             KeyCode::KeyC => state.capture_requested = true,
                             KeyCode::Space => {
-                                if let Some(sim) =
-                                    state.showcase.renderer.find_pass_mut::<WaterSimPass>()
+                                if let Some(water) = state.showcase.renderer.offered(WATER_CONTROL)
                                 {
-                                    let _ = sim.add_spray_impact(
-                                        DVec3::new(-350.0, REST_Y, -500.0),
-                                        0.9,
-                                        1.7,
-                                    );
+                                    water.apply(|sim| {
+                                        let _ = sim.add_spray_impact(
+                                            DVec3::new(-350.0, REST_Y, -500.0),
+                                            0.9,
+                                            1.7,
+                                        );
+                                    });
                                 }
                             }
                             _ => {}

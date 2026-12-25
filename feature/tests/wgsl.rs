@@ -38,7 +38,13 @@ fn composed_shaders_parse_and_validate() {
 
 /// Assembled by `chunks::shader_sources` with a terrain program generated
 /// in Rust: validated composed, above.
-const COMPOSED: &[&str] = &["chunk_generate.wgsl", "chunk_draw.wgsl"];
+const COMPOSED: &[&str] = &[
+    "chunk_generate.wgsl",
+    "chunk_smooth.wgsl",
+    "chunk_draw.wgsl",
+    "bodies.wgsl",
+    "chunk_grid.wgsl",
+];
 
 #[test]
 fn shader_files_parse_and_validate() {

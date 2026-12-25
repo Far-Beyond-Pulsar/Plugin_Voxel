@@ -6,18 +6,24 @@
 //! the phase). It draws the volumes the scene publishes
 //! ([`crate::engine::VOXEL_FRAME`]), offers its ground to foliage
 //! placement ([`helio_foliage_api::OfferedGrounds`]) and answers every ray
-//! stream of the frame ([`tracer`]).
+//! stream of the frame ([`tracer`]). Secondary views draw it from the frame's
+//! world through their own node.
 
 use std::sync::Arc;
 
-use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, NodeDescriptor, ParamDesc};
+use helio_feature_api::{
+    pass_node, BuildEnv, Feature, FeatureRegistrar, NodeDescriptor, ParamDesc,
+};
 use helio_frame_api::lighting::indirect_occlusion;
 use helio_frame_api::rays::stream::{RegisterRayTracer, Tracer};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
 use crate::chunks::{
-    pass::{ChunkPass, VoxelCapturePass, VoxelFeedbackPass},
+    pass::{
+        CapturePorts, ChunkNode, ChunkNodePorts, ChunkPass, FeedbackPorts, VoxelCapturePass,
+        VoxelFeedbackPass,
+    },
     Capacity, LightingConfig, ResidencyConfig,
 };
 
@@ -76,6 +82,8 @@ pub fn tracer() -> Tracer {
         supported: Arc::new(draws_terrain),
         trace: add(false),
         surface: add(true),
+        // Its walls stop every nearest-hit ray that meets them.
+        way: helio_frame_api::rays::stream::no_way(),
     }
 }
 
@@ -88,13 +96,8 @@ impl Feature for VoxelFeature {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mats::MATERIALS);
         registrar.ray_tracer(tracer());
-        // With terrain to draw, its sun samples rotate over blocks of pixels
-        // for TSR to integrate.
-        registrar.prepare(std::sync::Arc::new(|env| {
-            if env.setting::<VoxelSettings>().is_some() {
-                env.insert_setting(helio_pass_tsr::StochasticSamples);
-            }
-        }));
+        registrar.ray_tracer(crate::bodies::tracer());
+        registrar.node(crate::bodies::node());
         registrar.node(
             NodeDescriptor::new(
                 "helio.pass.voxel_chunks",
@@ -106,14 +109,7 @@ impl Feature for VoxelFeature {
                     let Some(settings) = build.env.setting::<VoxelSettings>().cloned() else {
                         return Ok(());
                     };
-                    let view = helio_frame_api::view::view_of(build.env);
-                    if !view.is_primary() {
-                        let pass = VoxelCapturePass::new(
-                            build.env.device,
-                            [build.env.frame.internal_width, build.env.frame.internal_height],
-                            view,
-                        );
-                        build.graph.add_pass(Box::new(pass));
+                    if !helio_frame_api::view::view_of(build.env).is_primary() {
                         return Ok(());
                     }
                     let mut pass = ChunkPass::new(settings.residency)
@@ -133,22 +129,54 @@ impl Feature for VoxelFeature {
                         }
                     }
                     // The pixels' sky rays stop where the frame's indirect
-                    // diffuse resolves the sky's occlusion (none: their own
-                    // reach).
+                    // diffuse resolves the sky's occlusion, or are not cast
+                    // where it does so at the pixel (none: their own reach).
                     pass.set_sky_reach(indirect_occlusion::distance(build.env));
                     pass.set_ray_link(build.env.shared(SharedRayLink::default).0.clone());
                     build
                         .env
                         .shared(helio_foliage_api::OfferedGrounds::default)
-                        .0
-                        .push(pass.foliage_ground());
+                        .offer(pass.foliage_ground());
+                    build.graph.add_pass(Box::new(ChunkNode::new(pass)));
+                    Ok(())
+                },
+            )
+            .with_param(ParamDesc::boolean("enabled", "Enabled", true))
+            .with_ports::<ChunkNodePorts>()
+            // The world streams once a frame: views read it (and the sun's
+            // occlusion by the terrain) from the frame's graph.
+            .once_per_frame()
+            .drawer(Phase::GBuffer, 40),
+        );
+        registrar.node(
+            NodeDescriptor::new(
+                "helio.pass.voxel_capture",
+                "Voxel: Terrain in Views",
+                "Passes: Geometry",
+                "The voxel terrain in secondary views, drawn from the chunk node's world. \
+                 Builds nothing in the primary view or without VoxelSettings.",
+                |build| {
+                    let view = helio_frame_api::view::view_of(build.env);
+                    if view.is_primary() || build.env.setting::<VoxelSettings>().is_none() {
+                        return Ok(());
+                    }
+                    let pass = VoxelCapturePass::new(
+                        build.env.device,
+                        [
+                            build.env.frame.internal_width,
+                            build.env.frame.internal_height,
+                        ],
+                        view,
+                    )
+                    .with_sky_reach(indirect_occlusion::distance(build.env));
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
             .with_param(ParamDesc::boolean("enabled", "Enabled", true))
-            .with_generated_pins()
-            .drawer(Phase::GBuffer, 40),
+            .with_ports::<CapturePorts>()
+            // After the chunk node, which makes the world it reads.
+            .drawer(Phase::GBuffer, 41),
         );
         // The terrain's texture feedback (`helio_mats::feedback`): which mip of
         // each scene texture the terrain on screen is read at, noted from the
@@ -174,6 +202,8 @@ impl Feature for VoxelFeature {
                     Ok(())
                 },
             )
+            .with_ports::<FeedbackPorts>()
+            .main_only()
             .in_slot(Slot::Feedback, 30),
         );
     }

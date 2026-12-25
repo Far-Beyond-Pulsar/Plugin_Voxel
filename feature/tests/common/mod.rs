@@ -270,8 +270,7 @@ pub fn bindless_gpu() -> Option<&'static Gpu> {
     let gpu = GPU
         .get_or_init(|| {
             let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
-            let adapter =
-                pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+            let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
             let (device, queue) =
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     required_features: helio::required_wgpu_features(adapter.features()),

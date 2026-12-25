@@ -52,7 +52,7 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   wins per pixel, hidden volumes cost little, and volumes may overlap (a
   ship landed in the ground). Every pass reads the meshes' depth the same
   way (Drawing 1, 2): meshes hide every volume; only the first pass keeps a
-  hidden pixel's frame chunk (its pass walks the meshes' points). A chunk's frame stays in its volume's
+  hidden pixel's chunk (its pass walks the meshes' points). A chunk's box stays in its volume's
   coordinates: a moving or spinning volume rewrites none. A later pass's
   kernels run only over its volume's rectangle on the screen
   (`DrawParams::rect`: the projected box of its bounding ball, origin on
@@ -66,15 +66,16 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   reprojecting each hit by its volume's motion (`motions`).
 - **Lighting across volumes.** Any ray can walk any volume from where it
   enters it (`enter_volume`: a sphere's ceiling ball, a plane's band
-  between its edges; placed by the volume's anchor chunk, else by the
-  drawn chunk a sphere's exact levels find there, then again in the frame
-  of the chunk it starts in: see [Ray streams](#ray-streams)). Each volume that can matter adds a pass in its own
-  pipelines (`ChunkWorld::cross_volumes`): its sun shadow on the others'
-  hits and the meshes, ANDed in, over the rectangle the shadow can fall in
-  (`shadow_cross`; pixels the sun's occlusion pages lit are left: every
-  volume is traced into them); foliage's probes, where it stands on the ground
-  found or holds it (`ground_probe_cross`). Single-volume worlds run and
-  build none of them.
+  between its edges; the walk finds its cell there: see
+  [Ray streams](#ray-streams)). The sun's pages hold every volume, so one
+  volume's shadow on the others' ground and on the meshes is read with its
+  own. Foliage's probes, where it stands on the ground found or holds it, add
+  a pass a volume in its own pipelines (`ChunkWorld::cross_volumes`,
+  `ground_probe_cross`). Single-volume worlds run and build none of them.
+- **The sun's pages belong to one volume**, the one the eye was nearest when
+  their epoch began (`sun_pages::EpochGrid`): a planet that moves or spins
+  carries them, and its spin is to them a turning sun. Every volume is traced
+  into them, so one that moves over it is traced again where it was and is.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see
@@ -114,34 +115,60 @@ implicit (drawn with its mid's material) unless a column tops in it or its
 pair would draw cells wrong. Per-voxel materials are under
 [Materials](#materials).
 
-Each chunk has an **affine frame**: world = origin + M cell, the grid
-mapping's central differences across the chunk about its columns' mean
-top. Origins are f64 on the CPU, uploaded as a high and a low f32 and
-rebased to the eye on the GPU, so every position is small at any planet
-size. Generation also fits a plane to the chunk's column tops (least
-squares, lifted over every top, plus a sixty-fourth of a cell;
-`ChunkMeta::top`): its raster box is tilted to that plane, so a ray over a
+### One coordinate frame
+
+Every place in a volume is a base cell (level 0) of its grid and where in
+it, measured from the eye (`chunk_grid.wgsl`). The CPU gives the eye's own
+place on each cube face from f64 (`FaceEye`: its cell, a whole number, and
+where in it, with the angle it stands at); the GPU never places anything by
+a chunk. On a face, cells of constant `i` or `j` lie between planes through
+the planet's centre and layers between spheres about it, so a ray meets
+their sides exactly: the root of a linear function (`grid_exit`, the plane at
+`n - frac` cells from the eye's angle) or of a quadratic (a sphere). Three
+things follow:
+
+- **Two boxes that share a side compute one number for it**, bit for bit,
+  whatever their levels, so nothing lies between them and nothing needs to
+  be patched: no neighbour's transform to agree with, no crack, no margin.
+- **A side's error is a part of its distance** (a few in 10^7), on a planet
+  of any size: near the eye the grid is exact to micrometres, and far cells
+  are out by far less than a pixel.
+- **One walk** serves every level, from a hand's breadth to orbit, planes
+  and spheres, pixels, shadows and ray streams.
+
+The pixels' rays start at the eye too: their matrix is the frame's projection
+of the view's turn alone (`trace_camera`), never the frame's own with the
+eye's place taken out again. What an f32 leaves of that place (0.1 mm a
+kilometre from the frame's origin) turned every ray by centimetres 500 m off;
+the published depth lay off the terrain, and a pixel's sun ray no longer
+found the step it stood on (dark stripes over far hills).
+
+Leaving a box names the side crossed, and the next cell is the one across it
+whatever `t` rounds to; past a face's edge it is the cell across the edge
+(`across_edge`: equal-angle faces meet cell for cell). Inside a chunk a ray
+is a line in the chunk's cells between where it enters and leaves. On a
+sphere the way really bends by `64^2 x cell / (8 radius)` of a cell
+(`chunks::bend`): a fiftieth at level 12 on an Earth at 0.1 m voxels, half
+a cell at the coarsest level, whose chunks span hundreds of kilometres. Such
+chunks are walked in a few straight pieces (`walk_pieces`), each placed on
+the grid, so the error stays under a fiftieth of a cell.
+
+Shading reads the cell's own axes at the hit (`cell_axes`, `cell_point`,
+`cell_centre`), from the same grid.
+
+### Raster boxes
+
+What the rasteriser needs is a box that covers the chunk, not one that
+agrees with its neighbours: the grid mapping's central differences across
+the chunk about its columns' mean top (`chunk_static`), an f64 origin
+uploaded as a high and a low f32 and rebased to the eye on the GPU. It
+reaches a sixteenth of a cell past its cells (`SEED_REACH`), and as far more
+as they bend out of it (`m0.w`). Generation also fits a plane to the chunk's
+column tops (least squares, lifted over every top, plus a sixty-fourth of a
+cell; `ChunkMeta::top`): the box is tilted to that plane, so a ray over a
 slope is seeded at the chunk it hits. A plane rising past the chunk's cube
 would reach into the chunk above; such a chunk keeps the flat top of its
-occupied layers, so boxes never overlap.
-
-### Exact cells
-
-Across a chunk the sphere curves `512 x cell / radius` of a cell from the
-frame. From the level where that passes a twentieth of a cell
-(`chunks::exact_level`: 13 on an Earth at 0.1 m voxels, 820 m cells; none
-on planes) chunks and air are walked in the grid's own cells: on a face a
-cell's sides are planes through the planet's centre and spheres about it,
-so a ray's stretch in a box of cells is four half-lines and two quadratics
-(`box_span`; leaving one, only the sides ahead: `box_exit`). Rays are
-watertight across chunks and faces from orbit, shading reads the grid's
-axes at the hit (`cell_frame`), and an exact chunk's raster box grows by
-how far its cells reach past its frame's (`reach_past`).
-
-The exact code costs registers in every walk compiled with it. Kernels for
-hits finer than the exact levels (sun and sky samples) use `walk_fine`,
-generated from the same source without it (`walk_templates`); their `_far`
-variants take the exact hits; primary rays walk both.
+occupied layers. A box only says where a pixel's walk starts.
 
 ## Classification
 
@@ -150,16 +177,13 @@ A node is one of (`classify::Kind`):
 - **Mixed**: a surface may cross it; generated into a chunk slot.
 - **Empty** or **Solid**: uniform; drawn without data (air to cross, rock
   to hit).
-- **Buried**: within the field's volume (caves may lie there) but under
-  the surface band; drawn as rock until a ray hits it or it holds the eye,
-  then generated like a Mixed node.
 
 `EditView::classify` decides a footprint's nodes from its ranges (the
-field's volume and surface band, measured on the GPU or estimated from the
-parent's quarter of columns over it, widened by a parent cell; the
-parent's whole ranges while it is estimated too) and the edits over it: the field's
-surface band and every edit's are Mixed (merged where fewer than two
-chunks apart), the rest of the field's volume Buried, the rest uniform.
+layers its field crosses, caves its level shows included, measured on the
+GPU or estimated from the measured quarter of columns over it up to three
+levels up, widened by a cell of that) and the edits over it: the field's
+band and every edit's are Mixed (merged where fewer than two chunks
+apart), the rest uniform.
 Outside every band a node lies wholly inside or outside each brush:
 `EditView::kind` takes the last brush that adds or removes at its middle,
 else the field (rock under its volume, air over it).
@@ -171,9 +195,9 @@ cells may not show:
   widened by `DESCENT` (2) cells, and a Mixed node whose chunk comes back
   empty is still refined (drawn as air).
 - **Caves.** A column's volume extent is empty where a level cannot show
-  a cave ([`volumes.md`](volumes.md)); the Buried band reaches
-  `Planet::volume_bounds` under the surface at every level
-  (`EditView::volume_depth`).
+  a cave ([`volumes.md`](volumes.md)). A node uniform at its own level
+  under which a finer level measured a cave is `split`
+  (`residency::Layer`): rock itself, refined with its footprint.
 - **Small edits.** A brush under half a cell is inactive at a level, and
   coarse baked bricks are built by majority (a 4 m shaft vanishes in 6.4 m
   cells). Brushes classify at any size; `BrickIndex` marks every brick's
@@ -185,111 +209,51 @@ cells may not show:
 
 ## Residency
 
-`residency::Planner` runs on a worker thread (`Worker`) and keeps the cut
-between plans ([Incremental residency](#incremental-residency)).
+`residency::Planner` runs on a worker thread (`Worker`).
 `ChunkWorld::update` sends it the eye, velocity, view and what happened
 since (`Event`) and takes the latest plan without waiting: its drawn set as
-differences from the last, and its requests.
+differences from the last, and its requests. A plan walks the whole cut, a
+footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
+25 ms for 90,000: a cruise over an Earth with everything generated).
 
-- **Refinement.** A Mixed node is refined while its cells project larger
-  than `lod_pixels` from the eye or from where it will be in
-  `prefetch_seconds` (3D distance to its band's box), until they fall under
-  `coarsen` of that. Allowances raise the target: `offscreen_pixels` out of
-  view (past the view cone widened by `view_guard`), `unseen_pixels` where
-  no ray met it for `seen_frames`, up to `motion_max` where the eye's
-  motion sweeps the image. On a sphere, nodes below the horizon over the
-  lowest ground are drawn as they are; a plane stops at `max_distance`.
-  Empty, Solid and Buried nodes are never refined.
-- **A band switches as one.** A node's band is its footprint's contiguous
-  Mixed layers, and every test (distance, view, rays, horizon, readiness)
-  is the band's: a coarse cell's ground, rounded, may lie in the node above
-  or below. Separate bands (caves, digs) switch apart.
-- **Rays decide where detail goes.** Ray reports mark the node a hit wants
-  and its ancestors seen (see [Ray reports](#ray-reports)). Rays only keep
-  nodes from refining: coarsening a refined node no ray met oscillated at
-  occlusion edges. Reports are not structural events, so they never keep a
-  plan from settling.
-- **Readiness.** A refined node is drawn as its children once every Mixed
+- **One rule.** A footprint's error is the pixels its cells cover, from the
+  nearest point of its Mixed layers' boxes to the eye or to where the eye
+  will be in `prefetch_seconds`, over `lod_pixels`. It is refined over 1 and
+  coarsens under `COARSEN` (0.8) of that. Out of view (past the view cone
+  widened by `VIEW_GUARD`) cells may be `OUT_OF_VIEW` (2) times as large.
+  On a sphere, a footprint below the horizon over the lowest ground is not
+  refined; a plane stops at `max_distance`. What hides behind a hill is as
+  fine as what shows: rays used to report what they met, and cells no ray
+  had met stayed coarse, so every ridge passed uncovered coarse ground.
+- **One budget.** `Scale` multiplies the pixels a cell may cover, over the
+  whole cut and every volume alike. Each plan counts the chunks wanted by
+  their error and takes the least scale whose chunks fit what the pools
+  hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
+  rises at once and falls 2% a plan. Requests past the budget are not made,
+  so the pools never overflow while the scale moves.
+- **A footprint switches as one.** All its nodes change level together: a
+  coarse cell's ground, rounded, may lie in the node above or below.
+- **Readiness.** A footprint is drawn as its children once every Mixed
   child is generated; until then it is drawn itself, so nothing is ever
-  missing. Children are classified from the parent footprint's ranges; a
-  footprint measured later reclassifies its nodes. Buried nodes never hold
-  a parent back.
-- **Buried nodes** are generated when they hold the eye (`near_cells`) or
-  a ray met them.
-- **Eviction.** Generated nodes out of the cut for `release_frames` (600
-  by default, `HELIO_VOXEL_CHUNKS_RELEASE_FRAMES`) are released,
-  `MAX_RELEASE` a plan, longest out first, so residency follows the cut,
-  not the eye's history. When chunk slots or leaf pages run short (an
-  eighth of the pool, at least two batches' worth), the pool grows; at its
-  most (`Capacity::chunks`), those out of the cut longest go first (never
-  one in it in the last `IDLE_FRAMES`: it may still be fading out). Nodes
-  found empty are remembered as long as chunks (a cut that comes back does
-  not generate them again); bookkeeping of nodes never generated is dropped
-  after `keep_frames`.
+  missing. What an edit makes a surface shows the rock or air it was until
+  its chunk comes, and rock an edit uncovers stays until the surface under
+  it has come.
+- **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
+  `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
+  for `IDLE_FRAMES` (32).
 - **Pools grow on demand.** The slot pool (8192 slots at first: meta, mids,
   keys, statics, leaf page lists, draw lists) and the leaf pool (leaves,
   their materials and normals, each page's detail page, the free stack)
-  double when short, up to `Capacity::chunks` (131072 by default): every
-  buffer is copied into one twice the size in a submit of its own, before
-  the update records anything, so writes queued after land in the new
-  buffers. The chunk table grows with the slots (rebuilt from its CPU
-  mirror and uploaded whole); the leaf stack takes the new pages under the
-  old ones and its count rises on the GPU (`chunk_pool.wgsl`: the count
-  read back lags it, and readbacks from before a growth are ignored). A
-  settled Earth view at 60 m holds a 65536-slot pool: the chunk buffers
-  take 1.5 GB of GPU memory, not the 1.9 GB of the most.
-- **Settled.** A plan counts only for the eye and view it was made for, and
-  only once it saw a sweep of ray reports of the cut as it ended up: after
-  residency last changed and the last fade ended (what a finer node
-  uncovers shows once its fade ends), past the reports in flight then
-  (`REPORT_FRAMES`, 8). Hosts render until then.
-
-### Incremental residency
-
-A plan's cost follows what changed, not the tree: the cut is kept between
-plans, and a plan visits only nodes whose outcome may have changed, coarsest
-first (a node coarsening takes its subtree out of the cut before its nodes
-would be visited; one refining visits its children as they enter).
-
-- **Re-checks.** Each visit bounds how far the eye may move, its
-  velocity change and the view turn before its outcome could change, and
-  queues its next visit on three odometers (metres the eye has travelled,
-  metres a second its velocity has changed, radians the view has turned);
-  a window lets the velocity change by what moves the prefetch eye a
-  quarter of the eye's travel more. The bounds are taken over the whole
-  window, halving it from twice the distance until no threshold can be
-  crossed: distances to a box move `DRIFT` (1.25) times as fast as the eye
-  (the linear frame drifts with it), the motion allowance by the velocity
-  and the offset's turn, cone margins `(1 + |cos|) DRIFT` times (and a
-  box's breadth a radian with the view), the horizon by `e / horizon` a
-  metre of climb; a box measured near the eye switches to its centre where
-  it meets the frame's reach. A band far too coarse keeps its chain of
-  wanted nodes under the eye while each step's nearest child stays the
-  nearest and its error stays on its side of 1. A threshold may be passed
-  by `LATENESS` (1/16 of its measure) before the visit, so a node exactly
-  at one is not visited every plan. Ray reports' expiry (`seen_frames`)
-  and edits' waits queue on frames. Each node keeps the due reading of
-  each queue and is queued again only when that comes earlier (an entry
-  that comes out before its due is queued again at it).
-- **Events** mark the nodes they touch, their footprints' other nodes (a
-  band, rock waiting for its surface) and their parents (readiness); a ray
-  report marks a node only when rays had not met it lately. Nodes that
-  want others generated are visited every plan: their requests'
-  priorities follow the eye. A band whose members stay open and that no
-  event marked keeps its children as they were (its children's own visits
-  want what they need). A view whose shape changes, or the first ray
-  report, visits the whole cut once.
-- **Eviction never looks at the cut.** Nodes leaving the cut, or touched
-  while out of it, queue by idle frame in a heap per kind (chunks, empty,
-  never generated); eviction pops the longest idle, skipping entries of
-  nodes that came back or changed since.
-- **The plan's measures** (`coarse_share`, `worst_px`) are taken over the
-  leaves in view as their last visit measured them: within `LATENESS` of a
-  visit now for the thresholds, and a leaf's cells as they were then.
-- **Exactness.** `incremental_plans_match_full_visits` checks, with no
-  lateness, that every plan of a flight over a plane and an Earth (cruising,
-  climbing, turning, rays reporting then expiring, a request budget) draws
-  and wants exactly what a visit of the whole cut does.
+  double when short, up to `Capacity::chunks`: every buffer is copied into
+  one twice the size in a submit of its own, before the update records
+  anything, so writes queued after land in the new buffers. The chunk table
+  grows with the slots (rebuilt from its CPU mirror and uploaded whole); the
+  leaf stack takes the new pages under the old ones and its count rises on
+  the GPU (`chunk_pool.wgsl`: the count read back lags it, and readbacks
+  from before a growth are ignored).
+- **Settled.** A plan counts only for the eye and view it was made for,
+  with nothing requested, no event unplanned, the scale at rest and the
+  last fade ended. Hosts render until then.
 
 ## Generation
 
@@ -343,13 +307,13 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
    a square or part, so each column tests only those that can meet it.
 7. `chunk_cells_main` (chunks with per-voxel materials, below): a lane a
    column, its exposed cells' materials; `chunk_build_main`: the chunk's
-   64-tree, leaf pairs and slopes, detail pages, top plane and frame
+   64-tree, leaf pairs and slopes, detail pages, top plane and box
    height, into leaf pages off the free stack.
 8. `restore_main`: kept chunks copied back in.
 
 Results come back a frame later without waiting (a readback ring):
 measured footprint ranges reclassify their nodes, empty chunks free their
-slot, and each chunk's occupied layers and mean top give its frame.
+slot, and each chunk's occupied layers and mean top give its raster box.
 
 ## Edits
 
@@ -374,7 +338,7 @@ stand-ins:
   while its footprint's new surface is generated (`ADDED_ROCK_WAITS`). So
   an edit never shows a coarse ancestor in its place (it once drew flat
   polygons hundreds of metres across for seconds after a big stroke).
-  Rock a ray meets (Solid and Buried nodes) draws the brush that filled
+  Rock a ray meets (Solid nodes) draws the brush that filled
   it or the volume's rock (`Planet::rock_material`, in the table entry):
   it drew material 0, magenta, where an edit uncovered it.
 - Changed baked columns regenerate the nodes over them within the budget.
@@ -395,26 +359,9 @@ stand-ins:
   baked bricks stay on the GPU across batches (`BrickCache`, 64 MB by
   default), so a regenerated chunk sends its table, not its bricks.
 
-**Kept chunks.** An edited chunk (generated under brushes or baked bricks)
-the plan evicts is packed on the GPU before its pages go back
-(`pack_main`: meta, mids, leaves, materials, normals and detail pages,
-about 12 KB), read back with the frame's results (64 a frame) and kept on
-the CPU (`Capacity::kept_bytes`, 256 MB by default, least recently used
-dropped), with its footprint's measured ranges. A kept node the plan
-wants again is restored by copy (`restore_main`): no footprint, terrain
-program or brushes; the planner is given the footprint's measurement
-again (one whose nodes are all restored is never measured, and the
-estimate from its parent classifies it otherwise). An edit over a kept
-node drops it.
-
-Saves keep them too: `ChunkWorld::keep_resident` packs the resident
-edited chunks, `kept_chunks` takes them, and `KeptChunks::to_bytes` writes
-a header (a fingerprint of the generation shaders, terrain constants and
-world, and the history's length and hash) and the chunks deflated.
-`ChunkWorld::load_kept` keeps a volume's before its first update or after
-a resync, for exactly that history; others are refused. Hosts reach this through
-`PlanetFrame::kept` and its export (`KeptExport`), and save them beside the
-edit snapshot (Pulsar's `VoxelKeptChunks`).
+An evicted edited chunk is generated again when it is wanted: its table of
+baked bricks and its large brushes come from the terrain's edit store, so a
+save holds only the edits.
 
 ## Materials
 
@@ -480,18 +427,22 @@ kind, content)`:
 
 - `state`: shown, an ancestor (look finer), or fading with its start frame
   (`drawn::choice`).
-- `kind` (`KIND_*`): mixed, solid, buried, or an ancestor not drawn itself.
+- `kind` (`KIND_*`): mixed, solid, or an ancestor not drawn itself.
 - `content`: the box of its cells anything non-empty may occupy (a Mixed
-  chunk's occupied layers over its footprint, a Solid or Buried node's
+  chunk's occupied layers over its footprint, a Solid node's
   whole box, an ancestor's the union of its children's). Empty nodes have
   no entry: a refined ancestor whose child has none is air there.
 
-**Fades.** A switch between levels draws both sides for `FADE_FRAMES` (16)
-frames, and each pixel shows one by a dither in [0, 1024) that moves each
-frame, so TSR blends them. The fade's progress comes from the frame, so a
-fade costs nothing while it runs. Incoming nodes show where the dither is
+**Fades.** A switch between levels draws both sides for `FADE_SECONDS`
+(0.25 s, and at least `FADE_MIN_FRAMES`), and each pixel shows one by a
+dither in [0, 1024) that moves each frame, so TSR blends them. The fade's
+progress comes from a clock the shader reads (`eye_domain.w`,
+`ChunkWorld::set_frame_seconds`), so a fade lasts as long at any frame rate
+and costs nothing while it runs. Incoming nodes show where the dither is
 under the progress, outgoing ones where it is not: every point is shown
-once. A plan that changes a switch under way ends it at once.
+once. A plan that changes a switch under way ends it at once; a chunk that
+is only read back during its fade goes on fading, and a node fading out is
+not evicted before it is gone.
 
 ## Drawing
 
@@ -501,60 +452,38 @@ once. A plan that changes a switch under way ends it at once.
    in view, against the frustum by their bounding spheres, binned by
    distance with those holding the eye first, into two indirect draws.
 1. **Seed** (raster): every visible chunk draws its box (under its tilted
-   top); a fragment writes only the box's index. Boxes do not overlap, so
-   with the depth test on box faces each pixel keeps the nearest box its
+   top); a fragment writes only the box's index. Boxes overlap by their
+   margins only, so with the depth test on box faces each pixel keeps the nearest box its
    ray enters and hidden boxes never run. Boxes holding the eye draw their
    back faces, at the nearest depth. The cull takes every box within twice
    the near plane's distance of the eye (the near plane may cut its front
    faces): with the near plane a quarter of the height over the ground,
    many boxes beside the eye, all tied at that depth, any of them winning a
    pixel over the boxes in front of it. A pixel such a box seeds
-   (`INSIDE_SEED`) starts its walk in the node of the cut where its ray
-   starts (`point_start`, as a mesh point's walk), never at the seed: from
-   the seed the ray went on from the box behind the ground in front, whose
-   cells drew as chunk-sized walls and slabs (the Moon pole's box faces).
+   (`INSIDE_SEED`) starts its walk where its ray starts, never at the seed.
    A box past the pixel's mesh (the scene's depth before the chunks
    publish, read by the fragment, not depth-tested: see Publish) is marked
    hidden rather than discarded: the pixel traces nothing, and keeps the
-   box as its frame chunk for the mesh point's walks (3, 4).
-2. **Trace** (compute): each pixel's ray walks the cut from its seed box
-   (`walk`). Inside a chunk, an integer DDA through the 64-tree: an empty
-   child crossed in one step, a full one a hit where the ray enters. Past a
+   box as its chunk for the mesh point's walks (3, 4).
+2. **Trace** (compute): each pixel's ray walks the drawn cut from where it
+   enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
+   finds the drawn node there: the seed's own chunk, or a neighbour's or
+   another level's where margins overlap. Inside a chunk, an integer DDA
+   through the 64-tree: an empty child (or 2x2x2 of them, `empty_run`) crossed in one step, a full one a hit
+   where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
-   show): a shown chunk; Solid or Buried, a hit where the ray enters
-   (Buried reports itself); Empty, or outside an ancestor's content box,
+   show): a shown chunk; Solid, a hit where the ray enters; Empty, or outside an ancestor's content box,
    air grown to the largest slab of the coarsest ancestor whose content the
    point is outside of, so open air and dug halls cross in a few steps.
    Under the ground (a drawn chunk over the eye's column reaches above
    it: a cave, a dig, an overhang) the first round walks from the eye
-   itself (`DrawParams::cut.z`, `point_walk`): in a large chamber the
-   chunks around the eye are air (freed) or hold it under their occupied
-   layers, and the rock beside them (Buried nodes) has no box, so a ray
-   seeded by the boxes started past them.
+   itself (`DrawParams::cut.z`): in a large chamber the chunks around the
+   eye are air (freed) or hold it under their occupied layers, and the rock
+   beside them (Solid nodes) has no box, so a ray seeded by the boxes
+   started past them.
    Across a cube face's edge the walk continues on the face beyond
-   (`across_edge`: equal-angle faces meet cell for cell on the edge). Each
-   chunk's frame is its own f32 transform, so two chunks place their shared
-   side apart by rounding, and the raster's sub-pixel snapping seeds a ray
-   within about 1/256 of a pixel of a shared edge in either box: a ray
-   nearly parallel to the side can be seeded or stepped into a box it never
-   enters in that box's frame. A box the ray does not cross (it enters no
-   slab before it leaves another) passes it on to the box beside, at the
-   cell it runs past in once it has entered every slab it crosses, where
-   the box's frame is exact (`passes_beside`); it was walked as crossing it
-   to its far sides, past the ground in the box beside (rays along the
-   plane through the Moon pole's eye ended on the Solid node under it). A
-   box a step crosses into takes the ray from where the box before let it
-   go (`from_side`): its near side on that axis gives way to the step's
-   time, and its trace starts in the border cells. Without it a ray nearly
-   parallel to the side was in neither box between the two frames' sides,
-   and went on under the ground to the next cell's side. Raster boxes reach
-   a 64th of a cell past their cells (`SEED_REACH`; the walk is not
-   widened): boxes share no vertices and a side between two tops of
-   different heights is edge-on to an eye in its plane, so a ray along it
-   fell between them, seeded by a box behind (the Moon's far side). The
-   walk looks the next box up where the ray is, never back along it. A ray
-   along an edge between frames meets either cell, to about that 64th. Over
+   (`across_edge`). Over
    the ceiling (`Planet::outer_radius` and 16 m) and rising, a ray meets
    nothing more and ends: the sky. A ray ends a thousandth past its
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit
@@ -588,7 +517,7 @@ once. A plan that changes a switch under way ends it at once.
 5. **Sky visibility**: four cosine-weighted rays about the planet's up
    from one hit a 4x4 block, 48 cells long, turned each frame; each hit
    takes its block's or a neighbour's sample.
-6. **Ray reports** (`feedback`), then **publish** (below).
+6. **Publish** (below).
 7. **Denoising** (`temporal`, `filter_first`, `filter_second`,
    `resolve`; `local_gate`, `local_temporal`, `local_filter`; cf.
    NVIDIA's SIGMA). Each term (sun, sky, each local light) accumulates
@@ -637,29 +566,6 @@ Steps near surfaces dominate: a step heatmap (debug mode 32; with
 trace counters, `Capacity::counters`, also counted) is hot on
 silhouettes and ridges, where rays skim pixel-sized cells.
 
-### Ray reports
-
-A pixel of each 2x2 a frame (all four over `REPORT_SWEEP`, 4 frames)
-names the node its hit's level wants there: cells of a pixel, two levels
-of margin, the hit's own node at least. A workgroup appends the distinct
-nodes of its 32x32 pixels to one list, up to a node per 8x8 pixels in all
-(the old readback's size). Rays that met Buried nodes report them too.
-Rays end at meshes, so terrain behind them reports nothing: it is neither
-seen nor reached: residency refines it only to `unseen_pixels`, and
-Buried nodes there are not generated.
-Reports come back without waiting; the planner marks the nodes and their
-ancestors seen and generates the Buried ones.
-
-A view's whole set is thus known a few frames after it shows. One pixel
-of each 8x8 block a frame (a 64-frame sweep, before 2026-10-22) left bands
-that a turn or a finer node's fade uncovered unmet for up to 64 frames, a
-round each, and settling waited a whole sweep after the last change:
-voxel_craft's second pose asked for chunks 30 to 100 frames after the
-turn. The reports cost 0.03 ms at 1080p (every pixel each frame cost
-0.17 ms: two bounds-checked texture loads and the node's arithmetic a
-pixel). A fixed number of nodes per tile dropped the same ones every frame
-where tiles held more (toward the horizon): the list has no per-tile cap.
-
 ### Publish
 
 The publish pass writes Helio's gbuffer and depth through `voxel_surface`
@@ -698,10 +604,49 @@ the publish's own depth test once read a depth surface that a copy read
 correctly the moment before, let every hit through and left the depth
 garbage for whole runs (black grass on Earth, 2026-10-22).
 
-With a host's scene materials (`scene.rs`, `shaders/scene_materials.wgsl`,
-devices with texture binding arrays), each voxel material's top, side and
-bottom faces use Helio material rows and textures instead of the flat
-appearance colours.
+### Materials' looks and textures
+
+A voxel material is a number (0 to 127: `terrain::MATERIALS`; 0 is air) with
+a look and, on a host with a scene material table, textures:
+
+- **The look** (`TerrainAppearance`, the volume's appearance table): colour,
+  roughness, metalness, dry to lush patches, light let through, glow. The
+  first `material::COUNT` numbers are built in (the generator names them);
+  the rest are free for a world's own. A world hands its table with its
+  frame (`VolumeFrame::appearance`; none: the generator's).
+- **The textures** (`VolumeFrame::textures`, one `MaterialTextures` a
+  textured material): for its top, sides and bottom a row of the scene's
+  material table and the texture's mean colour, and the metres one repeat
+  covers. They are per volume, in the volume's own table buffer
+  (`VoxelFaces`), so two worlds may show a number differently; the rows and
+  the bindless texture table are the scene's (`scene.rs`,
+  `shaders/scene_materials.wgsl`; devices with texture binding arrays).
+
+**One colour near, far and in bounced light.** A face's colour is the look's
+(or the texture's mean, when the material takes its colour from it), times
+the look's patches and clumps, times the texture's *relief*: its texel over
+its last mip. The relief's mean is 1, so what reads no texture (rays' cheap
+hits, the far leaves, the grass standing on the ground) shows the mean of
+what the camera sees near.
+
+**Blended by height.** The base colour's alpha is the texture's height.
+Where smooth ground goes over from one material to another, the higher one
+shows first (`height_share`), so grit fills the gaps between stones first. A
+material without a texture is as high as its share, which is the plain blend.
+
+**Sizes.** A texture is laid along the face's cell axes in whole base cells,
+so it runs on across cells and levels; its mip follows the tile's size on
+screen, never a derivative. The same mip is noted for the host's texture
+residency (`scene_demand`).
+
+**Repeats.** A material that asks for it (`MaterialTextures::scatter`) shows
+another part of its texture, mirrored or not, in each patch of ground
+(`ground_patch`: the nearest of jittered points half a texture apart, by whole
+cells), so no row of a texture repeats to the horizon. It costs a few integer
+hashes and no texture read: a blend of several reads (hex tiling, stochastic
+sampling) would hide the patches' borders in a smooth ground, which voxels'
+own edges and the noise of a natural ground do here. Off for bricks and other
+patterns that must line up.
 
 ## Ray streams
 
@@ -729,17 +674,9 @@ offers that to its graph (`stream::offer`).
 - **Where a ray starts.** A ray carries its frame-space origin only. It
   comes into each volume's frame by the frame's origin less the draw's eye
   (f64 high and low parts, `ray_frame`, `ray_eye`), then `enter_volume`:
-  its start, or where it reaches the ceiling ball (a plane's band). The
-  start is placed by the anchor within `ANCHOR_REACH` of its cells, else
-  (spheres) by `placing_chunk`: the point's cell at the first exact level
-  (planet-centred f32, off by up to |p| / 2^24: 0.4 m on an Earth, 0.1 m
-  on the Moon), the drawn node there (`place_at`), its chunk, its air's
-  frame, or a drawn chunk beside it in its column (`frame_near`, up to six
-  levels finer). Placed by one chunk and starting in another, the point is
-  placed again in that one's frame. A chunk's frame is exact to a
-  hundredth of a cell over its box and its neighbours', so the start is
-  the exact cell wherever the estimate lands within a chunk of it (it
-  always does: 0.4 m against chunks of 6.4 m and up). The origin itself is
+  its start, or where it reaches the ceiling ball (a plane's band), and the
+  walk finds the cell and the drawn chunk there (`grid_spot`, `place_at`),
+  measured from the eye like every place. The origin itself is
   f32 frame space: its rounding is |origin| / 2^24, 24 um at GI's coarsest
   probes (400 m), 0.4 m at 6000 km, where the cut draws cells of kilometres.
   A tracer traces from the origin itself, with no offset of its own (the
@@ -748,24 +685,18 @@ offers that to its graph (`stream::offer`).
   face back along the ray: no walk), and so is one that starts on a solid
   cell's face, within `ON_FACE` (1/1024) of a cell of it but never more
   than half the contract's offset of a ray of no width there, whichever way
-  it goes (`on_solid_face`: far past the frames' rounding, so the answer
+  it goes (`on_solid_face`: far past the grid's rounding, so the answer
   never depends on it; as GI's probes on a mesh's surface count as inside),
-  while a ray started the contract's offset off the face walks. At the
-  exact levels the bound stays `ON_FACE` where `exact_cell`'s placement
-  (off by up to a face's cells / 2^24) is coarser than that half offset. At
-  every level: below the exact levels in the start chunk's frame; at them,
-  where a start is not placed in a chunk (`point_start`: the walk places
-  itself), in the drawn chunk at the point (`place_at`, as the walk finds
-  it) and the grid's own cells (`cell_point`, `exact_cell`), where the
-  frames only approximate the sphere.
+  while a ray started the contract's offset off the face walks. The chunk and
+  the cell are the drawn cut's at the point, as the walk finds them, at
+  every level.
   Consumers start rays off the surfaces they leave. A cell that lets light
   through (`lets_light_through`: its material's transmission, as
   `voxel_surface` shades it, a thin two-sided surface) is the exception: a
   ray from its face (the consumer lighting its back through it, a bounce
   through it) starts where it leaves the cell (`cell_exit`, a hundredth of
-  a cell past its far face: by the frame below the exact levels, by the
-  grid's cell sides at them, `box_exit`; `THROUGH` in the start's row,
-  placed again there with `enter_volume`), and an occlusion
+  a cell past its far face, by the grid's cell sides; `THROUGH` in the start's row,
+  placed again there), and an occlusion
   ray's pages answer from there too. A leaf's back thus takes what reaches
   its far side, for rays as for the pixels' sun (`shadow`) and the local
   lights' walks (`hit_walk`'s `through`); cells past it block as any.
@@ -773,15 +704,14 @@ offers that to its graph (`stream::offer`).
   origin, r2's camera rays first; GI's probe rays are not runs, each starts
   behind its probe along its own direction). Where a ray starts depends on its direction only when its origin
   is outside the volume; inside, placing the origin (`enter_volume`,
-  `placing_chunk`, `point_start`, the in-solid and on-face checks) is the
-  run's, so `ray_enter_runs` does it once a run, a thread a run (its first
+  the in-solid and on-face checks) is the run's, so `ray_enter_runs` does it once a run, a thread a run (its first
   ray's dither picks a fading level's side; the walks keep their own), and
   the walk's kernel reads the run's row. A run whose origin is outside the
   volume is marked `START_RAYS` and its rays enter one by one
   (`ray_enter_nearest`), as a stream without runs does.
 - **Nearest** (`ray_nearest`): the walk (`walk`, the camera's and GI's)
   up to `scene_hit_reach`, the hit written where nearer. Payload: `a` bits
-  0..17 the walk's hit pair (`ROCK_PAIR` a Solid or Buried node's), 17..19
+  0..17 the walk's hit pair (`ROCK_PAIR` a Solid node's), 17..19
   the face's axis, 19 its side; `b` the chunk's slot (NONE: none); `c` the
   cell (6 bits an axis) and the volume's index (bits 18..30).
 - **Surfaces**, a pass of their own once every tracer traced, only for the
@@ -816,7 +746,7 @@ offers that to its graph (`stream::offer`).
   scene materials, the shore's swash, emission; not metallic; a
   dielectric's reflectance; a material that lets light through a thin
   two-sided surface letting its share through, tinted by its colour). The
-  publish multiplies in the screen's sky samples; a hit has none. Two of
+  publish takes in the screen's sky samples where it casts them; a hit has none. Two of
   the publish's inputs moved to the surface, where a hit has them too: a
   natural step lights with its own stored slope before the slope a
   neighbouring shading sample lends (the lent one is its own cell's, a few
@@ -835,7 +765,12 @@ offers that to its graph (`stream::offer`).
   the one whose texel is its width (the finest such), walks its first two
   texels of that level in every volume and takes what the pages let through
   past that, multiplied in by the cut's first volume's dispatch
-  (`RAY_VOLUME_FIRST`), read a texel up the sun. Decided by the ray's footprint
+  (`RAY_VOLUME_FIRST`), read a texel up the sun. A page whose ground just
+  changed says so until it is traced again (`SUN_OCCLUSION_CHANGED`), and a
+  ray there walks on instead: read, it shaded a falling tree with the crown
+  that stood there. So does a page traced through a coarser cut the ground
+  moved more than `OFF_TEXELS` of its texels from (a forest's far canopy, now
+  its trees): read, it drew dark patches with straight edges in a flight. Decided by the ray's footprint
   and page residency alone. Rays ask for no pages: the pixels' and the
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where
@@ -884,10 +819,17 @@ offers that to its graph (`stream::offer`).
   (`ChunkWorld::probe_ground` says): while the pipelines compile or before
   the primary volume's cut is drawn the batch stays unanswered and
   placement asks again, rather than placing tiles from hits nothing wrote.
-- **The pixels' sky rays** stop at the frame's
-  `lighting::indirect_occlusion` distance (GI: twice its finest probe
+- **The pixels' sky rays** stop at the graph's
+  `lighting::indirect_occlusion` distance (GI's probes: twice their finest
   spacing), read when the chunk node builds; without one, at
-  `SKY_RANGE_CELLS` cells.
+  `SKY_RANGE_CELLS` cells. Where the indirect diffuse resolves occlusion
+  nearer than half a voxel (GI's gather, whose rays leave the pixels
+  themselves) the screen casts none: no samples, no denoiser, none of its
+  44 bytes a pixel (`Targets::sky`), and the gbuffer's occlusion is the
+  corners' and the materials' (`voxel_surface`), which has no noise. GI
+  divides a traced surface's own occlusion out of its light anyway, so what
+  the rays added there was their grain. A capture view follows its own
+  graph's distance.
 - **Every volume**: a dispatch a volume with drawn chunks, the stream's
   indirect groups each; a ray that misses a volume's ceiling ball costs it
   the test. Masks: a volume that has moved is `MASK_MOVABLE`, else
@@ -926,8 +868,7 @@ Terrain behind meshes (2026-10-27, 1080p, RTX 3060): voxel_flight's
 -> 2.46 ms: the seed's depth load and the walk's runtime end). voxel_craft's
 poses with grass, VoxelChunks 0.15 to 0.7 ms less; bare, within noise. A
 wall covering the nearer half of a ground view
-(`terrain_behind_meshes_is_not_traced`): half the walk steps, reports
-5,492 -> 96.
+(`terrain_behind_meshes_is_not_traced`): half the walk steps.
 
 Gates (`tests/chunks.rs`): drawn hits match CPU ray casts (ground, face
 edges, cave networks 600 m deep, lava tubes, cliff shapes, planes, brushes, a 600 m shaft, a 3 km
@@ -940,7 +881,7 @@ edits, features); `uniform_leaves_draw_canonical_materials`,
 `a_loaded_world_restores_its_edited_chunks` restore edited chunks with no
 generation; `terrain_shadows_fall_on_meshes_in_front_of_it`;
 `terrain_behind_meshes_is_not_traced` (hits in front of a mesh plane as
-open, none past it, half the steps and reports). Reports,
+open, none past it, half the steps). Measurements,
 ignored by default: `natural_cells_against_the_leaf_rule` (0 of 906k
 pixels wrong), `edit_cost_against_history`, `feature_generation_cost`.
 
@@ -961,9 +902,6 @@ the same profile: https://forums.developer.nvidia.com/t/382912.
 
 ## Open work
 
-- Occlusion-limited refinement where much is hidden (valley floors,
-  caves, cities): on the editor's open views, refining nothing until rays
-  meet it changed nothing (`unseen_pixels` 2 covers them).
 - A footprint's first computation: progressive (parent-seeded) synthesis.
 - Seed boxes wholly behind meshes still rasterize (each fragment one depth
   load): a HiZ cull of the boxes against the meshes' depth would save that

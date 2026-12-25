@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use glam::DVec3;
 use helio_pass_voxel_planet::Planet;
+use helio_pass_voxel_planet::engine::PickHit;
 use helio_pass_voxel_planet::engine::PickResult;
-use helio_pass_voxel_planet::engine::{PickHit, VolumeAnswer};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{PlanetRecipe, TerrainSource};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
 use pulsar_scenedb::{Entity, World};
 use voxel_component::runtime::{VoxelTerrainRuntime, VoxelWorlds, wait_for_voxel_worlds};
-use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelTerrainMaterial};
+use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
 
 /// The world `PlanetRecipe::default()` describes, as a terrain.
 fn planet_terrain() -> VoxelTerrainComponent {
@@ -151,7 +151,7 @@ fn plane_worlds_follow_the_component_and_its_settings() {
     let (mut world, entity) = scene_with(VoxelTerrainComponent::plane(1_024.0));
     let owner = pulsar_scene_model::attachments::owner_of(&world, entity).unwrap();
     let mut flat = VoxelTerrainLayersComponent::flat(12.0);
-    flat.stack.surface = VoxelTerrainMaterial::Sand;
+    flat.stack.surface = voxel_component::VoxelMaterialRef(material::SAND);
     pulsar_world_registry::attach_value(&mut world, owner, flat).unwrap();
     settle(&mut world);
     let planet = shown(&world, entity);
@@ -170,6 +170,45 @@ fn plane_worlds_follow_the_component_and_its_settings() {
 /// The ground methods cameras call: altitude over the ground below,
 /// clip planes that follow the clear air, and a lift out of solid
 /// ground that leaves dug caves alone.
+/// A planet that has gravity pulls toward its centre, as large as its object
+/// makes it, through the engine's own question.
+#[test]
+fn a_planet_pulls_toward_its_centre_and_a_plane_does_not() {
+    use pulsar_scene_model::{Transform, TransformValue};
+    let mut terrain = planet_terrain();
+    let (mut world, entity) = scene_with(terrain.clone());
+    let owner = pulsar_scene_model::attachments::owner_of(&world, entity).unwrap();
+    world.insert(
+        owner,
+        Transform::new(TransformValue {
+            position: [1.0e7, -2.0e7, 0.0],
+            scale: [2.0; 3],
+            ..TransformValue::default()
+        }),
+    );
+    let mut wells = |terrain: &VoxelTerrainComponent| {
+        *world.get_mut::<VoxelTerrainComponent>(entity).unwrap() = terrain.clone();
+        pulsar_gravity::wells(&world)
+    };
+    assert!(wells(&terrain).is_empty(), "levels made before have none");
+    terrain.gravity = 9.81;
+    let [earth] = wells(&terrain)[..] else {
+        panic!("one planet pulls");
+    };
+    assert_eq!(earth.object, owner);
+    assert_eq!(earth.centre, DVec3::new(1.0e7, -2.0e7, 0.0));
+    let radius = 2.0 * 6_371_000.0;
+    assert_eq!((earth.radius, earth.reach), (radius, 2.0 * radius));
+    assert!((earth.pull - 9.81).abs() < 1.0e-6);
+    terrain.gravity_reach = 0.0;
+    assert!(
+        wells(&terrain)[0].reach > 1.25 * radius,
+        "all of it at its ground"
+    );
+    terrain.shape = voxel_component::VoxelWorldShape::Plane;
+    assert!(wells(&terrain).is_empty());
+}
+
 #[test]
 fn ground_methods_answer_from_the_world_shown() {
     let (mut world, entity) = scene_with(planet_terrain());
@@ -221,6 +260,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
         shape: VoxelBrushShape::Sphere,
         radius: 0.05,
         material: 0,
+        form: None,
         single_block: false,
         tool: VoxelBrushTool::Stamp,
     };
@@ -231,7 +271,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
     let requests = runtime.volume_requests();
     let pick = requests.picks[0];
     let inbox = requests.answers.expect("the runtime's inbox");
-    inbox.push(VolumeAnswer::Pick(PickResult {
+    inbox.push(PickResult {
         id: pick.id,
         hit: Some(PickHit {
             volume: entity.bits(),
@@ -241,7 +281,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
             entered: Some(4),
             material: 0,
         }),
-    }));
+    });
     VoxelWorlds::default().step(&mut world);
     let edits = world
         .get::<VoxelTerrainComponent>(entity)
@@ -269,9 +309,71 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
         .edits
         .clone();
     assert!(next.len() > first, "stamped at once");
-    let [a, b] = [first - 1, next.len() - 1].map(|n| next.listed().nth(n).unwrap().center);
+    let [a, b] = [first - 1, next.len() - 1].map(|n| next.get(n).unwrap().center);
     assert!(
         DVec3::from_array(a).distance(eye) + 0.05 < DVec3::from_array(b).distance(eye),
         "deeper"
     );
+}
+
+/// Blocks the sculpt tool builds in a form: the way the eye looks is their
+/// high side, on the ground upright and under a ceiling upside down.
+#[test]
+fn sculpted_stairs_face_away_from_the_eye() {
+    use helio_pass_voxel_planet::shape::BlockShape;
+    use voxel_component::VoxelBlockForm;
+    use voxel_component::sculpt::{VoxelBrushRequest, VoxelBrushTool, sculpt};
+    use voxel_component::world::facing;
+    let (mut world, entity) = scene_with(planet_terrain());
+    settle(&mut world);
+    let runtime = VoxelTerrainRuntime::of(&world, entity).unwrap();
+    runtime.set_wait_for_bricks(true);
+    let planet = shown(&world, entity);
+    let eye = planet.surface_point(DVec3::new(0.2, 1.0, 0.3), 3.0);
+    let up = eye.normalize();
+    let brush = VoxelBrushRequest {
+        op: VoxelBrushOp::Add,
+        shape: VoxelBrushShape::Cube,
+        radius: 1.0,
+        material: material::STONE,
+        form: Some(VoxelBlockForm::Stairs),
+        single_block: true,
+        tool: VoxelBrushTool::Stamp,
+    };
+    for side in [up.any_orthonormal_vector(), -up.any_orthonormal_vector()] {
+        let look = (side - up).normalize();
+        let exact = shown(&world, entity).raycast(eye, look, 100.0).unwrap();
+        sculpt(&mut world, entity, eye, look, brush, true).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        VoxelWorlds::default().step(&mut world);
+        settle(&mut world);
+        let planet = shown(&world, entity);
+        let shape = planet.shapes().of(planet.material(exact.previous));
+        let quarters = facing(planet.grid(), exact.previous, side);
+        assert_eq!(shape, BlockShape::STAIRS.turned(quarters));
+    }
+    // A roof over the eye.
+    let roof = eye + up * 3.0;
+    voxel_component::world::append_edits(
+        &mut world,
+        entity,
+        vec![VoxelBrushEdit {
+            center: roof.to_array(),
+            radius: 1.0,
+            shape: VoxelBrushShape::Cube,
+            op: VoxelBrushOp::Add,
+            material: material::STONE,
+            height: 0.0,
+        }],
+    )
+    .unwrap();
+    settle(&mut world);
+    let exact = shown(&world, entity).raycast(eye, up, 100.0).unwrap();
+    sculpt(&mut world, entity, eye, up, brush, true).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    VoxelWorlds::default().step(&mut world);
+    settle(&mut world);
+    let planet = shown(&world, entity);
+    let shape = planet.shapes().of(planet.material(exact.previous));
+    assert_eq!(shape.flipped().0 & 0x0f, 0x0f, "{shape:?}");
 }

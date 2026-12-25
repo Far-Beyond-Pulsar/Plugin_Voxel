@@ -2,12 +2,22 @@
 name = "voxel_plugin"
 version = "0.1.1"
 edition = "2024"
+license = "MPL-2.0"
 publish = false
 description = "Voxel Worlds (`pulsar.voxel`): the plugin's root crate, the one place it registers everything it contributes (runtime registrations always, the editor's with `editor`)"
 # `examples/` is the plugin's examples crate, not this package's examples.
 autoexamples = false
 
 [features]
+default = ["gpu"]
+# What draws the plugin's components. A dedicated server builds the plugin
+# without it: the components are there, with nothing to show them.
+gpu = [
+    "dep:helio-pass-voxel-planet",
+    "voxel_component/gpu",
+    "helio_component/gpu",
+    "engine_backend/render",
+]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
@@ -15,7 +25,7 @@ dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_ed
 # interaction, the save hook, the generator follow-up, the terrain's camera
 # framing) and the crates they need. A game links the root without it, so it
 # takes no editor dependency.
-editor = ["dep:voxel_editor", "dep:ui_level_editor", "dep:ui_common"]
+editor = ["gpu", "dep:voxel_editor", "dep:ui_level_editor", "dep:ui_common"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -23,14 +33,18 @@ plugin_editor_api = { workspace = true, optional = true }
 # The plugin gate and the builder its registrations go through.
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
-voxel_component = { workspace = true }
+voxel_component = { path = "component", default-features = false }
 voxel_editor = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
-helio-pass-voxel-planet = { workspace = true }
+helio-voxel-world = { workspace = true }
+helio-pass-voxel-planet = { workspace = true, optional = true }
 # The engine seams the plugin registers into.
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_world_registry = { workspace = true }
+pulsar_class = { workspace = true }
+pulsar_gravity = { workspace = true }
+pulsar_solids = { workspace = true }
 pulsar_settings = { workspace = true }
 # The editor's extension points.
 ui_level_editor = { workspace = true, optional = true }
@@ -46,10 +60,20 @@ path = "tools/voxel_editor_harness.rs"
 name = "inspector"
 required-features = ["editor"]
 
+# The ground textures' installer: the editor's.
+[[test]]
+name = "ground_textures"
+required-features = ["editor"]
+
+# A click in the editor's viewport.
+[[test]]
+name = "picking"
+required-features = ["editor"]
+
 [dev-dependencies]
 # The plugin's integration tests (`tests/`) and the harness: the plugin as a
 # game links it, with the kinds a voxel world composes (sky, haze, wind,
-# ground cover, sun, look, indirect light) and the pipelines a level runs
+# ground cover, sun, look, indirect light, seas, physics) and the pipelines a level runs
 # (the editor's: the default pipelines plugin's) linked through their roots;
 # their component crates for the instances the tests compare.
 default_pipelines_plugin = { workspace = true }
@@ -57,9 +81,13 @@ fog_plugin = { workspace = true }
 foliage_plugin = { workspace = true }
 gi_plugin = { workspace = true }
 lights_plugin = { workspace = true }
+materials_plugin = { workspace = true }
+physics_plugin = { workspace = true }
 post_plugin = { workspace = true }
 sky_plugin = { workspace = true }
+water_plugin = { workspace = true }
 lights_component = { workspace = true }
+helio-mats = { workspace = true }
 fog_component = { workspace = true }
 post_component = { workspace = true }
 foliage_component = { workspace = true }
@@ -83,8 +111,11 @@ bytemuck = { workspace = true }
 wgpu = { workspace = true }
 pollster = "=0.4.0"
 parking_lot = { workspace = true }
+pulsar_events = { workspace = true }
 engine_state = { workspace = true }
+engine_fs = { workspace = true }
 image = { workspace = true }
+tempfile = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 # The inspector tests (`tests/inspector.rs`): the shared inspector and a
 # headless window.

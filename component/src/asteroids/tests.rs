@@ -1,0 +1,287 @@
+//! A field in a scene, as the game and physics use it.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use glam::{DQuat, DVec3};
+use pulsar_scene_model::{NewInstance, Transform, attachments};
+use pulsar_scenedb::replication::SharedChangeTracker;
+use pulsar_scenedb::{Entity, World};
+use pulsar_solids::loose::{LooseId, LooseMoved, LooseSource};
+use pulsar_solids::{Placement, Ray, Region};
+
+use super::field::{self, Field};
+use super::*;
+use crate::runtime::VoxelWorlds;
+
+struct Scene {
+    world: World,
+    worlds: VoxelWorlds,
+    object: Entity,
+    entity: Entity,
+}
+
+impl Scene {
+    fn new(component: AsteroidFieldComponent) -> Self {
+        let mut world = World::new();
+        // As every scene: a change is what the worlds step for.
+        world.attach_change_tracker(SharedChangeTracker::new());
+        let object = world.spawn();
+        world.insert(object, Transform::default());
+        let instance = NewInstance::new("AsteroidFieldComponent");
+        let entity = attachments::spawn_instance(&mut world, object, instance).unwrap();
+        world.insert(entity, component);
+        let mut scene = Self {
+            world,
+            worlds: VoxelWorlds::default(),
+            object,
+            entity,
+        };
+        scene.settle();
+        scene
+    }
+
+    fn settle(&mut self) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while self.worlds.step(&mut self.world) {
+            assert!(Instant::now() < until, "the rocks were never built");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn rocks(&self) -> Arc<Field> {
+        Field::of(&self.world, self.entity).unwrap()
+    }
+
+    /// Where a ray from outside first meets a rock, how far along it.
+    fn hit(&self) -> (DVec3, DVec3, u32) {
+        let rocks = self.rocks();
+        let way = DVec3::new(-1.0, 0.03, 0.02).normalize();
+        (0..200)
+            .find_map(|n| {
+                let from = DVec3::new(500.0, f64::from(n) - 100.0, 0.0);
+                let reach = 1000.0;
+                let (distance, at) = rocks.first_rock(&Ray { from, way, reach })?;
+                Some((from + way * distance, way, at.rock))
+            })
+            .unwrap()
+    }
+}
+
+fn small() -> AsteroidFieldComponent {
+    AsteroidFieldComponent {
+        radius: 150.0,
+        count: 60,
+        smallest: 8.0,
+        largest: 24.0,
+        shapes: 4,
+        voxel_size: 1.0,
+        ..AsteroidFieldComponent::default()
+    }
+}
+
+fn dig(scene: &mut Scene, at: DVec3, radius: f64) -> i64 {
+    let met = edit(&mut scene.world, scene.entity, at, radius, 0).unwrap();
+    scene.settle();
+    met
+}
+
+#[test]
+fn a_dig_changes_one_rock_and_can_be_undone() {
+    let mut scene = Scene::new(small());
+    let rocks = scene.rocks();
+    let count = rocks.len();
+    assert!(count > 50, "{count}");
+    let (at, way, rock) = scene.hit();
+    let inside = at + way * 0.5;
+    assert_eq!(rocks.at(inside).unwrap().rock, rock);
+
+    let others = |rocks: &Field| -> Vec<_> {
+        (0..count as u64)
+            .filter(|&n| n != u64::from(rock))
+            .filter_map(|n| LooseSource::body(rocks, id(rocks, n)))
+            .map(|body| (body.at, body.weight.mass))
+            .collect()
+    };
+    let before = others(&rocks);
+    let weighed = |rocks: &Field| {
+        let body = LooseSource::body(rocks, id(rocks, rock.into())).unwrap();
+        body.weight.mass
+    };
+    let mass = weighed(&rocks);
+    assert_eq!(dig(&mut scene, at, 3.0), 1);
+    assert!(rocks.at(inside).is_none(), "dug");
+    assert!(weighed(&rocks) < mass);
+    assert_eq!(others(&rocks), before, "the rest are as they were");
+
+    // What a level keeps makes the same rock again.
+    let saved = serde_json::to_value(
+        scene
+            .world
+            .get::<AsteroidFieldComponent>(scene.entity)
+            .unwrap(),
+    )
+    .unwrap();
+    let loaded = Scene::new(serde_json::from_value(saved).unwrap());
+    assert_eq!(weighed(&loaded.rocks()), weighed(&rocks));
+
+    scene
+        .world
+        .get_mut::<AsteroidFieldComponent>(scene.entity)
+        .unwrap()
+        .edits
+        .clear();
+    scene.settle();
+    assert_eq!(rocks.at(inside).unwrap().rock, rock);
+    assert!((weighed(&rocks) / mass - 1.0).abs() < 1.0e-5);
+}
+
+/// The name physics has for rock `n`: from what is near it.
+fn id(rocks: &Field, n: u64) -> LooseId {
+    let mut all = Vec::new();
+    rocks.near(&Region::EVERYWHERE, &mut all);
+    all.into_iter()
+        .find(|id| id.0 & u64::from(u32::MAX) == n)
+        .unwrap()
+}
+
+/// A rock cut in two is two, where it was, that weigh what it did but for
+/// the cut.
+#[test]
+fn a_rock_cut_through_is_two() {
+    let mut scene = Scene::new(AsteroidFieldComponent {
+        count: 1,
+        radius: 10.0,
+        smallest: 24.0,
+        largest: 24.0,
+        shapes: 1,
+        ..small()
+    });
+    let rocks = scene.rocks();
+    let mut all = Vec::new();
+    rocks.near(&Region::EVERYWHERE, &mut all);
+    let whole = rocks.body(all[0]).unwrap();
+    let middle = whole.at.to_world(whole.weight.centre.as_dvec3());
+    // Balls that leave no way through the plane across its y.
+    let along = DVec3::Y;
+    for x in -7..=7 {
+        for z in -7..=7 {
+            let aside = DVec3::new(f64::from(x), 0.0, f64::from(z)) * 2.0;
+            dig(&mut scene, middle + aside, 1.8);
+        }
+    }
+    assert!(rocks.len() >= 2, "{} parts", rocks.len());
+    all.clear();
+    rocks.near(&Region::EVERYWHERE, &mut all);
+    let parts: Vec<_> = all.iter().map(|&id| rocks.body(id).unwrap()).collect();
+    let mass: f32 = parts.iter().map(|part| part.weight.mass).sum();
+    assert!((0.5..0.95).contains(&(mass / whole.weight.mass)), "{mass}");
+    let sides = parts.iter().map(|part| {
+        let centre = part.at.to_world(part.weight.centre.as_dvec3());
+        (centre - middle).dot(along)
+    });
+    let (low, high) = sides.fold((0.0f64, 0.0f64), |(l, h), s| (l.min(s), h.max(s)));
+    assert!(low < -2.0 && high > 2.0, "{low} {high}");
+}
+
+#[test]
+fn rocks_turn_while_the_game_runs_and_go_on_from_where_physics_left_them() {
+    let mut scene = Scene::new(small());
+    let rocks = scene.rocks();
+    let name = id(&rocks, 3);
+    let start = rocks.body(name).unwrap();
+    field_runs(&mut scene, 10.0);
+    let turned = rocks.body(name).unwrap();
+    let middle =
+        |body: &pulsar_solids::loose::LooseBody| body.at.to_world(body.weight.centre.as_dvec3());
+    assert!(middle(&start).distance(middle(&turned)) < 1.0e-6);
+    let angle = start.at.rotation.angle_between(turned.at.rotation);
+    let said = f64::from(start.spin.length()) * 10.0;
+    assert!((angle - said).abs() < 1.0e-3, "{angle} {said}");
+
+    let left = |at: Placement, left: bool| LooseMoved {
+        id: name,
+        at,
+        velocity: glam::Vec3::X,
+        spin: glam::Vec3::ZERO,
+        rests: false,
+        left,
+    };
+    let there = Placement {
+        position: start.at.position + 40.0,
+        rotation: DQuat::from_rotation_x(1.0),
+    };
+    rocks.moved(&[left(there, false)]);
+    field_runs(&mut scene, 1.0);
+    let held = rocks.body(name).unwrap();
+    assert!(held.at.position.distance(there.position) < 1.0e-6, "held");
+    // The field's object moves: what physics has does not.
+    scene
+        .world
+        .get_mut::<Transform>(scene.object)
+        .unwrap()
+        .get_mut()
+        .position = [5.0, 6.0, 7.0];
+    scene.settle();
+    let held = rocks.body(name).unwrap();
+    assert!(held.at.position.distance(there.position) < 1.0e-6, "held");
+    rocks.moved(&[left(there, true)]);
+    field_runs(&mut scene, 2.0);
+    let free = rocks.body(name).unwrap();
+    // At a metre a second, of which it loses the field's drag.
+    let drag = f64::from(small().drag);
+    let on = there.position + DVec3::X * (1.0 - (-drag * 2.0).exp()) / drag;
+    assert!(free.at.position.distance(on) < 1.0e-5, "{free:?}");
+    for _ in 0..60 {
+        field_runs(&mut scene, 1.0);
+    }
+    let free = rocks.body(name).unwrap();
+    let gone = free.at.position.distance(there.position);
+    assert_eq!(free.velocity, glam::Vec3::ZERO);
+    assert!((4.0..=1.0 / drag).contains(&gone), "{gone}");
+    let mut near = Vec::new();
+    rocks.near(&Region::around(middle(&free), DVec3::ONE), &mut near);
+    assert!(near.contains(&name));
+}
+
+fn field_runs(scene: &mut Scene, seconds: f32) {
+    for (_, field) in field::fields(&scene.world) {
+        field.advance(seconds);
+    }
+}
+
+/// `near`, by the grid, is what looking at every rock finds.
+#[test]
+fn near_finds_what_is_near() {
+    let scene = Scene::new(small());
+    let rocks = scene.rocks();
+    let mut all = Vec::new();
+    rocks.near(&Region::EVERYWHERE, &mut all);
+    assert_eq!(all.len(), rocks.len());
+    let bodies: Vec<_> = all
+        .iter()
+        .map(|&id| (id, rocks.body(id).unwrap()))
+        .collect();
+    let mut found = 0;
+    for n in 0..100 {
+        let at = DVec3::new(
+            f64::from(n * 37 % 300),
+            f64::from(n * 53 % 300),
+            f64::from(n * 71 % 300),
+        );
+        let region = Region::around(at - 150.0, DVec3::splat(12.0));
+        let mut near = Vec::new();
+        rocks.near(&region, &mut near);
+        found += near.len();
+        for (id, body) in &bodies {
+            // A cell of it is in the region.
+            let cell = f64::from(body.cell);
+            let there = body.cells.cells.iter().any(|c| {
+                let p = body.at.to_world((c.as_dvec3() + 0.5) * cell);
+                p.cmpge(region.min).all() && p.cmple(region.max).all()
+            });
+            assert!(!there || near.contains(id), "{id:?}");
+        }
+    }
+    assert!(found > 10, "{found}");
+}

@@ -16,16 +16,17 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use glam::DVec3;
-use helio_pass_voxel_planet::engine::PickHit;
-use helio_pass_voxel_planet::queries::Resident;
-use helio_pass_voxel_planet::terrain::material;
-use helio_pass_voxel_planet::{Matter, Planet, RayHit};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+use helio_voxel_world::frame::PickHit;
+use helio_voxel_world::queries::Resident;
+use helio_voxel_world::terrain::material;
+use helio_voxel_world::{Grid, Matter, Planet, RayHit};
 use pulsar_scenedb::{Entity, World};
 
 use crate::VoxelTerrainComponent;
 use crate::runtime::{TerrainWorld, VoxelTerrainRuntime};
-use crate::world::{append_edits, planet_brush};
+use crate::shapes::VoxelBlockForm;
+use crate::world::{append_edits, facing, form_material, planet_brush};
 
 /// One sculpt stroke sample's brush.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +39,10 @@ pub struct VoxelBrushRequest {
     pub radius: f32,
     /// Terrain material for Add and Paint.
     pub material: u32,
+    /// The form of the blocks Add and Paint make (none: whole ones), facing
+    /// away from the eye, and upside down against a ceiling or the upper half
+    /// of a wall.
+    pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block, whatever the radius.
     pub single_block: bool,
     /// What a stamp does with the brush (see [`VoxelBrushTool`]).
@@ -263,6 +268,21 @@ fn stamp(
     else {
         return Ok(false);
     };
+    let commit = match brush.form {
+        Some(form) if brush.op != VoxelBrushOp::Remove => {
+            let at = local_origin + local_direction * commit.distance;
+            let grid = planet.grid();
+            let hanging = hangs(grid, &commit.edit, at);
+            shaped(
+                (world, entity, grid),
+                commit,
+                form,
+                local_direction,
+                hanging,
+            )?
+        }
+        _ => commit,
+    };
     let voxel = planet.grid().voxel_size();
     let fill = {
         let mut strokes = runtime.strokes();
@@ -287,6 +307,32 @@ fn stamp(
         .collect();
     append_edits(world, entity, edits)?;
     Ok(true)
+}
+
+/// Whether a block built by `edit` where the ray met the ground, `at`, hangs:
+/// it was put against what is over it, or the upper half of what is beside it.
+fn hangs(grid: &Grid, edit: &VoxelBrushEdit, at: DVec3) -> bool {
+    let cell = grid.locate(DVec3::from(edit.center)).0;
+    let within = grid.face_coords(cell.face, at);
+    within.is_some_and(|within| within[2] - f64::from(cell.k) > 0.5)
+}
+
+/// `commit` with the blocks it makes in the form `form`, their high side
+/// `toward`.
+fn shaped(
+    (world, entity, grid): (&mut World, Entity, &Grid),
+    mut commit: VoxelBrushCommit,
+    form: VoxelBlockForm,
+    toward: DVec3,
+    hanging: bool,
+) -> Result<VoxelBrushCommit, String> {
+    let edits = std::iter::once(&mut commit.edit).chain(&mut commit.then);
+    for edit in edits.filter(|edit| edit.op != VoxelBrushOp::Remove) {
+        let cell = grid.locate(DVec3::from(edit.center)).0;
+        let quarters = facing(grid, cell, toward);
+        edit.material = form_material(world, entity, edit.material, form, quarters, hanging)?;
+    }
+    Ok(commit)
 }
 
 /// The stamp a brush ray makes on `planet` (the world shown), if its ray
@@ -337,7 +383,7 @@ fn brush_commit(
         return Ok(None);
     };
     let material = material::ID & request.material;
-    if request.op != VoxelBrushOp::Remove && !(1..material::COUNT).contains(&material) {
+    if request.op != VoxelBrushOp::Remove && !material::is_solid(material) {
         return Err(format!(
             "material {} is not a solid terrain material",
             request.material
@@ -532,6 +578,7 @@ fn script_brush(
         shape,
         radius: radius as f32,
         material,
+        form: None,
         single_block: false,
         tool,
     })

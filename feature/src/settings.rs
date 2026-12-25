@@ -21,34 +21,8 @@ pub static VOXELS: Group = Group {
             "Detail",
             (0.25, 16.0, 0.25),
             1.0,
-            "Pixels a voxel may cover on screen before a finer level is wanted",
+            "Pixels a voxel may cover on screen before a finer level is wanted (twice as many in a smooth world)",
         ),
-        number(
-            "offscreen_pixels",
-            "Off-screen Detail",
-            "Detail",
-            (0.25, 64.0, 0.25),
-            2.0,
-            "Pixels a cell may cover out of view",
-        ),
-        number(
-            "unseen_pixels",
-            "Hidden Detail",
-            "Detail",
-            (1.0, 64.0, 0.25),
-            2.0,
-            "Pixels a cell may cover where no ray met it lately (1: rays decide nothing)",
-        ),
-        number("near_cells", "Near Cells", "Detail", (0.0, 16.0, 0.5), 2.0, "Cells around the eye kept at full detail"),
-        number(
-            "coarsen",
-            "Coarsen Threshold",
-            "Detail",
-            (0.1, 1.0, 0.05),
-            0.8,
-            "Fraction of the detail target below which a level coarsens (hysteresis)",
-        ),
-        number("view_guard", "View Guard", "Detail", (0.0, 1.5, 0.05), 0.35, "Radians past the view's edge still counted in view"),
         number(
             "view_distance_km",
             "View Distance (km)",
@@ -58,38 +32,12 @@ pub static VOXELS: Group = Group {
             "Kilometres chunks are planned out to",
         ),
         number(
-            "motion_flow",
-            "Motion Flow",
-            "Motion",
-            (0.0, 256.0, 1.0),
-            16.0,
-            "Pixels a frame of motion per extra pixel a cell may cover (0: motion changes nothing)",
-        ),
-        number("motion_max", "Motion Max", "Motion", (1.0, 16.0, 0.25), 3.0, "Most a cell's pixels grow with motion"),
-        number(
             "prefetch_seconds",
             "Prefetch",
             "Motion",
             (0.0, 8.0, 0.1),
             0.5,
             "Seconds ahead along the motion that chunks are planned",
-        ),
-        integer("seen_frames", "Seen Frames", "Streaming", (1, 10_000), 90, "Frames a ray's visit counts"),
-        integer(
-            "keep_frames",
-            "Keep Frames",
-            "Streaming",
-            (1, 100_000),
-            120,
-            "Frames a chunk out of the plan stays before it may be replaced",
-        ),
-        integer(
-            "release_frames",
-            "Release Frames",
-            "Streaming",
-            (1, 100_000),
-            600,
-            "Frames unvisited before a chunk's memory is released",
         ),
         integer(
             "footprints_per_frame",
@@ -116,82 +64,21 @@ pub static VOXELS: Group = Group {
             "Milliseconds a frame may take: generation grows into what the frame leaves; 0: the display's frame time",
         ),
         pick(
-            "chunk_slots",
-            "Chunk Slots",
+            "memory_mb",
+            "Voxel Memory",
             "Memory",
             &[
-                choice("32768", "32k"),
-                choice("65536", "64k"),
-                choice("131072", "128k"),
-                choice("262144", "256k"),
-            ],
-            "131072",
-            "Most chunks resident on the GPU. The pool starts at 8k and doubles as views need it; \
-             too few leave distant or detailed ground coarse. The device's buffer limits may \
-             lower it. Changing it loads the voxel worlds again",
-        ),
-        pick(
-            "detail_pages",
-            "Near Material Memory",
-            "Memory",
-            &[
-                choice("65536", "256 MiB"),
-                choice("131072", "512 MiB"),
-                choice("262144", "1 GiB"),
-                choice("524288", "2 GiB"),
-                choice("1048576", "4 GiB"),
-            ],
-            "262144",
-            "Most memory for per-voxel materials near the eye. It starts at 32 MiB and doubles \
-             when full. Changing it loads the voxel worlds again",
-        ),
-        pick(
-            "footprints",
-            "Footprint Pool",
-            "Memory",
-            &[
-                choice("1024", "1k"),
-                choice("2048", "2k"),
-                choice("4096", "4k"),
-                choice("8192", "8k"),
-            ],
-            "2048",
-            "Most chunk footprints each volume keeps for generation (about 70 KB each), grown as \
-             needed: a larger pool regenerates less when the eye returns. Changing it loads the \
-             voxel worlds again",
-        ),
-        pick(
-            "brick_cache",
-            "Edit Brick Cache",
-            "Memory",
-            &[
-                choice("16384", "16 MiB"),
-                choice("32768", "32 MiB"),
-                choice("65536", "64 MiB"),
-                choice("131072", "128 MiB"),
-                choice("262144", "256 MiB"),
-            ],
-            "65536",
-            "Most GPU memory each volume keeps for the baked bricks of heavily edited ground. \
-             Changing it loads the voxel worlds again",
-        ),
-        pick(
-            "kept_edits_mb",
-            "Kept Edited Chunks",
-            "Memory",
-            &[
-                choice("0", "Off"),
-                choice("128", "128 MiB"),
-                choice("256", "256 MiB"),
                 choice("512", "512 MiB"),
                 choice("1024", "1 GiB"),
                 choice("2048", "2 GiB"),
+                choice("3072", "3 GiB"),
                 choice("4096", "4 GiB"),
+                choice("8192", "8 GiB"),
             ],
-            "256",
-            "CPU memory for edited chunks kept after they are evicted, so returning to them \
-             copies them instead of generating them again. Changing it loads the voxel worlds \
-             again",
+            "2048",
+            "Most GPU memory the terrain takes. It starts small and grows as views need it; a \
+             view that wants more draws every cell a little larger instead. The device's buffer \
+             limits may lower it. Changing it loads the voxel worlds again",
         ),
         pick(
             "sky_rays",
@@ -206,7 +93,9 @@ pub static VOXELS: Group = Group {
             ],
             "4",
             "Rays a sky occlusion sample casts each frame (one sample a 4x4 pixel block): more \
-             rays are less noisy and cost more",
+             rays are less noisy and cost more. The terrain casts them only where global \
+             illumination is off or set to its probes alone; with rays from every pixel it \
+             already holds this occlusion",
         ),
         number(
             "sky_range_cells",

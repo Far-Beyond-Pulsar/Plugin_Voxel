@@ -66,10 +66,19 @@ impl ToolMode for VoxelSculptMode {
         } else {
             format!("{:.1} m", sculpt.radius_m)
         };
+        let form = match sculpt.form {
+            Some(form) if sculpt.mode != Mode::Dig => {
+                format!(" {}", form.name().replace('_', " "))
+            }
+            _ => String::new(),
+        };
         Some(StatusReadout {
             text: format!(
-                "Voxel sculpt · {mode} · {size} · {} · Shift swaps dig and build",
-                sculpt.material_name()
+                "Voxel sculpt · {mode} · {size} · {}{form} · Shift swaps dig and build",
+                voxel_component::materials::name_of(
+                    &super::super::state::terrain_materials(ctx.state),
+                    sculpt.material
+                )
             ),
             tooltip: Some("Edits use exact voxels and are saved with the terrain".into()),
         })

@@ -16,13 +16,11 @@
 //! - **Where a ray starts.** A ray carries a frame-space origin only. On the
 //!   GPU it comes into each volume's frame by the frame's origin less the
 //!   draw's eye (f64 parts), enters the volume where it starts or reaches it
-//!   and is placed in the frame of a drawn chunk near its origin
-//!   (`enter_volume`, `placing_chunk` in chunk_draw.wgsl: the anchor near the
-//!   eye, else the drawn node a sphere's exact levels find, then the chunk it
-//!   starts in), so it walks from its exact cell.
+//!   (`enter_volume`) and walks the drawn cut from its exact cell there
+//!   (`walk` in chunk_draw.wgsl).
 //! - **Entry apart from the walk.** The trace keeps the walk's kernel
 //!   small: for a nearest-hit stream a volume's entry writes each ray's
-//!   start (`RayStart`, a 64-byte row in the tracer's own buffer), then the
+//!   start (`RayStart`, a 32-byte row in the tracer's own buffer), then the
 //!   walk (`ray_nearest`) reads it. A stream whose rays come in runs from
 //!   one origin (`Stream::run`: GI's probes, 64 rays each) places each run's
 //!   origin once (`ray_enter_runs`, a thread a run) and its rays read that
@@ -34,7 +32,8 @@
 //!   (`paged_occlusion`), and one whose walk ends short of its reach without
 //!   a hit takes them past where it stopped (`far_occlusion`). A ray that
 //!   says it leaves a surface its consumer cannot name (a pixel's,
-//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face,
+//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face
+//!   (`pixel_side`: the one the camera's ray met, else a search),
 //!   passes the steps it is lit across with their share of the light
 //!   (`steps_start`, `steps_share`); off the terrain (a mesh's pixel) the
 //!   pages answer it at their finest texels past a walked band, as the
@@ -57,11 +56,16 @@ use std::sync::{Arc, Mutex};
 
 use glam::DVec3;
 use helio_core::compile::Compiling;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, TracerId};
+use helio_core::graph::ports::{Io, PortDecl};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::rays::stream::{
+    Answers, RayClass, Stream, StreamPorts, SurfaceDetail, TracerId,
+};
+use helio_scene_join::origin_pair;
 
-use super::volumes::DrawLayouts;
-use super::{entry, split};
+use super::entry;
+use super::volumes::{DrawLayouts, DrawPipelines};
+use crate::engine::Form;
 
 /// A ray stream kernel of a form's draw source (chunk_draw.wgsl 8): each
 /// volume's ray parameters in group 0 (the draw layout), the stream in
@@ -214,7 +218,7 @@ pub struct FormRayKernels {
 
 impl FormRayKernels {
     /// Starts compiling the kernels of `wanted` not started yet over the
-    /// form's draw `module`, in their order (`RayKernel::order`): a later
+    /// form's `draw` module, in their order (`RayKernel::order`): a later
     /// order once every kernel of the earlier ones it started has finished.
     /// When `scene` is provided (`scene_module`, textures layout, shore layout),
     /// also compiles the scene-textured `ray_surface_full` pipeline.
@@ -222,7 +226,7 @@ impl FormRayKernels {
         &mut self,
         device: &wgpu::Device,
         layouts: &DrawLayouts,
-        module: &wgpu::ShaderModule,
+        draw: &DrawPipelines,
         wanted: RayKernels,
         scene: Option<(
             &wgpu::ShaderModule,
@@ -235,12 +239,13 @@ impl FormRayKernels {
             for kernel in wanted.iter().filter(|k| k.order() == order) {
                 let slot = &mut self.kernels[kernel as usize];
                 if slot.is_none() {
-                    let (layouts, module) = (layouts.clone(), module.clone());
-                    *slot = Some(Arc::new(Compiling::start(
+                    let (layouts, module) = (layouts.clone(), draw.module.clone());
+                    *slot = Some(Compiling::shared(
                         device,
+                        (draw.key, kernel as usize),
                         kernel.entry().1,
                         move |device| kernel.build(device, &layouts, &module),
-                    )));
+                    ));
                 }
                 started = true;
             }
@@ -252,8 +257,9 @@ impl FormRayKernels {
                         textures.clone(),
                         shore_params.clone(),
                     );
-                    self.scene_full = Some(Arc::new(Compiling::start(
+                    self.scene_full = Some(Compiling::shared(
                         device,
+                        (draw.key, "scene full"),
                         "voxel ray surfaces (scene full)",
                         move |device| {
                             let layout =
@@ -279,7 +285,7 @@ impl FormRayKernels {
                                 },
                             )
                         },
-                    )));
+                    ));
                     started = true;
                 }
             }
@@ -331,7 +337,7 @@ impl FormRayKernels {
 /// parameters (its index is in them).
 #[derive(Clone)]
 pub(super) struct RayVolume {
-    pub plane: bool,
+    pub form: Form,
     pub group: wgpu::BindGroup,
 }
 
@@ -341,12 +347,15 @@ pub(super) struct RayVolume {
 #[derive(Clone)]
 pub struct RayCut {
     pub(super) volumes: Vec<RayVolume>,
-    /// Each form's kernels (spheres, planes).
-    pub(super) pipelines: [FormRayKernels; 2],
+    /// Each form's kernels ([`Form`]).
+    pub(super) pipelines: [FormRayKernels; Form::COUNT],
     /// The stream's layouts: a nearest-hit stream's trace, an occlusion
     /// stream's, the surfaces'.
     pub(super) layouts: [wgpu::BindGroupLayout; 3],
     pub(super) eye: wgpu::Buffer,
+    /// What the camera's rays met in that draw, a pixel each
+    /// (`Targets::visibility`): where a pixel's own ray starts.
+    pub(super) picture: wgpu::TextureView,
     /// The sun's occlusion pages, which answer occlusion rays along the sun
     /// past their first texels (chunk_draw.wgsl `paged_occlusion`).
     pub(super) sun: SunPages,
@@ -379,12 +388,12 @@ impl RayCut {
     pub fn ready(&self, kernels: RayKernels) -> bool {
         self.volumes
             .iter()
-            .all(|v| self.pipelines[usize::from(v.plane)].all_ready(kernels))
+            .all(|v| self.pipelines[v.form.index()].all_ready(kernels))
     }
 
-    /// The kernels of form `plane`, if every one of `kernels` is compiled.
-    fn kernels(&self, plane: bool, kernels: RayKernels) -> Option<&FormRayKernels> {
-        let form = &self.pipelines[usize::from(plane)];
+    /// The kernels of `form`, if every one of `kernels` is compiled.
+    fn kernels(&self, form: Form, kernels: RayKernels) -> Option<&FormRayKernels> {
+        let form = &self.pipelines[form.index()];
         form.all_ready(kernels).then_some(form)
     }
 }
@@ -509,7 +518,7 @@ pub struct StreamTracer {
 }
 
 /// `RayStart`'s size (chunk_draw.wgsl 8).
-const START_BYTES: u64 = 64;
+const START_BYTES: u64 = 32;
 
 impl StreamTracer {
     pub fn new(device: &wgpu::Device, class: RayClass, tracer: TracerId) -> Self {
@@ -597,7 +606,7 @@ impl StreamTracer {
     /// to, written by `write` (the graph's `write_buffer`, a queue's)
     /// before the passes run.
     pub fn write_frame(&self, origin: DVec3, write: impl FnOnce(&wgpu::Buffer, &[u8])) {
-        let (origin_hi, origin_lo) = split(origin);
+        let (origin_hi, origin_lo) = origin_pair(origin);
         let frame = GpuRayFrame {
             origin_hi,
             origin_lo,
@@ -617,6 +626,10 @@ impl StreamTracer {
     ) -> wgpu::BindGroup {
         let starts =
             (self.class == RayClass::Nearest && !surface).then(|| self.starts(device, stream.rays));
+        let picture = wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(&cut.picture),
+        };
         let mut entries = vec![
             entry(67, stream.header),
             entry(68, stream.rays),
@@ -635,6 +648,7 @@ impl StreamTracer {
                     entry(73, starts),
                     entry(74, runs),
                     entry(75, stream.origins.unwrap_or(&self.no_origins)),
+                    picture,
                 ]);
                 0
             }
@@ -647,6 +661,7 @@ impl StreamTracer {
                     },
                     entry(65, &cut.sun.pages),
                     entry(66, &cut.sun.requests),
+                    picture,
                 ]);
                 1
             }
@@ -686,7 +701,7 @@ impl StreamTracer {
         pass.set_bind_group(1, &group, &[]);
         let needs = self.kernels();
         for v in &cut.volumes {
-            let Some(kernels) = cut.kernels(v.plane, needs) else {
+            let Some(kernels) = cut.kernels(v.form, needs) else {
                 continue;
             };
             pass.set_bind_group(0, &v.group, &[]);
@@ -732,7 +747,7 @@ impl StreamTracer {
         };
         for v in &cut.volumes {
             // Only volumes the trace walked (every kernel of the stream).
-            let Some(kernels) = cut.kernels(v.plane, self.kernels()) else {
+            let Some(kernels) = cut.kernels(v.form, self.kernels()) else {
                 continue;
             };
             pass.set_bind_group(0, &v.group, &[]);
@@ -756,6 +771,8 @@ impl StreamTracer {
 /// A stream's terrain pass in the consumer's node: its trace, or (`surface`)
 /// its surfaces, through the cut its graph's chunk pass drew last.
 pub struct VoxelRayPass {
+    decls: Vec<PortDecl>,
+    ports: StreamPorts,
     link: Arc<RayLink>,
     /// The stream's answers this frame: short while the cut does not
     /// answer for every volume ([`RayLink::complete`]).
@@ -764,8 +781,6 @@ pub struct VoxelRayPass {
     tracer: StreamTracer,
     surface: bool,
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl VoxelRayPass {
@@ -784,26 +799,22 @@ impl VoxelRayPass {
             .with_run(stream.run)
             .with_detail(stream.detail);
         link.want(tracer.kernels());
-        let (name, writes) = if surface {
-            (
-                format!("VoxelRaySurfaces {}", stream.name),
-                stream.surfaces.into_iter().collect::<Vec<_>>(),
-            )
+        let name = if surface {
+            format!("VoxelRaySurfaces {}", stream.name)
         } else {
-            (format!("VoxelRays {}", stream.name), vec![stream.hits])
+            format!("VoxelRays {}", stream.name)
         };
-        let mut reads = vec![stream.header, stream.rays, stream.hits];
-        if !surface {
-            reads.extend(stream.origins);
-        }
+        let mut io = Io::default();
+        let ports = stream.declare_tracer(&mut io);
+        let decls = io.into_ports();
         Self {
             link,
             answers,
             tracer,
             surface,
             name: helio_frame_api::static_name(&name),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&writes),
+            decls,
+            ports,
             stream,
         }
     }
@@ -814,12 +825,8 @@ impl RenderPass for VoxelRayPass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -836,20 +843,21 @@ impl RenderPass for VoxelRayPass {
         let Some(cut) = self.link.cut() else {
             return Ok(());
         };
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.stream.hits),
-        ) else {
+        let ports = &self.ports;
+        if !(ctx.written(ports.header) && ctx.written(ports.rays) && ctx.written(ports.hits)) {
             return Ok(());
-        };
+        }
+        let header = ctx.buffer(ports.header);
+        let rays = ctx.buffer(ports.rays);
+        let hits = ctx.buffer(ports.hits);
+        let surfaces = ports.surfaces.map(|port| ctx.buffer(port));
+        let origins = ports.origins.map(|port| ctx.buffer(port));
         let stream = StreamBindings {
-            header,
-            rays,
-            hits,
-            surfaces: self.stream.surfaces.and_then(binding),
-            origins: self.stream.origins.and_then(binding),
+            header: &header,
+            rays: &rays,
+            hits: &hits,
+            surfaces: surfaces.as_ref(),
+            origins: origins.as_ref(),
         };
         let mut cmds = ctx.graphics_cmds();
         if self.surface {

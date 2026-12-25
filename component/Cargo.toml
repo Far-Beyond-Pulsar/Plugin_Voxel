@@ -3,9 +3,25 @@ name = "voxel_component"
 version = "0.1.0"
 edition = "2024"
 description = "Voxel worlds (pulsar.voxel): the voxel terrain components, their methods and runtime, the voxel file formats, ready-made worlds, and the plugin's Helio feature set; the plugin's root crate registers them"
+license = "MPL-2.0"
 
 [lib]
 name = "voxel_component"
+
+[features]
+default = ["gpu"]
+# The rendering half: the rows, the passes and their settings. A dedicated
+# server builds the components without it.
+gpu = [
+    "dep:helio",
+    "dep:helio-feature-api",
+    "dep:helio-pass-voxel-planet",
+    "dep:helio-mats",
+    "helio_component/gpu",
+    "pulsar_scenedb/gpu",
+    "pulsar_scene_model/gpu",
+    "engine_backend/render",
+]
 
 [dependencies]
 engine_class_derive = { workspace = true }
@@ -13,6 +29,10 @@ pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_world_registry = { workspace = true }
+# How a planet pulls, for whatever falls or stands there.
+pulsar_gravity = { workspace = true }
+# Where a terrain is solid, for whoever simulates on it.
+pulsar_solids = { workspace = true }
 pulsar_events = { workspace = true }
 pulsar_class = { workspace = true }
 helio_component = { workspace = true }
@@ -21,19 +41,25 @@ helio_component = { workspace = true }
 # linking the plugin must not pull the editor's features into a game build.
 # A path dependency because the workspace table cannot opt out of default
 # features.
-engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 glam = { workspace = true }
 tracing = { workspace = true }
-helio = { workspace = true }
-helio-feature-api = { workspace = true }
+helio = { workspace = true, optional = true }
+helio-feature-api = { workspace = true, optional = true }
 helio-settings = { workspace = true }
 # The world builder's thread runs on the host's task system.
 helio-tasks = { workspace = true }
+# The scene materials the ground shows, as the scene's shared instances.
+helio-mats = { workspace = true, features = ["instances"], optional = true }
+# The edits' files beside the level (`edit_files`).
+engine_fs = { workspace = true }
+engine_state = { workspace = true }
 # The plugin's api (data formats) and feature crates.
 helio-voxel-data = { workspace = true }
-helio-pass-voxel-planet = { workspace = true }
+helio-voxel-world = { workspace = true }
+helio-pass-voxel-planet = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -6,17 +6,20 @@
 //! runtime data fields.
 
 use crate::VoxelFeatureSpawn;
+use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
+use crate::shapes::VoxelBlockShape;
 use engine_class_derive::{component_events, engine_class};
-use helio_pass_voxel_planet::layers::TerrainLayers;
-use helio_pass_voxel_planet::volumes;
 use helio_voxel_data::{
     VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VoxelEditJournal,
 };
+use helio_voxel_world::layers::TerrainLayers;
+use helio_voxel_world::terrain::material;
+use helio_voxel_world::volumes;
 
 /// Typed payload for block lifecycle events. Coordinates are the exact
 /// world-space centre of the base cell; `material` is the material present
 /// when the event occurred (before a break, or after a placement). An edit
-/// changing more than `helio_pass_voxel_planet::edit_yield::EXACT_CELLS`
+/// changing more than `helio_voxel_world::edit_yield::EXACT_CELLS`
 /// cells reports regions instead: `count` cells of that material around a
 /// brick's centre (1 for a single block).
 #[engine_class(no_register)]
@@ -61,6 +64,10 @@ pub trait TerrainEvents {
     fn block_placed() -> BlockData {}
     #[bp_event]
     fn block_material_changed() -> BlockMaterialChange {}
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 /// Files without a version use the generator's registered version.
@@ -146,6 +153,26 @@ pub enum VoxelWorldShape {
     InfinitePlane,
 }
 
+/// What a voxel world's ground looks and collides like.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    pulsar_reflection::Reflectable,
+)]
+pub enum VoxelSurface {
+    /// Blocks: each voxel is solid or air.
+    #[default]
+    Blocks,
+    /// Smooth ground: each voxel corner keeps its distance to the surface.
+    Smooth,
+}
+
 /// The air of a voxel world (`VoxelTerrainComponent::air`): the sky the
 /// level shows, its light on the ground and the haze in the distance.
 #[derive(
@@ -201,10 +228,23 @@ fn default_air_scale() -> f32 {
     1.0
 }
 
+fn default_gravity_reach() -> f64 {
+    2.0
+}
+
 fn default_air_tint() -> [f32; 3] {
     [1.0; 3]
 }
 
+fn yes() -> bool {
+    true
+}
+fn default_largest_piece() -> u32 {
+    1 << 18
+}
+fn default_most_pieces() -> u32 {
+    64
+}
 fn default_plane_size() -> f64 {
     4_096.0
 }
@@ -234,8 +274,9 @@ fn default_plane_size() -> f64 {
 #[category("Generation", category_color = "#D1A73F")]
 #[category("Features", category_color = "#7FAF5F")]
 #[category("Environment", category_color = "#6F9FD1")]
-#[category("Appearance", category_color = "#B07FD1")]
+#[category("Materials", category_color = "#B07FD1")]
 #[category("Editing", category_color = "#D18F6F")]
+#[category("Falling", category_color = "#C79A5B")]
 pub struct VoxelTerrainComponent {
     /// Runtime-only events committed by world methods and drained after the
     /// method releases its World borrow. Clones start with an empty outbox.
@@ -282,6 +323,11 @@ pub struct VoxelTerrainComponent {
         label = "Voxel size (m)"
     )]
     pub voxel_size: f64,
+    /// Blocks or smooth ground. The same terrain and edits, drawn, dug and
+    /// collided with as either.
+    #[serde(default)]
+    #[property(category = "World")]
+    pub surface: VoxelSurface,
     /// The registered terrain generator that fills the world. Its settings
     /// live in its settings component on the same entity.
     #[serde(flatten)]
@@ -301,6 +347,31 @@ pub struct VoxelTerrainComponent {
     #[serde(default)]
     #[property(category = "Features")]
     pub features: Vec<VoxelFeatureSpawn>,
+
+    /// How strongly a planet pulls toward its own centre at its ground, in
+    /// m/s² (Earth 9.81, the Moon 1.62). 0, and any plane: the level's own
+    /// gravity acts here as everywhere.
+    #[serde(default)]
+    #[property(
+        min = 0.0,
+        max = 100.0,
+        step = 0.01,
+        category = "Environment",
+        label = "Gravity (m/s²)"
+    )]
+    pub gravity: f32,
+    /// How far from its centre a planet pulls, in its radii. It pulls less
+    /// the farther away, and over the last fifth gives over to the level's
+    /// gravity.
+    #[serde(default = "default_gravity_reach")]
+    #[property(
+        min = 1.5,
+        max = 100.0,
+        step = 0.1,
+        category = "Environment",
+        label = "Gravity reach (radii)"
+    )]
+    pub gravity_reach: f64,
 
     /// The world's air: a preset, or `Custom` for the entity's
     /// `AtmosphereComponent` as authored.
@@ -334,29 +405,72 @@ pub struct VoxelTerrainComponent {
     )]
     pub air_haze: f32,
 
-    /// Renderer appearance JSON, independent of generator data and edits.
+    /// The terrain's own materials, and the built-in ones it gives textures
+    /// or another look ([`VoxelMaterial`]).
     #[serde(default)]
-    #[property(category = "Appearance", label = "Terrain appearance (JSON)")]
-    pub appearance_parameters: String,
-    /// How smooth the world's surfaces are lit, 0 to 1: at 0 voxel faces
-    /// show as blocks (natural slopes excepted); at 1 every hit takes the
-    /// normal of the smooth surface its voxels approximate, so sculpted
-    /// terrain, edits, caves and asteroids read as rounded rock instead of
-    /// steps. Only the shading changes: voxels, collision, ray casts and
-    /// edits stay exact.
+    #[property(category = "Materials")]
+    pub materials: Vec<VoxelMaterial>,
+    /// The blocks that are no cubes ([`VoxelBlockShape`]): which number is
+    /// what shape of what material. The sculpt tool and scripts add what
+    /// they place. Blocks worlds only.
     #[serde(default)]
-    #[property(
-        min = 0.0,
-        max = 1.0,
-        step = 0.05,
-        category = "Appearance",
-        label = "Surface smoothing"
-    )]
-    pub smoothness: f32,
+    #[property(category = "Materials")]
+    pub block_shapes: Vec<VoxelBlockShape>,
+    /// How strongly colours vary in patches over the land (1: the
+    /// generator's own).
+    #[serde(default = "one")]
+    #[property(min = 0.0, max = 3.0, step = 0.05, category = "Materials")]
+    pub patch_contrast: f32,
+    /// How much voxels differ from their neighbours (1: the generator's own).
+    #[serde(default = "one")]
+    #[property(min = 0.0, max = 3.0, step = 0.05, category = "Materials")]
+    pub voxel_contrast: f32,
+    /// How dark voxels' edges are (1: the generator's own).
+    #[serde(default = "one")]
+    #[property(min = 0.0, max = 10.0, step = 0.05, category = "Materials")]
+    pub edge_darkening: f32,
+    /// How much blocks' natural steps are lit as the slope they stand for (1:
+    /// the generator's own; 0: by their own faces).
+    #[serde(default = "one")]
+    #[property(min = 0.0, max = 1.5, step = 0.05, category = "Materials")]
+    pub step_softness: f32,
 
     /// Whether it can be dug and built (the sculpt tool, block methods).
     #[property(category = "Editing")]
     pub editable: bool,
+    /// Whether what a dig leaves hanging on nothing falls while the game
+    /// runs.
+    #[serde(default = "yes")]
+    #[property(category = "Falling", label = "Loose pieces fall")]
+    pub falling: bool,
+    /// The most voxels a piece may have; what is larger stays.
+    #[serde(default = "default_largest_piece")]
+    #[property(
+        min = 1,
+        max = 4194304,
+        step = 1000,
+        category = "Falling",
+        label = "Largest piece (voxels)"
+    )]
+    pub largest_piece: u32,
+    /// How many pieces there may be; past it the oldest go.
+    #[serde(default = "default_most_pieces")]
+    #[property(min = 0, max = 1000, step = 1, category = "Falling")]
+    pub most_pieces: u32,
+    /// How long a piece stays; 0: for ever.
+    #[serde(default)]
+    #[property(
+        min = 0.0,
+        max = 86400.0,
+        step = 1.0,
+        category = "Falling",
+        label = "Pieces stay (s)"
+    )]
+    pub piece_lifetime: f32,
+    /// The pieces that fell and where they lie, saved with the level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallen: Vec<crate::falling::FallenPiece>,
+
     /// Generator/configuration revision. It is serialized with authored
     /// config but omitted from the property editor.
     pub source_revision: u64,
@@ -378,17 +492,29 @@ impl Default for VoxelTerrainComponent {
             planet_radius: default_planet_radius(),
             plane_size: default_plane_size(),
             voxel_size: 0.1,
+            surface: VoxelSurface::default(),
             generator: VoxelGeneratorRef::default(),
             seed: 0,
             generator_parameters: String::new(),
             features: Vec::new(),
+            gravity: 0.0,
+            gravity_reach: default_gravity_reach(),
             air: VoxelAir::default(),
             air_density: default_air_scale(),
             air_tint: default_air_tint(),
             air_haze: default_air_scale(),
-            appearance_parameters: String::new(),
-            smoothness: 0.0,
+            materials: Vec::new(),
+            block_shapes: Vec::new(),
+            patch_contrast: 1.0,
+            voxel_contrast: 1.0,
+            edge_darkening: 1.0,
+            step_softness: 1.0,
             editable: true,
+            falling: true,
+            largest_piece: default_largest_piece(),
+            most_pieces: default_most_pieces(),
+            piece_lifetime: 0.0,
+            fallen: Vec::new(),
             source_revision: 0,
             edits: VoxelEditJournal::default(),
         }
@@ -400,6 +526,16 @@ impl VoxelTerrainComponent {
     /// (delivered on the component's next tick).
     pub fn pending_block_broken(&self) -> &[BlockData] {
         &self.pending_block_broken
+    }
+
+    /// How strongly the ground shows its detail.
+    pub fn ground_detail(&self) -> GroundDetail {
+        GroundDetail([
+            self.patch_contrast,
+            self.voxel_contrast,
+            self.edge_darkening,
+            self.step_softness,
+        ])
     }
 
     /// A planet of `radius` metres with Helio's terrain generator and 0.1 m
@@ -441,55 +577,36 @@ impl Clone for VoxelTerrainComponent {
             planet_radius: self.planet_radius,
             plane_size: self.plane_size,
             voxel_size: self.voxel_size,
+            surface: self.surface,
             generator: self.generator.clone(),
             seed: self.seed,
             generator_parameters: self.generator_parameters.clone(),
             features: self.features.clone(),
+            gravity: self.gravity,
+            gravity_reach: self.gravity_reach,
             air: self.air,
             air_density: self.air_density,
             air_tint: self.air_tint,
             air_haze: self.air_haze,
-            appearance_parameters: self.appearance_parameters.clone(),
-            smoothness: self.smoothness,
+            materials: self.materials.clone(),
+            block_shapes: self.block_shapes.clone(),
+            patch_contrast: self.patch_contrast,
+            voxel_contrast: self.voxel_contrast,
+            edge_darkening: self.edge_darkening,
+            step_softness: self.step_softness,
             editable: self.editable,
+            falling: self.falling,
+            largest_piece: self.largest_piece,
+            most_pieces: self.most_pieces,
+            piece_lifetime: self.piece_lifetime,
+            fallen: self.fallen.clone(),
             source_revision: self.source_revision,
             edits: self.edits.clone(),
         }
     }
 }
 
-/// A solid terrain material.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    pulsar_reflection::Reflectable,
-)]
-pub enum VoxelTerrainMaterial {
-    #[default]
-    Grass,
-    Dirt,
-    Stone,
-    Sand,
-    Snow,
-    Water,
-    Gravel,
-    Sandstone,
-    DarkStone,
-    Wood,
-    Leaves,
-    Clay,
-    Brick,
-    Planks,
-    Cobble,
-}
-
-/// What a terrain layer adds (`helio_pass_voxel_planet::layers::LayerKind`).
+/// What a terrain layer adds (`helio_voxel_world::layers::LayerKind`).
 #[derive(
     Clone,
     Copy,
@@ -530,14 +647,11 @@ pub enum VoxelLayerKind {
     /// before it step into terraces Height tall, joined by cliffs over the
     /// last Ratio of each step.
     Cliffs,
-    /// Rivers and lakes from the planet's drainage: valleys cut into the
-    /// layers before it, from sources draining Region size squared of wet
-    /// land to the sea. At a source the valley sinks Height, its
-    /// floodplain is Scale wide with a channel Ratio 2 of it, Base deep;
-    /// walls slope Ratio, shoulders rounded over Ratio 3 metres. Coverage
-    /// is how much the drainage has worn the planet (ranges lowered,
-    /// basins filled with sediment); Octaves refines it into streams that
-    /// many levels (at most three: creeks).
+    /// Rain wears the layers before it: they rise as rock, and streams cut
+    /// them into ranges, valleys and plains whose rivers reach the sea.
+    /// Coverage is how hard the water cuts (1: Earth's). A stream's channel
+    /// shows from Region size squared of wet land drained; channels are
+    /// Ratio times as wide as Earth's and at most Base deep.
     Rivers,
 }
 
@@ -588,7 +702,7 @@ pub enum VoxelMaterialStyle {
 }
 
 /// Where a material rule holds on river beds
-/// (`helio_pass_voxel_planet::layers::RiverBed`).
+/// (`helio_voxel_world::layers::RiverBed`).
 #[derive(
     Clone,
     Copy,
@@ -615,7 +729,7 @@ pub enum VoxelRiverBed {
 #[serde(default)]
 pub struct VoxelMaterialRule {
     #[property]
-    pub material: VoxelTerrainMaterial,
+    pub material: VoxelMaterialRef,
     /// Column height above the datum.
     #[property(min = -100000.0, max = 100000.0, step = 10.0, label = "Min height (m)")]
     pub min_height_m: f64,
@@ -667,7 +781,7 @@ pub struct VoxelMaterialRule {
 impl Default for VoxelMaterialRule {
     fn default() -> Self {
         Self {
-            material: VoxelTerrainMaterial::Stone,
+            material: VoxelMaterialRef(material::STONE),
             min_height_m: -1.0e6,
             max_height_m: 1.0e6,
             min_slope: 0.0,
@@ -698,9 +812,9 @@ impl PartialEq for VoxelMaterialRule {
 
 impl VoxelMaterialRule {
     /// `material` everywhere (narrow it with the fields).
-    pub fn new(material: VoxelTerrainMaterial) -> Self {
+    pub fn new(material: u32) -> Self {
         Self {
-            material,
+            material: VoxelMaterialRef(material),
             ..Self::default()
         }
     }
@@ -797,7 +911,7 @@ impl VoxelTerrainLayer {
     /// table, `layers::Layer::new`): what the inspector shows when a layer
     /// is added or changes kind.
     pub fn new(kind: VoxelLayerKind) -> Self {
-        use helio_pass_voxel_planet::layers::{Layer, LayerKind};
+        use helio_voxel_world::layers::{Layer, LayerKind};
         serde_json::to_value(kind)
             .and_then(serde_json::from_value::<LayerKind>)
             .and_then(|kind| serde_json::to_value(Layer::new(kind)))
@@ -1059,7 +1173,7 @@ impl VoxelCaves {
     }
 }
 
-/// A world's climate (`helio_pass_voxel_planet::layers::Climate`):
+/// A world's climate (`helio_voxel_world::layers::Climate`):
 /// temperature from latitude and height, moisture from the rain belts, the
 /// way to the sea and rain shadows; baked over the whole planet with Maps,
 /// else Latitude's everywhere.
@@ -1068,8 +1182,7 @@ impl VoxelCaves {
 #[derive(pulsar_reflection::Reflectable)]
 #[serde(default)]
 pub struct VoxelClimate {
-    /// Bake planet maps: climate over the whole planet, and the drainage a
-    /// Rivers layer carves.
+    /// Bake planet maps: climate over the whole planet.
     #[property(category = "Climate", label = "Maps")]
     pub maps: bool,
     /// The planet's axis (world direction): latitudes run around it.
@@ -1136,7 +1249,7 @@ impl VoxelClimate {
     /// The generator's climate as the component holds it. Field by field:
     /// a serde round trip would build `Self::default()` (`#[serde(default)]`),
     /// which is this.
-    fn from_generator(c: helio_pass_voxel_planet::layers::Climate) -> Self {
+    fn from_generator(c: helio_voxel_world::layers::Climate) -> Self {
         Self {
             maps: c.maps,
             pole: c.pole.map(|v| v as f32),
@@ -1154,11 +1267,11 @@ impl VoxelClimate {
     }
     /// Earth's: warm tropics, frozen poles, oceans, rain belts.
     pub fn earth() -> Self {
-        Self::from_generator(helio_pass_voxel_planet::layers::Climate::earth())
+        Self::from_generator(helio_voxel_world::layers::Climate::earth())
     }
     /// `latitude_deg`'s climate everywhere, unbaked.
     pub fn uniform(latitude_deg: f64, wetness: f64) -> Self {
-        Self::from_generator(helio_pass_voxel_planet::layers::Climate::uniform(
+        Self::from_generator(helio_voxel_world::layers::Climate::uniform(
             latitude_deg,
             wetness,
         ))
@@ -1315,11 +1428,11 @@ pub struct VoxelTerrainStack {
     /// Layered: the surface, soil and rock materials (rock is also the
     /// Rules style's fallback).
     #[property]
-    pub surface: VoxelTerrainMaterial,
+    pub surface: VoxelMaterialRef,
     #[property]
-    pub soil: VoxelTerrainMaterial,
+    pub soil: VoxelMaterialRef,
     #[property]
-    pub rock: VoxelTerrainMaterial,
+    pub rock: VoxelMaterialRef,
     /// Rules style: tried in order, at most 16.
     #[property]
     pub rules: Vec<VoxelMaterialRule>,
@@ -1406,174 +1519,51 @@ impl VoxelTerrainLayersComponent {
 }
 
 impl VoxelTerrainStack {
-    /// The presets by name: "earth", "moon", "desert" and "flat".
-    pub const PRESETS: [&'static str; 4] = ["earth", "moon", "desert", "flat"];
+    /// The generator's presets by name.
+    pub const PRESETS: [&'static str; TerrainLayers::PRESETS.len()] = TerrainLayers::PRESETS;
 
     /// A preset by name (case-insensitive).
     pub fn preset(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "earth" => Some(Self::earth()),
-            "moon" => Some(Self::moon()),
-            "desert" => Some(Self::desert()),
-            "flat" => Some(Self::flat(0.0)),
-            _ => None,
+        TerrainLayers::preset(name).map(|layers| Self::from_generator(&layers))
+    }
+
+    /// The generator's stack as the component holds it. The struct itself
+    /// field by field: a serde round trip of all of it would build
+    /// `Self::default()` (`#[serde(default)]`), which is made by this.
+    pub fn from_generator(layers: &TerrainLayers) -> Self {
+        fn same<T: serde::de::DeserializeOwned>(value: &impl serde::Serialize) -> T {
+            serde_json::to_value(value)
+                .and_then(serde_json::from_value)
+                .expect("the component has the generator's fields and names")
+        }
+        Self {
+            layers: same(&layers.layers),
+            volumes: VoxelVolumes::from_volumes(&layers.volumes),
+            materials: same(&layers.materials),
+            climate: VoxelClimate::from_generator(layers.climate.clone()),
+            soil_depth_m: layers.soil_depth_m,
+            surface: same(&layers.surface),
+            soil: same(&layers.soil),
+            rock: same(&layers.rock),
+            rules: same(&layers.rules),
         }
     }
 
-    /// Continents and oceans, ridged mountains with branching erosion,
-    /// hills, river valleys and lakes, and roughness; karst caves, ledged
-    /// cliffs; Earth's climate over meadows, dry lands, rock and snow.
     pub fn earth() -> Self {
-        use VoxelLayerKind::*;
-        Self {
-            layers: vec![
-                VoxelTerrainLayer::new(Warp),
-                VoxelTerrainLayer::new(Continents),
-                VoxelTerrainLayer {
-                    mask: VoxelLayerMask::Land,
-                    ..VoxelTerrainLayer::new(Mountains)
-                },
-                VoxelTerrainLayer::new(Erosion),
-                Self::earth_hills(),
-                VoxelTerrainLayer::new(Rivers),
-                VoxelTerrainLayer {
-                    mask: VoxelLayerMask::AboveDeepSea,
-                    ..VoxelTerrainLayer::new(Roughness)
-                },
-            ],
-            volumes: VoxelVolumes::default(),
-            materials: VoxelMaterialStyle::Earthlike,
-            climate: VoxelClimate::earth(),
-            soil_depth_m: 0.7,
-            surface: VoxelTerrainMaterial::Grass,
-            soil: VoxelTerrainMaterial::Dirt,
-            rock: VoxelTerrainMaterial::Stone,
-            rules: Vec::new(),
-        }
+        Self::from_generator(&TerrainLayers::earth())
     }
 
-    /// Earth's hills: 140 m over 9 km down to knolls a kilometre across.
-    fn earth_hills() -> VoxelTerrainLayer {
-        VoxelTerrainLayer {
-            mask: VoxelLayerMask::AboveDeepSea,
-            octaves: 5,
-            persistence: 0.6,
-            ..VoxelTerrainLayer::new(VoxelLayerKind::Hills)
-        }
-    }
-
-    /// Dunes and mesas with materials from rules: sand on gentle ground,
-    /// sandstone and clay strata, gravel in gullies, stone patches and dark
-    /// stone specks.
     pub fn desert() -> Self {
-        use VoxelTerrainMaterial as M;
-        let mut earth = Self::earth();
-        earth
-            .layers
-            .retain(|l| l.kind != VoxelLayerKind::Continents && l.kind != VoxelLayerKind::Rivers);
-        // The desert's hills stay gentle under its dunes.
-        for l in earth
-            .layers
-            .iter_mut()
-            .filter(|l| l.kind == VoxelLayerKind::Hills)
-        {
-            *l = VoxelTerrainLayer {
-                mask: l.mask,
-                ..VoxelTerrainLayer::new(VoxelLayerKind::Hills)
-            };
-        }
-        for l in &mut earth.layers {
-            l.mask = VoxelLayerMask::Everywhere;
-        }
-        earth
-            .layers
-            .insert(1, VoxelTerrainLayer::new(VoxelLayerKind::Plateau));
-        Self {
-            materials: VoxelMaterialStyle::Rules,
-            rules: vec![
-                VoxelMaterialRule {
-                    max_depth_m: 0.3,
-                    max_erosion: -0.4,
-                    min_slope: 0.2,
-                    ..VoxelMaterialRule::new(M::Gravel)
-                },
-                VoxelMaterialRule {
-                    max_depth_m: 1.5,
-                    max_slope: 0.6,
-                    ..VoxelMaterialRule::new(M::Sand)
-                },
-                VoxelMaterialRule {
-                    max_depth_m: 0.0,
-                    speck_share: 0.06,
-                    ..VoxelMaterialRule::new(M::DarkStone)
-                },
-                VoxelMaterialRule {
-                    patch_km: 0.05,
-                    patch_share: 0.15,
-                    ..VoxelMaterialRule::new(M::Stone)
-                },
-                VoxelMaterialRule {
-                    band_m: 2.5,
-                    odd_bands: true,
-                    ..VoxelMaterialRule::new(M::Clay)
-                },
-            ],
-            rock: M::Sandstone,
-            climate: VoxelClimate::uniform(25.0, 0.2),
-            volumes: VoxelVolumes::from_volumes(&TerrainLayers::desert().volumes),
-            ..earth
-        }
+        Self::from_generator(&TerrainLayers::desert())
     }
 
-    /// Cratered highlands and dark basalt plains over regolith, lava tubes.
     pub fn moon() -> Self {
-        use VoxelLayerKind::*;
-        Self {
-            layers: vec![
-                VoxelTerrainLayer {
-                    height_m: 1_500.0,
-                    scale_km: 250.0,
-                    octaves: 3,
-                    ..VoxelTerrainLayer::new(Hills)
-                },
-                VoxelTerrainLayer {
-                    height_m: 1_200.0,
-                    scale_km: 900.0,
-                    coverage: 0.3,
-                    ..VoxelTerrainLayer::new(Basins)
-                },
-                VoxelTerrainLayer {
-                    scale_km: 40.0,
-                    octaves: 10,
-                    coverage: 0.3,
-                    persistence: 1.25,
-                    ratio: 0.2,
-                    ratio2: 0.3,
-                    ratio3: 0.15,
-                    ..VoxelTerrainLayer::new(Craters)
-                },
-            ],
-            volumes: VoxelVolumes::from_volumes(&TerrainLayers::moon().volumes),
-            materials: VoxelMaterialStyle::Lunar,
-            climate: VoxelClimate::uniform(0.0, 0.0),
-            soil_depth_m: 4.0,
-            ..Self::earth()
-        }
+        Self::from_generator(&TerrainLayers::moon())
     }
 
     /// Level ground at `height_m`: grass over a metre of dirt over stone.
     pub fn flat(height_m: f64) -> Self {
-        Self {
-            layers: vec![VoxelTerrainLayer {
-                height_m,
-                ..VoxelTerrainLayer::new(VoxelLayerKind::Plateau)
-            }],
-            volumes: VoxelVolumes::from_volumes(&volumes::Volumes::none()),
-            materials: VoxelMaterialStyle::Layered,
-            climate: VoxelClimate::uniform(45.0, 1.0),
-            soil_depth_m: 1.0,
-            ..Self::earth()
-        }
+        Self::from_generator(&TerrainLayers::flat_at(height_m))
     }
 }
 
@@ -1683,7 +1673,7 @@ mod tests {
         for name in VoxelTerrainStack::PRESETS {
             assert!(VoxelTerrainStack::preset(name).is_some(), "{name}");
         }
-        use helio_pass_voxel_planet::layers::Climate;
+        use helio_voxel_world::layers::Climate;
         for generator in [Climate::earth(), Climate::uniform(25.0, 0.2)] {
             let c = VoxelClimate::from_generator(generator.clone());
             assert_eq!(
@@ -1698,16 +1688,12 @@ mod tests {
             assert_eq!(c.pole, generator.pole.map(|v| v as f32));
         }
         // The component's presets are the generator's, exactly.
-        use helio_pass_voxel_planet::layers::TerrainLayers;
-        for (component, generator) in [
-            (VoxelTerrainStack::earth(), TerrainLayers::earth()),
-            (VoxelTerrainStack::moon(), TerrainLayers::moon()),
-            (VoxelTerrainStack::desert(), TerrainLayers::desert()),
-            (VoxelTerrainStack::flat(2.0), TerrainLayers::flat_at(2.0)),
-        ] {
+        for name in TerrainLayers::PRESETS {
+            let generator = TerrainLayers::preset(name).unwrap();
+            let component = VoxelTerrainStack::preset(name).unwrap();
             let parsed: TerrainLayers =
                 serde_json::from_value(serde_json::to_value(&component).unwrap()).unwrap();
-            assert_eq!(parsed, generator);
+            assert_eq!(parsed, generator, "{name}");
         }
     }
 

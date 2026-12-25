@@ -67,7 +67,7 @@ FXAA without TSR or projection jitter. Runtime exit/loss ends the game cleanly.
 Environment: `VOXEL_CRAFT_QUALITY=performance|balanced|quality|native`,
 `VOXEL_CRAFT_LOD` (cells per pixel, default 0.6), `VOXEL_CRAFT_DISTANCE`
 (view distance in metres, default 12 000), `VOXEL_CRAFT_NO_CLOUDS=1` (a
-clear sky).
+clear sky), `VOXEL_CRAFT_NO_HAZE=1` (no ground haze).
 
 `VOXEL_CRAFT_FRAMES=<n>` exits after `n` rendered frames, for a bounded desktop
 or headset smoke check. `VOXEL_CRAFT_TIMINGS=<n>` logs GPU pass timings over `n`
@@ -115,6 +115,9 @@ VOXEL_CRAFT_SHOTS=shots cargo run -p helio-voxel-examples --release --bin voxel_
   burst. The tour renders at a fixed 1/60 s step, so two runs of one build
   shoot the same frames; the suite's cases (`regression/cases.toml`: poses 0
   and 12) are judged against stored references.
+* `VOXEL_CRAFT_LAMPS=<n>`: stand `n` street lamps, a crate beside each, on
+  open ground ahead of the first pose, in two rows that pass over trees
+  (`lamps.rs`): meshes and lamps among the voxels, each shadowing the other.
 * `VOXEL_CRAFT_TRUNK=1`: at frame 700, move the camera 4 m in front of the
   nearest tree log (within 15 m) and log that log and the voxels in
   front of it, so the next shot looks at a trunk (pair it with

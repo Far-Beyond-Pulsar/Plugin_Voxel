@@ -10,18 +10,20 @@
 //! ancestor is drawn (`UNDER_DRAWN`) and its content: the
 //! box of its cells anything non-empty may occupy, `x | y << 7 | z << 14`
 //! for its low and high corners ([lo, hi); lo > hi: nothing), and a Solid
-//! or Buried node's material in bits 24..32 of the high corner's word
+//! node's material in bits 24..32 of the high corner's word
 //! (what its rock shows: `DrawnSet::set_rock`). A drawn
 //! Mixed chunk's content is its occupied layers over its footprint, a
-//! Solid or Buried node's its whole box, an ancestor's the union of its
+//! Solid node's its whole box, an ancestor's the union of its
 //! children's (rounded out to its cells). Empty nodes have no entry: a
 //! refined ancestor whose child has none is air there.
 //!
-//! A switch between levels fades: for `FADE_FRAMES` both sides are drawn
+//! A switch between levels fades: for [`FADE_SECONDS`] both sides are drawn
 //! and each pixel shows one, by a dither `r` in [0, 1024) that moves each
-//! frame (TSR blends them). A node's `state` says which (`choice`): 1
-//! drawn, 0 an ancestor; else fading since frame `start`, `2 + (start <<
-//! 2) + incoming + 2 coarse` (start modulo 2^20): an incoming node shows
+//! frame (TSR blends them). Fades are timed on a clock of [`FADE_TICKS`] a
+//! fade ([`fade_ticks`]), so they last as long at any frame rate. A node's
+//! `state` says which side it is (`choice`): 1 drawn, 0 an ancestor; else
+//! fading since tick `start`, `2 + (start << 2) + incoming + 2 coarse`
+//! (start modulo 2^20): an incoming node shows
 //! where r < q, an outgoing one where r >= q, with q rising from 0 to 1024
 //! over the fade, so each point is shown once; where a node does not show,
 //! the other level does (finer under the coarse side, coarser over the
@@ -55,7 +57,6 @@ const EMPTY: [i32; 4] = [-1, 0, 0, 0];
 /// `KIND_*`: a table entry's kind (`chunk_draw.wgsl`).
 pub const KIND_MIXED: i32 = 0;
 pub const KIND_SOLID: i32 = 1;
-pub const KIND_BURIED: i32 = 2;
 pub const KIND_ANCESTOR: i32 = 3;
 /// A bit of an entry's kind word: a strict ancestor of the node is drawn
 /// (during a switch, a coarse node fading over its finer side). Only then
@@ -63,8 +64,18 @@ pub const KIND_ANCESTOR: i32 = 3;
 /// (`place_at`), so the draw climbs only then.
 pub const UNDER_DRAWN: i32 = 16;
 
-/// Frames a switch between levels fades over.
-pub const FADE_FRAMES: u64 = 16;
+/// Seconds a switch between levels fades over.
+pub const FADE_SECONDS: f64 = 0.25;
+/// Ticks of the fade clock a switch fades over.
+pub const FADE_TICKS: u64 = 1024;
+/// Frames a fade takes at least, however slow they are: one drawn over fewer
+/// is a pop.
+const FADE_MIN_FRAMES: u64 = 4;
+
+/// How far the fade clock moves in a frame `seconds` after the last.
+pub fn fade_ticks(seconds: f64) -> u64 {
+    ((seconds / FADE_SECONDS * FADE_TICKS as f64) as u64).clamp(1, FADE_TICKS / FADE_MIN_FRAMES)
+}
 
 /// A box of a node's cells, [lo, hi) per axis; lo > hi on x when empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +138,7 @@ impl Content {
 struct Drawn {
     kind: Kind,
     chunk: Option<NodeChunk>,
-    /// A Solid or Buried node's material.
+    /// A Solid node's material.
     rock: u8,
 }
 
@@ -139,7 +150,7 @@ impl Drawn {
                 hi: [64, 64, c.z.1.ceil() as i32],
             },
             (Kind::Mixed, None) | (Kind::Empty, _) => Content::NOTHING,
-            (Kind::Solid | Kind::Buried, _) => Content::FULL,
+            (Kind::Solid, _) => Content::FULL,
         }
     }
 
@@ -147,7 +158,6 @@ impl Drawn {
         match self.kind {
             Kind::Mixed | Kind::Empty => KIND_MIXED,
             Kind::Solid => KIND_SOLID,
-            Kind::Buried => KIND_BURIED,
         }
     }
 }
@@ -159,7 +169,7 @@ struct Entry {
     value: [i32; 4],
 }
 
-/// A node fading in or out from frame `start`, on the coarse side of its
+/// A node fading in or out from tick `start`, on the coarse side of its
 /// switch or the fine side.
 #[derive(Clone, Copy, Debug)]
 struct Fade {
@@ -171,16 +181,16 @@ struct Fade {
 /// Fade starts are kept modulo this.
 const START_MASK: u64 = (1 << 20) - 1;
 
-/// What a pixel with dither `r` does at a node of `state` at `frame`: 1
+/// What a pixel with dither `r` does at a node of `state` at tick `now`: 1
 /// shows it, 0 looks finer, 2 coarser (`chunk_draw.wgsl`'s `choice`).
 #[cfg(test)]
-fn choice(state: i32, r: i32, frame: u64) -> i32 {
+fn choice(state: i32, r: i32, now: u64) -> i32 {
     if state < 2 {
         return state;
     }
     let f = state - 2;
-    let elapsed = frame.wrapping_sub((f >> 2) as u64) & START_MASK;
-    let q = (elapsed * 1024 / FADE_FRAMES).min(1024) as i32;
+    let elapsed = now.wrapping_sub((f >> 2) as u64) & START_MASK;
+    let q = (elapsed * 1024 / FADE_TICKS).min(1024) as i32;
     if (r < q) == (f & 1 != 0) {
         1
     } else if f & 2 != 0 {
@@ -277,7 +287,7 @@ impl DrawnSet {
         std::mem::take(&mut self.rebuilt)
     }
 
-    /// What Solid or Buried node `key`, added by the next update, shows
+    /// What Solid node `key`, added by the next update, shows
     /// where a ray hits it (a ray meets such rock where an edit uncovers
     /// it before its chunk is generated).
     pub fn set_rock(&mut self, key: NodeKey, material: u8) {
@@ -355,29 +365,31 @@ impl DrawnSet {
         &self.table
     }
 
-    /// At `frame`: nodes `removed` stop being drawn, drawn nodes that
-    /// `changed` take their chunks again, nodes `added` are drawn as their
-    /// kind with the chunk `chunk_of` gives. A node replaced by finer or
-    /// coarser ones fades out as they fade in.
+    /// At tick `now` of the fade clock: nodes `removed` stop being drawn,
+    /// drawn nodes that `changed` take their chunks again, nodes `added` are
+    /// drawn as their kind with the chunk `chunk_of` gives. A node replaced
+    /// by finer or coarser ones fades out as they fade in. A fade goes on
+    /// when a chunk under it changes (every new chunk does, when its layers
+    /// are read back a frame or two after it is first drawn).
     pub fn update(
         &mut self,
         added: &[(NodeKey, Kind)],
         removed: &[NodeKey],
         changed: &FxHashSet<NodeKey>,
-        frame: u64,
+        now: u64,
         mut chunk_of: impl FnMut(NodeKey) -> Option<NodeChunk>,
     ) {
         let ended: Vec<NodeKey> = self
             .fades
             .iter()
-            .filter(|(_, f)| frame >= f.start + FADE_FRAMES)
+            .filter(|(_, f)| now >= f.start + FADE_TICKS)
             .map(|(k, _)| *k)
             .collect();
         for key in ended {
             self.end_fade(key);
         }
-        // A switch the plan changes again, or whose nodes change, ends at
-        // once (with every switch it overlaps).
+        // A switch the plan changes again, or one of whose nodes lost its
+        // chunk, ends at once (with every switch it overlaps).
         if !self.fades.is_empty() {
             let touching: Vec<NodeKey> = added
                 .iter()
@@ -386,8 +398,8 @@ impl DrawnSet {
                 .chain(
                     changed
                         .iter()
-                        .filter(|k| self.fades.contains_key(k))
-                        .copied(),
+                        .copied()
+                        .filter(|k| self.fades.contains_key(k) && chunk_of(*k).is_none()),
                 )
                 .collect();
             for key in touching {
@@ -414,7 +426,7 @@ impl DrawnSet {
                 self.start_fade(
                     key,
                     Fade {
-                        start: frame,
+                        start: now,
                         incoming: false,
                         coarse,
                     },
@@ -445,7 +457,7 @@ impl DrawnSet {
                 self.start_fade(
                     key,
                     Fade {
-                        start: frame,
+                        start: now,
                         incoming: true,
                         coarse,
                     },
@@ -564,19 +576,6 @@ impl DrawnSet {
             .filter(|k| k.volume == volume)
             .copied()
             .collect()
-    }
-
-    /// Drawn Solid and Buried nodes.
-    pub fn uniform_nodes(&self) -> impl Iterator<Item = NodeKey> + '_ {
-        self.drawn
-            .iter()
-            .filter(|(_, d)| d.kind != Kind::Mixed)
-            .map(|(k, _)| *k)
-    }
-
-    /// What `node` is drawn as.
-    pub fn kind(&self, node: NodeKey) -> Option<Kind> {
-        self.drawn.get(&node).map(|d| d.kind)
     }
 
     /// `node`'s drawn state (diagnostics): drawn, its entry's state (1
@@ -962,7 +961,7 @@ mod tests {
             });
             last = drawn;
             for _ in 0..(next() % 20) {
-                frame += 1;
+                frame += fade_ticks(1.0 / 64.0);
                 set.update(&[], &[], &Default::default(), frame, |_| None);
                 for r in [0, 1, 511, 512, 1023] {
                     for _ in 0..40 {
@@ -1017,6 +1016,68 @@ mod tests {
         }
     }
 
+    /// A chunk's layers are read back a frame or two after it is first drawn:
+    /// the fade it came in with goes on to its end, and with it the coarser
+    /// node it replaces. One whose chunk is gone ends at once.
+    #[test]
+    fn a_chunk_read_back_does_not_end_its_fade() {
+        let coarse = node(1, 0, 0, 0);
+        let finer: Vec<(NodeKey, Kind)> = children(coarse).map(|c| (c.1, Kind::Mixed)).collect();
+        let chunk = |k: NodeKey| {
+            Some(NodeChunk {
+                slot: (k.level * 8) as u32 + (k.cx + 2 * k.cy + 4 * k.cz) as u32,
+                z: (0.0, 64.0),
+            })
+        };
+        let switched = || {
+            let mut set = DrawnSet::new(64, 64);
+            set.set_top_level(0, 1);
+            set.update(&[(coarse, Kind::Mixed)], &[], &Default::default(), 0, chunk);
+            set.update(&finer, &[coarse], &Default::default(), 0, chunk);
+            assert_eq!(set.fading(), 9);
+            set
+        };
+        let read_back: FxHashSet<NodeKey> = [finer[3].0].into_iter().collect();
+
+        let mut set = switched();
+        let step = fade_ticks(1.0 / 60.0);
+        let mut now = step;
+        set.update(&[], &[], &read_back, now, |k| {
+            chunk(k).map(|c| NodeChunk {
+                z: (10.0, 20.0),
+                ..c
+            })
+        });
+        assert_eq!(set.drawn[&finer[3].0].chunk.unwrap().z, (10.0, 20.0));
+        while now + step < FADE_TICKS {
+            assert_eq!(set.fading(), 9, "at tick {now}");
+            now += step;
+            set.update(&[], &[], &Default::default(), now, chunk);
+        }
+        set.update(&[], &[], &Default::default(), FADE_TICKS, chunk);
+        assert_eq!((set.fading(), set.node_count()), (0, 8));
+
+        let mut set = switched();
+        set.update(&[], &[], &read_back, step, |_| None);
+        assert_eq!((set.fading(), set.node_count()), (0, 8));
+    }
+
+    /// A fade lasts a quarter of a second at any frame rate, and four frames
+    /// at least.
+    #[test]
+    fn a_fade_lasts_as_long_at_any_frame_rate() {
+        for rate in [30.0, 60.0, 144.0, 240.0] {
+            let frames = FADE_TICKS.div_ceil(fade_ticks(1.0 / rate));
+            let seconds = frames as f64 / rate;
+            assert!(
+                (seconds - FADE_SECONDS).abs() <= 1.5 / rate,
+                "{rate}: {seconds} s"
+            );
+        }
+        assert_eq!(FADE_TICKS.div_ceil(fade_ticks(1.0)), 4);
+        assert_eq!(fade_ticks(0.0), 1);
+    }
+
     /// Every entry's content is the union of what is drawn under it.
     #[test]
     fn ancestors_hold_the_content_of_their_subtrees() {
@@ -1032,12 +1093,12 @@ mod tests {
                 .iter()
                 .map(|d| (d.0, ((next() % 30) as f64, 34.0 + (next() % 30) as f64)))
                 .collect();
-            // Frames FADE_FRAMES apart: no fade under way.
+            // Frames FADE_TICKS apart: no fade under way.
             set.update(
                 &added,
                 &removed,
                 &drawn.iter().map(|d| d.0).collect(),
-                round * FADE_FRAMES,
+                round * FADE_TICKS,
                 |k| {
                     slot = (slot + 1) % (1 << 14);
                     Some(NodeChunk {
@@ -1050,7 +1111,7 @@ mod tests {
                 &[],
                 &[],
                 &Default::default(),
-                (round + 1) * FADE_FRAMES,
+                (round + 1) * FADE_TICKS,
                 |_| None,
             );
             last = drawn.clone();
@@ -1161,7 +1222,8 @@ mod tests {
     fn table_grows_independently_when_uniform_nodes_pass_half_load() {
         let mut set = DrawnSet::new(64, 64);
         set.set_top_level(0, 6);
-        let drawn: Vec<(NodeKey, Kind)> = (0..40).map(|n| (node(0, n, 0, 0), Kind::Solid)).collect();
+        let drawn: Vec<(NodeKey, Kind)> =
+            (0..40).map(|n| (node(0, n, 0, 0), Kind::Solid)).collect();
         set.update(&drawn, &[], &Default::default(), 1, |_| None);
         assert!(set.take_table_rebuilt());
         assert!(!set.needs_table_growth());

@@ -1,7 +1,7 @@
 //! The CPU voxel world of a terrain entity, and its scripting surface.
 //!
 //! A terrain component names a registered generator, its seed and settings,
-//! and an ordered edit journal. [`world_recipe`] turns that into the world
+//! and an ordered edit journal. [`entity_source`] turns that into the world
 //! both the renderer and gameplay code use, so a block script, the sculpt
 //! tool and the renderer always agree on every cell. Positions are world
 //! metres; the terrain entity sits at the origin.
@@ -10,10 +10,10 @@
 //! [`VoxelTerrainComponent`]: blocks (`get_block`, `set_block`,
 //! `fill_sphere`, `fill_cube`, `raycast_distance`), and every setting of
 //! the world, read and written: `world_shape`, `planet_radius`,
-//! `plane_size`, `voxel_size`, `seed`, `air`, `air_density`, `air_tint_*`,
+//! `plane_size`, `voxel_size`, `is_smooth`, `seed`, `air`, `air_density`, `air_tint_*`,
 //! `air_haze`, `is_editable` and their `set_*`; its features by preset
 //! (`use_feature_preset`). Material ids are the
-//! engine terrain materials (`helio_pass_voxel_planet::terrain::material`);
+//! engine terrain materials (`helio_voxel_world::terrain::material`);
 //! 0 is air. They shape the built-in generator's layer stack through
 //! [`VoxelTerrainLayersComponent`]: `use_preset`, `add_layer`,
 //! `remove_layer`, `layer_count` and the per-layer setters; the world
@@ -22,87 +22,69 @@
 use std::sync::Arc;
 
 use glam::{DQuat, DVec3};
-use helio_pass_voxel_planet::queries::{Answer, Query, Resident, Ticket};
+use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
+use helio_voxel_world::eye::{EyeAnswer, Made};
+use helio_voxel_world::queries::{Answer, Query, Ticket};
 /// Terrain material ids (`material::GRASS`, ...) and their names.
-pub use helio_pass_voxel_planet::terrain::material;
-use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
-    VolumeTransform, grid::Shape, terrain,
-};
-use helio_voxel_data::{
-    VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditBase, VoxelEditJournal,
+pub use helio_voxel_world::terrain::material;
+use helio_voxel_world::{
+    Brush, BrushOp, BrushShape, Cell, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
+    VolumeTransform,
+    grid::{Shape, Surface},
+    terrain,
 };
 use pulsar_scenedb::{Entity, World};
+use pulsar_solids::Ray;
 
-use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
+use helio_voxel_world::feature_recipe::FeatureRecipe;
 
+use crate::shapes::{VoxelBlockForm, entry_of, shape_material};
 use crate::{
-    VoxelAir, VoxelLayerKind, VoxelTerrainComponent, VoxelTerrainLayer,
+    VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
     VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
 };
 
-/// Base colour (linear 0..1 sRGB-encoded components, as authored) of material
-/// `id` in the built-in appearance, for editor palettes.
-pub fn material_colour(id: u32) -> [f32; 3] {
-    let table = helio_pass_voxel_planet::terrain::TerrainAppearance::default();
-    let colour = table
-        .materials
-        .get(id as usize)
-        .map_or([0.5; 4], |m| m.colour);
-    [colour[0], colour[1], colour[2]]
+/// Base colour (sRGB, 0 to 1, as authored) of material `id` on a terrain
+/// with the material list `materials`, for editor palettes: its own list's,
+/// else the built-in look's.
+pub fn material_colour(materials: &[crate::VoxelMaterial], id: u32) -> [f32; 3] {
+    let own = materials
+        .iter()
+        .rev()
+        .find(|entry| entry.material.0 == id && entry.has_look())
+        .map(|entry| entry.look());
+    let look = own.or_else(|| {
+        terrain::TerrainAppearance::default()
+            .materials
+            .get(id as usize)
+            .copied()
+    });
+    look.map_or([0.5; 3], |look| {
+        [look.colour[0], look.colour[1], look.colour[2]]
+    })
 }
 
-/// The world of a terrain form, generator and features (grown with the
-/// generator's seed in cells of the voxel size).
-pub fn world_recipe(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
-    features: &FeatureRecipe,
-) -> PlanetRecipe {
-    let mut recipe = ground_recipe(shape, planet_radius, plane_size, voxel_size, source);
-    recipe.features = features.grow(voxel_size, recipe.terrain.seed);
-    recipe
-}
-
-/// Fingerprint of the ground a terrain makes, its features included: its
-/// edits belong to it (`VoxelEditJournal::made_on`). The features count as
-/// their recipe (never grown here, so it is cheap every frame); a world
-/// without features keeps its recipe's own fingerprint.
-pub fn ground_fingerprint(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
-    features: &FeatureRecipe,
-) -> u64 {
-    features_fingerprint(
-        ground_recipe(shape, planet_radius, plane_size, voxel_size, source).fingerprint(),
-        features,
-    )
-}
-
-/// The world without its features.
+/// The world `component` describes at its owner's `scale`, filled by
+/// `terrain`, without its features.
 fn ground_recipe(
-    shape: VoxelWorldShape,
-    planet_radius: f64,
-    plane_size: f64,
-    voxel_size: f64,
-    source: TerrainSource,
+    component: &VoxelTerrainComponent,
+    scale: f64,
+    terrain: TerrainSource,
 ) -> PlanetRecipe {
     PlanetRecipe {
-        shape: match shape {
+        shape: match component.shape {
             VoxelWorldShape::Sphere => Shape::Sphere,
             VoxelWorldShape::Plane => Shape::Plane,
             VoxelWorldShape::InfinitePlane => Shape::InfinitePlane,
         },
-        radius_m: planet_radius,
-        plane_size_m: plane_size,
-        voxel_size_m: voxel_size,
-        terrain: source,
+        surface: match component.surface {
+            VoxelSurface::Blocks => Surface::Blocks,
+            VoxelSurface::Smooth => Surface::Smooth,
+        },
+        radius_m: component.planet_radius * scale,
+        plane_size_m: component.plane_size * scale,
+        voxel_size_m: component.voxel_size * scale,
+        terrain,
         ..PlanetRecipe::default()
     }
 }
@@ -120,6 +102,7 @@ pub fn planet_brush(edit: &VoxelBrushEdit) -> Brush {
             VoxelBrushOp::Remove => BrushOp::Remove,
             VoxelBrushOp::Add => BrushOp::Add,
             VoxelBrushOp::Paint => BrushOp::Paint,
+            VoxelBrushOp::Fell => BrushOp::Fell,
         },
         material: edit.material,
         height: edit.height,
@@ -210,35 +193,14 @@ impl WorldSource {
             ..self.recipe.clone()
         }
     }
-
-    /// Fingerprint of the ground: edits belong to it
-    /// (`VoxelEditJournal::made_on`, [`ground_fingerprint`]).
-    pub fn fingerprint(&self) -> u64 {
-        features_fingerprint(self.recipe.fingerprint(), &self.features)
-    }
-}
-
-/// `ground` with the features' recipe mixed in (a world without features
-/// keeps its recipe's own fingerprint).
-fn features_fingerprint(ground: u64, features: &FeatureRecipe) -> u64 {
-    if features.is_empty() {
-        return ground;
-    }
-    let recipe = serde_json::to_string(features).expect("a feature recipe serializes");
-    recipe
-        .bytes()
-        .fold(ground, |h, byte| {
-            (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-        })
-        .max(1)
 }
 
 /// The world-space rigid transform and positive uniform scale of a terrain
 /// instance's owner.
 pub fn owner_transform(world: &World, entity: Entity) -> Result<(VolumeTransform, f64), String> {
     let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-    let transform =
-        pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner).unwrap_or_default();
+    let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)
+        .unwrap_or_default();
     if transform.position.iter().any(|v| !v.is_finite())
         || transform.rotation.iter().any(|v| !v.is_finite())
     {
@@ -283,13 +245,7 @@ pub fn entity_source(
         settings: generator_settings(world, entity, component),
     };
     Ok(WorldSource {
-        recipe: ground_recipe(
-            component.shape,
-            component.planet_radius * scale,
-            component.plane_size * scale,
-            component.voxel_size * scale,
-            source,
-        ),
+        recipe: ground_recipe(component, scale, source),
         features: feature_recipe(&component.features),
     })
 }
@@ -302,14 +258,7 @@ pub fn entity_grid(
     component: &VoxelTerrainComponent,
 ) -> Result<Grid, String> {
     let (_, scale) = owner_transform(world, entity)?;
-    ground_recipe(
-        component.shape,
-        component.planet_radius * scale,
-        component.plane_size * scale,
-        component.voxel_size * scale,
-        TerrainSource::default(),
-    )
-    .grid()
+    ground_recipe(component, scale, TerrainSource::default()).grid()
 }
 
 /// The world of a terrain instance entity: its generated terrain with its
@@ -339,94 +288,31 @@ pub fn terrain_world(world: &World, entity: Entity) -> Result<Arc<Planet>, Strin
     })
 }
 
-/// Edits a level keeps listed (undoable) when it folds older ones into its
-/// journal's base ([`compact_journal`]).
-pub const LISTED_EDITS: usize = 4096;
-
-/// The world of `recipe` with a journal's edits: its base snapshot loaded,
-/// then the listed edits applied.
+/// The world of `recipe` with a journal's edits, which must be read.
 pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<Planet, String> {
-    journal_planet_to(recipe, edits, edits.len())
-}
-
-/// [`journal_planet`] with only the first `count` edits (not fewer than the
-/// base holds).
-fn journal_planet_to(
-    recipe: PlanetRecipe,
-    edits: &VoxelEditJournal,
-    count: usize,
-) -> Result<Planet, String> {
-    let mut planet = match edits.base() {
-        Some(base) => {
-            let planet = Planet::from_snapshot(recipe, &base.snapshot)
-                .map_err(|e| format!("voxel edits: {e}"))?;
-            if planet.edits().len() != base.brushes {
-                return Err(format!(
-                    "voxel edits: the base holds {} edits, its snapshot {}",
-                    base.brushes,
-                    planet.edits().len()
-                ));
-            }
-            planet
-        }
-        None => Planet::new(recipe)?,
-    };
-    let start = edits.base_len();
-    for edit in edits.iter_from(start).take(count.saturating_sub(start)) {
-        planet.apply(planet_brush(edit))?;
-    }
+    let mut planet = Planet::new(recipe)?;
+    let brushes: Vec<Brush> = edits.iter_from(0).map(planet_brush).collect();
+    planet.apply_all(&brushes)?;
     Ok(planet)
-}
-
-/// A base for `edits` folding all but its latest `keep` edits into a
-/// snapshot of the world they left, or `None` when there is nothing more
-/// to fold. [`VoxelEditJournal::compact`] takes it.
-pub fn compact_journal(
-    recipe: PlanetRecipe,
-    edits: &VoxelEditJournal,
-    keep: usize,
-) -> Result<Option<VoxelEditBase>, String> {
-    let brushes = edits.len().saturating_sub(keep);
-    if brushes <= edits.base_len() {
-        return Ok(None);
-    }
-    let planet = journal_planet_to(recipe, edits, brushes)?;
-    let hash = edits.prefix_hash(brushes).expect("after the base");
-    Ok(Some(VoxelEditBase {
-        brushes,
-        hash,
-        snapshot: planet.snapshot().into(),
-    }))
-}
-
-/// The terrains of `world` with more than [`LISTED_EDITS`] listed edits,
-/// with what compacting them needs ([`compact_journal`]): copied out, so a
-/// caller builds the bases without holding the scene.
-pub fn journals_to_compact(world: &World) -> Vec<(Entity, PlanetRecipe, VoxelEditJournal)> {
-    world
-        .query::<&VoxelTerrainComponent>()
-        .into_iter()
-        .filter(|(_, c)| c.edits.len() - c.edits.base_len() > LISTED_EDITS && is_generated(c))
-        .filter_map(|(entity, c)| {
-            let source = entity_source(world, entity, c).ok()?;
-            Some((entity, source.grown(), c.edits.clone()))
-        })
-        .collect()
 }
 
 /// Append edits to a terrain's journal after checking that each applies
 /// to its grid: how scripts, gameplay and the editor's sculpt tool edit a
 /// terrain. The terrain's runtime applies them to its world off the game
-/// thread ([`crate::runtime`]); when that world lands, the blocks each
+/// thread ([`crate::runtime`]); once that world is shown, the blocks each
 /// edit broke, placed and recoloured become the terrain's block events,
 /// counted from what it baked (`Planet::edit_yield`): cell by cell for a
 /// small edit, by region past `edit_yield::EXACT_CELLS` cells, so a
 /// planet-scale blast costs what a small one does.
+///
+/// In a multiplayer game the server edits, and its players are told
+/// ([`crate::online`]): on a player's machine this is an error.
 pub fn append_edits(
     world: &mut World,
     entity: Entity,
     edits: Vec<VoxelBrushEdit>,
 ) -> Result<(), String> {
+    crate::online::may_edit(world)?;
     let component = world
         .get::<VoxelTerrainComponent>(entity)
         .ok_or("the entity has no voxel terrain")?;
@@ -438,13 +324,12 @@ pub fn append_edits(
     }
     let grid = entity_grid(world, entity, component)?;
     for edit in &edits {
-        if edit.op != VoxelBrushOp::Remove
-            && (edit.material == material::AIR || edit.material >= material::COUNT)
-        {
+        let puts = matches!(edit.op, VoxelBrushOp::Add | VoxelBrushOp::Paint);
+        if puts && !material::is_solid(edit.material) {
             return Err(format!(
                 "material {} is not a solid terrain material (1 to {})",
                 edit.material,
-                material::COUNT - 1
+                terrain::MATERIALS - 1
             ));
         }
         planet_brush(edit).resolve(&grid)?;
@@ -452,19 +337,35 @@ pub fn append_edits(
     if edits.is_empty() {
         return Ok(());
     }
+    change_edits(world, entity, |journal| {
+        let first = journal.len();
+        journal.extend(crate::author(), edits);
+        Ok(first)
+    })
+}
+
+/// Change a terrain's journal by `change`, which returns the number of the
+/// first edit that is another than before.
+pub(crate) fn change_edits(
+    world: &mut World,
+    entity: Entity,
+    change: impl FnOnce(&mut VoxelEditJournal) -> Result<usize, String>,
+) -> Result<(), String> {
+    let mut component = world
+        .get_mut::<VoxelTerrainComponent>(entity)
+        .ok_or("the entity has no voxel terrain")?;
+    let first = change(&mut component.edits)?;
+    component.source_revision = component.source_revision.wrapping_add(1);
+    let new: Vec<Brush> = component.edits.iter_from(first).map(planet_brush).collect();
+    drop(component);
     // Brick walks (sculpt samples near the last stamp) see the edits at
     // once, before the world built with them lands.
     if let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
         .as_deref()
         .and_then(crate::runtime::TerrainWorld::queries)
     {
-        queries.edit(&edits.iter().map(planet_brush).collect::<Vec<_>>());
+        queries.edit(&new);
     }
-    let mut component = world
-        .get_mut::<VoxelTerrainComponent>(entity)
-        .ok_or("the entity has no voxel terrain")?;
-    component.edits.extend(edits);
-    component.source_revision = component.source_revision.wrapping_add(1);
     Ok(())
 }
 
@@ -484,6 +385,58 @@ pub fn block_edit(grid: &Grid, p: DVec3, material: u32) -> VoxelBrushEdit {
         material,
         height: 0.0,
     }
+}
+
+/// How many quarters a block at `cell` turns for its high side to be the way
+/// `toward` points along the ground (0 where it points nowhere along it).
+pub fn facing(grid: &Grid, cell: Cell, toward: DVec3) -> u32 {
+    let middle = [cell.i, cell.j, cell.k].map(|v| f64::from(v) + 0.5);
+    let along = |axis: usize| {
+        let mut next = middle;
+        next[axis] += 1.0;
+        let way = grid.position(cell.face, next) - grid.position(cell.face, middle);
+        way.dot(toward)
+    };
+    let (first, second) = (along(0), along(1));
+    match (first.abs() >= second.abs(), first < 0.0, second < 0.0) {
+        (true, false, _) => 0,
+        (false, _, false) => 1,
+        (true, true, _) => 2,
+        (false, _, true) => 3,
+    }
+}
+
+/// The number blocks of `material` in the form `form` have on `entity`'s
+/// terrain, added to its list where new ([`crate::shapes::shape_material`]).
+pub fn form_material(
+    world: &mut World,
+    entity: Entity,
+    material: u32,
+    form: VoxelBlockForm,
+    quarters: u32,
+    upside_down: bool,
+) -> Result<u32, String> {
+    let terrain = terrain(world, entity)?;
+    if terrain.surface == VoxelSurface::Smooth {
+        return Err("smooth ground has no blocks to shape".into());
+    }
+    if !terrain.editable {
+        return Err("the voxel terrain is not editable".into());
+    }
+    let mut shapes = terrain.block_shapes.clone();
+    let known = shapes.len();
+    let block = shape_material(
+        &terrain.materials,
+        &mut shapes,
+        material,
+        form,
+        quarters,
+        upside_down,
+    )?;
+    if shapes.len() > known {
+        terrain_mut(world, entity)?.block_shapes = shapes;
+    }
+    Ok(block)
 }
 
 /// The edit that fills (or, with material 0, clears) a sphere or cube.
@@ -589,6 +542,64 @@ impl VoxelTerrainComponent {
         append_edits(world, entity, vec![edit])
     }
 
+    /// Make the block containing the point a slab, stairs, corner stairs, a
+    /// panel or a post of `material`. `form`: "slab", "stairs",
+    /// "corner_stairs", "panel" or "post". Its high side is turned towards
+    /// (`toward_x`, `toward_y`, `toward_z`), a direction (where who builds
+    /// looks, say; the zero direction: any way). Upside down, a slab is the
+    /// upper half. Blocks worlds only.
+    #[world_method(category = "Voxel")]
+    #[allow(clippy::too_many_arguments)]
+    fn set_block_shape(
+        world: &mut World,
+        entity: Entity,
+        x: f64,
+        y: f64,
+        z: f64,
+        material: u32,
+        form: String,
+        toward_x: f64,
+        toward_y: f64,
+        toward_z: f64,
+        upside_down: bool,
+    ) -> Result<(), String> {
+        let form = VoxelBlockForm::from_name(&form).ok_or_else(|| {
+            let names = VoxelBlockForm::ALL.map(VoxelBlockForm::name);
+            format!("unknown block form {form:?} ({})", names.join(", "))
+        })?;
+        let grid = terrain_grid(world, entity)?;
+        let transform = terrain_transform(world, entity)?;
+        let at = transform.to_local(position(x, y, z)?);
+        let toward = transform.dir_to_local(position(toward_x, toward_y, toward_z)?);
+        let quarters = facing(&grid, grid.locate(at).0, toward);
+        let block = form_material(world, entity, material, form, quarters, upside_down)?;
+        append_edits(world, entity, vec![block_edit(&grid, at, block)])
+    }
+
+    /// The form of the block containing the point: "slab", "stairs",
+    /// "corner_stairs", "panel" or "post", "cube" for a whole one and
+    /// nothing where there is air.
+    #[world_method(pure, category = "Voxel")]
+    fn block_form(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<String, String> {
+        let id = Self::get_block(world, entity, x, y, z)?;
+        let entry = entry_of(&terrain(world, entity)?.block_shapes, id);
+        Ok(match entry {
+            _ if id == material::AIR => "",
+            Some(entry) => entry.form.name(),
+            None => "cube",
+        }
+        .into())
+    }
+
+    /// The material a block of number `block` (`get_block`, a block event's)
+    /// is made of: a shaped block has a number of its own, any other is its
+    /// material's.
+    #[world_method(pure, category = "Voxel")]
+    fn block_material(world: &World, entity: Entity, block: u32) -> Result<u32, String> {
+        let entry = entry_of(&terrain(world, entity)?.block_shapes, block);
+        Ok(entry.map_or(block, |entry| entry.material.0))
+    }
+
     /// Fill every block whose centre lies within `radius` of the point with
     /// `material` (0 digs a hole).
     #[world_method(category = "Voxel")]
@@ -656,30 +667,20 @@ impl VoxelTerrainComponent {
         }
         let origin = transform.to_local(position(x, y, z)?);
         let direction = transform.dir_to_local(direction);
-        // Over the bricks the world's queries keep resident (around the
-        // camera, the players, a sculpting eye) a ray reads cells, it does
-        // not evaluate terrain: taken when they hold exactly this world.
-        // A ray that leaves them walks the terrain here, on this thread:
-        // long rays belong to `cast_ray`.
-        if let Some(runtime) = crate::runtime::VoxelTerrainRuntime::of(world, entity) {
-            if let Some(queries) = runtime.queries() {
-                if queries.editing() == 0 && Arc::ptr_eq(&queries.planet(), &planet) {
-                    if let Resident::Ready(hit) =
-                        queries.raycast(origin, direction, max_distance, Matter::All)
-                    {
-                        return Ok(hit.map_or(-1.0, |hit| hit.distance));
-                    }
-                }
-            }
-        }
-        Ok(planet
-            .raycast(origin, direction, max_distance)
-            .map_or(-1.0, |hit| hit.distance))
+        let runtime = crate::runtime::VoxelTerrainRuntime::of(world, entity);
+        let queries = runtime.as_ref().and_then(|r| r.shared_queries());
+        let ray = Ray {
+            from: origin,
+            way: direction.normalize(),
+            reach: max_distance,
+        };
+        let hit = crate::solids::first_met(&planet, queries.map(|q| &**q), &ray);
+        Ok(hit.map_or(-1.0, |hit| hit.distance))
     }
 
     /// Ask for the distance along a ray to the first solid block, answered
-    /// off the game thread however long the ray is (a 100 m ray over ground
-    /// not yet in memory takes 10 ms to walk): returns a ticket for
+    /// off the game thread (over ground nobody was near yet a ray through a
+    /// forest takes tens of milliseconds the first time): returns a ticket for
     /// `ray_distance`, which has the answer a frame or so later.
     #[world_method(category = "Voxel")]
     #[allow(clippy::too_many_arguments)]
@@ -755,7 +756,9 @@ impl VoxelTerrainComponent {
 impl VoxelTerrainComponent {
     /// Height of the point above the ground directly below it, in metres
     /// (negative inside it). The ground is the terrain and its edits;
-    /// features such as trees stand on it.
+    /// features such as trees stand on it. Exact up to the height of the
+    /// highest ground, off by a sixteenth of itself at most over that. A
+    /// place nobody was near can take a second the first time.
     #[world_method(pure, category = "Voxel|Ground")]
     fn ground_altitude(
         world: &World,
@@ -766,7 +769,23 @@ impl VoxelTerrainComponent {
     ) -> Result<f64, String> {
         let planet = terrain_world(world, entity)?;
         let transform = terrain_transform(world, entity)?;
-        Ok(planet.ground_height_of(transform.to_local(position(x, y, z)?), Matter::Ground))
+        let p = transform.to_local(position(x, y, z)?);
+        // Over the highest ground its share of the distance will do: exact
+        // ground would be made for every place passed over.
+        if planet.grid().radial(p) > planet.outer_radius() {
+            return Ok(planet.eye_height(p, Matter::Ground, Made::Wait).metres);
+        }
+        Ok(planet.ground_height_of(p, Matter::Ground))
+    }
+
+    /// [`Self::ground_altitude`] for a camera, which must not wait: off by a
+    /// sixteenth of itself at most, or by more for the moment that ground
+    /// nobody was near is being made.
+    #[world_method(pure, category = "Voxel|Ground")]
+    fn eye_altitude(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
+        let (planet, p) = eye_at(world, entity, x, y, z)?;
+        let seen = planet.eye_height(p, Matter::Ground, Made::Now);
+        Ok(eye_answer(world, entity, p, seen))
     }
 
     /// The local vertical at the point (a planet's radial, a plane's +Y):
@@ -790,18 +809,21 @@ impl VoxelTerrainComponent {
 
     /// How far the point must rise along the local vertical to stand just
     /// above the ground when it is inside it (0 in air: tunnels and caves
-    /// dug into it are air).
+    /// dug into it are air). 0 too while the ground there is being made.
     #[world_method(pure, category = "Voxel|Ground")]
     fn ground_lift(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
-        let planet = terrain_world(world, entity)?;
-        let transform = terrain_transform(world, entity)?;
-        let p = transform.to_local(position(x, y, z)?);
+        let (planet, p) = eye_at(world, entity, x, y, z)?;
         let grid = planet.grid();
         if grid.radial(p) > planet.outer_radius() {
             return Ok(0.0);
         }
-        let (cell, _) = grid.locate(p);
-        if !planet.solid_of(cell, Matter::Ground) {
+        if !planet.is_ground_made(p) {
+            // Air around it needs no exact ground, and asks for none.
+            let seen = planet.eye_clearance(p, Made::Now);
+            eye_answer(world, entity, p, seen);
+            return Ok(0.0);
+        }
+        if !planet.solid_point(p, Matter::Ground) {
             return Ok(0.0);
         }
         let lifted = planet.surface_point_of(p, 0.5, Matter::Ground);
@@ -813,10 +835,9 @@ impl VoxelTerrainComponent {
     /// the camera from the ground to orbit without clipping the terrain.
     #[world_method(pure, category = "Voxel|Ground")]
     fn clip_near(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<f64, String> {
-        let planet = terrain_world(world, entity)?;
-        let transform = terrain_transform(world, entity)?;
-        Ok((planet.air_clearance(transform.to_local(position(x, y, z)?)) * 0.25)
-            .clamp(0.05, 50_000.0))
+        let (planet, p) = eye_at(world, entity, x, y, z)?;
+        let seen = planet.eye_clearance(p, Made::Now);
+        Ok((eye_answer(world, entity, p, seen) * 0.25).clamp(0.05, 50_000.0))
     }
 
     /// The farthest a camera at the point may need to see, in metres: the
@@ -827,6 +848,35 @@ impl VoxelTerrainComponent {
         let transform = terrain_transform(world, entity)?;
         Ok(transform.to_local(position(x, y, z)?).length() + 40_000_000.0)
     }
+}
+
+/// The world shown of the terrain `entity`, and a point in its frame.
+fn eye_at(
+    world: &World,
+    entity: Entity,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Result<(Arc<Planet>, DVec3), String> {
+    let planet = terrain_world(world, entity)?;
+    let transform = terrain_transform(world, entity)?;
+    Ok((planet, transform.to_local(position(x, y, z)?)))
+}
+
+/// What an eye at `p` was answered. Where finer ground waits to be made, the
+/// world's workers make it, for a later frame.
+fn eye_answer(world: &World, entity: Entity, p: DVec3, seen: EyeAnswer) -> f64 {
+    /// Its watch among the world's queries: the latest eye that waits.
+    const EYE: u64 = u64::MAX;
+    if seen.waiting {
+        if let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
+            .as_ref()
+            .and_then(|runtime| runtime.queries())
+        {
+            queries.watch(EYE, Query::Eye { at: p });
+        }
+    }
+    seen.metres
 }
 
 /// The world-space local vertical of the terrain `entity` at a point.
@@ -924,6 +974,22 @@ impl VoxelTerrainComponent {
         Ok(())
     }
 
+    /// Whether the ground is smooth (else blocks).
+    #[world_method(pure, category = "Voxel|World")]
+    fn is_smooth(world: &World, entity: Entity) -> Result<bool, String> {
+        Ok(terrain(world, entity)?.surface == VoxelSurface::Smooth)
+    }
+
+    #[world_method(category = "Voxel|World")]
+    fn set_smooth(world: &mut World, entity: Entity, smooth: bool) -> Result<(), String> {
+        terrain_mut(world, entity)?.surface = if smooth {
+            VoxelSurface::Smooth
+        } else {
+            VoxelSurface::Blocks
+        };
+        Ok(())
+    }
+
     /// A sphere's radius in metres.
     #[world_method(pure, category = "Voxel|World")]
     fn planet_radius(world: &World, entity: Entity) -> Result<f64, String> {
@@ -969,7 +1035,8 @@ impl VoxelTerrainComponent {
     }
 
     /// Replace the world's features with a preset's: "earth", "moon",
-    /// "desert" or "none" (`FeatureRecipe::PRESETS`).
+    /// "desert", "volcanic", "ice", "red_desert", "islands" or "none"
+    /// (`FeatureRecipe::PRESETS`).
     #[world_method(category = "Voxel|Features")]
     fn use_feature_preset(world: &mut World, entity: Entity, name: String) -> Result<(), String> {
         let preset = FeatureRecipe::preset(&name).ok_or_else(|| {
@@ -990,6 +1057,32 @@ impl VoxelTerrainComponent {
 
     /// The world's air: "custom" (the authored sky), "none", "earthlike",
     /// "thin" or "dense".
+    /// How strongly the planet pulls at its ground, m/s² (0: the level's
+    /// gravity acts here too).
+    #[world_method(pure, category = "Voxel|Environment")]
+    fn gravity(world: &World, entity: Entity) -> Result<f64, String> {
+        Ok(f64::from(terrain(world, entity)?.gravity))
+    }
+
+    #[world_method(category = "Voxel|Environment")]
+    fn set_gravity(world: &mut World, entity: Entity, gravity: f64) -> Result<(), String> {
+        terrain_mut(world, entity)?.gravity = non_negative(gravity, "gravity")?;
+        Ok(())
+    }
+
+    /// How far from its centre the planet pulls, in its radii.
+    #[world_method(pure, category = "Voxel|Environment")]
+    fn gravity_reach(world: &World, entity: Entity) -> Result<f64, String> {
+        Ok(terrain(world, entity)?.gravity_reach)
+    }
+
+    #[world_method(category = "Voxel|Environment")]
+    fn set_gravity_reach(world: &mut World, entity: Entity, radii: f64) -> Result<(), String> {
+        let radii = f64::from(non_negative(radii, "a reach")?);
+        terrain_mut(world, entity)?.gravity_reach = radii;
+        Ok(())
+    }
+
     #[world_method(pure, category = "Voxel|Environment")]
     fn air(world: &World, entity: Entity) -> Result<String, String> {
         Ok(terrain(world, entity)?.air.name().into())
@@ -1060,22 +1153,6 @@ impl VoxelTerrainComponent {
         Ok(())
     }
 
-    /// How smooth the world's surfaces are lit (0: blocks, 1: the smooth
-    /// surface its voxels approximate).
-    #[world_method(pure, category = "Voxel|Appearance")]
-    fn smoothness(world: &World, entity: Entity) -> Result<f64, String> {
-        Ok(f64::from(terrain(world, entity)?.smoothness))
-    }
-
-    #[world_method(category = "Voxel|Appearance")]
-    fn set_smoothness(world: &mut World, entity: Entity, smoothness: f64) -> Result<(), String> {
-        if !smoothness.is_finite() {
-            return Err("smoothness must be finite".into());
-        }
-        terrain_mut(world, entity)?.smoothness = smoothness.clamp(0.0, 1.0) as f32;
-        Ok(())
-    }
-
     /// Whether the world can be dug and built.
     #[world_method(pure, category = "Voxel|Editing")]
     fn is_editable(world: &World, entity: Entity) -> Result<bool, String> {
@@ -1127,7 +1204,8 @@ fn layer_mut(stack: &mut VoxelTerrainStack, index: u32) -> Result<&mut VoxelTerr
 // worlds by changing layers; the terrain rebuilds from the new settings.
 #[pulsar_scenedb::component_methods]
 impl VoxelTerrainLayersComponent {
-    /// Replace the stack with a preset: "earth", "moon", "desert" or "flat"
+    /// Replace the stack with a preset: "earth", "moon", "desert",
+    /// "volcanic", "ice", "red_desert", "islands" or "flat"
     /// (`VoxelTerrainStack::PRESETS`).
     #[world_method(category = "Voxel")]
     fn use_preset(world: &mut World, entity: Entity, name: String) -> Result<(), String> {
@@ -1231,96 +1309,5 @@ impl VoxelTerrainLayersComponent {
     ) -> Result<(), String> {
         layer_mut(&mut layers_mut(world, entity)?.stack, index)?.coverage = coverage;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod journal_tests {
-    use super::*;
-
-    /// A level saved with its old edits folded into a base loads the same
-    /// world as every edit replayed, and keeps taking edits.
-    #[test]
-    fn compacted_journals_save_and_load_the_same_world() {
-        let recipe = PlanetRecipe {
-            shape: Shape::Plane,
-            plane_size_m: 512.0,
-            ..PlanetRecipe::default()
-        };
-        let ground = Planet::new(recipe.clone())
-            .unwrap()
-            .surface_point(DVec3::ZERO, 0.0);
-        let edit = |n: usize| VoxelBrushEdit {
-            center: (ground
-                + DVec3::new(
-                    (n % 70) as f64 * 0.13 - 4.0,
-                    (n % 9) as f64 * 0.1 - 0.6,
-                    (n / 70) as f64 * 0.11 - 4.0,
-                ))
-            .to_array(),
-            radius: if n % 400 == 3 {
-                4.0
-            } else {
-                0.15 + (n % 4) as f64 * 0.1
-            },
-            shape: if n % 2 == 0 {
-                VoxelBrushShape::Sphere
-            } else {
-                VoxelBrushShape::Cube
-            },
-            op: [VoxelBrushOp::Remove, VoxelBrushOp::Add, VoxelBrushOp::Paint][n % 3],
-            material: 1 + (n % 9) as u32,
-            height: 0.0,
-        };
-        let full: VoxelEditJournal = (0..LISTED_EDITS + 900).map(edit).collect();
-        let replayed = journal_planet(recipe.clone(), &full).unwrap();
-
-        let mut saved = full.clone();
-        let base = compact_journal(recipe.clone(), &saved, LISTED_EDITS)
-            .unwrap()
-            .expect("old edits to fold");
-        assert_eq!(base.brushes, 900);
-        assert!(saved.compact(base));
-        assert_eq!(saved, full);
-        assert!(
-            compact_journal(recipe.clone(), &saved, LISTED_EDITS)
-                .unwrap()
-                .is_none(),
-            "nothing more to fold"
-        );
-        let json = serde_json::to_string(&saved).unwrap();
-        let mut loaded: VoxelEditJournal = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded.listed().count(), LISTED_EDITS);
-
-        let world = journal_planet(recipe.clone(), &loaded).unwrap();
-        assert_eq!(
-            (world.edits().len(), world.edits().hash()),
-            (replayed.edits().len(), replayed.edits().hash())
-        );
-        let g = *world.grid();
-        let (cell, _) = g.locate(ground);
-        for di in -40..40 {
-            for dk in -60..20 {
-                let c = helio_pass_voxel_planet::Cell::new(
-                    cell.face,
-                    cell.i + di,
-                    cell.j + di / 2,
-                    cell.k + dk,
-                );
-                assert_eq!(world.material(c), replayed.material(c), "{c:?}");
-            }
-        }
-        // Edits continue on the loaded journal.
-        loaded.push(edit(7));
-        assert!(loaded.starts_with(&full));
-        let mut more = full.clone();
-        more.push(edit(7));
-        assert_eq!(
-            journal_planet(recipe.clone(), &loaded)
-                .unwrap()
-                .edits()
-                .hash(),
-            journal_planet(recipe, &more).unwrap().edits().hash()
-        );
     }
 }

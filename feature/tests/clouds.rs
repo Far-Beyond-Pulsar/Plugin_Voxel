@@ -12,7 +12,7 @@ use helio::{
 };
 use helio_pass_sky::host_rows::AtmosphereComponent;
 use helio_pass_sky::{CloudLayer, PlanetWeather};
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
 use helio_pass_voxel_planet::{Planet, PlanetRecipe};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
@@ -129,6 +129,7 @@ fn view(width: u32, height: u32, ground: bool) -> Option<View> {
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let (sun, air) = (scene.world.spawn(), scene.world.spawn());
     Some(View {
@@ -481,7 +482,8 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
         let started = std::time::Instant::now();
         loop {
             view.render(camera);
-            let pass = view.renderer.find_pass::<ChunkPass>().unwrap();
+            let chunks = view.renderer.offered(VOXEL_CHUNKS).unwrap();
+            let pass = chunks.lock();
             if (pass.has_world() && pass.settled()) || started.elapsed().as_secs() > 300 {
                 break;
             }
@@ -627,7 +629,8 @@ fn clouds_seen_from_orbit_lie_over_the_ground() {
         let started = std::time::Instant::now();
         loop {
             view.render(&camera);
-            let pass = view.renderer.find_pass::<ChunkPass>().unwrap();
+            let chunks = view.renderer.offered(VOXEL_CHUNKS).unwrap();
+            let pass = chunks.lock();
             if (pass.has_world() && pass.settled()) || started.elapsed().as_secs() > 300 {
                 break;
             }

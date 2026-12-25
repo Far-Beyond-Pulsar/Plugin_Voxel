@@ -2,41 +2,38 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
-use engine_backend::subsystems::render::RenderFeatureRegistration;
 use helio_component::GroundMaterialNames;
-use helio_pass_voxel_planet::engine::VOXEL_FRAME;
-use helio_pass_voxel_planet::terrain::material;
-use pulsar_settings::project::rendering::SettingsGroupRegistration;
-use pulsar_world_registry::{ScenePayloadRegistration, SceneSubsystemRegistration};
+use helio_voxel_world::terrain::material;
+use pulsar_class::replication::ReplicatedLogRegistration;
+use pulsar_world_registry::{SceneSubsystemRegistration, System};
+use voxel_component::asteroids::field as asteroids;
+use voxel_component::falling;
+use voxel_component::online;
 use voxel_component::runtime::VoxelWorlds;
-use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent};
+
+/// Asteroids turn while the game runs, before physics asks where they are.
+const ROCKS: System =
+    System::new("pulsar.voxel.rocks", asteroids::run).before(&["pulsar.physics.step"]);
+
+/// What hangs falls while the game runs, before physics takes it.
+const FALLS: System =
+    System::new("pulsar.voxel.falling", falling::run).before(&["pulsar.physics.step"]);
 
 /// Everything the voxel plugin registers for a game.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Component classes ───────────────────────────────────────────────────
 
     p.components()
-        .class::<VoxelTerrainComponent>(ClassSpec::default())
-        .class::<VoxelTerrainLayersComponent>(ClassSpec::default());
-
-    // ── Rendering ───────────────────────────────────────────────────────────
-
-    // The voxel feature (the chunk terrain at the G-buffer, its sun, GI
-    // tracer, foliage ground and water terrain), configured from the
-    // project's voxel settings.
-    p.add(RenderFeatureRegistration {
-        origin: p.origin(),
-        features: voxel_component::render_features,
-        configure: voxel_component::configure_renderer,
-    });
-
-    // ── Settings ────────────────────────────────────────────────────────────
-
-    // The project's voxel settings (`project.voxels`).
-    p.add(SettingsGroupRegistration {
-        origin: p.origin(),
-        group: &helio_pass_voxel_planet::settings::VOXELS,
-    });
+        .class::<VoxelTerrainComponent>(ClassSpec {
+            systems: &[FALLS],
+            ..ClassSpec::default()
+        })
+        .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
+        .class::<AsteroidFieldComponent>(ClassSpec {
+            systems: &[ROCKS],
+            ..ClassSpec::default()
+        });
 
     // ── Materials ───────────────────────────────────────────────────────────
 
@@ -46,6 +43,22 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: voxel_component::material_name,
         id: material::from_name,
+    });
+
+    // ── Level records ───────────────────────────────────────────────────────
+
+    // A terrain's look was a JSON text: it is its material list now.
+    p.add(pulsar_class::records::RecordMigrationRegistration {
+        origin: p.origin(),
+        name: "voxel.appearance_to_materials",
+        description: voxel_component::records::APPEARANCE_MOVED,
+        entries: Some(voxel_component::records::move_appearance),
+        from_props: None,
+        stale_props: &[],
+        retired_fields: &[(
+            "VoxelTerrainComponent",
+            voxel_component::records::APPEARANCE,
+        )],
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────
@@ -58,22 +71,53 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         install: |scene| scene.register_subsystem(VoxelWorlds::default()),
     });
 
-    // The scene's voxel worlds, handed to the voxel pass every frame.
-    p.add(ScenePayloadRegistration {
+    // How planets pull, for what falls, stands and looks for the way up.
+    p.add(pulsar_gravity::GravityRegistration {
         origin: p.origin(),
-        key: VOXEL_FRAME.key(),
-        publish: voxel_component::runtime::publish_payload,
-        settling: voxel_component::runtime::settling,
-        // Its sun samples rotate over blocks of pixels for TSR to integrate.
-        temporal: true,
+        name: "voxel.planets",
+        wells: voxel_component::gravity::wells,
     });
+
+    // Where the terrains are solid, for what runs on them (fluids).
+    p.add(pulsar_solids::SolidsRegistration {
+        origin: p.origin(),
+        name: "voxel.terrain",
+        sources: voxel_component::solids::sources,
+    });
+
+    // The rocks of asteroid fields and what fell off terrains, for physics.
+    p.add(pulsar_solids::loose::LooseRegistration {
+        origin: p.origin(),
+        name: "voxel.bodies",
+        sources: voxel_component::bodies::sources,
+    });
+
+    // ── Multiplayer ─────────────────────────────────────────────────────────
+
+    // What the server dug and built, for its players.
+    p.add(ReplicatedLogRegistration {
+        origin: p.origin(),
+        class: "VoxelTerrainComponent",
+        news: online::terrain::news,
+        hear: online::terrain::hear,
+    });
+    p.add(ReplicatedLogRegistration {
+        origin: p.origin(),
+        class: "AsteroidFieldComponent",
+        news: online::rocks::news,
+        hear: online::rocks::hear,
+    });
+
+    #[cfg(feature = "gpu")]
+    crate::rendering::build(p);
 }
 
 #[cfg(test)]
 mod tests {
     use helio_component::GroundMaterialList;
-    use helio_pass_voxel_planet::terrain::material;
+    use helio_voxel_world::terrain::material;
 
+    #[cfg(feature = "gpu")]
     #[test]
     fn registers_its_feature_and_settings() {
         let features =
@@ -86,10 +130,7 @@ mod tests {
         assert!(
             pulsar_settings::project::rendering::groups()
                 .iter()
-                .any(|group| std::ptr::eq(
-                    *group,
-                    &helio_pass_voxel_planet::settings::VOXELS
-                ))
+                .any(|group| std::ptr::eq(*group, &helio_pass_voxel_planet::settings::VOXELS))
         );
     }
 
@@ -97,11 +138,11 @@ mod tests {
     /// list (a spawn's surfaces, foliage's ground).
     #[test]
     fn material_lists_read_names_and_ids() {
-        let list = GroundMaterialList::parse("Grass, dark_stone 22").unwrap();
-        assert_eq!(list.0, [material::GRASS, material::DARK_STONE, 22]);
-        assert_eq!(list.text(), "Grass, DarkStone, 22");
+        let list = GroundMaterialList::parse("Grass, dark_stone 63").unwrap();
+        assert_eq!(list.0, [material::GRASS, material::DARK_STONE, 63]);
+        assert_eq!(list.text(), "Grass, DarkStone, 63");
         assert_eq!(GroundMaterialList::parse(&list.text()).unwrap(), list);
-        assert!(GroundMaterialList::parse("Grass, Lava").is_err());
+        assert!(GroundMaterialList::parse("Grass, Cheese").is_err());
         assert_eq!(GroundMaterialList::parse(" ").unwrap().0, Vec::<u32>::new());
     }
 

@@ -223,7 +223,6 @@ impl Block {
         MaterialAppearance {
             colour: [r, g, b, self.roughness()],
             patches: patches.map(|p| p.map(unit)),
-            lip: (self == Block::Grass).then_some(material::DIRT as u8),
             // A cell of leaves is a cluster with gaps: about two thirds of
             // the light on it gets through (lit from behind; global
             // illumination).

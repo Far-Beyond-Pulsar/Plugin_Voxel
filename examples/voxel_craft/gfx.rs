@@ -6,6 +6,7 @@ use crate::common::{
     directional_light, flush_scene_db, new_scene_db_with_gpu_mirror, scene_db_handle,
     set_camera_postprocess, spawn_light, update_light, SceneRays,
 };
+use crate::lamps::Lamps;
 use crate::palette;
 use crate::player::avatar::Avatar;
 use glam::{DMat4, DVec3, Vec3};
@@ -16,7 +17,7 @@ use helio::{
 use helio_components::WorldRows;
 use helio_pass_foliage_place::host_rows::FoliageInteractorComponent;
 use helio_pass_sky::host_rows::AtmosphereComponent;
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::chunks::ResidencyConfig;
 use helio_pass_voxel_planet::engine::{PlanetFrame, TerrainAppearance, VOXEL_FRAME};
 use helio_pass_voxel_planet::Planet;
@@ -39,13 +40,15 @@ pub struct Gfx {
     pub renderer: Renderer,
     pub scene: SceneDb,
     pub avatar: Avatar,
+    /// Lamps and crates on the terrain (`VOXEL_CRAFT_LAMPS`).
+    lamps: Option<Lamps>,
     /// The scene's meshes (the character, what it holds) for ray queries:
     /// the GI probes trace them as they trace the terrain.
     rays: SceneRays,
     /// The player's feet pressing the meadow (a `FoliageInteractorComponent` row).
     feet: Entity,
     /// The blocks' look, published with the world each frame.
-    appearance: TerrainAppearance,
+    appearance: Arc<TerrainAppearance>,
     sun_light: Entity,
     /// The renderer's world origin of the last frame.
     pub origin: DVec3,
@@ -104,8 +107,8 @@ struct PassTimings {
     cpu: Vec<f64>,
     cycles: Vec<f64>,
     /// The voxel pass's residency over the window: chunks generated,
-    /// evicted, evicted never drawn, level switches; the last frame's.
-    residency: [usize; 4],
+    /// evicted, evicted never drawn; the last frame's.
+    residency: [usize; 3],
     last_stats: Option<helio_pass_voxel_planet::chunks::UpdateStats>,
 }
 
@@ -133,7 +136,6 @@ impl PassTimings {
                 s.generated_chunks,
                 s.evicted_chunks,
                 s.evicted_unseen,
-                s.switches,
             ]) {
                 *sum += n;
             }
@@ -219,9 +221,9 @@ impl PassTimings {
             log::info!("[stats] {name} {value}");
         }
         if let Some(s) = self.last_stats {
-            let [generated, evicted, unseen, switches] = self.residency;
+            let [generated, evicted, unseen] = self.residency;
             log::info!(
-                "[timings] residency over the window: generated {generated} chunks, evicted {evicted} ({unseen} never drawn), switches {switches}; now requests {}, resident {}, drawn {}, fading {}",
+                "[timings] residency over the window: generated {generated} chunks, evicted {evicted} ({unseen} never drawn); now requests {}, resident {}, drawn {}, fading {}",
                 s.requests,
                 s.resident_chunks,
                 s.drawn_chunks,
@@ -254,7 +256,7 @@ impl PassTimings {
                 at(1.0)
             );
         }
-        self.residency = [0; 4];
+        self.residency = [0; 3];
         self.voxel = (0, [0.0; 6]);
         self.frames = 0;
         self.total = 0.0;
@@ -423,19 +425,23 @@ impl Gfx {
         scene.world.insert(air, sky);
         // A light ground haze, thinning with altitude over the planet, the
         // sun scatters forward through: shafts past trees and ridges (the
-        // terrain's sun occlusion shadows it).
-        let haze = scene.world.spawn();
-        scene.world.insert(
-            haze,
-            helio_pass_volumetric_fog::host_rows::GlobalFogComponent {
-                mode: 1,
-                extinction: 0.001,
-                height_falloff: 0.01,
-                anisotropy: 0.6,
-                ..Default::default()
-            }
-            .around_planet([0.0; 3], planet.grid().radius()),
-        );
+        // terrain's sun occlusion shadows it). `VOXEL_CRAFT_NO_HAZE` leaves
+        // it out: the reference path tracer's image has no air in it, so what
+        // is measured against that has none either.
+        if std::env::var_os("VOXEL_CRAFT_NO_HAZE").is_none() {
+            let haze = scene.world.spawn();
+            scene.world.insert(
+                haze,
+                helio_pass_volumetric_fog::host_rows::GlobalFogComponent {
+                    mode: 1,
+                    extinction: 0.001,
+                    height_falloff: 0.01,
+                    anisotropy: 0.6,
+                    ..Default::default()
+                }
+                .around_planet([0.0; 3], planet.grid().radius()),
+            );
+        }
         let mut post = helio_pass_postprocess::PostProcessSettings::default();
         // AgX with its punchy look: sunlit leaves and grass roll toward
         // white, not lime, and the sky stays blue.
@@ -449,7 +455,7 @@ impl Gfx {
 
         // The planet pass draws the world's latest snapshot, published each
         // frame (`VOXEL_FRAME`).
-        let appearance = palette.appearance;
+        let appearance = Arc::new(palette.appearance);
         let terrain = helio_pass_voxel_planet::VoxelSettings {
             residency: chunk_config(render_size[1]),
             ..Default::default()
@@ -568,7 +574,7 @@ impl Gfx {
                 voxel: (0, [0.0; 6]),
                 cpu: Vec::new(),
                 cycles: Vec::new(),
-                residency: [0; 4],
+                residency: [0; 3],
                 last_stats: None,
                 generation: [0.0; 7],
                 generated: [0; 2],
@@ -589,6 +595,7 @@ impl Gfx {
             renderer,
             scene,
             avatar,
+            lamps: Lamps::from_env(),
             rays,
             feet,
             appearance,
@@ -675,8 +682,8 @@ impl Gfx {
     /// Whether the planet pass is still generating terrain for this view.
     pub fn settled(&self) -> bool {
         self.renderer
-            .find_pass::<ChunkPass>()
-            .is_none_or(ChunkPass::settled)
+            .offered(VOXEL_CHUNKS)
+            .is_none_or(|chunks| chunks.lock().settled())
     }
 
     /// Draws a frame of `view`.
@@ -700,7 +707,7 @@ impl Gfx {
         let render_eye = eye;
         let sun = view.sun.normalize();
         let mut frame = PlanetFrame::single(planet.clone(), sun.as_vec3());
-        frame.volumes[0].appearance = Some(self.appearance);
+        frame.volumes[0].appearance = Some(self.appearance.clone());
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         // The sun's light follows the sky.
@@ -739,6 +746,15 @@ impl Gfx {
             view.time,
             hand,
         );
+        if let Some(lamps) = &mut self.lamps {
+            lamps.pose(
+                &mut self.scene.world,
+                &mut self.renderer,
+                planet,
+                view.player,
+                origin,
+            );
+        }
         // The feet move the grass only when they move (a write marks the row
         // changed even when equal: see `update_light`).
         if let Some(mut feet) = self
@@ -803,7 +819,8 @@ impl Gfx {
             }
         }
         if self.vr_active() {
-            if let Some(pass) = self.renderer.find_pass_mut::<ChunkPass>() {
+            if let Some(chunks) = self.renderer.offered(VOXEL_CHUNKS) {
+                let mut pass = chunks.lock();
                 pass.set_residency_eye(Some(render_eye));
             }
         }
@@ -814,7 +831,11 @@ impl Gfx {
         } else {
             up
         };
-        let near = (planet.air_clearance(render_eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+        let near = (planet
+            .eye_clearance(render_eye, helio_pass_voxel_planet::eye::Made::Wait)
+            .metres
+            * 0.25)
+            .clamp(0.05, 50_000.0) as f32;
         let aspect = self.size[0] as f32 / self.size[1] as f32;
         let camera = Camera::perspective_look_to(
             render_eye,
@@ -870,7 +891,7 @@ impl Gfx {
         if dump.is_some() {
             if let Some(display) = self
                 .renderer
-                .find_pass::<helio_pass_reference::ReferenceDisplay>()
+                .offered(helio_pass_reference::REFERENCE_HANDLE)
             {
                 display.keep_tracing(true);
                 display.request_snapshot();
@@ -890,13 +911,13 @@ impl Gfx {
             timings.cycles.push(cycles as f64 * 1e-6);
             let voxel = self
                 .renderer
-                .find_pass_mut::<ChunkPass>()
-                .map(ChunkPass::take_timings)
+                .offered(VOXEL_CHUNKS)
+                .map(|chunks| chunks.lock().take_timings())
                 .unwrap_or_default();
             let stats = self
                 .renderer
-                .find_pass::<ChunkPass>()
-                .map(|pass| *pass.stats());
+                .offered(VOXEL_CHUNKS)
+                .map(|chunks| *chunks.lock().stats());
             timings.add(
                 self.renderer.timing_snapshot(),
                 &voxel,
@@ -917,8 +938,8 @@ impl Gfx {
             }
             let image = self
                 .renderer
-                .find_pass::<helio_pass_reference::ReferenceDisplay>()
-                .and_then(helio_pass_reference::ReferenceDisplay::image);
+                .offered(helio_pass_reference::REFERENCE_HANDLE)
+                .and_then(|reference| reference.image());
             if let (Some(prefix), Some(image)) = (&dump, image) {
                 let shot = std::path::Path::new(path)
                     .file_stem()

@@ -3,6 +3,8 @@
 use engine_backend::scene::SceneWorldExt;
 use voxel_component::data::{VoxelBrushOp, VoxelBrushShape};
 use voxel_component::sculpt::{VoxelBrushRequest, VoxelBrushTool};
+use voxel_component::world::material;
+use voxel_component::{VoxelBlockForm, VoxelMaterial};
 
 /// What a click does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,10 +26,12 @@ pub struct VoxelSculptDomain {
     pub radius_m: f32,
     /// Terrain material id used to build and paint.
     pub material: u32,
+    /// The form of the blocks it builds and paints (none: whole ones).
+    pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block per click.
     pub single_block: bool,
     /// Material palette favorites, retained across mode switches in this editor.
-    favorite_materials: u32,
+    favorite_materials: u128,
 }
 
 impl Default for VoxelSculptDomain {
@@ -37,6 +41,7 @@ impl Default for VoxelSculptDomain {
             shape: VoxelBrushShape::Sphere,
             radius_m: 1.5,
             material: 15,
+            form: None,
             single_block: false,
             favorite_materials: 0,
         }
@@ -49,19 +54,14 @@ pub const MIN_RADIUS_M: f32 = 0.1;
 /// cost is the tiles they cover regenerating, coarsest first, which
 /// streaming spreads over frames.
 pub const MAX_RADIUS_M: f32 = 10_000_000.0;
-/// Solid terrain material ids (see `voxel_component::world::material`):
-/// every built-in material, shared by all terrain programs.
-pub const MATERIALS: std::ops::RangeInclusive<u32> =
-    1..=voxel_component::world::material::COUNT - 1;
-
 impl VoxelSculptDomain {
     pub fn is_favorite(&self, material: u32) -> bool {
-        MATERIALS.contains(&material) && self.favorite_materials & (1u32 << material) != 0
+        material::is_solid(material) && self.favorite_materials & (1 << material) != 0
     }
 
     pub fn toggle_favorite(&mut self, material: u32) {
-        if MATERIALS.contains(&material) {
-            self.favorite_materials ^= 1u32 << material;
+        if material::is_solid(material) {
+            self.favorite_materials ^= 1 << material;
         }
     }
 
@@ -83,6 +83,7 @@ impl VoxelSculptDomain {
             shape: self.shape,
             radius: self.radius_m,
             material: self.material,
+            form: self.form,
             single_block: self.single_block,
             tool: match mode {
                 VoxelSculptMode::Flatten => VoxelBrushTool::Flatten,
@@ -97,19 +98,36 @@ impl VoxelSculptDomain {
     }
 
     pub fn set_material(&mut self, material: u32) {
-        self.material = material.clamp(*MATERIALS.start(), *MATERIALS.end());
-    }
-
-    /// Name of the selected material.
-    pub fn material_name(&self) -> &'static str {
-        voxel_component::world::material::NAMES
-            .get(self.material.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or("?")
+        if material::is_solid(material) {
+            self.material = material;
+        }
     }
 }
 
 ui_level_editor::plugin_state!(VoxelSculptDomain);
+
+/// The material list the sculpt tool offers: the selected object's terrain's,
+/// else the level's first terrain's with one.
+pub fn terrain_materials(state: &ui_level_editor::LevelEditorState) -> Vec<VoxelMaterial> {
+    use engine_backend::scene::attachments;
+    let world = state.scene.world();
+    let selected = world.selected_id();
+    let mut lists: Vec<_> = world
+        .query::<&voxel_component::VoxelTerrainComponent>()
+        .filter(|(_, terrain)| !terrain.materials.is_empty())
+        .map(|(instance, terrain)| {
+            let owner =
+                attachments::owner_of(&world, instance).and_then(|owner| world.stable_id_of(owner));
+            let picked = owner.is_some_and(|id| Some(id.to_string()) == selected);
+            (!picked, instance.bits(), &terrain.materials)
+        })
+        .collect();
+    lists.sort_by_key(|(other, id, _)| (*other, *id));
+    lists
+        .first()
+        .map(|(_, _, materials)| (*materials).clone())
+        .unwrap_or_default()
+}
 
 /// The sculpt tool's brush (its default before the tool was used).
 pub fn brush(state: &ui_level_editor::LevelEditorState) -> VoxelSculptDomain {
@@ -164,8 +182,8 @@ pub struct VoxelStroke {
 struct VoxelStrokeTerrain {
     id: ui_level_editor::scene_edit::ObjectId,
     instance: engine_backend::scene::attachments::ComponentInstanceId,
-    before_len: usize,
-    before_revision: u64,
+    /// The newest edit when the stroke began.
+    newest: Option<voxel_component::data::EditKey>,
 }
 
 /// Grace period after release before a stroke becomes an undo step.
@@ -183,8 +201,7 @@ fn terrains(world: &pulsar_scenedb::World) -> (Vec<VoxelStrokeTerrain>, u64) {
             ids.push(VoxelStrokeTerrain {
                 id: id.to_string(),
                 instance: meta.id,
-                before_len: terrain.edits.len(),
-                before_revision: terrain.source_revision,
+                newest: terrain.edits.last_key(),
             });
             revision = revision.wrapping_add(terrain.source_revision);
         }
@@ -247,21 +264,20 @@ impl VoxelStroke {
             else {
                 continue;
             };
-            // A save folded the stroke's start into the base: not undoable.
-            if terrain.edits.base_len() > terrain_before.before_len {
+            // Its own edits: someone else's may have come in between.
+            let (keys, edits): (Vec<_>, Vec<_>) = terrain
+                .edits
+                .since_by(terrain_before.newest, voxel_component::author())
+                .into_iter()
+                .unzip();
+            if edits.is_empty() {
                 continue;
             }
             entries.push(super::journal::VoxelEditJournalEntry {
                 id: terrain_before.id,
                 instance: terrain_before.instance,
-                before_len: terrain_before.before_len,
-                before_revision: terrain_before.before_revision,
-                edits: terrain
-                    .edits
-                    .iter_from(terrain_before.before_len)
-                    .copied()
-                    .collect(),
-                after_revision: terrain.source_revision,
+                edits,
+                keys,
             });
         }
         drop(world);
@@ -286,6 +302,9 @@ mod tests {
         assert_eq!(sculpt.request(true).op, VoxelBrushOp::Add);
         sculpt.mode = VoxelSculptMode::Paint;
         assert_eq!(sculpt.request(true).op, VoxelBrushOp::Paint);
+        assert_eq!(sculpt.request(false).form, None);
+        sculpt.form = Some(VoxelBlockForm::Stairs);
+        assert_eq!(sculpt.request(false).form, sculpt.form);
         sculpt.mode = VoxelSculptMode::Flatten;
         assert_eq!(sculpt.request(false).tool, VoxelBrushTool::Flatten);
         sculpt.mode = VoxelSculptMode::Smooth;
@@ -296,11 +315,13 @@ mod tests {
         );
         sculpt.mode = VoxelSculptMode::Paint;
         sculpt.set_radius(1.0e9);
+        sculpt.set_material(127);
         sculpt.set_material(0);
-        assert_eq!((sculpt.radius_m, sculpt.material), (MAX_RADIUS_M, 1));
-        assert_eq!(sculpt.material_name(), "Grass");
-        sculpt.set_material(15);
-        assert_eq!(sculpt.material_name(), "Cobble");
+        sculpt.set_material(128);
+        assert_eq!((sculpt.radius_m, sculpt.material), (MAX_RADIUS_M, 127));
+        assert!(!sculpt.is_favorite(127));
+        sculpt.toggle_favorite(127);
+        assert!(sculpt.is_favorite(127) && !sculpt.is_favorite(1));
     }
 
     #[test]
@@ -361,14 +382,17 @@ mod tests {
             >(&world, owner)[0]
                 .0;
             let mut terrain = world.get_mut::<VoxelTerrainComponent>(entity).unwrap();
-            terrain.edits.push(voxel_component::data::VoxelBrushEdit {
-                center: [x, 0.0, 0.0],
-                radius: 1.0,
-                shape: VoxelBrushShape::Sphere,
-                op: VoxelBrushOp::Remove,
-                material: 0,
-                height: Default::default(),
-            });
+            terrain.edits.push(
+                voxel_component::author(),
+                voxel_component::data::VoxelBrushEdit {
+                    center: [x, 0.0, 0.0],
+                    radius: 1.0,
+                    shape: VoxelBrushShape::Sphere,
+                    op: VoxelBrushOp::Remove,
+                    material: 0,
+                    height: Default::default(),
+                },
+            );
             terrain.source_revision += 1;
         }
         VoxelStroke::end(&mut state);

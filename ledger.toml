@@ -30,12 +30,23 @@ test = "plugins/vendor/voxel/tests/voxel_component_schema.rs"
 status = "out-of-scope"
 notes = "Voxel work continues on its own branch (Pulsar-Native#994, Helio#314); Phase 4 recorded the audit (15-phase-4.md)."
 
+[[class]]
+name = "AsteroidFieldComponent"
+category = "Voxel/Asteroids"
+world_registered = true
+own_gpu_columns = false
+owner = "voxel_component::asteroids"
+disposition = "voxel domain: thousands of rocks as one component; its runtime (asteroids::field::Field, never saved) places them from the seed, builds their shared shapes on a job, applies the journal of digs, and hands them to the renderer (the VOXEL_BODIES payload) and to physics (pulsar_solids::loose)"
+target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/voxel/component/src/asteroids/tests.rs; plugins/installed/tests/voxel_asteroids.rs"
+status = "verified"
+
 # ── Render pass crates ──────────────────────────────────────────
 
 [[pass]]
 crate = "helio-pass-voxel-planet"
 in_default_graph = false
-reads = ["materials", "scene_lights"]
+reads = ["materials"]
 owner = "voxel_component (RenderFeatureRegistration)"
 disposition = "the voxel plugin's feature crate (plugins/vendor/voxel/feature), not in Helio's default features: the plugin registers VoxelFeature with the engine's renderer, which adds it to every preset; its ChunkPass reads the frame's camera, the VOXEL_FRAME payload the terrain runtime publishes, and the scene's material rows (terrain textured like meshes) and lights (their shadows on the terrain); no SceneDB rows of its own"
 target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"

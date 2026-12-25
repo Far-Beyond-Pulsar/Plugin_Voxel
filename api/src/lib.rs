@@ -1,14 +1,17 @@
 //! Renderer-independent voxel data: a voxel world's brush journal (the
-//! ordered edits saved with a level, and the chunks kept with them) and the
+//! ordered edits of a level, and the file beside it that keeps them) and the
 //! names hosts and renderers share.
 //!
 //! The SceneDB component owns the journal. No GPU resource or render pass is
 //! owned here.
 
+mod base64;
 mod brush;
+pub mod edit_file;
 mod ids;
+mod journal;
 
-pub use brush::{
-    VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditBase, VoxelEditJournal, VoxelKeptChunks,
-};
+pub use brush::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+pub use edit_file::Filed;
 pub use ids::{VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VOXEL_TERRAIN_RENDERER};
+pub use journal::{EditKey, VoxelEditJournal, MAX_PIECE_BYTES};

@@ -1,0 +1,173 @@
+//! A level's edit file: a terrain's edits as binary records in a file beside
+//! the level, only ever appended to.
+//!
+//! The file is a header (a magic word and the fingerprint of the grid the
+//! edits are on) and records of [`RECORD_BYTES`]. A record says where in the
+//! list of edits it goes: one at the list's end extends it, one before the
+//! end takes the list back to there first (an undo, then other edits). What
+//! a file held at any time is therefore still in it, and a level names the
+//! state it means by its length and hash ([`Filed`]): a save that wrote the
+//! file and not the level, or a level that is older than its file, reads
+//! the edits it had.
+//!
+//! A record carries a checksum. One that does not hold (a torn write) is
+//! passed over, and the list goes on at the next that fits.
+
+use crate::brush::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+use crate::journal::edit_hash;
+
+/// The file name's extension.
+pub const EXTENSION: &str = "voxeledits";
+/// Bytes of a record.
+pub const RECORD_BYTES: usize = 56;
+const MAGIC: [u8; 8] = *b"PVEDITS1";
+const HEADER_BYTES: usize = 16;
+
+/// The first `edits` edits of a journal, whose hash is `hash`, are in
+/// `file` (relative to the project).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Filed {
+    /// Saved as `asset`, so packaging a level takes the file with it.
+    #[serde(rename = "asset")]
+    pub file: String,
+    pub edits: usize,
+    pub hash: u64,
+}
+
+/// `edit` as the record of place `at` in its list, little-endian: shape,
+/// operation, material, centre, radius, height, place, checksum.
+pub fn encode(at: u32, edit: &VoxelBrushEdit) -> [u8; RECORD_BYTES] {
+    let mut out = [0u8; RECORD_BYTES];
+    out[0] = 1;
+    out[1] = edit.shape as u8;
+    out[2] = edit.op as u8;
+    out[4..8].copy_from_slice(&edit.material.to_le_bytes());
+    for (axis, v) in edit.center.iter().enumerate() {
+        out[8 + axis * 8..16 + axis * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out[32..40].copy_from_slice(&edit.radius.to_le_bytes());
+    out[40..48].copy_from_slice(&edit.height.to_le_bytes());
+    out[48..52].copy_from_slice(&at.to_le_bytes());
+    let sum = checksum(&out[..52]);
+    out[52..].copy_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// The place and edit of a record, if it is one.
+pub fn decode(record: &[u8]) -> Option<(u32, VoxelBrushEdit)> {
+    if record.len() != RECORD_BYTES || record[0] != 1 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+    let f64_at = |at: usize| f64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+    if u32_at(52) != checksum(&record[..52]) {
+        return None;
+    }
+    let edit = VoxelBrushEdit {
+        center: [f64_at(8), f64_at(16), f64_at(24)],
+        radius: f64_at(32),
+        shape: match record[1] {
+            0 => VoxelBrushShape::Sphere,
+            1 => VoxelBrushShape::Cube,
+            _ => return None,
+        },
+        op: match record[2] {
+            0 => VoxelBrushOp::Remove,
+            1 => VoxelBrushOp::Add,
+            2 => VoxelBrushOp::Paint,
+            3 => VoxelBrushOp::Fell,
+            _ => return None,
+        },
+        material: u32_at(4),
+        height: f64_at(40),
+    };
+    edit.validate().ok()?;
+    Some((u32_at(48), edit))
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The edits of a file and the journal hash after each.
+pub(crate) type Read = Vec<(VoxelBrushEdit, u64)>;
+
+/// Walk `bytes`' records as the list they make, until `done` says so after
+/// one (the list as it was then) or they end.
+fn walk(bytes: &[u8], grid: u64, mut done: impl FnMut(&Read) -> bool) -> Result<Read, String> {
+    let header = bytes.get(..HEADER_BYTES).ok_or("not an edit file")?;
+    if header[..8] != MAGIC {
+        return Err("not an edit file".into());
+    }
+    if header[8..] != grid.to_le_bytes() {
+        return Err("the file's edits are on another size of terrain".into());
+    }
+    let mut list = Read::new();
+    for record in bytes[HEADER_BYTES..].chunks_exact(RECORD_BYTES) {
+        let Some((at, edit)) = decode(record).filter(|(at, _)| *at as usize <= list.len()) else {
+            continue;
+        };
+        list.truncate(at as usize);
+        let seed = list.last().map_or(0, |(_, hash)| *hash);
+        list.push((edit, edit_hash(seed, &edit)));
+        if done(&list) {
+            break;
+        }
+    }
+    Ok(list)
+}
+
+/// The edits `filed` names, from its file's `bytes`.
+pub(crate) fn read(bytes: &[u8], grid: u64, filed: &Filed) -> Result<Read, String> {
+    if filed.edits == 0 {
+        return Ok(Read::new());
+    }
+    let is = |list: &Read| {
+        list.len() == filed.edits && list.last().is_some_and(|(_, hash)| *hash == filed.hash)
+    };
+    let list = walk(bytes, grid, is)?;
+    if is(&list) {
+        Ok(list)
+    } else {
+        Err(format!(
+            "{} does not hold the level's {} edits",
+            filed.file, filed.edits
+        ))
+    }
+}
+
+/// What to append to a file of `bytes` (none yet: `None`) so that it holds
+/// `edits`: a header if it is new, a torn record's missing bytes, and the
+/// records past those it ends with that are the same.
+pub(crate) fn append<'a>(
+    bytes: Option<&[u8]>,
+    grid: u64,
+    edits: impl Iterator<Item = (&'a VoxelBrushEdit, u64)> + Clone,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let held = match bytes {
+        Some(bytes) => {
+            let torn = (bytes.len() - HEADER_BYTES.min(bytes.len())) % RECORD_BYTES;
+            if torn != 0 {
+                out.resize(RECORD_BYTES - torn, 0);
+            }
+            walk(bytes, grid, |_| false)?
+        }
+        None => {
+            out.extend(MAGIC);
+            out.extend(grid.to_le_bytes());
+            Read::new()
+        }
+    };
+    let same = held
+        .iter()
+        .zip(edits.clone())
+        .take_while(|((_, a), (_, b))| a == b)
+        .count();
+    for (at, (edit, _)) in edits.enumerate().skip(same) {
+        out.extend(encode(at as u32, edit));
+    }
+    Ok(out)
+}

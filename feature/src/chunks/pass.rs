@@ -6,29 +6,88 @@
 //! asks of the drawn world (picks, a save's chunks) into the owner's inbox.
 
 use super::{
-    residency, Capacity, CaptureState, CaptureView, ChunkWorld, EditSync, FrameTimings,
-    LightingConfig, ResidencyConfig, UpdateStats, VolumeId,
+    residency, Capacity, CaptureState, CaptureView, ChunkWorld, FrameTimings, LightingConfig,
+    ResidencyConfig, UpdateStats, VolumeId,
 };
-use crate::engine::{PlanetFrame, TerrainAppearance, VolumeAnswer, VOXEL_FRAME};
+use crate::engine::{MaterialTextures, PlanetFrame, TerrainAppearance, VolumeFrame, VOXEL_FRAME};
 use glam::{DVec3, Mat4, Vec2, Vec3};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value,
+};
 use helio_core::Result as HelioResult;
 use helio_core::{
-    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, PrepareContext,
-    RenderPass,
+    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, PassIo, PortReads,
+    PrepareContext, RenderPass,
 };
+use helio_frame_api::gbuffer::{self, GBufferTargets};
 use helio_frame_api::lighting::sky::SKY_FRAME;
-use std::sync::Arc;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Frame registry key carrying a shared read-only handle to the primary graph's
-/// [`ChunkWorld`] for secondary capture views ([`VoxelCapturePass`]).
-pub const VOXEL_WORLD_RESOURCE: &str = "helio.voxel.world";
+use super::scene::SceneMaterialPorts;
 
-/// Read-only view of the primary graph's [`ChunkWorld`] and optional scene
-/// material source published into the frame [`ResourceRegistry`](helio_core::ResourceRegistry).
+/// The primary view's [`ChunkWorld`], for the passes of its frame that draw
+/// from it ([`VoxelCapturePass`] in secondary views, [`VoxelFeedbackPass`]).
 #[derive(Clone, Copy)]
-pub struct VoxelWorldRef<'a> {
-    pub world: &'a ChunkWorld,
-    pub scene_source: Option<&'a super::scene::SceneMaterialSource>,
+pub struct VoxelWorldRef(NonNull<ChunkWorld>);
+
+// SAFETY: readers get a shared reference only, and only in a frame in which
+// the [`ChunkPass`] that owns the world published it (the column is written
+// per frame; the pass keeps the world in place, boxed with itself, and does
+// not mutate it while its readers record).
+unsafe impl Send for VoxelWorldRef {}
+unsafe impl Sync for VoxelWorldRef {}
+
+impl VoxelWorldRef {
+    fn world(&self) -> &ChunkWorld {
+        // SAFETY: see the impls above.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// The frame's voxel world ([`VoxelWorldRef`]).
+pub const VOXEL_WORLD: Contract<Value<VoxelWorldRef>> =
+    Contract::<Value<VoxelWorldRef>>::value("voxel_world", "helio.voxel.world");
+
+/// The ports of [`ChunkPass`].
+#[derive(Clone, Copy)]
+pub struct ChunkPorts {
+    targets: GBufferTargets,
+    depth: Port<Texture>,
+    scene: SceneMaterialPorts,
+    frame: Opt<Value<PlanetFrame>>,
+    sky_frame: Opt<Buffer>,
+    ground_queries: Opt<Buffer>,
+    ground_hits: Port<Buffer>,
+    maps: Port<Texture>,
+    pages: Port<Buffer>,
+    sun_frame: Port<Buffer>,
+    world: Port<Value<VoxelWorldRef>>,
+}
+
+impl Ports for ChunkPorts {
+    fn declare(io: &mut Io) -> Self {
+        let maps = helio_light_api::SUN_OCCLUSION_MAPS;
+        let pages = helio_light_api::SUN_OCCLUSION_PAGES;
+        let sun_frame = helio_light_api::SUN_OCCLUSION_FRAME;
+        Self {
+            targets: GBufferTargets::declare(io),
+            depth: io.draw("depth", gbuffer::DEPTH),
+            scene: SceneMaterialPorts::declare(io),
+            frame: io.payload(VOXEL_FRAME),
+            sky_frame: io.maybe("sky_frame", SKY_FRAME),
+            ground_queries: io.maybe("ground_queries", helio_foliage_api::GROUND_QUERIES),
+            ground_hits: io.modify(
+                "ground_hits",
+                helio_foliage_api::GROUND_HITS,
+                Access::StorageReadWrite,
+            ),
+            maps: io.publish(maps.name, maps),
+            pages: io.publish(pages.name, pages),
+            sun_frame: io.publish(sun_frame.name, sun_frame),
+            world: io.publish("voxel_world", VOXEL_WORLD),
+        }
+    }
 }
 
 /// A frame's volume as the world holds it: the host's id, the world's, the
@@ -38,11 +97,10 @@ struct HeldVolume {
     id: u64,
     volume: VolumeId,
     recipe: u64,
-    /// The appearance and smoothing shown.
-    look: (Option<TerrainAppearance>, f32),
-    /// The keep request whose chunks are packing, and the last answered.
-    exporting: Option<u64>,
-    kept: Option<u64>,
+    /// The appearance shown (none: the generator's own) and the scene
+    /// materials it shows.
+    look: Option<Arc<TerrainAppearance>>,
+    textures: Arc<[MaterialTextures]>,
     /// The newest pick request taken (answered here or not this camera's).
     picked: u64,
 }
@@ -51,20 +109,9 @@ struct HeldVolume {
 /// history settles on it before an on-demand host goes idle.
 const LOOK_SETTLE_FRAMES: u32 = 32;
 
-/// The appearance a volume shows: the host's, else `generator`'s own, lit
-/// `smoothing` smooth.
-fn shown_appearance(
-    host: Option<TerrainAppearance>,
-    smoothing: f32,
-    generator: impl FnOnce() -> TerrainAppearance,
-) -> TerrainAppearance {
-    TerrainAppearance {
-        smoothing,
-        ..host.unwrap_or_else(generator)
-    }
-}
-
 pub struct ChunkPass {
+    decls: Vec<PortDecl>,
+    io: ChunkPorts,
     config: ResidencyConfig,
     capacity: Capacity,
     lighting: LightingConfig,
@@ -75,9 +122,6 @@ pub struct ChunkPass {
     shown: Option<Arc<PlanetFrame>>,
     /// Frames left to draw after a look changed ([`LOOK_SETTLE_FRAMES`]).
     settling: u32,
-    /// How the kept chunks of the last volume added went into it: how
-    /// many, or why they were refused.
-    kept_loaded: Option<Result<usize, String>>,
     last_eye: [Option<(DVec3, std::time::Instant)>; 2],
     /// Stereo draws can share a head-centred residency viewpoint while tracing
     /// from each actual eye. Inter-eye distance must not become movement velocity.
@@ -89,11 +133,6 @@ pub struct ChunkPass {
     budget_ms: Option<f64>,
     /// The last frame's CPU milliseconds: prepare, execute.
     cpu_ms: [f64; 2],
-    /// Voxel materials as the host's scene materials (`set_scene_materials`).
-    scene: Option<(
-        super::scene::VoxelMaterialMap,
-        super::scene::SceneMaterialSource,
-    )>,
     /// How far each pixel's sky rays walk (`set_sky_reach`).
     sky_reach: Option<f32>,
     /// The last frame's projection jitter (NDC).
@@ -129,6 +168,7 @@ impl ChunkPass {
         let foliage_ground = std::sync::Arc::new(
             helio_foliage_api::GroundLink::answered_elsewhere(Box::new(planet_ground.clone())),
         );
+        let (decls, io) = ChunkPorts::declared(Vec::new());
         Self {
             config,
             capacity: Capacity::default(),
@@ -138,20 +178,20 @@ impl ChunkPass {
             held: Vec::new(),
             shown: None,
             settling: 0,
-            kept_loaded: None,
             last_eye: [None; 2],
             residency_eye: None,
             stats: UpdateStats::default(),
             timings: Vec::new(),
             budget_ms: None,
             cpu_ms: [0.0; 2],
-            scene: None,
             sky_reach: None,
             last_jitter: [Vec2::ZERO; 2],
             xr_mode: false,
             planet_ground,
             foliage_ground,
             rays: Arc::default(),
+            decls,
+            io,
         }
     }
 
@@ -166,19 +206,6 @@ impl ChunkPass {
     /// the terrain changed under it.
     pub fn foliage_ground(&self) -> std::sync::Arc<helio_foliage_api::GroundLink> {
         self.foliage_ground.clone()
-    }
-
-    /// Voxel materials shown as the host's scene materials: `map` says which
-    /// scene material rows each voxel material's faces use, `source` reads
-    /// the frame's material table from the context (see
-    /// `super::scene::helio_scene_materials`). Devices without
-    /// texture binding arrays keep the appearance table's colours.
-    pub fn set_scene_materials(
-        &mut self,
-        map: super::scene::VoxelMaterialMap,
-        source: super::scene::SceneMaterialSource,
-    ) {
-        self.scene = Some((map, source));
     }
 
     /// How far each pixel's sky rays walk (metres): the distance at which
@@ -201,23 +228,17 @@ impl ChunkPass {
         self.residency_eye = eye;
     }
 
-    /// Whether residency settles, the ray kernels compile, a save's chunks
-    /// pack, picks wait or a new look settles: a host rendering on demand
+    /// Whether residency settles, the ray kernels compile, picks
+    /// wait or a new look settles: a host rendering on demand
     /// keeps drawing meanwhile.
     fn wants_frames(&self) -> bool {
         let asked = self.shown.as_ref().is_some_and(|frame| {
             frame.volumes.iter().any(|v| {
                 let held = self.held.iter().find(|h| h.id == v.volume.id);
-                let keep = v
-                    .requests
-                    .keep
-                    .is_some_and(|id| held.is_none_or(|h| h.kept != Some(id)));
-                let picks = v
-                    .requests
+                v.requests
                     .picks
                     .iter()
-                    .any(|r| held.is_none_or(|h| r.id > h.picked));
-                keep || picks
+                    .any(|r| held.is_none_or(|h| r.id > h.picked))
             })
         });
         asked
@@ -228,12 +249,6 @@ impl ChunkPass {
                 .as_ref()
                 .is_none_or(|w| !w.settled() || !w.ray_pipelines_ready())
                 && self.shown.as_ref().is_some_and(|f| !f.volumes.is_empty())
-    }
-
-    /// How the kept chunks of the last volume added went into it: how many
-    /// it keeps, or why they were refused (`None`: it had none).
-    pub fn kept_loaded(&self) -> Option<&Result<usize, String>> {
-        self.kept_loaded.as_ref()
     }
 
     /// Whether volumes' chunks are held.
@@ -285,11 +300,8 @@ impl ChunkPass {
         let s = &self.stats;
         let gpu = self.timings.last();
         format!(
-            "chunks settled={} kept_loaded={:?} kept_chunks={} kept_bytes={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} deferred={} fading={} waiting={} footprints={} chunks={} reports={} seen={} reached={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} switch_px={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
+            "chunks settled={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} fading={} waiting={} footprints={} chunks={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} scale={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
             self.settled(),
-            self.kept_loaded,
-            s.kept_chunks,
-            s.kept_bytes,
             s.detail_pages.0,
             s.detail_pages.1,
             s.chunk_slots,
@@ -301,32 +313,20 @@ impl ChunkPass {
             s.drawn_chunks,
             s.resident_chunks,
             s.evicted_chunks,
-            s.evictions_deferred,
             s.fading_nodes,
             s.requests,
             s.generated_footprints,
             s.generated_chunks,
-            s.reports,
-            s.seen,
-            s.reached,
             s.budget,
             s.coarse_share,
             s.worst_px,
             s.worst.map_or("-".to_string(), |w| format!(
-                "{}/{}/{}/{}/{}/exact{}/guess{}/kids{}of{}",
-                w.key.face,
-                w.key.level,
-                w.key.cx,
-                w.key.cy,
-                w.key.cz,
-                u8::from(w.exact),
-                w.guess,
-                w.generated,
-                w.children
+                "{}/{}/{}/{}",
+                w.face, w.level, w.cx, w.cy
             )),
             s.plan_age,
             s.plan_ms,
-            s.switch_px,
+            s.scale,
             s.out_of_slots,
             s.out_of_leaves,
             s.cpu_ms,
@@ -337,43 +337,6 @@ impl ChunkPass {
         )
     }
 }
-
-const REQUIRED_READS: &[&str] = &[
-    helio_frame_api::gbuffer::GROUP,
-    helio_frame_api::gbuffer::SURFACE,
-    helio_frame_api::gbuffer::SSS,
-    helio_frame_api::gbuffer::EXTRA,
-    helio_frame_api::gbuffer::VELOCITY,
-];
-const OPTIONAL_READS: &[&str] = &[
-    helio_mats::MATERIAL_TEXTURES,
-    // Shared coast/travel field read by the terrain scene-material swash.
-    "water_shore_fields",
-    "water_shore_params",
-    SKY_FRAME,
-];
-const READS: &[&str] = &[
-    helio_frame_api::gbuffer::GROUP,
-    helio_frame_api::gbuffer::SURFACE,
-    helio_frame_api::gbuffer::SSS,
-    helio_frame_api::gbuffer::EXTRA,
-    helio_frame_api::gbuffer::VELOCITY,
-    helio_mats::MATERIAL_TEXTURES,
-    // Shared coast/travel field read by the terrain scene-material swash.
-    "water_shore_fields",
-    "water_shore_params",
-    SKY_FRAME,
-];
-const WRITES: &[&str] = &[
-    helio_frame_api::gbuffer::GROUP,
-    helio_frame_api::gbuffer::SURFACE,
-    helio_frame_api::gbuffer::SSS,
-    helio_frame_api::gbuffer::EXTRA,
-    helio_frame_api::gbuffer::VELOCITY,
-    helio_light_api::SUN_OCCLUSION_MAPS,
-    helio_light_api::SUN_OCCLUSION_PAGES,
-    helio_light_api::SUN_OCCLUSION_FRAME,
-];
 
 /// GPU times kept for a host that does not take them.
 const KEEP_TIMINGS: usize = 256;
@@ -401,21 +364,17 @@ impl RenderPass for ChunkPass {
             }
             self.held = std::mem::take(&mut previous.held);
             self.shown = previous.shown.take();
-            self.kept_loaded = previous.kept_loaded.take();
             self.settling = previous.settling;
         } else {
             // The old world's memory goes before the new one is made.
             previous.world = None;
             previous.held.clear();
         }
-        if self.scene.is_none() {
-            self.scene = previous.scene.take();
-        }
         self.residency_eye = previous.residency_eye;
         self.world.is_some()
     }
-    fn reads(&self) -> &'static [&'static str] {
-        READS
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn needs_frame(&self) -> bool {
         self.wants_frames()
@@ -424,59 +383,22 @@ impl RenderPass for ChunkPass {
         self.shown.as_ref()?;
         Some(self.stats_line())
     }
-    fn writes(&self) -> &'static [&'static str] {
-        WRITES
-    }
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for name in REQUIRED_READS {
-            builder.read(name);
-        }
-        for name in OPTIONAL_READS {
-            builder.read_optional(name);
-        }
-    }
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let started = std::time::Instant::now();
         let result = self.prepare_frame(ctx);
         self.cpu_ms[0] = started.elapsed().as_secs_f64() * 1e3;
         result
     }
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, io: &mut PassIo<'_>) {
         if let Some((maps, pages, sun_frame)) =
             self.world.as_ref().and_then(ChunkWorld::sun_occlusion)
         {
-            frame.write_texture_binding(helio_light_api::SUN_OCCLUSION_MAPS, maps, self.name());
-            frame.write_buffer_binding(helio_light_api::SUN_OCCLUSION_PAGES, pages, self.name());
-            frame.write_buffer_binding(
-                helio_light_api::SUN_OCCLUSION_FRAME,
-                sun_frame,
-                self.name(),
-            );
+            io.publish_view(self.io.maps, maps);
+            io.publish_buffer(self.io.pages, pages);
+            io.publish_buffer(self.io.sun_frame, sun_frame);
         }
         if let Some(world) = &self.world {
-            // SAFETY: `self` (owned by `RenderGraph`) outlives the per-frame
-            // `ResourceRegistry<'a>` used by this frame and any inherited
-            // secondary capture views. Matches `ResourceRegistry::write_texture_binding`.
-            let world: &'a ChunkWorld = unsafe { &*(world as *const ChunkWorld) };
-            let scene_source = self.scene.as_ref().map(|(_, source)| unsafe {
-                &*(source as *const super::scene::SceneMaterialSource)
-            });
-            frame.write(
-                helio_core::ResourceKey::new(VOXEL_WORLD_RESOURCE),
-                VoxelWorldRef {
-                    world,
-                    scene_source,
-                },
-                self.name(),
-            );
+            io.publish(self.io.world, VoxelWorldRef(NonNull::from(world)));
         }
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -573,25 +495,15 @@ impl ChunkPass {
             let synced = at
                 .filter(|&n| self.held[n].recipe == recipe)
                 .and_then(|n| world.sync_edits(self.held[n].volume, planet));
-            if let Some(sync) = synced {
+            if synced.is_some() {
                 let mut h = self.held.swap_remove(at.unwrap());
                 world.set_transform(h.volume, v.volume.transform);
                 world.set_space(h.volume, v.volume.space);
-                let look = (v.appearance, clean_smoothing(v.smoothing));
-                if h.look != look {
-                    world.set_appearance(
-                        h.volume,
-                        &shown_appearance(look.0, look.1, || planet.field().appearance()),
-                    );
-                    h.look = look;
+                if h.look != v.appearance || h.textures != v.textures {
+                    show_look(world, h.volume, v);
+                    h.look = v.appearance.clone();
+                    h.textures = v.textures.clone();
                     self.settling = LOOK_SETTLE_FRAMES;
-                }
-                // Another history (a level loaded): its saved chunks too.
-                if sync == EditSync::Resynced {
-                    self.kept_loaded = v
-                        .kept
-                        .as_ref()
-                        .map(|kept| world.load_kept(h.volume, planet, kept));
                 }
                 held.push(h);
                 continue;
@@ -601,25 +513,16 @@ impl ChunkPass {
             }
             let volume = world.add_volume(v.volume.id, planet, v.volume.transform);
             world.set_space(volume, v.volume.space);
-            let look = (v.appearance, clean_smoothing(v.smoothing));
-            if look.0.is_some() || look.1 != 0.0 {
-                world.set_appearance(
-                    volume,
-                    &shown_appearance(look.0, look.1, || planet.field().appearance()),
-                );
+            if v.appearance.is_some() || !v.textures.is_empty() {
+                show_look(world, volume, v);
             }
-            self.kept_loaded = v
-                .kept
-                .as_ref()
-                .map(|kept| world.load_kept(volume, planet, kept));
             self.last_eye = [None; 2];
             held.push(HeldVolume {
                 id: v.volume.id,
                 volume,
                 recipe,
-                look,
-                exporting: None,
-                kept: None,
+                look: v.appearance.clone(),
+                textures: v.textures.clone(),
                 picked: 0,
             });
         }
@@ -641,7 +544,7 @@ impl ChunkPass {
         }
         self.settling = self.settling.saturating_sub(1);
         // No volumes published: the chunks and storage go.
-        let frame = ctx.scene_buffers.payload(&VOXEL_FRAME);
+        let frame = ctx.try_value(self.io.frame);
         // Without volumes the scene has no voxel ground: foliage grows on its own.
         self.planet_ground
             .set_absent(frame.as_ref().is_none_or(|frame| frame.volumes.is_empty()));
@@ -662,27 +565,6 @@ impl ChunkPass {
             self.planet_ground
                 .set_volume(*v.volume.planet.grid(), v.volume.transform);
         }
-        // A save's keep request: a volume's resident edited chunks packed
-        // (over the next updates), then answered for its world.
-        for (h, v) in self.held.iter_mut().zip(&frame.volumes) {
-            let wanted = v.requests.keep.filter(|id| h.kept != Some(*id));
-            let (Some(id), Some(answers)) = (wanted, &v.requests.answers) else {
-                h.exporting = None;
-                continue;
-            };
-            if h.exporting != Some(id) {
-                world.keep_resident();
-                h.exporting = Some(id);
-            } else if world.keeping() == 0 {
-                answers.push(VolumeAnswer::Kept {
-                    id,
-                    planet: v.volume.planet.clone(),
-                    chunks: world.kept_chunks(h.volume, &v.volume.planet),
-                });
-                h.kept = Some(id);
-                h.exporting = None;
-            }
-        }
         self.shown = Some(frame);
         Ok(())
     }
@@ -691,30 +573,9 @@ impl ChunkPass {
         let (Some(world), Some(frame)) = (&mut self.world, self.shown.clone()) else {
             return Ok(());
         };
-        let missing = |name: &str| helio_core::Error::ResourceNotFound(name.into());
-        let g = ctx
-            .registry
-            .get::<helio_core::ViewGroup<'_, 4>>(helio_core::ResourceKey::new(
-                helio_frame_api::gbuffer::GROUP,
-            ))
-            .ok_or_else(|| missing(helio_frame_api::gbuffer::GROUP))?;
-        macro_rules! view {
-            ($name:expr) => {
-                ctx.registry
-                    .get::<&wgpu::TextureView>(helio_core::ResourceKey::new($name))
-                    .ok_or_else(|| missing($name))?
-            };
-        }
-        let gbuffer = [
-            g.views[0],
-            g.views[1],
-            g.views[2],
-            g.views[3],
-            view!(helio_frame_api::gbuffer::SURFACE),
-            view!(helio_frame_api::gbuffer::SSS),
-            view!(helio_frame_api::gbuffer::EXTRA),
-            view!(helio_frame_api::gbuffer::VELOCITY),
-        ];
+        let targets = self.io.targets.ports().map(|port| ctx.view(port));
+        let gbuffer = targets.each_ref();
+        let depth = ctx.view(self.io.depth);
         let camera = ctx.camera_data;
         let eye_index = if self.xr_mode && camera.jitter_frame[3].to_bits() == 2 {
             1
@@ -754,7 +615,16 @@ impl ChunkPass {
         };
         self.config.plan.pixel_angle = 2.0 * tan_y / f64::from(ctx.height.max(1));
         let near = camera.position_near[3];
-        let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
+        let sky_frame = ctx.try_buffer(self.io.sky_frame);
+        // Foliage's ground exchange, where a placement pass asks it.
+        let queries = ctx.try_buffer(self.io.ground_queries);
+        let hits = ctx.buffer(self.io.ground_hits);
+        let scene = self.io.scene.read(ctx);
+        let views = scene.as_ref().map(|scene| scene.table.view_refs());
+        let scene_inputs = scene
+            .as_ref()
+            .zip(views.as_deref())
+            .map(|(scene, views)| scene.inputs(views));
         // The graph traces ray streams through the terrain: its draws keep
         // a cut for them and their kernels compile.
         world.want_rays(self.rays.wanted());
@@ -794,6 +664,9 @@ impl ChunkPass {
         }
         self.stats = {
             helio_core::cpu_scope!("VoxelChunks: update");
+            if let Some(seconds) = interval {
+                world.set_frame_seconds(seconds);
+            }
             world.update(
                 encoder,
                 residency_eye,
@@ -803,17 +676,10 @@ impl ChunkPass {
                 &config,
             )
         };
-        if let Some((map, _)) = &self.scene {
-            world.set_material_map(map);
-        }
         world.set_sky_reach(self.sky_reach);
         world.set_lighting(self.lighting);
         // The atmosphere's sun disk sizes the shadows' penumbrae.
-        world.set_atmosphere_frame(
-            ctx.registry
-                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-                .map(|b| (*b).clone()),
-        );
+        world.set_atmosphere_frame(sky_frame);
         // The sun's occlusion by the terrain, for what else the sun lights
         // (fine cells and meshes in this draw, the GI probes' hits,
         // volumetric fog): the pages its readers asked for and lack.
@@ -832,7 +698,7 @@ impl ChunkPass {
             near,
             frame.sun,
             [ctx.width, ctx.height],
-            Some(ctx.depth),
+            Some(&depth),
             eye_index,
             camera.coordinate_space(),
         );
@@ -844,33 +710,20 @@ impl ChunkPass {
         self.foliage_ground
             .push_changes(world.take_ground_changes());
         if let Some(question) = self.foliage_ground.take_question() {
-            let exchange = (
-                binding(helio_foliage_api::GROUND_QUERIES),
-                binding(helio_foliage_api::GROUND_HITS),
-                primary_volume(world, &self.held, &frame).map(|v| &v.volume.planet),
-            );
-            if let (Some(queries), Some(hits), Some(planet)) = exchange {
+            let planet = primary_volume(world, &self.held, &frame).map(|v| &v.volume.planet);
+            if let (Some(queries), Some(planet)) = (&queries, planet) {
                 // An unanswered batch is asked again: the hits of a world
                 // that cannot draw yet are no ground's.
-                if world.probe_ground(
-                    encoder,
-                    &queries,
-                    &hits,
-                    &question.tiles,
-                    planet,
-                    trace_eye,
-                    at,
-                ) {
+                if world.probe_ground(encoder, queries, &hits, &question.tiles, planet, at) {
                     self.foliage_ground.answer(question.batch);
                 }
             }
         }
         drop(ground_scope);
-        let scene_inputs = self.scene.as_ref().and_then(|(_, source)| source(ctx));
         self.rays.publish(world.ray_cut_with_scene(scene_inputs));
         {
             helio_core::cpu_scope!("VoxelChunks: publish scene");
-            world.publish_scene(encoder, gbuffer, ctx.depth, scene_inputs);
+            world.publish_scene(encoder, gbuffer, &depth, scene_inputs);
         }
         helio_core::cpu_scope!("VoxelChunks: picks");
         // Picks along rays from this camera's eye: each volume's, at the
@@ -902,30 +755,152 @@ impl ChunkPass {
     }
 }
 
-const CAPTURE_WRITES: &[&str] = &[
-    helio_frame_api::gbuffer::GROUP,
-    helio_frame_api::gbuffer::SURFACE,
-    helio_frame_api::gbuffer::SSS,
-    helio_frame_api::gbuffer::EXTRA,
-    helio_frame_api::gbuffer::VELOCITY,
-];
+/// A host's (or a test's) handle to the graph's [`ChunkPass`]
+/// (`graph.offered(VOXEL_CHUNKS)`), shared with the [`ChunkNode`] that runs it.
+#[derive(Clone)]
+pub struct SharedChunks(Arc<Mutex<ChunkPass>>);
+
+impl SharedChunks {
+    /// The pass; not to be held over a render.
+    pub fn lock(&self) -> MutexGuard<'_, ChunkPass> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The graph's handle to its [`ChunkPass`].
+pub const VOXEL_CHUNKS: Contract<Value<SharedChunks>> =
+    Contract::<Value<SharedChunks>>::value("voxel_chunks", "helio.voxel.chunks");
+
+/// [`ChunkPass`] as a graph runs it, offering [`VOXEL_CHUNKS`].
+pub struct ChunkNode {
+    decls: Vec<PortDecl>,
+    offered: Port<Value<SharedChunks>>,
+    pass: SharedChunks,
+}
+
+impl ChunkNode {
+    pub fn new(pass: ChunkPass) -> Self {
+        let mut io = Io::default();
+        ChunkPorts::declare(&mut io);
+        let offered = io.offer("voxel_chunks", VOXEL_CHUNKS);
+        Self {
+            decls: io.into_ports(),
+            offered,
+            pass: SharedChunks(Arc::new(Mutex::new(pass))),
+        }
+    }
+}
+
+/// The pins of a node running [`ChunkNode`].
+pub struct ChunkNodePorts;
+
+impl Ports for ChunkNodePorts {
+    fn declare(io: &mut Io) -> Self {
+        ChunkPorts::declare(io);
+        io.offer("voxel_chunks", VOXEL_CHUNKS);
+        Self
+    }
+}
+
+impl RenderPass for ChunkNode {
+    fn name(&self) -> &'static str {
+        self.pass.lock().name()
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn offer(&self, io: &mut PassIo<'_>) {
+        io.publish(self.offered, self.pass.clone());
+    }
+    fn publish(&self, io: &mut PassIo<'_>) {
+        self.pass.lock().publish(io);
+    }
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.pass.lock().prepare(ctx)
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.pass.lock().execute(ctx)
+    }
+    fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
+        self.pass.lock().set_frame_inputs(inputs);
+    }
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        let mut old = previous.pass.lock();
+        self.pass.lock().inherit_persistent_state(&mut *old)
+    }
+    fn needs_frame(&self) -> bool {
+        self.pass.lock().needs_frame()
+    }
+    fn diagnostics(&self) -> Option<String> {
+        self.pass.lock().diagnostics()
+    }
+    fn set_debug_mode(&mut self, mode: u32) {
+        self.pass.lock().set_debug_mode(mode);
+    }
+    fn debug_views(&self) -> &'static [DebugViewDescriptor] {
+        self.pass.lock().debug_views()
+    }
+    fn debug_view_legend(&self, debug_mode: u32) -> Option<DebugViewLegend> {
+        self.pass.lock().debug_view_legend(debug_mode)
+    }
+}
+
+/// The ports of [`VoxelCapturePass`].
+#[derive(Clone, Copy)]
+pub struct CapturePorts {
+    targets: GBufferTargets,
+    depth: Port<Texture>,
+    scene: SceneMaterialPorts,
+    frame: Opt<Value<PlanetFrame>>,
+    world: Opt<Value<VoxelWorldRef>>,
+}
+
+impl Ports for CapturePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            targets: GBufferTargets::declare(io),
+            depth: io.draw("depth", gbuffer::DEPTH),
+            scene: SceneMaterialPorts::declare(io),
+            frame: io.payload(VOXEL_FRAME),
+            world: io.maybe("voxel_world", VOXEL_WORLD),
+        }
+    }
+}
 
 /// Secondary-view G-buffer drawer (`ViewKind::Capture`): traces and shades voxel
 /// terrain using the primary graph's shared [`ChunkWorld`] with its own
 /// targets, denoiser history, winding (`mirrored`), clip plane, and space filter.
 pub struct VoxelCapturePass {
+    decls: Vec<PortDecl>,
+    io: CapturePorts,
     view: helio_core::ViewDescription,
     state: CaptureState,
     last_jitter: Vec2,
+    /// How far each pixel's sky rays walk ([`Self::with_sky_reach`]).
+    sky_reach: Option<f32>,
 }
 
 impl VoxelCapturePass {
     pub fn new(device: &wgpu::Device, size: [u32; 2], view: helio_core::ViewDescription) -> Self {
+        let (decls, io) = CapturePorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             view,
             state: CaptureState::new(device, size),
             last_jitter: Vec2::ZERO,
+            sky_reach: None,
         }
+    }
+
+    /// How far each pixel's sky rays walk, by this view's own indirect
+    /// diffuse ([`ChunkPass::set_sky_reach`]).
+    pub fn with_sky_reach(mut self, reach: Option<f32>) -> Self {
+        self.sky_reach = reach;
+        self
     }
 }
 
@@ -934,75 +909,27 @@ impl RenderPass for VoxelCapturePass {
         "VoxelCapture"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        READS
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        CAPTURE_WRITES
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for name in REQUIRED_READS {
-            builder.read(name);
-        }
-        for name in OPTIONAL_READS {
-            builder.read_optional(name);
-        }
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::graph::RenderSize) {
         self.state.resize(device, size.internal);
     }
 
-    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(world_ref) = ctx
-            .registry
-            .get::<VoxelWorldRef<'_>>(helio_core::ResourceKey::new(VOXEL_WORLD_RESOURCE))
-        else {
+        let Some(world_ref) = ctx.try_value(self.io.world) else {
             return Ok(());
         };
-        let Some(frame) = ctx.scene_buffers.payload(&VOXEL_FRAME) else {
+        let Some(frame) = ctx.try_value(self.io.frame) else {
             return Ok(());
         };
         if frame.volumes.is_empty() {
             return Ok(());
         }
-        let missing = |name: &str| helio_core::Error::ResourceNotFound(name.into());
-        let g = ctx
-            .registry
-            .get::<helio_core::ViewGroup<'_, 4>>(helio_core::ResourceKey::new(
-                helio_frame_api::gbuffer::GROUP,
-            ))
-            .ok_or_else(|| missing(helio_frame_api::gbuffer::GROUP))?;
-        macro_rules! view {
-            ($name:expr) => {
-                ctx.registry
-                    .get::<&wgpu::TextureView>(helio_core::ResourceKey::new($name))
-                    .ok_or_else(|| missing($name))?
-            };
-        }
-        let gbuffer = [
-            g.views[0],
-            g.views[1],
-            g.views[2],
-            g.views[3],
-            view!(helio_frame_api::gbuffer::SURFACE),
-            view!(helio_frame_api::gbuffer::SSS),
-            view!(helio_frame_api::gbuffer::EXTRA),
-            view!(helio_frame_api::gbuffer::VELOCITY),
-        ];
+        let targets = self.io.targets.ports().map(|port| ctx.view(port));
+        let gbuffer = targets.each_ref();
+        let depth = ctx.view(self.io.depth);
 
         let camera = ctx.camera_data;
         let at = Vec3::from_slice(&camera.position_near[..3]);
@@ -1012,11 +939,16 @@ impl RenderPass for VoxelCapturePass {
             jitter_now,
             std::mem::replace(&mut self.last_jitter, jitter_now),
         ];
-        let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
+        let scene = self.io.scene.read(ctx);
+        let views = scene.as_ref().map(|scene| scene.table.view_refs());
+        let scene_inputs = scene
+            .as_ref()
+            .zip(views.as_deref())
+            .map(|(scene, views)| scene.inputs(views));
 
         let mut cmds = ctx.graphics_cmds();
         let encoder = &mut cmds;
-        world_ref.world.draw_capture(
+        world_ref.world().draw_capture(
             encoder,
             &mut self.state,
             &CaptureView {
@@ -1032,13 +964,32 @@ impl RenderPass for VoxelCapturePass {
                 mirrored: self.view.mirrored,
                 clip_plane: camera.clip_plane,
                 space: camera.coordinate_space(),
-                scene_depth: Some(ctx.depth),
+                sky_reach: self.sky_reach,
+                scene_depth: Some(&depth),
             },
         );
         world_ref
-            .world
-            .publish_capture(encoder, &self.state, gbuffer, ctx.depth, scene_inputs);
+            .world()
+            .publish_capture(encoder, &self.state, gbuffer, &depth, scene_inputs);
         Ok(())
+    }
+}
+
+/// The ports of [`VoxelFeedbackPass`].
+#[derive(Clone, Copy)]
+pub struct FeedbackPorts {
+    depth: Port<Texture>,
+    scene: SceneMaterialPorts,
+    world: Opt<Value<VoxelWorldRef>>,
+}
+
+impl Ports for FeedbackPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            depth: io.read("depth", gbuffer::DEPTH),
+            scene: SceneMaterialPorts::declare(io),
+            world: io.maybe("voxel_world", VOXEL_WORLD),
+        }
     }
 }
 
@@ -1049,7 +1000,7 @@ impl RenderPass for VoxelCapturePass {
 /// the materials' table itself) is never seen to be wanted.
 ///
 /// It draws nothing and owns nothing: the primary graph's [`ChunkWorld`] (the
-/// [`ChunkPass`] publishes it as [`VOXEL_WORLD_RESOURCE`], as it does for the
+/// [`ChunkPass`] publishes it as [`VOXEL_WORLD`], as it does for the
 /// capture views) holds the hits of the frame and the compiled `scene_demand`
 /// kernel, and the materials' table holds the buffer to note in. A frame the
 /// feedback does not run in (`helio_mats::feedback::PERIOD`), a world with no
@@ -1058,6 +1009,8 @@ impl RenderPass for VoxelCapturePass {
 /// for a sixteenth of the pixels the terrain covers: it follows the pixels,
 /// never the chunks or the world's extent.
 pub struct VoxelFeedbackPass {
+    decls: Vec<PortDecl>,
+    io: FeedbackPorts,
     /// The resolution the table measures at (`helio_mats::FeedbackLayout`): the
     /// block of pixels one thread of `scene_demand` stands for.
     layout: helio_mats::FeedbackLayout,
@@ -1065,7 +1018,8 @@ pub struct VoxelFeedbackPass {
 
 impl VoxelFeedbackPass {
     pub fn new(layout: helio_mats::FeedbackLayout) -> Self {
-        Self { layout }
+        let (decls, io) = FeedbackPorts::declared(Vec::new());
+        Self { decls, io, layout }
     }
 }
 
@@ -1074,68 +1028,50 @@ impl RenderPass for VoxelFeedbackPass {
         "VoxelFeedback"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_mats::MATERIAL_TEXTURES]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read_optional(helio_mats::MATERIAL_TEXTURES);
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(world_ref) = ctx
-            .registry
-            .get::<VoxelWorldRef<'_>>(helio_core::ResourceKey::new(VOXEL_WORLD_RESOURCE))
-        else {
+        let Some(world_ref) = ctx.try_value(self.io.world) else {
             return Ok(());
         };
-        let Some(textures) = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-        else {
+        let Some(scene) = self.io.scene.read(ctx) else {
             return Ok(());
         };
         // Not a render the pass runs in (its cadence, off, or a multiview frame).
-        if helio_mats::feedback::skips(ctx.registry) {
+        let depth = ctx.texture(self.io.depth);
+        if helio_mats::feedback::skips(depth.as_ref(), Some(&scene.table)) {
             return Ok(());
         }
-        let scene_inputs = world_ref.scene_source.and_then(|source| source(ctx));
+        let views = scene.table.view_refs();
+        let scene_inputs = Some(scene.inputs(&views));
         let recorded = {
             let mut cmds = ctx.graphics_cmds();
-            world_ref.world.record_scene_demand(
+            world_ref.world().record_scene_demand(
                 &mut cmds,
-                textures.demand,
-                textures.feedback,
+                &scene.table.demand,
+                &scene.table.feedback,
                 self.layout.divisor,
                 scene_inputs,
             )
         };
         if recorded {
-            helio_mats::feedback::note_drawn_at(ctx.registry, self.layout.divisor);
+            helio_mats::feedback::note_drawn_at(Some(&scene.table), self.layout.divisor);
         }
         Ok(())
     }
 }
 
-/// Surface smoothing within 0 to 1.
-fn clean_smoothing(smoothing: f32) -> f32 {
-    if smoothing.is_finite() {
-        smoothing.clamp(0.0, 1.0)
-    } else {
-        0.0
+/// Shade `volume` as `frame` says: the owner's look, or its terrain
+/// generator's own.
+fn show_look(world: &mut ChunkWorld, volume: VolumeId, frame: &VolumeFrame) {
+    match &frame.appearance {
+        Some(appearance) => world.set_appearance(volume, appearance, &frame.textures),
+        None => {
+            let own = frame.volume.planet.field().appearance();
+            world.set_appearance(volume, &own, &frame.textures);
+        }
     }
 }
 
@@ -1177,6 +1113,14 @@ fn primary_volume<'a>(
 /// mesh projection which accepts geometry relative to any origin. Pair that
 /// eye-relative matrix with the active camera's absolute position: the
 /// frame's world origin plus the camera's position in the frame.
+///
+/// The matrix is the projection of the view's turn alone. Taking the eye's
+/// place back out of `view_proj` leaves what an f32 rounds off of it, 0.1 mm
+/// a kilometre from the frame's origin: nothing where a point is drawn, but
+/// `pixel_ray` unprojects a point 0.2 m away, so every ray turned with it, by
+/// centimetres on hills 500 m off. The depth published there lay off the
+/// terrain, and a pixel's sun ray no longer found the step it stood on
+/// (stripes: each step in its neighbour's shade).
 fn trace_camera(
     camera: &helio_core::GpuCameraUniforms,
     world_origin: DVec3,
@@ -1184,9 +1128,11 @@ fn trace_camera(
     let at = Vec3::from_slice(&camera.position_near[..3]);
     let eye = world_origin + at.as_dvec3();
     let from_eye = Mat4::from_translation(at);
+    let mut turn = Mat4::from_cols_array(&camera.view);
+    turn.w_axis = glam::Vec4::W;
     (
         eye,
-        Mat4::from_cols_array(&camera.view_proj) * from_eye,
+        Mat4::from_cols_array(&camera.proj) * turn,
         // Previous VP is rebased into the CURRENT frame coordinates by Helio.
         Mat4::from_cols_array(&camera.prev_view_proj) * from_eye,
     )
@@ -1268,6 +1214,61 @@ mod stereo_tests {
                         let distance = world_point.distance(eye);
                         assert!((eye + ray.as_dvec3() * distance).distance(world_point) < 0.005);
                     }
+                }
+            }
+        }
+    }
+
+    /// The terrain a pixel's ray meets lies where the frame's camera draws
+    /// it, wherever the eye is about the frame's origin: far better than the
+    /// 1e-5 of its distance a sun ray's origin may lie off its surface
+    /// (`scene_surface_offset`).
+    #[test]
+    fn rays_meet_what_the_camera_draws_far_from_the_origin() {
+        let origin = DVec3::new(0.0, 6_371_328.0, 0.0);
+        for at in [
+            Vec3::new(0.0, -159.1, 0.0),
+            Vec3::new(900.3, 1000.7, -870.9),
+            Vec3::new(-1023.9, 511.3, 77.7),
+        ] {
+            for turn in 0..40 {
+                let forward =
+                    glam::Quat::from_rotation_y(turn as f32 * 0.157) * Vec3::new(0.0, -0.05, -1.0);
+                let proj = helio_core::depth::perspective(1.05, 16.0 / 9.0, 0.1);
+                let view = glam::camera::rh::view::look_to_mat4(at, forward.normalize(), Vec3::Y);
+                let camera = helio_core::GpuCameraUniforms::new(
+                    view,
+                    proj,
+                    at,
+                    0.1,
+                    1e7,
+                    0,
+                    [0.0; 2],
+                    proj * view,
+                );
+                let (_, vp, _) = trace_camera(&camera, origin);
+                let rays = super::super::ray_plane(vp, [2560, 1440]);
+                let exact = (proj.as_dmat4() * {
+                    let mut turn = view.as_dmat4();
+                    turn.w_axis = glam::DVec4::W;
+                    turn
+                })
+                .inverse();
+                for (x, y) in [(0.0f32, 0.0f32), (31.0, 1290.0), (2559.0, 5.0)] {
+                    let ndc = Vec2::new(
+                        (x + 0.5) / 2560.0 * 2.0 - 1.0,
+                        1.0 - (y + 0.5) / 1440.0 * 2.0,
+                    );
+                    let expected = exact.project_point3(ndc.extend(0.5).as_dvec3()).normalize();
+                    let ray = vp.inverse().project_point3(ndc.extend(0.5)).normalize();
+                    let off = (ray.as_dvec3() - expected).length();
+                    assert!(off < 1e-6, "a pixel's ray is {off:.1e} off at {at}");
+                    let plane = (Vec3::from_slice(&rays[0])
+                        + Vec3::from_slice(&rays[1]) * x
+                        + Vec3::from_slice(&rays[2]) * y)
+                        .normalize();
+                    let off = (plane.as_dvec3() - expected).length();
+                    assert!(off < 1e-6, "the rays' plane is {off:.1e} off at {at}");
                 }
             }
         }

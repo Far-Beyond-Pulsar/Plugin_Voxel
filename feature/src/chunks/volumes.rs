@@ -5,6 +5,7 @@
 //! pipelines, built for each world form a volume brings.
 
 use super::*;
+use crate::shape::BlockShapes;
 use crate::volume::VolumeTransform;
 
 /// A volume of a [`ChunkWorld`]: its index, the `volume` of its node keys
@@ -32,31 +33,26 @@ pub(super) struct GenPipelines {
     pub feature_block_candidates: wgpu::ComputePipeline,
     pub tile_features: wgpu::ComputePipeline,
     pub chunk_columns: wgpu::ComputePipeline,
-    pub chunk_cells: wgpu::ComputePipeline,
+    /// (None in a smooth world.)
+    pub chunk_cells: Option<wgpu::ComputePipeline>,
     pub chunk_build: wgpu::ComputePipeline,
     pub evict: wgpu::ComputePipeline,
-    /// Kept chunks: packing evicted edited chunks, restoring them.
-    pub pack: wgpu::ComputePipeline,
-    pub restore: wgpu::ComputePipeline,
 }
 
 impl GenPipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         source: &str,
+        smooth: bool,
         gen_layout: &wgpu::PipelineLayout,
-        keep_layout: &wgpu::PipelineLayout,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("chunk generation"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let compute = |layout: &wgpu::PipelineLayout, entry: &str| {
+        let module = helio_core::shader::module(device, "chunk generation", source);
+        let compute = |entry: &str| {
             helio_core::shader::create_compute_pipeline(
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
-                    layout: Some(layout),
+                    layout: Some(gen_layout),
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
@@ -65,26 +61,28 @@ impl GenPipelines {
             )
         };
         let mut kernels = super::kernels::Kernels::new(device);
-        let tile_nodes = kernels.add(|| compute(gen_layout, "tile_nodes_main"));
-        let tile_columns = kernels.add(|| compute(gen_layout, "tile_columns_main"));
-        let tile_caves = kernels.add(|| compute(gen_layout, "tile_caves_main"));
-        let tile_volumes = kernels.add(|| compute(gen_layout, "tile_volumes_main"));
-        let tile_slope_nodes = kernels.add(|| compute(gen_layout, "tile_slope_nodes_main"));
-        let tile_slope_heights = kernels.add(|| compute(gen_layout, "tile_slope_heights_main"));
-        let tile_slopes = kernels.add(|| compute(gen_layout, "tile_slopes_main"));
-        let feature_block_quads = kernels.add(|| compute(gen_layout, "feature_block_quads_main"));
-        let feature_block_nodes = kernels.add(|| compute(gen_layout, "feature_block_nodes_main"));
-        let feature_block_grounds =
-            kernels.add(|| compute(gen_layout, "feature_block_grounds_main"));
-        let feature_block_candidates =
-            kernels.add(|| compute(gen_layout, "feature_block_candidates_main"));
-        let tile_features = kernels.add(|| compute(gen_layout, "tile_features_main"));
-        let chunk_columns = kernels.add(|| compute(gen_layout, "chunk_columns_main"));
-        let chunk_cells = kernels.add(|| compute(gen_layout, "chunk_cells_main"));
-        let chunk_build = kernels.add(|| compute(gen_layout, "chunk_build_main"));
-        let evict = kernels.add(|| compute(gen_layout, "evict"));
-        let pack = kernels.add(|| compute(keep_layout, "pack_main"));
-        let restore = kernels.add(|| compute(keep_layout, "restore_main"));
+        let tile_nodes = kernels.add(|| compute("tile_nodes_main"));
+        let tile_columns = kernels.add(|| compute("tile_columns_main"));
+        let tile_caves = kernels.add(|| compute("tile_caves_main"));
+        let tile_volumes = kernels.add(|| compute("tile_volumes_main"));
+        let tile_slope_nodes = kernels.add(|| compute("tile_slope_nodes_main"));
+        let tile_slope_heights = kernels.add(|| compute("tile_slope_heights_main"));
+        let tile_slopes = kernels.add(|| compute("tile_slopes_main"));
+        let feature_block_quads = kernels.add(|| compute("feature_block_quads_main"));
+        let feature_block_nodes = kernels.add(|| compute("feature_block_nodes_main"));
+        let feature_block_grounds = kernels.add(|| compute("feature_block_grounds_main"));
+        let feature_block_candidates = kernels.add(|| compute("feature_block_candidates_main"));
+        let tile_features = kernels.add(|| compute("tile_features_main"));
+        let chunk_columns = kernels.add(|| {
+            compute(if smooth {
+                "smooth_columns_main"
+            } else {
+                "chunk_columns_main"
+            })
+        });
+        let chunk_cells = (!smooth).then(|| kernels.add(|| compute("chunk_cells_main")));
+        let chunk_build = kernels.add(|| compute("chunk_build_main"));
+        let evict = kernels.add(|| compute("evict"));
         kernels.compile();
         Self {
             tile_nodes: tile_nodes.take(),
@@ -100,11 +98,9 @@ impl GenPipelines {
             feature_block_candidates: feature_block_candidates.take(),
             tile_features: tile_features.take(),
             chunk_columns: chunk_columns.take(),
-            chunk_cells: chunk_cells.take(),
+            chunk_cells: chunk_cells.map(|k| k.take()),
             chunk_build: chunk_build.take(),
             evict: evict.take(),
-            pack: pack.take(),
-            restore: restore.take(),
         }
     }
 }
@@ -143,22 +139,19 @@ pub(super) struct Volume {
     pub grid: Grid,
     /// Its solid cells' bounding radius about its origin (none: unbounded).
     pub bounds: Option<f64>,
-    /// Base cells per face edge, the first exact level ([`exact_level`]).
+    /// Base cells per face edge.
     pub face_cells: u32,
-    pub exact_level: u32,
     /// Height over the datum above which nothing is solid (terrain,
     /// overhangs, edits), with a margin: rays rising past it end.
     pub ceiling: f64,
     /// Height over the datum below which nothing is seen (caves, digs),
     /// less a margin: where the sun's occlusion views end.
     pub floor: f64,
-    /// What Solid and Buried nodes not added by a brush show where a ray
+    /// What Solid nodes not added by a brush show where a ray
     /// meets them (`Planet::rock_material`).
     pub rock: u8,
     /// The world's height range in base layers (the roots' estimate).
     pub height_layers: (i32, i32),
-    /// What its packs depend on (`kept_chunks`).
-    pub fingerprint: PackFingerprint,
     pub gen: std::sync::Arc<helio_core::compile::Compiling<GenPipelines>>,
     pub world: wgpu::Buffer,
     pub terrain: wgpu::Buffer,
@@ -174,6 +167,10 @@ pub(super) struct Volume {
     /// The volume layer's constants (`crate::volumes::VolumeConstants`).
     pub volumes: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    /// Its materials' blocks, as `materials` has them.
+    pub shapes: BlockShapes,
+    /// Whether its materials show any of the scene's (`set_appearance`).
+    pub textured: bool,
     pub views: VolumeViews,
     /// Its footprint pool: columns, cave primitives
     /// (`crate::volumes::CAVE_SLOT_WORDS` a footprint), material slopes,
@@ -287,7 +284,6 @@ pub(super) struct DrawLayouts {
     pub filter: wgpu::BindGroupLayout,
     pub resolve_sky: wgpu::BindGroupLayout,
     pub ground: wgpu::BindGroupLayout,
-    pub feedback: wgpu::BindGroupLayout,
     /// The hits the texture demand reads (`scene_demand`), and the buffer it notes
     /// them in (group 3: `scene::demand_layout`).
     pub demand_hits: wgpu::BindGroupLayout,
@@ -317,7 +313,6 @@ impl DrawLayouts {
             storage(10, true, all),
             storage(11, true, all),
             storage(12, true, all),
-            storage(13, false, c),
             storage(14, true, all),
             storage(15, true, all),
             storage(16, true, all),
@@ -325,6 +320,16 @@ impl DrawLayouts {
             storage(18, true, all),
             storage(19, true, all),
         ]
+    }
+
+    /// What the camera's rays met, where a pixel's own ray starts
+    /// (chunk_draw.wgsl `pixel_side`).
+    fn picture_entry() -> wgpu::BindGroupLayoutEntry {
+        texture_entry(
+            7,
+            wgpu::TextureSampleType::Uint,
+            wgpu::ShaderStages::COMPUTE,
+        )
     }
 
     pub(crate) fn rays_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -340,6 +345,7 @@ impl DrawLayouts {
             write(73),
             write(74),
             read(75),
+            Self::picture_entry(),
         ]
     }
 
@@ -357,6 +363,7 @@ impl DrawLayouts {
             super::sun_occlusion_maps_entry(63),
             read(65),
             write(66),
+            Self::picture_entry(),
         ]
     }
 
@@ -555,12 +562,6 @@ impl DrawLayouts {
                 label: Some("voxel ray surfaces"),
                 entries: &Self::ray_surfaces_entries(),
             }),
-            // Ray reports: the hits of a pixel of each 2x2, as the nodes
-            // they want.
-            feedback: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("chunk feedback"),
-                entries: &[hits[0], hits[1], write(24)],
-            }),
             demand_hits: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("chunk texture demand hits"),
                 entries: &[hits[0], hits[1], float(14)],
@@ -576,6 +577,11 @@ impl DrawLayouts {
 }
 
 impl Volume {
+    /// Bytes of a footprint's columns (`tile_data`).
+    fn tile_bytes(&self) -> u64 {
+        Form::of(&self.grid).tile_columns() * 16
+    }
+
     /// Its footprint pool doubled (up to its most): columns, caves, slopes
     /// and placements copied into buffers twice the size (submitted at
     /// once, before the update records anything), the new slots free.
@@ -589,7 +595,7 @@ impl Volume {
             e,
             &self.tile_data,
             "chunk footprint columns",
-            n * TILE_COLUMNS * 16,
+            n * self.tile_bytes(),
         );
         self.tile_cave_data = regrown(
             device,
@@ -635,7 +641,7 @@ impl Volume {
                 mapped_at_creation: false,
             })
         };
-        self.tile_data = buffer("chunk footprint columns", n * TILE_COLUMNS * 16);
+        self.tile_data = buffer("chunk footprint columns", n * self.tile_bytes());
         self.tile_cave_data = buffer("chunk footprint caves", n * CAVE_SLOT_BYTES);
         self.tile_slope_data = buffer("chunk footprint slopes", n * SLOPE_STRIDE * 4);
         self.tile_placements = buffer(
@@ -664,7 +670,6 @@ pub(super) struct DrawPipelines {
     pub trace_ortho: wgpu::ComputePipeline,
     pub trace_heat: wgpu::ComputePipeline,
     pub sky_sample: wgpu::ComputePipeline,
-    pub sky_sample_far: wgpu::ComputePipeline,
     pub shade_normals: wgpu::ComputePipeline,
     /// The sky occlusion denoiser (`chunk_draw.wgsl` 4b): history, two
     /// filter passes, and jitter-aware resolve into `out_sky`.
@@ -673,10 +678,12 @@ pub(super) struct DrawPipelines {
     pub resolve_sky: wgpu::ComputePipeline,
     /// Foliage ground probes (the primary volume's, from where they are).
     pub ground_probe: wgpu::ComputePipeline,
+    /// Names the draw source and the scene tables it is built for: what is
+    /// compiled from [`Self::module`] is shared by it.
+    pub key: u64,
     /// The draw source's module, for the passes lighting across volumes
     /// ([`CrossPipelines`]).
     pub module: wgpu::ShaderModule,
-    pub feedback: wgpu::ComputePipeline,
     pub publish: wgpu::RenderPipeline,
     /// Opens rects of an orthographic view's exits (`trace_view`'s `open`).
     pub exits_open: wgpu::RenderPipeline,
@@ -697,12 +704,10 @@ impl DrawPipelines {
         device: &wgpu::Device,
         layouts: &DrawLayouts,
         source: &str,
+        key: u64,
         scene: Option<&(wgpu::BindGroupLayout, u32, wgpu::BindGroupLayout)>,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("chunk draw"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = helio_core::shader::module(device, "chunk draw", source);
         let layout = |second: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -870,10 +875,11 @@ impl DrawPipelines {
         let publish_scene = kernels.add(|| {
             scene.map(|(textures, capacity, shore_params)| {
                 let capacity = *capacity;
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("chunk draw (scene materials)"),
-                    source: wgpu::ShaderSource::Wgsl(scene::scene_source(source, capacity).into()),
-                });
+                let module = helio_core::shader::module(
+                    device,
+                    "chunk draw (scene materials)",
+                    &scene::scene_source(source, capacity),
+                );
                 let pipeline_layout =
                     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: None,
@@ -950,14 +956,6 @@ impl DrawPipelines {
         let trace_heat = kernels.add(|| compute("chunk heat trace", &trace_layout, "trace", true));
         let sky_sample =
             kernels.add(|| compute("chunk sky samples", &sky_layout, "sky_sample", false));
-        let sky_sample_far = kernels.add(|| {
-            compute(
-                "chunk far sky samples",
-                &sky_layout,
-                "sky_sample_far",
-                false,
-            )
-        });
         let shade_normals = kernels.add(|| {
             compute(
                 "chunk shade normals",
@@ -995,8 +993,6 @@ impl DrawPipelines {
                 false,
             )
         });
-        let feedback =
-            kernels.add(|| tiled("chunk feedback", &layout(&layouts.feedback), "feedback"));
         kernels.compile();
         let (publish_scene, scene_module, scene_demand) = match publish_scene.take() {
             Some((pipeline, module, demand)) => (Some(pipeline), Some(module), Some(demand)),
@@ -1012,17 +1008,16 @@ impl DrawPipelines {
             trace_ortho: trace_ortho.take(),
             trace_heat: trace_heat.take(),
             sky_sample: sky_sample.take(),
-            sky_sample_far: sky_sample_far.take(),
             shade_normals: shade_normals.take(),
             temporal: temporal.take(),
             filter: filter.take(),
             resolve_sky: resolve_sky.take(),
             ground_probe: ground_probe.take(),
-            feedback: feedback.take(),
             publish: publish.take(),
             exits_open: exits_open.take(),
             publish_scene,
             scene_module,
+            key,
             scene_demand,
             module,
         }
@@ -1074,44 +1069,6 @@ pub(super) struct CrossPipelines {
     pub ground_probe: wgpu::ComputePipeline,
 }
 
-/// What a volume's packs depend on (`ChunkWorld::kept_chunks`): a hash of
-/// the generation shaders, the terrain's constants and tables, the volume
-/// layer's constants and the world. A terrain's tables are tens of megabytes
-/// (a planet's maps), so it is hashed on the thread pool from when the
-/// volume comes, not in the frame that adds it; only a save and a load of
-/// kept chunks read it, and wait the few milliseconds it may still take.
-pub(super) struct PackFingerprint(
-    std::sync::Arc<(std::sync::Mutex<Option<u64>>, std::sync::Condvar)>,
-);
-
-impl PackFingerprint {
-    /// The hash of `before`, `tables` and `after`, one after another (as of
-    /// their bytes in one run: what saved kept chunks were made with).
-    fn start(before: Vec<u8>, tables: std::sync::Arc<[u32]>, after: Vec<u8>) -> Self {
-        let shared = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
-        let out = shared.clone();
-        rayon::spawn(move || {
-            let hash = [&before[..], bytemuck::cast_slice(&tables), &after[..]]
-                .into_iter()
-                .fold(crate::record::FNV64, crate::record::fnv64_more);
-            *out.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
-            out.1.notify_all();
-        });
-        Self(shared)
-    }
-
-    /// The hash, waited for if it is not made yet.
-    pub fn get(&self) -> u64 {
-        let mut hash = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match *hash {
-                Some(hash) => return hash,
-                None => hash = self.0 .1.wait(hash).unwrap_or_else(|e| e.into_inner()),
-            }
-        }
-    }
-}
-
 /// Footprints a world of `grid` has at every level (its pool never needs
 /// more slots).
 fn footprints_of(grid: &Grid) -> u64 {
@@ -1135,10 +1092,8 @@ impl ChunkWorld {
         planet: &Planet,
         transform: VolumeTransform,
     ) -> VolumeId {
-        let index = self
-            .volumes
-            .iter()
-            .position(Option::is_none)
+        let index = (0..self.volumes.len())
+            .find(|&n| self.volumes[n].is_none() && !self.on_its_way(n as u16))
             .unwrap_or(self.volumes.len());
         assert!(
             index < MAX_VOLUMES,
@@ -1152,64 +1107,37 @@ impl ChunkWorld {
         let queue = self.queue.clone();
         let grid = *planet.grid();
         let program = planet.field().program();
-        let plane = grid.is_plane();
+        let world_form = Form::of(&grid);
         // Drawing's pipelines for its form.
-        let form = usize::from(plane);
+        let form = world_form.index();
         // Compiled off the frame from now (PSO precaching): the world draws
         // and generates once they are ready (`ChunkWorld::pipelines_ready`).
         if self.pipelines[form].is_none() {
-            let source = draw_source(plane, self.counting);
+            let source = draw_source(world_form, self.counting);
             let layouts = self.layouts.clone();
             let scene = self
                 .scene
                 .as_ref()
                 .map(|s| (s.layout.clone(), s.capacity, s.shore_params_layout.clone()));
-            self.pipelines[form] = Some(helio_core::compile::Compiling::start(
+            let tables = scene.as_ref().map(|(_, capacity, _)| *capacity);
+            let key = crate::fingerprint::fnv64(format!("{tables:?} {source}").as_bytes());
+            self.pipelines[form] = Some(helio_core::compile::Compiling::shared(
                 &device,
-                if plane {
-                    "voxel draw pipelines (planes)"
-                } else {
-                    "voxel draw pipelines (spheres)"
-                },
-                move |device| DrawPipelines::new(device, &layouts, &source, scene.as_ref()),
+                key,
+                format!("voxel draw pipelines ({world_form})"),
+                move |device| DrawPipelines::new(device, &layouts, &source, key, scene.as_ref()),
             ));
         }
-        let gen_source = generation_source(plane, &program, self.wide64);
-        let source_key = crate::record::fnv64(gen_source.as_bytes());
-        let gen = match self
-            .gen_cache
-            .get(&source_key)
-            .and_then(std::sync::Weak::upgrade)
-        {
-            Some(gen) => gen,
-            None => {
-                let (source, gen_layout, keep_layout) = (
-                    gen_source.clone(),
-                    self.gen_pipeline_layout.clone(),
-                    self.keep_pipeline_layout.clone(),
-                );
-                let gen = std::sync::Arc::new(helio_core::compile::Compiling::start(
-                    &device,
-                    "voxel generation pipelines",
-                    move |device| GenPipelines::new(device, &source, &gen_layout, &keep_layout),
-                ));
-                self.gen_cache
-                    .insert(source_key, std::sync::Arc::downgrade(&gen));
-                gen
-            }
-        };
-        // What generated packs depend on: the generation shaders, the
-        // terrain's and volume layer's constants and the world
-        // (`kept_chunks`).
+        let gen_source = generation_source(world_form, &program, self.wide64);
+        // Volumes of one terrain program and form share them.
+        let gen_layout = self.gen_pipeline_layout.clone();
+        let gen = helio_core::compile::Compiling::shared(
+            &device,
+            crate::fingerprint::fnv64(gen_source.as_bytes()),
+            "voxel generation pipelines",
+            move |device| GenPipelines::new(device, &gen_source, world_form.smooth, &gen_layout),
+        );
         let volume_constants = crate::engine::volume_constants(planet);
-        let fingerprint = {
-            let mut before =
-                format!("chunk packs {KEPT_FORMAT} {DETAIL_LEVELS} {}", gen_source).into_bytes();
-            before.extend_from_slice(&terrain_bytes(&program));
-            let mut after = bytemuck::bytes_of(&volume_constants).to_vec();
-            after.extend_from_slice(bytemuck::bytes_of(&WorldGpu::new(planet)));
-            PackFingerprint::start(before, program.tables.clone(), after)
-        };
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1226,7 +1154,7 @@ impl ChunkWorld {
         // A lazy pool starting small and doubling up to the capacity's limit,
         // no more than the world has.
         let pool_max = (self.capacity.footprints as u64)
-            .min(binding / (TILE_COLUMNS * 16))
+            .min(binding / (world_form.tile_columns() * 16))
             .min(binding / placement_stride.max(1))
             .min(footprints_of(&grid).max(1))
             .max(1) as usize;
@@ -1244,8 +1172,8 @@ impl ChunkWorld {
             .0,
         );
         let (brushes, brush_capacity) = brush_buffer(&device, &queue, &view.faces);
-        let (rows, variation, detail, shape) =
-            crate::engine::material_table(&planet.field().appearance());
+        let materials =
+            crate::engine::material_table(&planet.field().appearance(), &[], planet.shapes());
         let params = |label: &str| {
             buffer(
                 label,
@@ -1277,6 +1205,14 @@ impl ChunkWorld {
             + 8)
             * u64::from(crate::engine::node_words(&program))
             * 4;
+        let job_bytes = super::DETAIL_JOBS as u64 * world_form.job_words() * 4;
+        if job_bytes > self.cell_materials.size() {
+            self.cell_materials = buffer(
+                "chunk cell materials",
+                job_bytes,
+                wgpu::BufferUsages::STORAGE,
+            );
+        }
         if node_bytes > self.tile_node_data.size() {
             self.tile_node_data =
                 buffer("chunk tile nodes", node_bytes, wgpu::BufferUsages::STORAGE);
@@ -1297,12 +1233,10 @@ impl ChunkWorld {
             grid,
             bounds: crate::volume::bounding_radius(planet),
             face_cells: grid.cells() as u32,
-            exact_level: exact_level(&grid),
             ceiling: planet.outer_radius() - grid.radius() + CEILING_MARGIN,
             floor: planet.inner_radius() - grid.radius() - CEILING_MARGIN,
             rock: planet.rock_material() as u8,
             height_layers,
-            fingerprint,
             gen,
             world: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk world"),
@@ -1315,7 +1249,14 @@ impl ChunkWorld {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
             terrain_tables,
-            regions: crate::engine::RegionPool::new(&device, &program, REGION_CAPACITY),
+            regions: crate::engine::RegionPool::new(
+                &device,
+                &program,
+                program
+                    .regions
+                    .as_ref()
+                    .map_or(0, |r| REGION_BYTES / (4 * r.0.words().max(1))),
+            ),
             region_key_cache: Default::default(),
             volume_layer: planet.volumes().cloned(),
             volumes: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1325,14 +1266,11 @@ impl ChunkWorld {
             }),
             materials: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk materials"),
-                contents: bytemuck::bytes_of(&ChunkMaterials {
-                    rows,
-                    variation,
-                    detail,
-                    shape,
-                }),
+                contents: bytemuck::bytes_of(&*materials),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
+            shapes: planet.shapes().clone(),
+            textured: false,
             views: VolumeViews {
                 camera: params("chunk draw params"),
                 sun: params("chunk sun params"),
@@ -1341,7 +1279,7 @@ impl ChunkWorld {
             },
             tile_data: buffer(
                 "chunk footprint columns",
-                pool_size as u64 * TILE_COLUMNS * 16,
+                pool_size as u64 * world_form.tile_columns() * 16,
                 g,
             ),
             tile_cave_data: buffer(
@@ -1399,8 +1337,19 @@ impl ChunkWorld {
         VolumeId(index16)
     }
 
+    /// Whether something that names volume index `index` is still to come: a
+    /// plan or a readback of a volume removed since. Another volume does not
+    /// take the index before (it would take them for its own).
+    fn on_its_way(&self, index: u16) -> bool {
+        self.worker.plans(index)
+            || self.readbacks.iter().any(|r| {
+                r.footprints.iter().any(|fp| fp.volume == index)
+                    || r.chunks.iter().any(|(key, ..)| key.volume == index)
+            })
+    }
+
     /// Remove volume `id`: its chunks go back to the pool, its nodes leave
-    /// the cut, and what was kept of it is dropped.
+    /// the cut.
     pub fn remove_volume(&mut self, id: VolumeId) {
         let Some(vol) = self
             .volumes
@@ -1428,8 +1377,6 @@ impl ChunkWorld {
         // Its nodes leave the cut the next update.
         let drawn: Vec<NodeKey> = self.drawn_set.nodes_of(vol.index);
         self.removed_drawn.extend(drawn);
-        self.drop_kept_where(|k| k.volume == vol.index);
-        self.to_pack.retain(|k| k.volume != vol.index);
         if self.primary == Some(vol.index) {
             self.primary = self.volumes.iter().flatten().map(|v| v.index).next();
         }
@@ -1596,7 +1543,7 @@ mod ray_layout_tests {
 
     #[test]
     fn voxel_ray_kernels_match_hand_written_layouts() {
-        let source = super::draw_source(false, false);
+        let source = super::draw_source(Form::ALL[0], false);
         let draw = DrawLayouts::draw_entries();
         let rays = DrawLayouts::rays_entries();
         let occ = DrawLayouts::ray_occlusion_entries();
