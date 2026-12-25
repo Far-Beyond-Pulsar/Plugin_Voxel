@@ -3221,8 +3221,8 @@ fn sun_disc_sine() -> f32 {
 // and the surface's own slope up to 1.3 across the filter stays its own.
 const PAGE_WALK_TEXELS: f32 = 2.0;
 
-// The sun's turn (rad) past which the pages start a new epoch
-// (`sun_pages::TURN`, put in from Rust): how far a ray toward the turning
+// The most the sun may turn (rad) before the pages start a new epoch
+// (`sun_pages::MAX_TURN`, put in from Rust): how far a ray toward the turning
 // sun may be from the current epoch's, which then asks for its pages.
 const PAGE_TURN: f32 = PAGE_TURN_VALUE;
 
