@@ -216,10 +216,10 @@ pub struct LightingConfig {
     pub sky_range_cells: u32,
     /// Most frames the sky's samples accumulate (8 at least).
     pub sky_history_frames: u32,
-    /// How far the sun may turn (mrad) before the sun's occlusion pages are
+    /// How far the sun may turn (microradians) before the sun's occlusion pages are
     /// traced again (`sun_pages::TURN` by default, `sun_pages::MAX_TURN` at
     /// most).
-    pub sun_turn_mrad: f32,
+    pub sun_turn_urad: u32,
 }
 
 /// The number a dropdown of numbers holds (`settings::VOXELS`' choices are
@@ -237,7 +237,7 @@ impl Default for LightingConfig {
             sky_rays: 4,
             sky_range_cells: 48,
             sky_history_frames: 64,
-            sun_turn_mrad: (sun_pages::TURN * 1e3) as f32,
+            sun_turn_urad: (sun_pages::TURN * 1e6) as u32,
         }
     }
 }
@@ -251,7 +251,7 @@ impl LightingConfig {
             sky_rays: chosen(settings, "sky_rays") as u32,
             sky_range_cells: n("sky_range_cells"),
             sky_history_frames: n("sky_history_frames"),
-            sun_turn_mrad: settings.number("sun_turn_mrad") as f32,
+            sun_turn_urad: (settings.number("sun_turn_mrad") * 1e3) as u32,
         }
     }
 
@@ -6128,7 +6128,7 @@ impl ChunkWorld {
             frame,
             eye,
             sun: toward,
-            turn: f64::from(self.lighting.sun_turn_mrad) * 1e-3,
+            turn: f64::from(self.lighting.sun_turn_urad) * 1e-6,
             volumes: self
                 .volumes
                 .iter()
