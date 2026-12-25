@@ -21,7 +21,8 @@ use helio_frame_api::{FrameNode, Phase, Slot};
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
 use crate::chunks::{
     pass::{
-        CapturePorts, ChunkNode, ChunkNodePorts, ChunkPass, FeedbackPorts, VoxelCapturePass, VoxelFeedbackPass,
+        CapturePorts, ChunkNode, ChunkNodePorts, ChunkPass, FeedbackPorts, VoxelCapturePass,
+        VoxelFeedbackPass,
     },
     Capacity, LightingConfig, ResidencyConfig,
 };

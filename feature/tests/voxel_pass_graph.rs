@@ -124,7 +124,9 @@ impl helio_core::RenderPass for FinalResourceConsumer {
         self.expected = size.internal;
     }
     fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        let texture = ctx.texture(self.io.color).expect("the frame's scene colour");
+        let texture = ctx
+            .texture(self.io.color)
+            .expect("the frame's scene colour");
         let extent = [texture.width(), texture.height()];
         assert_eq!(extent, self.expected);
         self.observed.lock().unwrap().push(extent);
@@ -1200,11 +1202,22 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     let started = std::time::Instant::now();
     while started.elapsed().as_secs() < 300 {
         editor.render(&camera);
-        if editor.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled() {
+        if editor
+            .renderer
+            .offered(VOXEL_CHUNKS)
+            .unwrap()
+            .lock()
+            .settled()
+        {
             break;
         }
     }
-    assert!(editor.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled());
+    assert!(editor
+        .renderer
+        .offered(VOXEL_CHUNKS)
+        .unwrap()
+        .lock()
+        .settled());
     for _ in 0..16 {
         editor.render(&camera);
     }
@@ -1212,7 +1225,8 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     let chunks = editor
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .stats()
         .resident_chunks;
     let mean = |pixels: &[[u8; 4]], channel| {
@@ -1244,7 +1258,8 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
         editor
             .renderer
             .offered(VOXEL_CHUNKS)
-            .unwrap().lock()
+            .unwrap()
+            .lock()
             .stats()
             .resident_chunks,
         chunks
@@ -1277,17 +1292,11 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
         editor.renderer.renderer_config().tsr_quality,
         Some(helio_pass_tsr::TsrQuality::Quality)
     );
-    assert!(editor
-        .renderer
-        .offered(helio_pass_tsr::CONTROL)
-        .is_some());
+    assert!(editor.renderer.offered(helio_pass_tsr::CONTROL).is_some());
     editor.renderer.set_tsr_quality(None);
     editor.render(&camera);
     assert_eq!(editor.renderer.renderer_config().tsr_quality, None);
-    assert!(editor
-        .renderer
-        .offered(helio_pass_tsr::CONTROL)
-        .is_none());
+    assert!(editor.renderer.offered(helio_pass_tsr::CONTROL).is_none());
 }
 
 /// Terrain under an atmosphere, from standing height to high above it, under
@@ -1346,7 +1355,12 @@ fn terrain_under_an_atmosphere_is_lit_at_every_height() {
             let started = std::time::Instant::now();
             loop {
                 editor.render(&camera);
-                let settled = editor.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled();
+                let settled = editor
+                    .renderer
+                    .offered(VOXEL_CHUNKS)
+                    .unwrap()
+                    .lock()
+                    .settled();
                 if settled || started.elapsed().as_secs() > 120 {
                     break;
                 }
@@ -1398,7 +1412,8 @@ fn the_sky_rays_reach_follows_the_indirect_diffuse() {
             editor
                 .renderer
                 .offered(VOXEL_CHUNKS)
-                .unwrap().lock()
+                .unwrap()
+                .lock()
                 .sky_reach(),
         )
     };

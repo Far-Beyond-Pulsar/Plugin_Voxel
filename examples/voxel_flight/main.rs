@@ -62,8 +62,8 @@ use helio::{
 };
 use helio_components::WorldRows;
 use helio_light_host::LightComponent;
-use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_foliage_place::FOLIAGE_PLACE;
+use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_voxel_planet::chunks::pass::{ChunkPass, VOXEL_CHUNKS};
 use helio_pass_voxel_planet::chunks::VolumeId;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VolumeFrame, VolumeRequests, VOXEL_FRAME};
@@ -699,7 +699,8 @@ fn volumes_tour(flight: &mut Flight, ground: DVec3, heading: f64, seed: u64) {
     let timings = flight
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .take_timings();
     let p50 = |f: fn(&helio_pass_voxel_planet::chunks::FrameTimings) -> f64| {
         percentile(&timings.iter().map(f).collect::<Vec<_>>(), 0.5)
@@ -1795,7 +1796,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
     let timings = flight
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .take_timings();
     let draw: Vec<f64> = timings.iter().map(|t| t.draw).collect();
     let shade: Vec<f64> = timings.iter().map(|t| t.shade).collect();
@@ -2073,7 +2075,8 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
     flight
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .take_timings();
     // Counting builds: the flight's rays only, not the load's.
     if let Some(chunks) = flight.renderer.offered(VOXEL_CHUNKS) {

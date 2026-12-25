@@ -93,9 +93,7 @@ impl RenderPass for BodiesPass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let mut shared = self.shared.lock();
         let shared = &mut *shared;
-        let frame = ctx
-            .try_value(self.io.bodies)
-            .filter(|f| !f.is_empty());
+        let frame = ctx.try_value(self.io.bodies).filter(|f| !f.is_empty());
         let Some(frame) = frame else {
             shared.clear();
             return Ok(());
@@ -218,8 +216,8 @@ impl BodyRayPass {
         };
         let mut io = Io::default();
         let ports = stream.declare_tracer(&mut io);
-        let scene = matches!(program, Program::SurfaceFull)
-            .then(|| SceneMaterialPorts::declare(&mut io));
+        let scene =
+            matches!(program, Program::SurfaceFull).then(|| SceneMaterialPorts::declare(&mut io));
         Self {
             answers,
             program,

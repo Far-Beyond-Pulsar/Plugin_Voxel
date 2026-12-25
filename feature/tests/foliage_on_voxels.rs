@@ -11,9 +11,8 @@ use helio::{
 };
 use helio_pass_foliage_place::host_rows::FoliageTypeComponent;
 use helio_pass_foliage_place::{
-    FOLIAGE_PLACE,
     pack_kind_and_flags, unpack_blade, FoliageKind, FoliagePlacePass, GpuBladeInstance,
-    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState,
+    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState, FOLIAGE_PLACE,
 };
 use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
@@ -212,7 +211,13 @@ impl Harness {
     /// generate: the wait is by that signal, never a count of frames.
     fn settle(&mut self, planet: &Arc<Planet>, eye: DVec3, forward: DVec3, extra: usize) {
         let started = std::time::Instant::now();
-        while !self.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled() {
+        while !self
+            .renderer
+            .offered(VOXEL_CHUNKS)
+            .unwrap()
+            .lock()
+            .settled()
+        {
             assert!(
                 started.elapsed().as_secs() < 900,
                 "the planet pass never settled"
@@ -479,7 +484,8 @@ fn foliage_grows_on_the_voxel_ground() {
         let link = h
             .renderer
             .offered(VOXEL_CHUNKS)
-            .unwrap().lock()
+            .unwrap()
+            .lock()
             .foliage_ground();
         link.push_changes([[eye - DVec3::splat(30.0), eye + DVec3::splat(30.0)]]);
     }
