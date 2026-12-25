@@ -9,8 +9,8 @@ inside one chunk ([`docs/chunk-octree.md`](docs/chunk-octree.md)).
 
 This document maps the system for people who will work on it: what each part
 does, which invariants hold it together, how to measure it and how to extend
-it. The Pulsar editor integration is documented in Pulsar-Native's
-`docs/voxel-system.md`.
+it. The components, the editor's tools, scripting and saving are in
+[`docs/voxel-system.md`](../docs/voxel-system.md).
 
 ## Contents
 
@@ -50,7 +50,7 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/grid.rs` | The canonical grid: equal-angle cube sphere (or plane), cells, levels, faces, exact cell walking maths. |
 | `../world/src/noise.rs`, `../world/shaders/noise.wgsl`, `shaders/wide64.wgsl` | Bit-exact integer noise (Q16 and fine Q24), with hardware 64-bit products where the device has them. The only noise terrain may use. |
 | `../world/src/terrain.rs` | Pluggable generators: `TerrainGenerator` -> `TerrainField` (CPU) + `TerrainProgram` (WGSL), and the program contract (module docs). Registry, material ids, `check_field`. |
-| `../world/src/layers.rs` | The built-in generator `helio.terrain`: ordered layer stacks (`TerrainLayers`), presets (Earth, moon, desert, flat), validation and compilation. |
+| `../world/src/layers.rs` | The built-in generator `helio.terrain`: ordered layer stacks (`TerrainLayers`), presets (`TerrainLayers::PRESETS`: Earth, moon, desert, volcanic, ice, red desert, islands, flat), validation and compilation. |
 | `../world/src/landform.rs`, `../world/shaders/landform.wgsl`, `../world/src/ridge_envelope.rs` | The stack interpreter (CPU and WGSL): the two-rate column ([`helio-voxel-world/docs/two-rate-field.md`](../world/docs/two-rate-field.md)), octaves, layer composition, craters, erosion and material styles; coarse levels' ridge means. |
 | `../world/src/planet_maps.rs`, `../world/shaders/planet_maps.wgsl` | Planet maps ([`helio-voxel-world/docs/planet-maps.md`](../world/docs/planet-maps.md)): climate and worn ground baked once per world; climate lookups (CPU and WGSL). |
 | `../world/src/relief.rs`, `../world/shaders/relief.wgsl` | Relief ([`helio-voxel-world/docs/relief.md`](../world/docs/relief.md)): the ground as rivers wear it, tile by tile down to fifty metres; its lookups (CPU and WGSL). |
@@ -62,17 +62,18 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/edit_store.rs` | Baked edits: what sealed brushes did to each cell, in sparse 8³ bricks with majority-built coarser levels. |
 | `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `smooth_normal`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
 | `../world/src/fingerprint.rs` | Fingerprints of a recipe and of a grid. A world is saved as its edits: the ordered journal (`helio_voxel_data::VoxelEditJournal`), in a file beside the level that saves only add to (`helio_voxel_data::edit_file`); `Planet::apply_all` bakes a loaded list, each brick once. |
-| `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, the draw (seed raster, trace, sun and sky light, gbuffer publish), picks, timings. |
+| `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, the draw (seed raster, trace, sky occlusion, gbuffer publish), picks, timings. |
 | `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Empty, Solid) from its footprint's ranges and the edits over it. |
 | `src/chunks/residency.rs` | The planner (on a worker thread): which nodes are drawn, generated next and released for a moving eye: one error rule, one budget. |
 | `src/chunks/drawn.rs` | The drawn cut: drawn nodes, their ancestors' content boxes and level fades, uploaded as the changes of each frame. |
-| `src/chunks/pass.rs` | `ChunkPass`, the render-graph pass hosts add: reads a `PlanetFrame`, writes Helio's gbuffer and `directional_visibility`; `VoxelCapturePass` (secondary views); `VoxelFeedbackPass` (the terrain's texture demand, [Texture feedback](#texture-feedback)). |
+| `src/chunks/pass.rs` | `ChunkPass`, the render-graph pass hosts add: reads a `PlanetFrame`, writes Helio's gbuffer; `VoxelCapturePass` (secondary views); `VoxelFeedbackPass` (the terrain's texture demand, [Texture feedback](#texture-feedback)). |
+| `src/chunks/sun_pages.rs` | The sun's occlusion pages (`helio_light_api::sun_occlusion`): which are resident, which to trace next. |
 | `src/chunks/rays.rs` | The terrain as a tracer of Helio's ray streams (`helio_frame_api::rays::stream`): the cut each draw leaves for them, the passes a consumer's node gets, their kernels ([Ray streams](docs/chunk-octree.md#ray-streams)). |
 | `src/chunks/scene.rs`, `shaders/scene_materials.wgsl` | Voxel materials drawn with the host's scene materials (Helio material rows and textures for each material's top, side and bottom faces), on devices with texture binding arrays. The same file notes which mip of each of those textures the terrain on screen reads (`voxel_scene_demand`, run by `scene_demand` in `chunk_draw.wgsl`, [Texture feedback](#texture-feedback)). |
 | `src/engine.rs` | What hosts share with the pass (`PlanetFrame`, picks, appearance) and the terrain half of the shaders (`terrain_source`), checked by `verify_field`. |
 | `src/region_makers.rs` | The threads that make a program's regions off the frame, one set for all worlds: ground waits for its regions, so they never wait behind other work of the process. |
 | `shaders/chunk_generate.wgsl` | Footprint columns (two-rate nodes, material slopes, cave primitives, volume extents, feature placements), chunk columns (field, cliff shapes and caves, features, edits, materials), 64-tree build, eviction. |
-| `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, sun and local light shadows, sky visibility, appearance, gbuffer publish, and ray streams' traces and surfaces. |
+| `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, shading normals, sky visibility and its denoiser, appearance, gbuffer publish, and ray streams' traces and surfaces. |
 | `shaders/chunk_table.wgsl` | Scatters a frame's chunk-table changes. |
 | `tests/chunks.rs` | GPU correctness against the CPU planet (see [Tests](#tests)). |
 | `tests/wide_products.rs`, `../world/tests/bake_cost.rs` | Hardware and limb wide products agree; what baking a brush costs as the history grows (a report). |
@@ -242,16 +243,12 @@ frame of `ChunkPass`:
    inside a chunk the 64-tree, between chunks the drawn node over each
    point (`place_at`): a chunk, rock, or air grown to the largest empty
    slab of its ancestors' boxes; across faces the neighbour's frame.
-4. **Light.** Sun shadows are walks toward the sun from quarter-resolution
-   samples with a compacted fallback for hits no sample serves; local
-   lights' shadows are walks to each light of a pixel's light tile, shared
-   the same way; sky visibility is four short rays per 4x4 block, cast only
-   where the frame's indirect diffuse does not resolve occlusion at the
-   pixel. All use the same walk. A denoiser accumulates each term along the hits' motion
-   (reprojected, rejected across disocclusions, clamped to the frame's
-   samples, restarted where it lags) and filters it by its variance
-   within a surface: `directional_visibility`, the gbuffer's sky and
-   `local_visibility` (a value a tracked light).
+4. **Light.** The terrain shades no direct light: the frame's direct pass
+   does, and the terrain answers its occlusion rays (6), the sun's from its
+   occlusion pages. What the draw adds is each hit's shading normal and its
+   near sky occlusion: four short rays per 4x4 block, denoised along the
+   hits' motion, cast only where the frame's indirect diffuse does not
+   resolve occlusion at the pixel.
 5. **Publish.** Material colour (patches, pigment, edge darkening), corner
    AO and the shading normal go to Helio's gbuffer; Helio's deferred
    lighting, atmosphere and TSR do the rest.
@@ -312,9 +309,9 @@ a memory limit changed.
 
 | Page | Read into | Takes effect |
 |---|---|---|
-| Detail, Motion, Streaming, Generation | `chunks::ResidencyConfig` | the next plan |
+| Detail, Motion, Generation | `chunks::ResidencyConfig` | the next plan |
 | Memory | `chunks::Capacity` | a new world: its volumes are added again from the published frame, so edits are kept; chunks regenerate |
-| Lighting, Debug | `chunks::LightingConfig`, given to `chunk_draw.wgsl` as `DrawParams::lighting` and `lights` (Reference Shadows: `ChunkWorld::set_steady_shadows`) | the next frame |
+| Lighting | `chunks::LightingConfig` (sky rays, their reach and history, the sun's turn that retraces its pages), given to `chunk_draw.wgsl` as `DrawParams::lighting` | the next frame |
 
 The defaults are each type's `Default`. Two tests keep the description honest:
 the defaults resolve to those values, and changing any one setting changes
@@ -340,7 +337,7 @@ cargo run -p helio-voxel-examples --release --bin voxel_flight -- OUT [W H [nati
 | `HELIO_VOXEL_CHUNKS_PROBE=x,y;...`, `HELIO_VOXEL_PICKS=x,y;...` | Pixels' drawn hits (or picks) against CPU ray casts. |
 | `HELIO_VOXEL_CHUNKS_COUNT=1` (with `HELIO_VOXEL_CHUNKS_HEAT=1`, `HELIO_VOXEL_CHUNKS_PNG=<path>`) | A counting build: steps, boxes and hits per pixel (`CHUNKCOUNT`); with `HEAT` the colour target shows each pixel's primary steps (red to 64, yellow to 128, white to 192). |
 | `HELIO_VOXEL_FLIGHT_STRESS=cruise\|descent\|glide\|...` | Real-time flights through the renderer; after the flight each sample is settled and compared: `CHUNKGATE` is the share of 8x8 blocks the flown frame differs in from the settled one past two settled captures' noise (the refinement gate; `HELIO_VOXEL_FLIGHT_GATE=<mode>:<n>` reruns it over saved captures). |
-| `HELIO_VOXEL_CHUNKS_BUDGET`, `HELIO_VOXEL_CHUNKS_GENERATE_MS`, `HELIO_VOXEL_LOD_PIXELS`, `HELIO_VOXEL_CHUNKS_SLOTS` | Footprints a frame, GPU generation a frame, cells per pixel of the cut, chunk slots. |
+| `HELIO_VOXEL_CHUNKS_BUDGET`, `HELIO_VOXEL_CHUNKS_GENERATE_MS`, `HELIO_VOXEL_LOD_PIXELS` | Footprints a frame, GPU generation a frame, pixels a cell of the cut may cover. |
 
 Measuring pitfalls: the GPU's clock drops whenever it idles (synchronous
 readbacks, frames waited for one by one), so compare interleaved A/B runs and
@@ -350,9 +347,8 @@ GPU.
 ## Tests
 
 `cargo test --release -p helio-pass-voxel-planet -- --test-threads=1` (CPU
-unit tests, `tests/chunks.rs`, `tests/wide_products.rs`) and
-`cargo test --release -p helio-presets --test voxel_pass_graph --
---test-threads=1` (the pass inside the deferred graph).
+unit tests and `tests/`: `chunks.rs`, `wide_products.rs`, and
+`voxel_pass_graph.rs`, the pass inside the deferred graph).
 
 - Field: `terrain_programs_are_bit_identical_to_cpu` (every generator and
   shape), the field's own unit tests (no steps between columns, bounds,
@@ -428,7 +424,7 @@ its output (saved edits record it). Add a test calling
 `engine::verify_field` for every shape and `terrain::check_field`.
 
 **Materials.** Drawing knows a material only through its
-`MaterialAppearance` (32 per world): colour and roughness, optional
+`MaterialAppearance` (128 per world): colour and roughness, optional
 world-space patch colours, a lip material, flecks and the host a speck
 blends into. No material id is special to the renderer. A stack picks
 materials by style, or by up to 16 ordered `MaterialRule`s (height, slope,
@@ -492,13 +488,31 @@ frames kept their pace while pipelines compiled (the longest 12 to 25 ms).
 What is left is known and not this crate's alone:
 
 - The longest kernel bounds a cold start (12.4 s on Earth).
-- In the editor every compile bundle is a long task, and the task queue has
-  two long-task workers (`editor_task_queue`'s `DEFAULT_DEDICATED_WORKERS`):
-  the voxel bundles wait behind every other feature's, and other long tasks
-  behind them. More workers, or compile jobs on a pool of their own, is the
-  host's to decide.
+- In the editor every compile bundle is a long task, so the voxel bundles
+  share the task queue's long workers with every other feature's (a quarter
+  of the cores, 2 to 8: `default_worker_counts` in `editor_task_queue`; two
+  on every machine when the times below were taken).
 
 ### In the editor (measured 2026-11-25)
+
+**The newest numbers**, taken after the table below: the voxel node calls
+`ChunkPass::precompile` while the graph builds (`helio_core::BuildHints` gives
+it the published frame), so the draw, generation and ray bundles compile in the
+build's first half second beside the graph's own pipelines, not when the first
+frame finds the volume; a rebuild's pass inherits the running world and starts
+nothing. Direct3D 12, the Earth project: first chunk 21.4 and 22.4 s before,
+10.8 to 11.5 s after; settled 23.4 and 24.9 s, then 13.3 to 13.5 s. What bounds
+it now is the generation bundle's longest kernel
+(`feature_block_candidates_main`, 6 s of DXC by itself; `tile_caves_main` 4.3,
+`tile_columns_main` 3.8, `tile_slope_heights_main` 3.2).
+
+**Measure it again** without a profiler: run the editor with
+`PULSAR_VOXEL_STATS=1` and read `engine.log` for the `Compile voxel ...` tasks
+(queued, started, finished), `VOXEL_WORLD`, the first `VOXEL_STATS` line with
+`drawn_chunks` and the first with `settled=true`, and the `Slow UI work` tasks
+for UI-thread holds. The pipelines alone: `tests/scene_pipelines.rs`.
+
+The round before, which made a bundle's pipelines compile side by side:
 
 The editor itself, release, with the voxel plugin as its own library, opening
 a project whose level is an Earth-sized voxel planet (the task queue's own
@@ -527,11 +541,8 @@ takes the volume (not voxel work); then the draw bundle (2.8 s) and the
 generation bundle (5.7 s) one after the other on one long-task worker, as the
 other is held for 12.5 s by "Rebuild render pipeline
 plugins/Default Pipelines/default/Deferred.rendergraph"; then 2 s of
-generation. Two things would take most of the 9 s off, neither in this
-plugin: a third long-task worker (or compiles on a pool of their own), and
-starting the voxel bundles when the world is built (3.5 s) rather than when
-the pass first sees it, which needs a device handed to the plugin before the
-renderer is up.
+generation. Both have changed since: the task queue has more long workers, and
+the bundles start while the graph builds (the newest numbers above).
 
 The 3.1 s and 0.75 s main-thread stalls seen in earlier recordings were
 inside `ui_core::app::nav_sidebar::NavSidebar`'s render while "Helio: rebuild
@@ -603,19 +614,20 @@ evaluation.
 
 ### Open, with numbers
 
-- A cold start is bounded by a bundle's longest kernel and by the host's two
-  long-task workers (see "In the editor").
+- A cold start is bounded by a bundle's longest kernel (see "In the editor").
 - `Planet::raycast` and the other direct queries still walk on the calling
   thread when a ray leaves the resident bricks (a 100 m ray over new ground
   10 ms): `raycast_distance` cannot give half an answer, so long rays are
   `cast_ray`'s.
+- What edits left of the ground (`EditStore`) stays in memory: it
+  never moves an unused brick out and has no disk tier.
 - The component's edit journal holds every edit in memory (about 80 bytes
   each): 100,000 are 8 MB.
 - The packaged game's load-in is not measured (see "In the editor").
 
 ## Texture feedback
 
-Texture streaming (`.agents/TEXTURE_STREAMING_PLAN.md`) needs to know which mip
+Texture streaming (Pulsar-Native's `.agents/TEXTURE_STREAMING.md`) needs to know which mip
 of each texture the frame reads. The terrain reads the materials' texture table
 itself (`scene_materials.wgsl`, not Helio's `sample_texture`), so a texture only
 the terrain shows would look unseen and never be made finer. The terrain notes
@@ -625,7 +637,7 @@ smallest design that fits a ray-traced terrain:
 - **A feedback node.** `helio.pass.voxel_feedback` ("Feedback: Voxel Textures",
   `Slot::Feedback`, order 30) builds `VoxelFeedbackPass` in the primary view,
   with `VoxelSettings`. It draws nothing and owns nothing: it reads the primary
-  graph's `ChunkWorld` from the frame (`VOXEL_WORLD_RESOURCE`, as the capture
+  graph's `ChunkWorld` from the frame (`VOXEL_WORLD`, as the capture
   views do) and the materials' texture-demand buffer from the table, and
   records `ChunkWorld::record_scene_demand`.
 - **A compute entry, not a re-draw.** The shading pass (`publish`) never
