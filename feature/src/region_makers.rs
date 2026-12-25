@@ -16,7 +16,7 @@
 use crate::terrain::Regions;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Frames a region stays wanted without being asked for again: who waits for
 /// one asks every frame, and a frame that asks for less (its plan is being
@@ -151,6 +151,17 @@ impl Makers {
         self.queues.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// For a frame: `None` while a maker has them. One that stands back for
+    /// others may not run for seconds on a full processor, and what it holds
+    /// then would hold up the frame.
+    fn queues_at_once(&self) -> Option<MutexGuard<'_, Queues>> {
+        match self.queues.try_lock() {
+            Ok(queues) => Some(queues),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn job(&self) -> Job {
         let mut queues = self.queues();
         loop {
@@ -180,11 +191,14 @@ impl Wanted {
         Self { id }
     }
 
-    /// What this frame waits for, the first first.
+    /// What this frame waits for, the first first. Never waits for a maker:
+    /// the next frame asks again.
     pub(crate) fn ask(&self, keys: Vec<[u32; 2]>) {
         let waiting = !keys.is_empty();
         let old = {
-            let mut queues = MAKERS.queues();
+            let Some(mut queues) = MAKERS.queues_at_once() else {
+                return;
+            };
             queues.of(self.id).expect("a pool's queue").ask(keys)
         };
         // (Freed with the lock given back.)
@@ -194,9 +208,12 @@ impl Wanted {
         }
     }
 
-    /// What was made since the last call.
+    /// What was made since the last call (nothing yet while a maker has the
+    /// queues: it is there for the next).
     pub(crate) fn made(&self) -> Made {
-        let mut queues = MAKERS.queues();
+        let Some(mut queues) = MAKERS.queues_at_once() else {
+            return Vec::new();
+        };
         let queue = queues.of(self.id).expect("a pool's queue");
         std::mem::take(&mut queue.made)
     }
@@ -294,20 +311,39 @@ mod tests {
             holding.recv().unwrap();
         }
         let wanted = Wanted::new(Regions(Arc::new(Ramp)), 4);
-        wanted.ask(keys(0..100));
         let started = Instant::now();
-        let mut made = Vec::new();
+        let mut made = FxHashMap::default();
         while made.len() < 100 {
             assert!(started.elapsed() < Duration::from_secs(30), "still waiting");
+            // As frames do: what is not there yet is asked for again.
+            let missing = keys(0..100).into_iter().filter(|k| !made.contains_key(k));
+            wanted.ask(missing.collect());
             std::thread::sleep(Duration::from_millis(1));
             made.extend(wanted.made());
         }
         drop(closed);
-        made.sort_unstable();
-        for (key, (at, words)) in made.into_iter().enumerate() {
-            let key = key as u32;
-            assert_eq!((at, words), ([key, 0], vec![key, key + 1, key + 2, 0]));
+        for ([key, _], words) in made {
+            assert_eq!(words, [key, key + 1, key + 2, 0]);
         }
+    }
+
+    /// A maker that got the queues and then no turn on a full processor does
+    /// not hold up a frame.
+    #[test]
+    fn a_frame_does_not_wait_for_a_maker() {
+        let wanted = Wanted::new(Regions(Arc::new(Ramp)), 4);
+        let (held, holding) = mpsc::channel();
+        let (done, finished) = mpsc::channel::<()>();
+        let maker = std::thread::spawn(move || {
+            let _queues = MAKERS.queues();
+            held.send(()).unwrap();
+            finished.recv().unwrap();
+        });
+        holding.recv().unwrap();
+        wanted.ask(keys(0..1));
+        assert!(wanted.made().is_empty());
+        done.send(()).unwrap();
+        maker.join().unwrap();
     }
 
     fn queue(id: u64) -> Queue {
