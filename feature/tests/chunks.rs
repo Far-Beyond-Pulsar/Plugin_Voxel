@@ -5,7 +5,9 @@
 mod common;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
-use helio_pass_voxel_planet::chunks::{residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId};
+use helio_pass_voxel_planet::chunks::{
+    pass, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+};
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
@@ -133,6 +135,9 @@ struct World {
     jitter: Option<u64>,
     /// The last frame's view-projection and jitter (NDC).
     last: Option<(Mat4, glam::Vec2)>,
+    /// Milliseconds the last frame took: its update, its draw recorded, its
+    /// submit, and the wait for the graphics card.
+    spent: [f64; 4],
 }
 
 impl World {
@@ -154,6 +159,7 @@ impl World {
             sun_occlusion: false,
             jitter: None,
             last: None,
+            spent: [0.0; 4],
         }
     }
 
@@ -214,6 +220,13 @@ impl World {
         };
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
+        let mut clock = std::time::Instant::now();
+        let mut lap = || {
+            (std::mem::replace(&mut clock, std::time::Instant::now()))
+                .elapsed()
+                .as_secs_f64()
+                * 1e3
+        };
         let stats = self.chunks.update(
             &mut recorder,
             view.eye,
@@ -222,6 +235,7 @@ impl World {
             self.frame,
             config,
         );
+        let update = lap();
         // As the pass: the sun's occlusion before the draw.
         if self.sun_occlusion {
             self.chunks
@@ -246,11 +260,14 @@ impl World {
             picks.waiting.drain(..taken);
         }
         drop(recorder);
+        let draw = lap();
         gpu.queue.submit([encoder.finish()]);
         self.chunks.submitted();
+        let submit = lap();
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+        self.spent = [update, draw, submit, lap()];
         self.frame += 1;
         stats
     }
@@ -726,9 +743,9 @@ fn find_cave(planet: &Planet) -> Option<(DVec3, Vec3)> {
 /// [`matches`] for an eye in a cave, printing what each side has there on
 /// a mismatch: the CPU's cells and primitives over the eye's column, the
 /// GPU's resident chunks over it.
-fn cave_matches(gpu: &Gpu, planet: &Planet, eye: DVec3, forward: Vec3) {
+fn cave_matches(gpu: &Gpu, planet: &Planet, eye: DVec3, forward: Vec3, capacity: Capacity) {
     let view = View::new(eye, forward, [320, 180]);
-    let mut world = World::new(gpu, planet);
+    let mut world = World::with_capacity(gpu, planet, capacity);
     let (compared, mismatched) = compare(gpu, &mut world, planet, &view);
     if mismatched * 1000 > compared {
         let (cell, _) = planet.grid().locate(eye);
@@ -765,7 +782,7 @@ fn cave_view_matches_canonical_cpu_ray_casts() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
     let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
-    cave_matches(&gpu, &planet, eye, forward);
+    cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
 /// Caves 600 m deep: networks far under the ground.
@@ -782,7 +799,13 @@ fn deep_cave_view_matches_canonical_cpu_ray_casts() {
     })
     .unwrap();
     let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
-    cave_matches(&gpu, &planet, eye, forward);
+    // The view wants more chunks than TEST_CAPACITY holds, whose scale (3)
+    // then lets cells in the compared range be coarser than level 0.
+    let capacity = Capacity {
+        chunks: 49152,
+        ..TEST_CAPACITY
+    };
+    cave_matches(&gpu, &planet, eye, forward, capacity);
 }
 
 /// Lava tubes on the Moon: wide flat-floored passages under the regolith.
@@ -796,7 +819,7 @@ fn lava_tube_view_matches_canonical_cpu_ray_casts() {
     })
     .unwrap();
     let (eye, forward) = find_cave(&planet).expect("a lava tube near the test sites");
-    cave_matches(&gpu, &planet, eye, forward);
+    cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
 /// An eye over a cliff shape, looking up the slope: a column whose cells
@@ -8003,6 +8026,76 @@ fn pixels_off_the_terrain_read_the_finest_pages() {
     );
 }
 
+/// Near pixels' rays toward the sun walk their first metres and take the sun's
+/// pages past that (chunk_draw.wgsl `banded_occlusion`), and answer as rays
+/// that walk all the way do: from a forest's ground, with a solid roof 20 m up
+/// toward the sun, under the Sun's disc, sixteen rays a point toward points of
+/// the disc. The light of all of them differs by a hundredth at most, and that
+/// of a point's sixteen by a quarter at most in 97 of a hundred points: the
+/// penumbra is the walked one's. The walked answers are the same rays', before
+/// anything asked for their pages.
+#[test]
+fn near_sun_rays_take_the_pages_past_their_first_metres() {
+    const RAYS: usize = 16;
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.0046, true);
+    let sun = epoch_sun(&world);
+    let mut next = units(0x3c6e_f372_fe94_f82b);
+    let rays: Vec<SceneRay> = ground
+        .iter()
+        .flat_map(|&g| std::iter::repeat_n(g, RAYS))
+        .map(|(p, n)| leaving(eye, p, n, (sun + next() * 0.0045).normalize(), 0.01))
+        .collect();
+    let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+    let trace = |world: &World| {
+        let class = RayClass::Occlusion;
+        common::trace_stream(gpu, &world.chunks, class, eye, &rays, Some(&asked), 0).0
+    };
+    let walked = trace(&world);
+    for _ in 0..24 {
+        trace(&world);
+        world.frame(gpu, &planet, &view, None);
+    }
+    world.settle_sun_pages(gpu, &planet, &view);
+    let paged = trace(&world);
+    let answered = |hits: &[SceneHit]| {
+        hits.iter()
+            .filter(|h| h.t > 0.0 || h.far_answered())
+            .count()
+    };
+    let light = |h: &SceneHit| if h.t > 0.0 { 0.0 } else { h.through()[0] };
+    // Met past where the walk ends now, and how far: a page holds what stands
+    // nearest the sun (a roof's top), the walk what it meets first (its foot).
+    let far: Vec<(f32, f32)> = walked
+        .iter()
+        .zip(&paged)
+        .filter(|(a, b)| a.t > 7.0 && b.t > 0.0)
+        .map(|(a, b)| (a.t, b.t))
+        .collect();
+    let near = far.iter().filter(|(a, b)| *b >= 0.9 * a).count();
+    let far = far.len();
+    let mean = |hits: &[SceneHit]| hits.iter().map(light).sum::<f32>() / hits.len() as f32;
+    let (mut close, mut soft) = (0, 0);
+    for (a, b) in walked.chunks(RAYS).zip(paged.chunks(RAYS)) {
+        let (a, b) = (mean(a), mean(b));
+        close += usize::from((a - b).abs() <= 0.25);
+        soft += usize::from(a > 0.0 && a < 1.0);
+    }
+    let points = ground.len();
+    eprintln!(
+        "{points} points, {soft} partly lit: walked {:.4}, by the pages {:.4}; {close} within a quarter; {} of {} rays answered; {far} met past 7 m, {near} of them as far or farther",
+        mean(&walked),
+        mean(&paged),
+        answered(&paged),
+        rays.len(),
+    );
+    assert!(soft > 50 && far > 10_000, "{soft} soft points, {far} rays");
+    assert!(near * 10 >= far * 9, "{near} of {far} nearer than walked");
+    assert!(answered(&paged) * 10 >= rays.len() * 9);
+    assert!((mean(&walked) - mean(&paged)).abs() <= 0.01);
+    assert!(close * 100 >= points * 97, "{close} of {points}");
+}
+
 /// What a world costs from nothing to its settled view, as a host that has
 /// just opened a level pays it (Earth with its features, the engine's
 /// capacity and residency settings, 1280x720 from the ground): making the
@@ -8042,6 +8135,7 @@ fn load_in_from_a_new_world() {
         sun_occlusion: false,
         jitter: None,
         last: None,
+        spent: [0.0; 4],
     };
     let (mut waiting_frames, mut longest_waiting) = (0u64, 0.0f64);
     let (mut ready, mut first, mut longest, mut cpu) = (None, None, (0.0f64, 0u64), 0.0f64);
@@ -8097,6 +8191,145 @@ fn load_in_from_a_new_world() {
         "LOADIN while the pipelines compiled: {waiting_frames} frames, the longest {longest_waiting:.1} ms"
     );
     eprintln!("LOADIN chunks resident by time (ms, chunks): {generated:?}");
+}
+
+/// How long coarse blocks stay after a fast flight elsewhere: from the
+/// ground up to 130 km in two seconds, over by 300 km in two, down to the
+/// ground in three, by the clock (what a frame costs is part of it). Prints,
+/// for each quarter second, the longest frame and its parts, how old the plan
+/// was and the share of the nodes in view that were coarser than wanted; and
+/// when the last of them went after the landing. A measurement: `--ignored
+/// --nocapture coarse_ground`.
+#[test]
+#[ignore]
+fn coarse_ground_after_a_fast_flight() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        terrain: helio_pass_voxel_planet::layers::TerrainLayers::earth().source(7),
+        features: helio_pass_voxel_planet::feature_recipe::FeatureRecipe::earth().grow(0.1, 7),
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
+    let size = [1280, 720];
+    let from = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+    let start = from.eye.normalize();
+    let side = start.any_orthonormal_vector();
+    let angle = 300_000.0 / from.eye.length();
+    let (over_ground, top) = (2.0, 130_000.0f64);
+    // The ground's height along the way, asked before the flight: a point
+    // nobody was near makes its regions first, far longer than a frame.
+    let up_at = |across: f64| start * (angle * across).cos() + side * (angle * across).sin();
+    let steps = 64usize;
+    let ground: Vec<f64> = (0..=steps)
+        .map(|i| {
+            let up = up_at(i as f64 / steps as f64);
+            planet.surface_point(up, 0.0).length()
+        })
+        .collect();
+    let ground_at = |across: f64| {
+        let place = across * steps as f64;
+        let i = (place as usize).min(steps - 1);
+        ground[i] + (ground[i + 1] - ground[i]) * (place - i as f64)
+    };
+    let at = |t: f64| {
+        let climb = |t: f64| over_ground * (top / over_ground).powf(t.clamp(0.0, 1.0));
+        let height = climb(t / 2.0).min(climb((7.0 - t) / 3.0));
+        let across = ((t - 2.0) / 2.0).clamp(0.0, 1.0);
+        let up = up_at(across);
+        let ahead = side * (angle * across).cos() - start * (angle * across).sin();
+        let eye = up * (ground_at(across) + height);
+        // Down at the ground while high, level at it.
+        let down = 0.1 + 0.8 * (height / 2_000.0).min(1.0);
+        View::new(eye, (ahead - up * down).as_vec3(), size)
+    };
+    let mut chunks = ChunkWorld::with_capacity(&gpu.device, &gpu.queue, Capacity::default());
+    chunks.add_volume(
+        0,
+        &planet,
+        helio_pass_voxel_planet::VolumeTransform::IDENTITY,
+    );
+    let mut world = World {
+        chunks,
+        frame: 0,
+        sun: Vec3::new(0.3, 0.8, 0.4).normalize(),
+        scene_depth: None,
+        sun_occlusion: false,
+        jitter: None,
+        last: None,
+        spent: [0.0; 4],
+    };
+    let config = ResidencyConfig::default();
+    let started = std::time::Instant::now();
+    while !world.chunks.settled() {
+        world.frame_with(gpu, &planet, &at(0.0), &config);
+        assert!(started.elapsed().as_secs() < 300, "the view did not settle");
+    }
+    world.chunks.take_timings();
+    let (began, mut slot) = (std::time::Instant::now(), 0);
+    let (mut frames, mut longest, mut parts, mut coarse, mut age) =
+        (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
+    let (mut spent, mut grew) = ([0.0; 4], 0.0);
+    let mut fine_since = None;
+    let (mut last, mut seen_coarse) = (0.0, 0.0);
+    loop {
+        let t = began.elapsed().as_secs_f64();
+        // As `ChunkPass` paces it on a 60 Hz display.
+        let share = pass::generation_share(Some(1000.0 / 60.0), Some(t - last), seen_coarse);
+        let config = ResidencyConfig {
+            generate_ms: config.generate_ms.map(|ms| ms * share),
+            ..config
+        };
+        let stats = world.frame_with(gpu, &planet, &at(t), &config);
+        (last, seen_coarse) = (t, stats.coarse_share);
+        let took = (began.elapsed().as_secs_f64() - t) * 1e3;
+        if took > longest {
+            (longest, parts) = (took, stats.cpu_ms);
+            (spent, grew) = (world.spent, stats.grow_ms);
+        }
+        frames += 1;
+        coarse = coarse.max(stats.coarse_share);
+        age = age.max(stats.plan_age);
+        if t < 7.0 || stats.coarse_share > 0.0 || stats.requests > 0 {
+            fine_since = None;
+        } else if fine_since.is_none() {
+            fine_since = Some(t - 7.0);
+        }
+        if (t * 4.0) as u32 > slot {
+            let cpu = parts.map(|v| (v * 10.0).round() / 10.0);
+            eprintln!(
+                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large",
+                f64::from(slot) / 4.0,
+                100.0 * coarse,
+                stats.requests,
+                stats.worst_px,
+                stats.worst.map_or(0, |f| f.level),
+                stats.scale,
+            );
+            eprintln!(
+                "COARSE         that frame: update {:.1}, draw recorded {:.1}, submit {:.1}, wait {:.1} ms (pools grown in {grew:.1}); {} slots, {:?} leaf pages, {} chunks generated of {}",
+                spent[0], spent[1], spent[2], spent[3], stats.chunk_slots, stats.leaf_pages, stats.generated_chunks, stats.budget,
+            );
+            slot = (t * 4.0) as u32;
+            // The GPU's side: of the frames whose times came back since, the
+            // longest generation and the longest draw.
+            let timed = world.chunks.take_timings();
+            type Part = fn(&helio_pass_voxel_planet::chunks::FrameTimings) -> f64;
+            let parts: [(&str, Part); 2] = [("generation", |f| f.generate), ("draw", |f| f.draw)];
+            for (what, ms) in parts {
+                if let Some(f) = timed.iter().max_by(|a, b| ms(a).total_cmp(&ms(b))) {
+                    eprintln!(
+                        "COARSE         GPU: longest {what} (frame {}): generation {:.1} ms for {} tiles {:.1?} and {} chunks {:.1?}; draw {:.1} ms (seed {:.1}), shade {:.1}",
+                        f.frame, f.generate, f.tiles, f.tile_stages, f.chunks, f.stages, f.draw, f.seed, f.shade,
+                    );
+                }
+            }
+            (frames, longest, coarse, age) = (0, 0.0, 0.0, 0);
+        }
+        if fine_since.is_some_and(|f| t - 7.0 > f + 1.0) || t > 120.0 {
+            break;
+        }
+    }
+    eprintln!("COARSE as fine as wanted {fine_since:.2?} s after the landing");
 }
 
 /// A planner whose thread ends (a panic in it) is started again: the world
@@ -8558,4 +8791,236 @@ fn a_second_world_on_a_device_compiles_nothing_again() {
         assert!(from.elapsed().as_secs() < 300, "the view did not settle");
     }
     assert!(game.chunks.chunk_count() > 0);
+}
+
+/// What the terrain's occlusion kernel costs on the pixels' own sun rays: a
+/// ray from every pixel of a view 1.7 m over the ground (the direct pass's:
+/// off the drawn face by the contract's offset, as wide as the pixel there,
+/// toward a point of the sun's disc), under suns 50 and 15 degrees up. Timed
+/// apart: the rays the pages answer past their band (as wide as the finest
+/// texel) and the narrower ones, walked whole; those cut after a few boxes
+/// (`with_boxes`: how far the walks go), and ended at once (their entry); and
+/// the rays in 8x8 blocks of pixels rather than along the lines. GPU
+/// timestamps, medians of twelve. A report: ignored.
+#[test]
+#[ignore]
+fn pixel_sun_rays_cost() {
+    use helio_frame_api::rays::stream::{unpack_unit, Stream, StreamBuffers, TracerId};
+    use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        terrain: helio_pass_voxel_planet::layers::TerrainLayers::earth().source(7),
+        features: helio_pass_voxel_planet::feature_recipe::FeatureRecipe::earth().grow(0.1, 7),
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
+    let size = [1280u32, 720];
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+    let eye = view.eye;
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    for degrees in [50.0f64, 32.0, 15.0] {
+        let a = degrees.to_radians();
+        let sun = (up * a.sin() + (side * 0.6 + up.cross(side) * 0.8) * a.cos()).normalize();
+        let mut world = ray_world_with(gpu, &planet, Capacity::default());
+        world.sun = sun.as_vec3();
+        world.sun_occlusion = true;
+        world.settle(gpu, &planet, &view);
+        world.settle_sun_pages(gpu, &planet, &view);
+        let m = view.view_proj(&planet);
+        let first: Vec<SceneRay> = (0..size[0] * size[1])
+            .map(|k| {
+                let dir = view.pixel_dir(m, k % size[0], k / size[0]);
+                common::scene_ray(eye, eye, dir, 1e30, 0.0)
+            })
+            .collect();
+        let (hits, surfaces) =
+            common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &first, None, 0);
+        let mut next = units(0xbb67_ae85_84ca_a73b);
+        // A ray a pixel; none (no reach) from the sky and faces turned away.
+        let rays: Vec<SceneRay> = first
+            .iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let none = SceneRay { t_max: 0.0, ..*r };
+                let Some((t, false)) = terrain_hit(&hits[k]) else {
+                    return none;
+                };
+                let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+                if n.dot(sun) <= 0.0 {
+                    return none;
+                }
+                let dir = DVec3::from_array(r.dir.map(f64::from));
+                let toward = (sun + next() * 0.0046).normalize();
+                let width = (t * dir.dot(view.forward.as_dvec3()) * view.pixel_angle()) as f32;
+                leaving(eye, eye + dir * t, n, toward, width)
+            })
+            .collect();
+        // The pages the rays read are traced once asked for, one ray in four a
+        // frame.
+        let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        // Before: walked all the way, where no page is there.
+        let walked = common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&asked),
+            0,
+        )
+        .0;
+        for _ in 0..24 {
+            common::trace_stream(
+                gpu,
+                &world.chunks,
+                RayClass::Occlusion,
+                eye,
+                &rays,
+                Some(&asked),
+                0,
+            );
+            world.frame(gpu, &planet, &view, None);
+        }
+        world.settle_sun_pages(gpu, &planet, &view);
+        let pages = world.chunks.read_sun_occlusion().expect("drawn");
+        let finest = pages.frame.info[0];
+        let wide = |r: &SceneRay| r.width() >= finest;
+        let only = |keep: &dyn Fn(&SceneRay) -> bool| -> Vec<SceneRay> {
+            rays.iter()
+                .map(|r| {
+                    if keep(r) {
+                        *r
+                    } else {
+                        SceneRay { t_max: 0.0, ..*r }
+                    }
+                })
+                .collect()
+        };
+        let (paged, narrow) = (only(&wide), only(&|r| !wide(r)));
+        let blocks: Vec<SceneRay> = (0..rays.len() as u32)
+            .map(|k| {
+                let (block, at) = (k / 64, k % 64);
+                let across = size[0] / 8;
+                let x = (block % across) * 8 + at % 8;
+                let y = (block / across) * 8 + at / 8;
+                rays[(y * size[0] + x) as usize]
+            })
+            .collect();
+        let ended: Vec<SceneRay> = rays
+            .iter()
+            .map(|r| SceneRay {
+                t_max: r.t_max.min(1e-4),
+                ..*r
+            })
+            .collect();
+        let cast = |rays: &[SceneRay]| rays.iter().filter(|r| r.t_max > 0.0).count();
+        eprintln!(
+            "SUNRAYS sun {degrees} degrees up: {} rays, {} narrower than the pages' texel of {finest} m",
+            cast(&rays),
+            cast(&narrow),
+        );
+        let mut runs: Vec<(String, &[SceneRay], u32)> = vec![
+            ("all".into(), &rays, 0),
+            ("all, in 8x8 blocks".into(), &blocks, 0),
+            ("all, ended at once".into(), &ended, 0),
+            ("wide".into(), &paged, 0),
+            ("narrow".into(), &narrow, 0),
+        ];
+        for boxes in [1, 2, 4, 8, 16, 32] {
+            runs.push((format!("narrow, {boxes} boxes at most"), &narrow, boxes));
+        }
+        let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("pixel sun rays"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        for (name, rays, boxes) in runs {
+            let stream = Stream::new("sun_rays", RayClass::Occlusion, rays.len() as u32);
+            let buffers = StreamBuffers::new(&gpu.device, &stream);
+            gpu.queue
+                .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
+            buffers.set_count(&gpu.queue, rays.len() as u32);
+            let tracer = StreamTracer::new(
+                &gpu.device,
+                RayClass::Occlusion,
+                TracerId(common::VOXEL_TRACER),
+            )
+            .with_boxes(boxes);
+            tracer.write_frame(eye, |b, bytes| gpu.queue.write_buffer(b, 0, bytes));
+            let cut = world.chunks.ray_cut().expect("a cut");
+            let resolved = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut times = Vec::new();
+            for _ in 0..12 {
+                gpu.queue
+                    .write_buffer(&buffers.hits, 0, bytemuck::cast_slice(&asked));
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                {
+                    let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
+                    let bindings = StreamBindings {
+                        header: &buffers.header,
+                        rays: &buffers.rays,
+                        hits: &buffers.hits,
+                        surfaces: None,
+                        origins: None,
+                    };
+                    let at = wgpu::ComputePassTimestampWrites {
+                        query_set: &queries,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    };
+                    tracer.trace(&gpu.device, &mut recorder, &cut, bindings, Some(at));
+                }
+                encoder.resolve_query_set(&queries, 0..2, &resolved, 0);
+                gpu.queue.submit([encoder.finish()]);
+                let words: Vec<u64> =
+                    bytemuck::cast_slice(&common::read_buffer(gpu, &resolved, 16)).to_vec();
+                times.push(
+                    (words[1] - words[0]) as f64
+                        * f64::from(gpu.queue.get_timestamp_period())
+                        * 1e-6,
+                );
+            }
+            times.sort_by(f64::total_cmp);
+            let answers: Vec<SceneHit> = bytemuck::cast_slice(&common::read_buffer(
+                gpu,
+                &buffers.hits,
+                buffers.hits.size(),
+            ))
+            .to_vec();
+            let stopped = answers.iter().filter(|h| h.t > 0.0).count();
+            let pages = answers
+                .iter()
+                .filter(|h| h.t <= 0.0 && h.far_answered())
+                .count();
+            eprintln!(
+                "SUNRAYS {name}: {:.2} ms (from {:.2}), {stopped} stopped by the walk, {pages} answered by the pages",
+                times[times.len() / 2],
+                times[0],
+            );
+            if name == "narrow" {
+                // What the pages answer that was walked before.
+                let (mut n, mut lit, mut was, mut off) = (0, 0.0, 0.0, 0);
+                for (k, a) in answers.iter().enumerate() {
+                    if rays[k].t_max > 0.0 && a.far_answered() && !walked[k].far_answered() {
+                        let (now, before) = (a.through()[0], walked[k].through()[0]);
+                        n += 1;
+                        lit += now;
+                        was += before;
+                        off += usize::from((now - before).abs() > 0.5);
+                    }
+                }
+                eprintln!(
+                    "SUNRAYS   {n} rays answered by the pages that walked before: lit {:.4}, before {:.4}, {off} the other way",
+                    lit / n as f32,
+                    was / n as f32,
+                );
+            }
+        }
+    }
 }

@@ -1,3 +1,15 @@
 # voxel plugin, level editor UI - zh-HK
 
 LevelEditor.Undo.Sculpt: "雕刻"
+
+# Property categories (keyed by the English text)
+"Caves": "洞穴"
+"Cliffs": "懸崖"
+"Climate": "氣候"
+"Editing": "編輯"
+"Environment": "環境"
+"Features": "地貌"
+"Generation": "生成"
+"Materials": "材質"
+"Terrain": "地形"
+"World": "世界"

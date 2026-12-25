@@ -4,7 +4,7 @@ The terrain is drawn from **chunk trees**: 64³-cell chunks generated on the
 GPU from the terrain contract, kept in an octree per cube face whose cut
 rays decide, and rasterized as boxes that rays enter only inside one chunk.
 Code: `src/chunks/` (`mod.rs`: `ChunkWorld`; `classify.rs`, `residency.rs`,
-`drawn.rs`, `pass.rs`, `scene.rs`), `shaders/chunk_generate.wgsl`,
+`drawn.rs`, `tops.rs`, `pass.rs`, `scene.rs`), `shaders/chunk_generate.wgsl`,
 `shaders/chunk_draw.wgsl`, `shaders/chunk_table.wgsl`.
 
 ## Volumes
@@ -231,13 +231,21 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
   rises at once and falls 2% a plan. Requests past the budget are not made,
   so the pools never overflow while the scale moves.
+- **A large switch goes over some plans.** A plan refines `MAX_SWITCHES`
+  (2048) nodes and coarsens as many, at most; footprints past that stay as
+  they are drawn. A fast climb coarsens tens of thousands: drawn anew in one
+  frame they cost its CPU 2 microseconds each. What stays open has its
+  children looked at, so a large coarsening goes on from below.
 - **A footprint switches as one.** All its nodes change level together: a
   coarse cell's ground, rounded, may lie in the node above or below.
 - **Readiness.** A footprint is drawn as its children once every Mixed
   child is generated; until then it is drawn itself, so nothing is ever
   missing. What an edit makes a surface shows the rock or air it was until
   its chunk comes, and rock an edit uncovers stays until the surface under
-  it has come.
+  it has come. As its children come together, they are asked for together:
+  all count as in view while their parent is, first those of the ground
+  most too coarse. (Each by its own place, ground beside the eye with a
+  quarter behind it stayed a level 2 block until all else was fine.)
 - **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
   `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
   for `IDLE_FRAMES` (32).
@@ -253,22 +261,28 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   from before a growth are ignored).
 - **Settled.** A plan counts only for the eye and view it was made for,
   with nothing requested, no event unplanned, the scale at rest and the
-  last fade ended. Hosts render until then.
+  last fade ended. Nor does one whose nodes found no room count: chunks out
+  of the cut make it, once they are idle for `IDLE_FRAMES`. Hosts render until then.
 
 ## Generation
 
 `ChunkWorld::update` generates a frame's batch within a GPU budget
 (`ResidencyConfig::generate_ms`, 3 ms a 60th of a second: `ChunkPass` scales
-it to the frame's length, so a 165 Hz frame gets 0.36 of it and generation
-keeps its pace per second; it then grows into what the last frame left of
-`frame_ms`, up to three times). A frame's length is `frame_ms` when set, else
-the host's pace (`PassContext::frame_budget_ms`: the output's refresh, which
-Pulsar's render scheduler sets), so generation never stretches a fast
-display's frames toward an assumed 60 Hz. Against the measured
+it by `generation_share` to the frame's length, so a 165 Hz frame gets 0.36
+of it and generation keeps its pace per second; it then grows into what the
+last frame left of `frame_ms`, up to three times). A frame's length is
+`frame_ms` when set, else the host's pace (`PassContext::frame_budget_ms`: the
+output's refresh, which Pulsar's render scheduler sets), so generation never
+stretches a fast display's frames toward an assumed 60 Hz; a frame that
+lasted longer than that counts as long as it lasted, up to a 30th of a
+second. The share of the ground in view that is still coarse adds as much
+again: after a fast flight big blocks go sooner for some longer frames. Against the measured
 cost of a footprint's columns and of a chunk (`GenCost`), at most
 `footprints_per_frame` footprints. Nodes edits changed go first (coarsest,
 then drawn ones nearest first), then the plan's requests, a footprint's
-nodes together; kept chunks come back by copy.
+nodes together; kept chunks come back by copy. A frame evaluates a share of
+the candidate blocks trees stand by; past it, footprints that need no new
+block go on.
 
 A footprint's columns depend only on the terrain, so they stay on the GPU
 in the **footprint pool** (a volume's: 1024 slots at first, doubling up to
@@ -485,7 +499,13 @@ not evicted before it is gone.
    Across a cube face's edge the walk continues on the face beyond
    (`across_edge`). Over
    the ceiling (`Planet::outer_radius` and 16 m) and rising, a ray meets
-   nothing more and ends: the sky. A ray ends a thousandth past its
+   nothing more and ends: the sky. So it does over everything drawn about
+   it (`clear_from`): twelve rings about the eye's vertical, each twice as
+   wide as the last, say how high the cut stands in them (`tops.rs`, from
+   the table's content boxes; found again when the eye has moved a little,
+   raised by the nodes drawn since). It is the same answer sooner: a ray
+   toward a sun 50 degrees up climbed 6 to 8 boxes of air to a ceiling the
+   planet's highest mountain sets, and now ends after 2 or 3. A ray ends a thousandth past its
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit
    that close is in front): terrain behind meshes is neither drawn nor
    reported, and picks there find none.
@@ -775,6 +795,24 @@ offers that to its graph (`stream::offer`).
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where
   it takes 0.01; most rays find a resident level).
+  - **Near pixels** (`banded_occlusion`). A pixel's ray narrower than a
+    finest texel (within some 40 m at 1080 lines) walks its first 6.7 m and
+    takes the pages past that. The sun's disc blurs what stands `a` along the
+    ray by `2 a sin`: from there on a level 1 texel is as sharp as the shadow,
+    four times farther level 3 is, and so on for four stretches
+    (`sun_band`), each read once, down the column through the ray's own point
+    at twice its start; only what stands within the stretch counts. So rays
+    toward points of the disc spread as walked ones do and a far tree's
+    penumbra stays (reading the wide rays' way, once along the disc's centre,
+    draws it sharp). All four pages must be resident with their ground
+    unchanged, else the ray walks as before; pixels' rays ask for one stretch
+    each, in turn. It is virtual shadow maps traced by the light's samples
+    (Unreal's SMRT) with exact contact. Measured
+    (`near_sun_rays_take_the_pages_past_their_first_metres`, trees and a roof
+    20 m up): light 0.638 against 0.636 walked, 99.5 % of points within a
+    quarter; over open ground with the sun at 50, 32 and 15 degrees every
+    ray the same. A page holds the occluder nearest the sun, so a thick one's
+    distance is its top's (as for the wide rays).
   - **Why the walked band.** r1 answered these rays from the pages alone
     and brightened voxel_craft's shade by 3 to 8 %. `sun_pages_under_a_canopy`
     (a forest planet, 2,573 GI-shaped receivers, every level 0..12)
@@ -856,6 +894,10 @@ offers that to its graph (`stream::offer`).
   them.
 
 ## Costs
+
+A frame's profile names the pass's stages on the GPU beside `VoxelChunks`: `generate`, `sun occlusion`, `trace` (cull,
+seed and walks of every volume), `shade` (sky samples and shading normals), `denoise`, `foliage ground` and `publish`
+(`chunks::StageScopes`; the sun's shadows are the ray streams' passes).
 
 1080p, RTX 3060, `mountain_slope` hold (2026-10-19): primary 3.06 ms, sun
 shadows and sky 1.72 ms. Generation in the cruise stress flight: about

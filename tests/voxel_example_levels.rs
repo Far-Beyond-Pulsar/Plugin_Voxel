@@ -192,7 +192,7 @@ fn check(name: &str, world: Preset, flat: bool) {
     // The camera starts over the ground, not under it or in space.
     let planet = voxel_component::world::terrain_world(&level, *instance).unwrap();
     let eye = DVec3::from_array(camera.position);
-    let (ground, _) = voxel_component::world::frame_view(&planet, eye, DVec3::X, 0.0);
+    let (ground, _) = voxel_component::world::frame_view(&planet, eye, DVec3::X, 0.0, None);
     let up = if flat { DVec3::Y } else { ground.normalize() };
     let height = (eye - ground).dot(up);
     assert!(
