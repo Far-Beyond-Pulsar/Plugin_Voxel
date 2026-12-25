@@ -29,6 +29,7 @@ helio-scene-join = { workspace = true }
 helio-mats = { workspace = true }
 # Foliage grows on the terrain (`chunks::ground`).
 helio-foliage-api = { workspace = true }
+helio-water-api = { workspace = true }
 image = { workspace = true }
 # Kept chunks in edit snapshots (`ChunkWorld::kept_snapshot`).
 miniz_oxide = { version = "0.8" }

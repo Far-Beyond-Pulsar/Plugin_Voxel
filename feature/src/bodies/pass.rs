@@ -3,53 +3,42 @@
 
 use std::sync::Arc;
 
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, Tracer, TracerId};
-use helio_frame_api::{gbuffer, FrameNode, Phase};
+use helio_core::graph::ports::{Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::gbuffer::{self, GBufferTargets};
+use helio_frame_api::rays::stream::{
+    Answers, RayClass, Stream, StreamPorts, SurfaceDetail, Tracer, TracerId,
+};
+use helio_frame_api::{FrameNode, Phase};
 
-use super::{Pipelines, Program, SharedBodies, View, VOXEL_BODIES};
-use crate::chunks::scene;
+use super::{BodiesFrame, Pipelines, Program, SharedBodies, View, VOXEL_BODIES};
+use crate::chunks::scene::SceneMaterialPorts;
 
-const TARGETS: &[&str] = &[
-    gbuffer::GROUP,
-    gbuffer::SURFACE,
-    gbuffer::SSS,
-    gbuffer::EXTRA,
-    gbuffer::VELOCITY,
-];
-const READS: &[&str] = &[
-    gbuffer::GROUP,
-    gbuffer::SURFACE,
-    gbuffer::SSS,
-    gbuffer::EXTRA,
-    gbuffer::VELOCITY,
-    helio_mats::MATERIAL_TEXTURES,
-];
+/// The ports of [`BodiesPass`].
+#[derive(Clone, Copy)]
+pub struct BodiesPorts {
+    targets: GBufferTargets,
+    depth: Port<Texture>,
+    scene: SceneMaterialPorts,
+    bodies: Opt<Value<BodiesFrame>>,
+}
 
-/// The G-buffer's targets this frame, in the order of
-/// [`gbuffer::color_targets`].
-fn target_views<'a>(
-    resources: &'a helio_core::ResourceRegistry<'a>,
-) -> Option<[&'a wgpu::TextureView; 8]> {
-    const BY: &str = "VoxelBodies";
-    let group = resources
-        .read::<helio_core::ViewGroup<'_, 4>>(helio_core::ResourceKey::new(gbuffer::GROUP), BY)?;
-    let read = |name| resources.read(helio_core::ResourceKey::new(name), BY);
-    Some([
-        group.views[0],
-        group.views[1],
-        group.views[2],
-        group.views[3],
-        read(gbuffer::SURFACE)?,
-        read(gbuffer::SSS)?,
-        read(gbuffer::EXTRA)?,
-        read(gbuffer::VELOCITY)?,
-    ])
+impl Ports for BodiesPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            targets: GBufferTargets::declare(io),
+            depth: io.draw("depth", gbuffer::DEPTH),
+            scene: SceneMaterialPorts::declare(io),
+            bodies: io.payload(VOXEL_BODIES),
+        }
+    }
 }
 
 /// Draws the bodies the scene publishes ([`VOXEL_BODIES`]) into the
 /// G-buffer, over what is behind them.
 pub struct BodiesPass {
+    decls: Vec<PortDecl>,
+    io: BodiesPorts,
     shared: SharedBodies,
     view: helio_core::ViewDescription,
     /// Brings up whole shapes at once (tests and tools).
@@ -58,7 +47,10 @@ pub struct BodiesPass {
 
 impl BodiesPass {
     pub fn new(shared: SharedBodies, view: helio_core::ViewDescription) -> Self {
+        let (decls, io) = BodiesPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             shared,
             view,
             at_once: false,
@@ -77,19 +69,8 @@ impl RenderPass for BodiesPass {
         "VoxelBodies"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        READS
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        TARGETS
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for name in TARGETS {
-            builder.read(name);
-        }
-        builder.read_optional(helio_mats::MATERIAL_TEXTURES);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
@@ -109,21 +90,11 @@ impl RenderPass for BodiesPass {
         shared.world.is_some()
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let mut shared = self.shared.lock();
         let shared = &mut *shared;
         let frame = ctx
-            .scene_buffers
-            .payload(&VOXEL_BODIES)
+            .try_value(self.io.bodies)
             .filter(|f| !f.is_empty());
         let Some(frame) = frame else {
             shared.clear();
@@ -160,21 +131,22 @@ impl RenderPass for BodiesPass {
         };
         // With texture binding arrays the programs read the scene's
         // materials: without them there is nothing to bind.
+        let table = self.io.scene.read(ctx);
         let materials = world.programs.scene.as_ref().map(|s| {
-            scene::scene_materials(ctx)
-                .and_then(|i| s.bind(&world.programs.device, &world.cache, i))
+            let table = table.as_ref()?;
+            let views = table.table.view_refs();
+            let inputs = table.inputs(&views);
+            s.bind(&world.programs.device, &world.cache, inputs)
         });
         let materials = match materials {
             Some(None) => return Ok(()),
             Some(bound) => bound,
             None => None,
         };
-        let Some(views) = target_views(ctx.registry) else {
-            return Ok(());
-        };
+        let views = self.io.targets.ports().map(|port| ctx.view(port));
         let load = wgpu::LoadOp::Load;
         let store = wgpu::StoreOp::Store;
-        let attachments = views.map(|view| {
+        let attachments = views.each_ref().map(|view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
@@ -182,13 +154,13 @@ impl RenderPass for BodiesPass {
                 ops: wgpu::Operations { load, store },
             })
         });
-        let depth = ctx.depth;
+        let depth = ctx.view(self.io.depth);
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("voxel bodies"),
             color_attachments: &attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
+                view: &depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store,
@@ -213,8 +185,10 @@ pub struct BodyRayPass {
     program: Program,
     frame: wgpu::Buffer,
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    ports: StreamPorts,
+    /// What a shaded surface's look reads.
+    scene: Option<SceneMaterialPorts>,
 }
 
 impl BodyRayPass {
@@ -237,11 +211,15 @@ impl BodyRayPass {
         if !wanted.contains(&program) {
             wanted.push(program);
         }
-        let (name, writes) = if surface {
-            ("VoxelBodySurfaces", stream.surfaces)
+        let name = if surface {
+            "VoxelBodySurfaces"
         } else {
-            ("VoxelBodyRays", Some(stream.hits))
+            "VoxelBodyRays"
         };
+        let mut io = Io::default();
+        let ports = stream.declare_tracer(&mut io);
+        let scene = matches!(program, Program::SurfaceFull)
+            .then(|| SceneMaterialPorts::declare(&mut io));
         Self {
             answers,
             program,
@@ -251,8 +229,9 @@ impl BodyRayPass {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
             name: helio_frame_api::static_name(&format!("{name} {}", stream.name)),
-            reads: helio_frame_api::static_names(&[stream.header, stream.rays, stream.hits]),
-            writes: helio_frame_api::static_names(&writes.into_iter().collect::<Vec<_>>()),
+            decls: io.into_ports(),
+            ports,
+            scene,
             shared: shared.clone(),
             stream,
         }
@@ -264,12 +243,8 @@ impl RenderPass for BodyRayPass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -293,8 +268,12 @@ impl RenderPass for BodyRayPass {
         };
         let materials = match (&world.programs.scene, self.program) {
             (Some(s), Program::SurfaceFull) => {
-                let bound = scene::scene_materials(ctx)
-                    .and_then(|i| s.bind(&world.programs.device, &world.cache, i));
+                let table = self.scene.and_then(|ports| ports.read(ctx));
+                let bound = table.as_ref().and_then(|table| {
+                    let views = table.table.view_refs();
+                    let inputs = table.inputs(&views);
+                    s.bind(&world.programs.device, &world.cache, inputs)
+                });
                 let Some(bound) = bound else {
                     return Ok(());
                 };
@@ -302,21 +281,23 @@ impl RenderPass for BodyRayPass {
             }
             _ => None,
         };
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.stream.hits),
-        ) else {
+        let ports = &self.ports;
+        if !(ctx.written(ports.header) && ctx.written(ports.rays) && ctx.written(ports.hits)) {
             return Ok(());
-        };
+        }
+        let header = &ctx.buffer(ports.header);
         let shades = Some(self.program) == surface;
-        let mut buffers = vec![header, rays, hits, &self.frame];
+        let mut buffers = vec![
+            header.clone(),
+            ctx.buffer(ports.rays),
+            ctx.buffer(ports.hits),
+            self.frame.clone(),
+        ];
         if shades {
-            let Some(surfaces) = self.stream.surfaces.and_then(binding) else {
+            let Some(surfaces) = ports.surfaces else {
                 return Ok(());
             };
-            buffers.push(surfaces);
+            buffers.push(ctx.buffer(surfaces));
         }
         let entries: Vec<_> = buffers
             .iter()
@@ -409,5 +390,6 @@ pub(crate) fn node() -> helio_feature_api::NodeDescriptor {
             Ok(())
         },
     )
+    .with_ports::<BodiesPorts>()
     .drawer(Phase::GBuffer, 30)
 }

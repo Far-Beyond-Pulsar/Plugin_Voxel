@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
 use helio_core::GpuCameraUniforms;
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_foliage_place::FOLIAGE_PLACE;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
@@ -146,13 +147,13 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
     for preset in [Preset::Deferred, Preset::DeferredFxaa] {
         let graph = fixtures.build(preset);
         let chunks = graph
-            .find_pass::<ChunkPass>()
+            .offered(VOXEL_CHUNKS)
             .unwrap_or_else(|| panic!("{}: the terrain's pass", preset.name()));
         let place = graph
-            .find_pass::<helio_pass_foliage_place::FoliagePlacePass>()
+            .offered(FOLIAGE_PLACE)
             .expect("foliage placement");
         assert!(
-            Arc::ptr_eq(place.ground(), &chunks.foliage_ground()),
+            Arc::ptr_eq(place.lock().ground(), &chunks.lock().foliage_ground()),
             "{}: foliage does not grow on the terrain's ground",
             preset.name()
         );
@@ -160,13 +161,13 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
     // The forward preset has no G-buffer to draw into.
     assert!(fixtures
         .build(Preset::Forward)
-        .find_pass::<ChunkPass>()
+        .offered(VOXEL_CHUNKS)
         .is_none());
     // Without the voxel feature, no preset knows the terrain.
     assert!(
         helio_mesh_host::presets::preset(helio_presets::Preset::Deferred)
             .build(fixtures.context())
-            .find_pass::<ChunkPass>()
+            .offered(VOXEL_CHUNKS)
             .is_none()
     );
 }

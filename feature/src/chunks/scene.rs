@@ -13,6 +13,11 @@
 //! Only on devices with texture binding arrays: elsewhere the faces' mean
 //! colours are drawn.
 
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, Texture, Value};
+use helio_core::PortReads;
+use helio_mats::MaterialTable;
+use std::sync::Arc;
+
 /// A frame's scene material resources, borrowed from the host's context.
 #[derive(Clone, Copy)]
 pub struct SceneMaterialInputs<'a> {
@@ -165,25 +170,76 @@ pub(crate) fn shore_params_layout(device: &wgpu::Device) -> wgpu::BindGroupLayou
     })
 }
 
-/// The frame's scene materials as the materials publish them (the
-/// `materials` rows and the descriptor-indexed texture table): voxel terrain
-/// is textured by the same `MaterialRow`s as meshes. None in a frame
-/// without the table.
-pub fn scene_materials<'a>(ctx: &helio_core::PassContext<'a>) -> Option<SceneMaterialInputs<'a>> {
-    let textures = ctx
-        .registry
-        .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())?;
-    let materials = ctx.scene_buffers.get(helio_mats::MATERIALS.key())?;
-    Some(SceneMaterialInputs {
-        materials: &materials.buffer,
-        texture_views: textures.texture_views,
-        sampler: textures.sampler,
-        entries: textures.entries,
-        graph_textures: textures.graph_textures,
-        water_shore_fields: ctx.registry.texture_binding("water_shore_fields"),
-        water_shore_params: ctx.registry.buffer_binding("water_shore_params"),
-        version: (textures.version, materials.epoch),
-    })
+/// A pass's ports of the frame's scene materials (the `materials` rows, the
+/// descriptor-indexed texture table and the water's shore fields): voxel
+/// terrain is textured by the same `MaterialRow`s as meshes.
+#[derive(Clone, Copy)]
+pub(crate) struct SceneMaterialPorts {
+    materials: Port<Buffer>,
+    pub(crate) table: Opt<Value<MaterialTable>>,
+    shore_fields: Port<Texture>,
+    shore_params: Port<Buffer>,
+}
+
+/// What [`SceneMaterialPorts`] read this frame, held for
+/// [`SceneMaterials::inputs`] to borrow.
+pub(crate) struct SceneMaterials {
+    pub(crate) table: Arc<MaterialTable>,
+    materials: helio_core::BufferHandle,
+    shore_fields: Option<wgpu::TextureView>,
+    shore_params: Option<wgpu::Buffer>,
+}
+
+impl SceneMaterialPorts {
+    pub(crate) fn declare(io: &mut Io) -> Self {
+        Self {
+            materials: io.scene(helio_mats::MATERIALS),
+            table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+            // Water draws after the terrain: last frame's fields.
+            shore_fields: io.previous("water_shore_fields", helio_water_api::SHORE_FIELDS),
+            shore_params: io.previous("water_shore_params", helio_water_api::SHORE_PARAMS),
+        }
+    }
+
+    /// None in a frame without the table.
+    pub(crate) fn read(&self, ctx: &helio_core::PassContext) -> Option<SceneMaterials> {
+        let table = ctx.try_value(self.table)?;
+        let materials = ctx.rows(self.materials)?;
+        let shore_fields = ctx
+            .reads()
+            .is_bound(self.shore_fields)
+            .then(|| ctx.view(self.shore_fields));
+        let shore_params = ctx
+            .reads()
+            .is_bound(self.shore_params)
+            .then(|| ctx.buffer(self.shore_params));
+        Some(SceneMaterials {
+            table,
+            materials,
+            shore_fields,
+            shore_params,
+        })
+    }
+}
+
+impl SceneMaterials {
+    /// Over `views` ([`MaterialTable::view_refs`] of [`Self::table`]).
+    pub(crate) fn inputs<'a>(
+        &'a self,
+        views: &'a [&'a wgpu::TextureView],
+    ) -> SceneMaterialInputs<'a> {
+        let textures = self.table.bindings(views);
+        SceneMaterialInputs {
+            materials: &self.materials.buffer,
+            texture_views: textures.texture_views,
+            sampler: textures.sampler,
+            entries: textures.entries,
+            graph_textures: textures.graph_textures,
+            water_shore_fields: self.shore_fields.as_ref(),
+            water_shore_params: self.shore_params.as_ref(),
+            version: (textures.version, self.materials.epoch),
+        }
+    }
 }
 
 struct CachedSceneGroup {
