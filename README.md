@@ -58,6 +58,15 @@ draw phases and api crates.
 - **Its standalone hosts also compose**: `helio-pass-decal` (decals); `helio-pass-volumetric-fog` (fog); `helio-pass-foliage-gbuffer, helio-pass-foliage-place` (foliage); `helio-pass-gi` (gi); `helio-pass-flare, helio-pass-lens` (lens); `helio-light-api, helio-light-host` (lights); `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit` (meshes); `helio-pass-corona` (particles); `helio-pass-portal-cull, helio-pass-portal-instances` (portals); `helio-pass-post-volumes` (post); `helio-pass-sky` (sky); `helio-pass-sprite-batch` (sprites); `helio-pass-water-sim` (water) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 
+## Documentation
+
+| Page | What |
+|---|---|
+| [`docs/voxel-system.md`](docs/voxel-system.md) | Voxel worlds in a level: the component, edits and saving, the tools, scripting, the example worlds. Start here |
+| [`feature/README.md`](feature/README.md) | The world and its renderer: data model, invariants, settings, measuring, tests, load-in times |
+| [`feature/docs/chunk-octree.md`](feature/docs/chunk-octree.md) | How chunks are generated, kept, drawn and traced; [`smooth.md`](feature/docs/smooth.md): smooth ground |
+| [`world/docs/`](world/docs/) | How the ground is made: [columns](world/docs/two-rate-field.md), [caves and cliffs](world/docs/volumes.md), [climate](world/docs/planet-maps.md), [rivers](world/docs/relief.md), [features](world/docs/features.md); [bodies](world/docs/bodies.md), [falling pieces](world/docs/falling.md), [collisions](world/docs/collisions.md) |
+
 ## Digging in a multiplayer game
 
 The server digs and builds, and every player sees it, whoever joins late too: a terrain's edits and an asteroid field's
