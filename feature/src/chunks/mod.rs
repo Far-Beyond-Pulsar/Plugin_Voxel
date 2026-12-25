@@ -216,6 +216,10 @@ pub struct LightingConfig {
     pub sky_range_cells: u32,
     /// Most frames the sky's samples accumulate (8 at least).
     pub sky_history_frames: u32,
+    /// How far the sun may turn (mrad) before the sun's occlusion pages are
+    /// traced again (`sun_pages::TURN` by default, `sun_pages::MAX_TURN` at
+    /// most).
+    pub sun_turn_mrad: f32,
 }
 
 /// The number a dropdown of numbers holds (`settings::VOXELS`' choices are
@@ -233,6 +237,7 @@ impl Default for LightingConfig {
             sky_rays: 4,
             sky_range_cells: 48,
             sky_history_frames: 64,
+            sun_turn_mrad: (sun_pages::TURN * 1e3) as f32,
         }
     }
 }
@@ -246,6 +251,7 @@ impl LightingConfig {
             sky_rays: chosen(settings, "sky_rays") as u32,
             sky_range_cells: n("sky_range_cells"),
             sky_history_frames: n("sky_history_frames"),
+            sun_turn_mrad: settings.number("sun_turn_mrad") as f32,
         }
     }
 
@@ -2198,7 +2204,7 @@ fn draw_source(form: Form, counting: bool) -> String {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
     (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
-        .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
+        .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
         .replace("WCOUNT(3)", &wcount(3))
@@ -6122,6 +6128,7 @@ impl ChunkWorld {
             frame,
             eye,
             sun: toward,
+            turn: f64::from(self.lighting.sun_turn_mrad) * 1e-3,
             volumes: self
                 .volumes
                 .iter()
