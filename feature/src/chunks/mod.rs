@@ -2216,6 +2216,28 @@ fn draw_source(form: Form, counting: bool) -> String {
         .replace("SCENE_MATERIALS", scene::STUB)
 }
 
+/// Where the time of a draw's stages on the GPU goes: a frame's profile, which
+/// names each beside its pass (`helio_core::PassContext::begin_gpu_scope`), or
+/// nowhere (`()`).
+pub(crate) trait StageScopes {
+    fn begin(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str);
+    fn end(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str);
+}
+
+impl StageScopes for () {
+    fn begin(&mut self, _: &mut helio_core::CommandRecorder<'_>, _: &'static str) {}
+    fn end(&mut self, _: &mut helio_core::CommandRecorder<'_>, _: &'static str) {}
+}
+
+impl StageScopes for helio_core::PassContext<'_> {
+    fn begin(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str) {
+        self.begin_gpu_scope(encoder, stage);
+    }
+    fn end(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str) {
+        self.end_gpu_scope(encoder, stage);
+    }
+}
+
 /// A world's own pipelines: the chunk table's scatter (`chunk_table.wgsl`),
 /// the records' (`chunk_records.wgsl`) and the leaf pool's growth
 /// (`chunk_pool.wgsl`), compiled off the frame like the volumes' (layouts:
@@ -6907,6 +6929,7 @@ impl ChunkWorld {
             scene_depth,
             0,
             None,
+            &mut (),
         );
     }
 
@@ -7064,6 +7087,7 @@ impl ChunkWorld {
             scene_depth,
             0,
             None,
+            &mut (),
         );
         capture.last_groups = groups;
         self.uploads.flush();
@@ -7105,8 +7129,10 @@ impl ChunkWorld {
         scene_depth: &wgpu::TextureView,
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
+        stages: &mut dyn StageScopes,
     ) {
         let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: sky & normals");
+        stages.begin(encoder, "VoxelChunks: shade");
         let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
@@ -7176,8 +7202,10 @@ impl ChunkWorld {
                 pass.dispatch_workgroups(x, y, 1);
             }
         }
+        stages.end(encoder, "VoxelChunks: shade");
         drop(lighting_scope);
         helio_core::cpu_scope!("VoxelChunks: draw: denoise");
+        stages.begin(encoder, "VoxelChunks: denoise");
         self.denoise(
             cache,
             targets,
@@ -7188,6 +7216,7 @@ impl ChunkWorld {
             eye_index,
             timing,
         );
+        stages.end(encoder, "VoxelChunks: denoise");
     }
 
     /// [`Self::draw`] for eye `eye_index` (0 the camera's, 1 a stereo
@@ -7207,6 +7236,7 @@ impl ChunkWorld {
         scene_depth: Option<&wgpu::TextureView>,
         eye_index: usize,
         space: Option<u32>,
+        stages: &mut dyn StageScopes,
     ) {
         if !self.drawable {
             return;
@@ -7224,6 +7254,7 @@ impl ChunkWorld {
             scene_depth,
             eye_index,
             space,
+            stages,
         );
         helio_core::cpu_scope!("VoxelChunks: draw: upload flush");
         self.uploads.flush();
@@ -7244,6 +7275,7 @@ impl ChunkWorld {
         scene_depth: Option<&wgpu::TextureView>,
         eye_index: usize,
         space: Option<u32>,
+        stages: &mut dyn StageScopes,
     ) {
         let Some(primary) = self.primary else {
             self.last_groups = None;
@@ -7341,6 +7373,7 @@ impl ChunkWorld {
         drop(setup_scope);
         let trace_scope = helio_core::CpuScope::new("VoxelChunks: draw: trace");
         let mut groups: Vec<(u16, wgpu::BindGroup, [u32; 4])> = Vec::with_capacity(order.len());
+        stages.begin(encoder, "VoxelChunks: trace");
         for (pass, &index) in order.iter().enumerate() {
             let vol = self.volumes[usize::from(index)].as_ref().unwrap();
             let last = prev_of(index);
@@ -7368,6 +7401,7 @@ impl ChunkWorld {
             );
             groups.push((index, group, params.rect));
         }
+        stages.end(encoder, "VoxelChunks: trace");
         drop(trace_scope);
         let ground = {
             helio_core::cpu_scope!("VoxelChunks: draw: cross volumes");
@@ -7400,6 +7434,7 @@ impl ChunkWorld {
             scene_depth,
             eye_index,
             timing,
+            stages,
         );
         if let Some((set, resolve, ring)) = timing {
             // Resolve offsets are 256-byte aligned.

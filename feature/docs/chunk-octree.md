@@ -857,6 +857,10 @@ offers that to its graph (`stream::offer`).
 
 ## Costs
 
+A frame's profile names the pass's stages on the GPU beside `VoxelChunks`: `generate`, `sun occlusion`, `trace` (cull,
+seed and walks of every volume), `shade` (sky samples and shading normals), `denoise`, `foliage ground` and `publish`
+(`chunks::StageScopes`; the sun's shadows are the ray streams' passes).
+
 1080p, RTX 3060, `mountain_slope` hold (2026-10-19): primary 3.06 ms, sun
 shadows and sky 1.72 ms. Generation in the cruise stress flight: about
 15.5 us a chunk (footprint columns most of it, chunk builds 3.5 us, chunk

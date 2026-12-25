@@ -662,6 +662,7 @@ impl ChunkPass {
             self.budget_ms = Some(budget);
             config.generate_ms = Some(budget);
         }
+        ctx.begin_gpu_scope(encoder, "VoxelChunks: generate");
         self.stats = {
             helio_core::cpu_scope!("VoxelChunks: update");
             if let Some(seconds) = interval {
@@ -676,6 +677,7 @@ impl ChunkPass {
                 &config,
             )
         };
+        ctx.end_gpu_scope(encoder, "VoxelChunks: generate");
         world.set_sky_reach(self.sky_reach);
         world.set_lighting(self.lighting);
         // The atmosphere's sun disk sizes the shadows' penumbrae.
@@ -685,7 +687,9 @@ impl ChunkPass {
         // volumetric fog): the pages its readers asked for and lack.
         {
             helio_core::cpu_scope!("VoxelChunks: sun occlusion");
+            ctx.begin_gpu_scope(encoder, "VoxelChunks: sun occlusion");
             world.draw_sun_occlusion(encoder, ctx.frame_num, trace_eye, frame.sun);
+            ctx.end_gpu_scope(encoder, "VoxelChunks: sun occlusion");
         }
         let draw_scope = helio_core::CpuScope::new("VoxelChunks: draw");
         world.draw_for_eye(
@@ -701,6 +705,7 @@ impl ChunkPass {
             Some(&depth),
             eye_index,
             camera.coordinate_space(),
+            ctx,
         );
         drop(draw_scope);
         let ground_scope = helio_core::CpuScope::new("VoxelChunks: foliage ground");
@@ -714,7 +719,11 @@ impl ChunkPass {
             if let (Some(queries), Some(planet)) = (&queries, planet) {
                 // An unanswered batch is asked again: the hits of a world
                 // that cannot draw yet are no ground's.
-                if world.probe_ground(encoder, queries, &hits, &question.tiles, planet, at) {
+                ctx.begin_gpu_scope(encoder, "VoxelChunks: foliage ground");
+                let asked =
+                    world.probe_ground(encoder, queries, &hits, &question.tiles, planet, at);
+                ctx.end_gpu_scope(encoder, "VoxelChunks: foliage ground");
+                if asked {
                     self.foliage_ground.answer(question.batch);
                 }
             }
@@ -723,7 +732,9 @@ impl ChunkPass {
         self.rays.publish(world.ray_cut_with_scene(scene_inputs));
         {
             helio_core::cpu_scope!("VoxelChunks: publish scene");
+            ctx.begin_gpu_scope(encoder, "VoxelChunks: publish");
             world.publish_scene(encoder, gbuffer, &depth, scene_inputs);
+            ctx.end_gpu_scope(encoder, "VoxelChunks: publish");
         }
         helio_core::cpu_scope!("VoxelChunks: picks");
         // Picks along rays from this camera's eye: each volume's, at the
