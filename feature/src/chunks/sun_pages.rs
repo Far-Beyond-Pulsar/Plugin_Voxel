@@ -68,6 +68,10 @@ const STILL: f64 = 0.5;
 /// coarser, holds the trees and slopes drawn since in its shade (dark patches
 /// with a page's straight edges, in a flight, until the view rested).
 const OFF_TEXELS: f64 = 8.0;
+/// Pages the longer side of what changed spans where it is marked, at most
+/// ([`SunPages::invalidate`]): the finer pages are found by those marks, up
+/// to a page of that level past it.
+const MARK_PAGES: f64 = 4.0;
 /// Frames a new epoch may take to replace the last before it is dropped
 /// anyway (pages the atlas cannot hold never complete it).
 const HANDOVER_FRAMES: u64 = 120;
@@ -84,13 +88,15 @@ const RECENT_DEMAND_FRAMES: u64 = 2;
 const BIAS_RAISE_HOLD_FRAMES: u32 = 5;
 const BIAS_HOLD_FRAMES: u32 = 16;
 
-/// Why a resident page is traced again: the terrain under it changed (at
-/// once), or the cut it was traced through has refined since (in the
-/// background, once the world has settled).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Why a resident page is traced again: the cut it was traced through has
+/// refined since (in the background, once the world has settled), so far that
+/// rays walk rather than read it ([`OFF_TEXELS`]: a view a frame, after
+/// the pages missing), or the terrain under it changed (at once).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum Stale {
     No,
     Coarse,
+    Off,
     Changed,
 }
 
@@ -111,12 +117,13 @@ pub(super) struct Placed {
     pub radius: Option<f64>,
 }
 
-/// A box of a volume whose terrain changed, or is drawn finer, in the volume's
-/// own frame.
+/// Ground of a volume that changed, or is drawn finer: the corners of what
+/// holds it, in the volume's own frame (no box along its axes: a patch of a
+/// planet lies askew to them, and its box would shade many times its area).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChangedBox {
     pub volume: u16,
-    pub local: [DVec3; 2],
+    pub corners: [DVec3; 8],
     /// How far what is drawn there now may lie from what was (m).
     pub off: f64,
 }
@@ -676,7 +683,7 @@ impl SunPages {
     /// Pages whose rays cross any of `boxes` traced again: before
     /// others where the terrain changed in them, in the background where
     /// the cut refined (`why`). Each box marks the pages over it
-    /// in the levels where it spans at most 2x2 pages and every coarser
+    /// in the levels where it is at most [`MARK_PAGES`] long and every coarser
     /// one; a finer page is stale when one of its ancestors is marked (the
     /// region marked is at most a page larger than the box at that level).
     /// Hash lookups only: a settle's thousands of boxes a frame against
@@ -708,7 +715,6 @@ impl SunPages {
                 let Some(v) = self.volumes.iter().find(|v| v.volume == b.volume) else {
                     continue;
                 };
-                let [lo, hi] = b.local;
                 // The box's extent across the sun (m from the anchor).
                 let mut r = [
                     f64::INFINITY,
@@ -716,12 +722,8 @@ impl SunPages {
                     f64::NEG_INFINITY,
                     f64::NEG_INFINITY,
                 ];
-                for c in 0..8 {
-                    let a = e.across(v.transform.to_world(DVec3::new(
-                        if c & 1 == 0 { lo.x } else { hi.x },
-                        if c & 2 == 0 { lo.y } else { hi.y },
-                        if c & 4 == 0 { lo.z } else { hi.z },
-                    )));
+                for c in b.corners {
+                    let a = e.across(v.transform.to_world(c));
                     r = [
                         r[0].min(a[0]),
                         r[1].min(a[1]),
@@ -731,7 +733,7 @@ impl SunPages {
                 }
                 let span = (r[2] - r[0]).max(r[3] - r[1]).max(0.0);
                 let first = (0..LEVELS)
-                    .find(|&l| span <= page_m(l))
+                    .find(|&l| span <= MARK_PAGES * page_m(l))
                     .unwrap_or(LEVELS - 1);
                 let Some(start) = (first..LEVELS).find(|&l| held[l]) else {
                     continue;
@@ -741,8 +743,8 @@ impl SunPages {
                     let m = page_m(level);
                     let (x0, y0) = ((r[0] / m).floor() as i32, (r[1] / m).floor() as i32);
                     let (x1, y1) = ((r[2] / m).floor() as i32, (r[3] / m).floor() as i32);
-                    for y in y0..=y1.min(y0 + 1) {
-                        for x in x0..=x1.min(x0 + 1) {
+                    for y in y0..=y1.min(y0 + MARK_PAGES as i32) {
+                        for x in x0..=x1.min(x0 + MARK_PAGES as i32) {
                             let key = PageKey {
                                 level: level as u8,
                                 page: [x, y],
@@ -774,10 +776,10 @@ impl SunPages {
                     .reduce(f64::max);
                 if let Some(off) = off {
                     let stale = &mut self.physical[p as usize].stale;
-                    if why == Stale::Changed || *stale == Stale::No {
-                        *stale = why;
-                    }
-                    if off > OFF_TEXELS * texel(finest, k) {
+                    let off = off > OFF_TEXELS * texel(finest, k);
+                    let why = if off { why.max(Stale::Off) } else { why };
+                    *stale = why.max(*stale);
+                    if off {
                         let i = sun_occlusion_table_index(e.slot, k, key.page);
                         let held = sun_occlusion_entry_physical(self.table[i], key.page);
                         if held == Some(u32::from(p)) {
@@ -859,8 +861,9 @@ impl SunPages {
         }
         let lod_bias = self.lod_bias;
         let physical = &self.physical;
-        // (class, coarser first, key): 0 missing, 1 changed, 2 next to a
-        // fresh request, 3 of a coarser cut.
+        // (class, coarser first, key): 0 missing, 1 changed, 2 of a cut so
+        // coarse that rays do not read it, 3 next to a fresh request, 4 of a
+        // coarser cut.
         let mut wanted: Vec<(u8, std::cmp::Reverse<u8>, PageKey)> = Vec::new();
         let mut near: FxHashSet<PageKey> = FxHashSet::default();
         for &key in &std::mem::take(&mut e.newly) {
@@ -889,6 +892,10 @@ impl SunPages {
                     stats.stale += 1;
                     wanted.push((1, std::cmp::Reverse(key.level), key));
                 }
+                Some(Stale::Off) => {
+                    stats.stale += 1;
+                    wanted.push((2, std::cmp::Reverse(key.level), key));
+                }
                 Some(Stale::Coarse) => {
                     stats.coarse += 1;
                     coarse_keys.push(key);
@@ -903,33 +910,31 @@ impl SunPages {
         // fade-free deterministic cut (`r = -1` in `chunk_draw.wgsl`).
         if settled || (stats.missing == 0 && stats.stale == 0) {
             for key in coarse_keys {
-                wanted.push((3, std::cmp::Reverse(key.level), key));
+                wanted.push((4, std::cmp::Reverse(key.level), key));
             }
         }
         stats.prefetch = near.len();
-        wanted.extend(near.into_iter().map(|k| (2, std::cmp::Reverse(k.level), k)));
-        // Background work goes by the block with the most of it: a view a
-        // frame then carries as many pages as it can.
-        let block = |k: &PageKey| (k.level, k.page.map(|p| p >> VIEW_SHIFT));
-        let mut in_block: FxHashMap<(u8, [i32; 2]), usize> = FxHashMap::default();
+        wanted.extend(near.into_iter().map(|k| (3, std::cmp::Reverse(k.level), k)));
+        // By the block with the most of a class (missing pages: of a level,
+        // coarser ones first): a view, of which a frame has few, then
+        // carries as many pages as it can.
+        let block = |class: u8, k: &PageKey| (class >= 2, k.level, k.page.map(|p| p >> VIEW_SHIFT));
+        let mut in_block: FxHashMap<(bool, u8, [i32; 2]), usize> = FxHashMap::default();
         for (class, _, k) in &wanted {
-            if *class >= 2 {
-                *in_block.entry(block(k)).or_insert(0) += 1;
-            }
+            *in_block.entry(block(*class, k)).or_insert(0) += 1;
         }
         // (Keys made once: a hash lookup a comparison was most of a plan.)
         let mut keyed: Vec<_> = wanted
             .iter()
             .map(|&(class, coarse, k)| {
-                let crowd = if class >= 2 { in_block[&block(&k)] } else { 0 };
+                let crowd = std::cmp::Reverse(in_block[&block(class, &k)]);
+                let first = if class >= 2 {
+                    std::cmp::Reverse(0)
+                } else {
+                    coarse
+                };
                 (
-                    (
-                        class,
-                        std::cmp::Reverse(crowd),
-                        coarse,
-                        k.page[1],
-                        k.page[0],
-                    ),
+                    (class, first, crowd, coarse, k.page[1], k.page[0]),
                     (class, coarse, k),
                 )
             })
@@ -1483,6 +1488,20 @@ mod tests {
         pages
     }
 
+    /// The corners of the box from `lo` to `hi`.
+    fn corners(lo: DVec3, hi: DVec3) -> [DVec3; 8] {
+        std::array::from_fn(|c| {
+            let of = |axis: usize| {
+                if c >> axis & 1 == 0 {
+                    lo[axis]
+                } else {
+                    hi[axis]
+                }
+            };
+            DVec3::new(of(0), of(1), of(2))
+        })
+    }
+
     /// Plans until nothing is left to trace.
     fn settle(pages: &mut SunPages, frame: u64) {
         while !pages.plan(frame, true).is_empty() {}
@@ -1562,7 +1581,7 @@ mod tests {
         pages.invalidate(
             &[ChangedBox {
                 volume: 0,
-                local: [eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)],
+                corners: corners(eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)),
                 off: f64::INFINITY,
             }],
             Stale::Changed,
@@ -1598,7 +1617,7 @@ mod tests {
         pages.invalidate(
             &[ChangedBox {
                 volume: 0,
-                local: [eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)],
+                corners: corners(eye - DVec3::splat(0.5), eye + DVec3::splat(0.5)),
                 off: canopy,
             }],
             Stale::Coarse,
@@ -1674,7 +1693,7 @@ mod tests {
                 changes: if frame % 7 == 0 {
                     vec![ChangedBox {
                         volume: 0,
-                        local: [c, c + DVec3::splat(3.0)],
+                        corners: corners(c, c + DVec3::splat(3.0)),
                         off: f64::INFINITY,
                     }]
                 } else {
@@ -1682,7 +1701,7 @@ mod tests {
                 },
                 refined: vec![ChangedBox {
                     volume: 0,
-                    local: [c - DVec3::splat(20.0), c + DVec3::splat(6.4)],
+                    corners: corners(c - DVec3::splat(20.0), c + DVec3::splat(6.4)),
                     off: 0.2,
                 }],
             }
@@ -1798,7 +1817,7 @@ mod tests {
                         );
                     ChangedBox {
                         volume: 0,
-                        local: [c, c + DVec3::splat(6.4)],
+                        corners: corners(c, c + DVec3::splat(6.4)),
                         off: 0.2,
                     }
                 })

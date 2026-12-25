@@ -790,7 +790,14 @@ offers that to its graph (`stream::offer`).
   ray there walks on instead: read, it shaded a falling tree with the crown
   that stood there. So does a page traced through a coarser cut the ground
   moved more than `OFF_TEXELS` of its texels from (a forest's far canopy, now
-  its trees): read, it drew dark patches with straight edges in a flight. Decided by the ray's footprint
+  its trees): read, it drew dark patches with straight edges in a flight.
+  Such pages are traced again a view a frame, after the missing ones, also
+  while the eye moves (`Stale::Off`); the others of a coarser cut wait until
+  it rests. What refined marks the pages by its footprint's own corners
+  between the heights it holds anything at: by a box along the planet's axes
+  a patch 200 m away marked everything around the eye, and at 10 m/s none of
+  718,000 near rays read a page (all 707,000 the walk lets by do now).
+  Decided by the ray's footprint
   and page residency alone. Rays ask for no pages: the pixels' and the
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where
@@ -804,9 +811,9 @@ offers that to its graph (`stream::offer`).
     at twice its start; only what stands within the stretch counts. So rays
     toward points of the disc spread as walked ones do and a far tree's
     penumbra stays (reading the wide rays' way, once along the disc's centre,
-    draws it sharp). All four pages must be resident with their ground
-    unchanged, else the ray walks as before; pixels' rays ask for one stretch
-    each, in turn. It is virtual shadow maps traced by the light's samples
+    draws it sharp). The ray walks up to the first stretch from which on every
+    page is resident with its ground unchanged (the farthest is looked up
+    first); pixels' rays ask for one stretch each, in turn. It is virtual shadow maps traced by the light's samples
     (Unreal's SMRT) with exact contact. Measured
     (`near_sun_rays_take_the_pages_past_their_first_metres`, trees and a roof
     20 m up): light 0.638 against 0.636 walked, 99.5 % of points within a

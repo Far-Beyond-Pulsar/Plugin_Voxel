@@ -996,24 +996,29 @@ const OCCLUDER_CHANGES: usize = 65_536;
 /// Node `key`'s box in world (planet) coordinates: its eight corners' bounds.
 fn node_box(grid: &Grid, key: NodeKey) -> [DVec3; 2] {
     let side = f64::from(CHUNK) * f64::from(1u32 << key.level.min(31));
-    let lo = [
-        f64::from(key.cx) * side,
-        f64::from(key.cy) * side,
-        f64::from(key.cz) * side,
-    ];
-    let mut b = [DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)];
-    for corner in 0..8 {
-        let p = grid.position(
-            key.face,
+    let lo = f64::from(key.cz) * side;
+    footprint_corners(grid, key.footprint(), [lo, lo + side])
+        .into_iter()
+        .fold(
+            [DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)],
+            |b, p| [b[0].min(p), b[1].max(p)],
+        )
+}
+
+/// The corners, in planet coordinates, of footprint `fp` between two heights
+/// (base layers).
+fn footprint_corners(grid: &Grid, fp: Footprint, heights: [f64; 2]) -> [DVec3; 8] {
+    let side = f64::from(CHUNK) * f64::from(1u32 << fp.level.min(31));
+    std::array::from_fn(|corner| {
+        grid.position(
+            fp.face,
             [
-                lo[0] + side * f64::from(corner & 1),
-                lo[1] + side * f64::from((corner >> 1) & 1),
-                lo[2] + side * f64::from((corner >> 2) & 1),
+                f64::from(fp.cx + (corner & 1) as i32) * side,
+                f64::from(fp.cy + (corner >> 1 & 1) as i32) * side,
+                heights[corner >> 2],
             ],
-        );
-        b = [b[0].min(p), b[1].max(p)];
-    }
-    b
+        )
+    })
 }
 
 /// The world box (axis-aligned) holding box `b` of a volume placed by
@@ -4649,45 +4654,57 @@ impl ChunkWorld {
                 .changed_nodes
                 .iter()
                 .filter(|k| self.drawn_set.holds(**k) && !added_keys.contains(*k));
-            // A refinement draws a node's children: their parent's box once.
-            let finer: FxHashSet<NodeKey> = added_keys
-                .iter()
-                .filter(|k| !over_removed.contains(*k))
-                .map(|k| {
-                    let levels = self.volumes[usize::from(k.volume)]
-                        .as_ref()
-                        .map_or(0, |v| v.grid.levels());
-                    if k.level + 1 < levels {
-                        k.parent()
-                    } else {
-                        *k
-                    }
-                })
-                .collect();
-            for (key, refined) in changed
-                .map(|k| (k, false))
-                .chain(finer.iter().map(|k| (k, true)))
-            {
+            for key in changed {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
-                    // Refined, a face moves by its cell at most, but where
-                    // a forest's canopy becomes its trees.
-                    let off = if refined {
-                        let voxel = vol.grid.voxel_size();
-                        let canopy = vol.features.canopy_refined(key.level.into());
-                        voxel * f64::from(key.level).exp2().max(f64::from(canopy))
-                    } else {
-                        f64::INFINITY
-                    };
-                    let b = sun_pages::ChangedBox {
+                    let side = f64::from(CHUNK) * f64::from(key.level).exp2();
+                    let lo = f64::from(key.cz) * side;
+                    self.occluder_changes.push(sun_pages::ChangedBox {
                         volume: key.volume,
-                        local: node_box(&vol.grid, *key),
-                        off,
-                    };
-                    if refined {
-                        self.occluder_refined.push(b);
-                    } else {
-                        self.occluder_changes.push(b);
-                    }
+                        corners: footprint_corners(
+                            &vol.grid,
+                            key.footprint(),
+                            [lo, lo + side],
+                        ),
+                        off: f64::INFINITY,
+                    });
+                }
+            }
+            // A refinement draws a footprint's children: the footprint once,
+            // between the heights (base layers) they hold anything at.
+            let mut finer: FxHashMap<Footprint, [f64; 2]> = FxHashMap::default();
+            for k in added_keys.iter().filter(|k| !over_removed.contains(*k)) {
+                let levels = self.volumes[usize::from(k.volume)]
+                    .as_ref()
+                    .map_or(0, |v| v.grid.levels());
+                let (lo, hi) = self
+                    .nodes
+                    .get(k)
+                    .and_then(|c| c.z)
+                    .unwrap_or((0, CHUNK));
+                let layer = f64::from(k.level).exp2();
+                let z = [lo, hi].map(|z| f64::from(k.cz * CHUNK + z) * layer);
+                let up = if k.level + 1 < levels {
+                    k.parent().footprint()
+                } else {
+                    k.footprint()
+                };
+                let held = finer.entry(up).or_insert(z);
+                *held = [held[0].min(z[0]), held[1].max(z[1])];
+            }
+            for (fp, [lo, hi]) in finer {
+                if let Some(vol) = self.volumes[usize::from(fp.volume)].as_ref() {
+                    // A face moves by its cell at most, but where a forest's
+                    // canopy becomes its trees: what was drawn before lies
+                    // as far past those heights.
+                    let canopy = vol.features.canopy_refined(fp.level.into());
+                    let cells = f64::from(fp.level).exp2();
+                    let off = cells.max(f64::from(canopy));
+                    let (lo, hi) = (lo - off, hi + off);
+                    self.occluder_refined.push(sun_pages::ChangedBox {
+                        volume: fp.volume,
+                        corners: footprint_corners(&vol.grid, fp, [lo, hi]),
+                        off: off * vol.grid.voxel_size(),
+                    });
                 }
             }
             for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
