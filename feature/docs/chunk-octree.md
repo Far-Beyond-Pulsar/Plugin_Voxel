@@ -261,7 +261,11 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
 - **Settled.** A plan counts only for the eye and view it was made for,
   with nothing requested, no event unplanned, the scale at rest and the
   last fade ended. Nor does one whose nodes found no room count: chunks out
-  of the cut make it, once they are idle for `IDLE_FRAMES`. Hosts render until then.
+  of the cut make it, once they are idle for `IDLE_FRAMES`. The sun's pages
+  settle after it: once a whole round of the pixels' requests was heard
+  (`sun_pages::ASK_ROUND` frames: one ray in four asks a frame, a narrow one
+  for one of its four stretches, and a page is read by many) and no page
+  asked for is left to trace. Hosts render until then.
 
 ## Generation
 
