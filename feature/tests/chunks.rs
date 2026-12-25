@@ -133,6 +133,9 @@ struct World {
     jitter: Option<u64>,
     /// The last frame's view-projection and jitter (NDC).
     last: Option<(Mat4, glam::Vec2)>,
+    /// Milliseconds the last frame took: its update, its draw recorded, its
+    /// submit, and the wait for the graphics card.
+    spent: [f64; 4],
 }
 
 impl World {
@@ -154,6 +157,7 @@ impl World {
             sun_occlusion: false,
             jitter: None,
             last: None,
+            spent: [0.0; 4],
         }
     }
 
@@ -214,6 +218,13 @@ impl World {
         };
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
+        let mut clock = std::time::Instant::now();
+        let mut lap = || {
+            (std::mem::replace(&mut clock, std::time::Instant::now()))
+                .elapsed()
+                .as_secs_f64()
+                * 1e3
+        };
         let stats = self.chunks.update(
             &mut recorder,
             view.eye,
@@ -222,6 +233,7 @@ impl World {
             self.frame,
             config,
         );
+        let update = lap();
         // As the pass: the sun's occlusion before the draw.
         if self.sun_occlusion {
             self.chunks
@@ -246,11 +258,14 @@ impl World {
             picks.waiting.drain(..taken);
         }
         drop(recorder);
+        let draw = lap();
         gpu.queue.submit([encoder.finish()]);
         self.chunks.submitted();
+        let submit = lap();
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+        self.spent = [update, draw, submit, lap()];
         self.frame += 1;
         stats
     }
@@ -8042,6 +8057,7 @@ fn load_in_from_a_new_world() {
         sun_occlusion: false,
         jitter: None,
         last: None,
+        spent: [0.0; 4],
     };
     let (mut waiting_frames, mut longest_waiting) = (0u64, 0.0f64);
     let (mut ready, mut first, mut longest, mut cpu) = (None, None, (0.0f64, 0u64), 0.0f64);
@@ -8122,13 +8138,28 @@ fn coarse_ground_after_a_fast_flight() {
     let side = start.any_orthonormal_vector();
     let angle = 300_000.0 / from.eye.length();
     let (over_ground, top) = (2.0, 130_000.0f64);
+    // The ground's height along the way, asked before the flight: a point
+    // nobody was near makes its regions first, far longer than a frame.
+    let up_at = |across: f64| start * (angle * across).cos() + side * (angle * across).sin();
+    let steps = 64usize;
+    let ground: Vec<f64> = (0..=steps)
+        .map(|i| {
+            let up = up_at(i as f64 / steps as f64);
+            planet.surface_point(up, 0.0).length()
+        })
+        .collect();
+    let ground_at = |across: f64| {
+        let place = across * steps as f64;
+        let i = (place as usize).min(steps - 1);
+        ground[i] + (ground[i + 1] - ground[i]) * (place - i as f64)
+    };
     let at = |t: f64| {
         let climb = |t: f64| over_ground * (top / over_ground).powf(t.clamp(0.0, 1.0));
         let height = climb(t / 2.0).min(climb((7.0 - t) / 3.0));
-        let across = angle * ((t - 2.0) / 2.0).clamp(0.0, 1.0);
-        let up = start * across.cos() + side * across.sin();
-        let ahead = side * across.cos() - start * across.sin();
-        let eye = up * (planet.surface_point(up, 0.0).length() + height);
+        let across = ((t - 2.0) / 2.0).clamp(0.0, 1.0);
+        let up = up_at(across);
+        let ahead = side * (angle * across).cos() - start * (angle * across).sin();
+        let eye = up * (ground_at(across) + height);
         // Down at the ground while high, level at it.
         let down = 0.1 + 0.8 * (height / 2_000.0).min(1.0);
         View::new(eye, (ahead - up * down).as_vec3(), size)
@@ -8147,6 +8178,7 @@ fn coarse_ground_after_a_fast_flight() {
         sun_occlusion: false,
         jitter: None,
         last: None,
+        spent: [0.0; 4],
     };
     let config = ResidencyConfig::default();
     let started = std::time::Instant::now();
@@ -8154,9 +8186,11 @@ fn coarse_ground_after_a_fast_flight() {
         world.frame_with(gpu, &planet, &at(0.0), &config);
         assert!(started.elapsed().as_secs() < 300, "the view did not settle");
     }
+    world.chunks.take_timings();
     let (began, mut slot) = (std::time::Instant::now(), 0);
     let (mut frames, mut longest, mut parts, mut coarse, mut age) =
         (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
+    let (mut spent, mut grew) = ([0.0; 4], 0.0);
     let mut fine_since = None;
     loop {
         let t = began.elapsed().as_secs_f64();
@@ -8164,6 +8198,7 @@ fn coarse_ground_after_a_fast_flight() {
         let took = (began.elapsed().as_secs_f64() - t) * 1e3;
         if took > longest {
             (longest, parts) = (took, stats.cpu_ms);
+            (spent, grew) = (world.spent, stats.grow_ms);
         }
         frames += 1;
         coarse = coarse.max(stats.coarse_share);
@@ -8181,7 +8216,24 @@ fn coarse_ground_after_a_fast_flight() {
                 100.0 * coarse,
                 stats.requests,
             );
+            eprintln!(
+                "COARSE         that frame: update {:.1}, draw recorded {:.1}, submit {:.1}, wait {:.1} ms (pools grown in {grew:.1}); {} slots, {:?} leaf pages, {} chunks generated",
+                spent[0], spent[1], spent[2], spent[3], stats.chunk_slots, stats.leaf_pages, stats.generated_chunks,
+            );
             slot = (t * 4.0) as u32;
+            // The GPU's side: of the frames whose times came back since, the
+            // longest generation and the longest draw.
+            let timed = world.chunks.take_timings();
+            type Part = fn(&helio_pass_voxel_planet::chunks::FrameTimings) -> f64;
+            let parts: [(&str, Part); 2] = [("generation", |f| f.generate), ("draw", |f| f.draw)];
+            for (what, ms) in parts {
+                if let Some(f) = timed.iter().max_by(|a, b| ms(a).total_cmp(&ms(b))) {
+                    eprintln!(
+                        "COARSE         GPU: longest {what} (frame {}): generation {:.1} ms for {} tiles {:.1?} and {} chunks {:.1?}; draw {:.1} ms (seed {:.1}), shade {:.1}",
+                        f.frame, f.generate, f.tiles, f.tile_stages, f.chunks, f.stages, f.draw, f.seed, f.shade,
+                    );
+                }
+            }
             (frames, longest, coarse, age) = (0, 0.0, 0.0, 0);
         }
         if fine_since.is_some_and(|f| t - 7.0 > f + 1.0) || t > 120.0 {
