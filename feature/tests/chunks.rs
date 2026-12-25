@@ -8703,3 +8703,206 @@ fn a_second_world_on_a_device_compiles_nothing_again() {
     }
     assert!(game.chunks.chunk_count() > 0);
 }
+
+/// What the terrain's occlusion kernel costs on the pixels' own sun rays: a
+/// ray from every pixel of a view 1.7 m over the ground (the direct pass's:
+/// off the drawn face by the contract's offset, as wide as the pixel there,
+/// toward a point of the sun's disc), under suns 50 and 15 degrees up. Timed
+/// apart: the rays the pages answer past their band (as wide as the finest
+/// texel) and the narrower ones, walked whole; those cut after a few boxes
+/// (`with_boxes`: how far the walks go), and ended at once (their entry); and
+/// the rays in 8x8 blocks of pixels rather than along the lines. GPU
+/// timestamps, medians of twelve. A report: ignored.
+#[test]
+#[ignore]
+fn pixel_sun_rays_cost() {
+    use helio_frame_api::rays::stream::{unpack_unit, Stream, StreamBuffers, TracerId};
+    use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        terrain: helio_pass_voxel_planet::layers::TerrainLayers::earth().source(7),
+        features: helio_pass_voxel_planet::feature_recipe::FeatureRecipe::earth().grow(0.1, 7),
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
+    let size = [1280u32, 720];
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+    let eye = view.eye;
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    for degrees in [50.0f64, 15.0] {
+        let a = degrees.to_radians();
+        let sun = (up * a.sin() + (side * 0.6 + up.cross(side) * 0.8) * a.cos()).normalize();
+        let mut world = ray_world_with(gpu, &planet, Capacity::default());
+        world.sun = sun.as_vec3();
+        world.sun_occlusion = true;
+        world.settle(gpu, &planet, &view);
+        world.settle_sun_pages(gpu, &planet, &view);
+        let m = view.view_proj(&planet);
+        let first: Vec<SceneRay> = (0..size[0] * size[1])
+            .map(|k| {
+                let dir = view.pixel_dir(m, k % size[0], k / size[0]);
+                common::scene_ray(eye, eye, dir, 1e30, 0.0)
+            })
+            .collect();
+        let (hits, surfaces) =
+            common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &first, None, 0);
+        let mut next = units(0xbb67_ae85_84ca_a73b);
+        // A ray a pixel; none (no reach) from the sky and faces turned away.
+        let rays: Vec<SceneRay> = first
+            .iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let none = SceneRay { t_max: 0.0, ..*r };
+                let Some((t, false)) = terrain_hit(&hits[k]) else {
+                    return none;
+                };
+                let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+                if n.dot(sun) <= 0.0 {
+                    return none;
+                }
+                let dir = DVec3::from_array(r.dir.map(f64::from));
+                let toward = (sun + next() * 0.0046).normalize();
+                let width = (t * dir.dot(view.forward.as_dvec3()) * view.pixel_angle()) as f32;
+                leaving(eye, eye + dir * t, n, toward, width)
+            })
+            .collect();
+        // The pages the rays read are traced once asked for, one ray in four a
+        // frame.
+        let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+        for _ in 0..8 {
+            common::trace_stream(
+                gpu,
+                &world.chunks,
+                RayClass::Occlusion,
+                eye,
+                &rays,
+                Some(&asked),
+                0,
+            );
+            world.frame(gpu, &planet, &view, None);
+        }
+        world.settle_sun_pages(gpu, &planet, &view);
+        let pages = world.chunks.read_sun_occlusion().expect("drawn");
+        let finest = pages.frame.info[0];
+        let wide = |r: &SceneRay| r.width() >= finest;
+        let only = |keep: &dyn Fn(&SceneRay) -> bool| -> Vec<SceneRay> {
+            rays.iter()
+                .map(|r| {
+                    if keep(r) {
+                        *r
+                    } else {
+                        SceneRay { t_max: 0.0, ..*r }
+                    }
+                })
+                .collect()
+        };
+        let (paged, narrow) = (only(&wide), only(&|r| !wide(r)));
+        let blocks: Vec<SceneRay> = (0..rays.len() as u32)
+            .map(|k| {
+                let (block, at) = (k / 64, k % 64);
+                let across = size[0] / 8;
+                let x = (block % across) * 8 + at % 8;
+                let y = (block / across) * 8 + at / 8;
+                rays[(y * size[0] + x) as usize]
+            })
+            .collect();
+        let ended: Vec<SceneRay> = rays
+            .iter()
+            .map(|r| SceneRay {
+                t_max: r.t_max.min(1e-4),
+                ..*r
+            })
+            .collect();
+        let cast = |rays: &[SceneRay]| rays.iter().filter(|r| r.t_max > 0.0).count();
+        eprintln!(
+            "SUNRAYS sun {degrees} degrees up: {} rays, {} narrower than the pages' texel of {finest} m",
+            cast(&rays),
+            cast(&narrow),
+        );
+        let mut runs: Vec<(String, &[SceneRay], u32)> = vec![
+            ("all".into(), &rays, 0),
+            ("all, in 8x8 blocks".into(), &blocks, 0),
+            ("all, ended at once".into(), &ended, 0),
+            ("wide".into(), &paged, 0),
+            ("narrow".into(), &narrow, 0),
+        ];
+        for boxes in [1, 2, 4, 8, 16, 32] {
+            runs.push((format!("narrow, {boxes} boxes at most"), &narrow, boxes));
+        }
+        let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("pixel sun rays"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        for (name, rays, boxes) in runs {
+            let stream = Stream::new("sun_rays", RayClass::Occlusion, rays.len() as u32);
+            let buffers = StreamBuffers::new(&gpu.device, &stream);
+            gpu.queue
+                .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
+            buffers.set_count(&gpu.queue, rays.len() as u32);
+            let tracer = StreamTracer::new(
+                &gpu.device,
+                RayClass::Occlusion,
+                TracerId(common::VOXEL_TRACER),
+            )
+            .with_boxes(boxes);
+            tracer.write_frame(eye, |b, bytes| gpu.queue.write_buffer(b, 0, bytes));
+            let cut = world.chunks.ray_cut().expect("a cut");
+            let resolved = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut times = Vec::new();
+            for _ in 0..12 {
+                gpu.queue
+                    .write_buffer(&buffers.hits, 0, bytemuck::cast_slice(&asked));
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                {
+                    let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
+                    let bindings = StreamBindings {
+                        header: &buffers.header,
+                        rays: &buffers.rays,
+                        hits: &buffers.hits,
+                        surfaces: None,
+                        origins: None,
+                    };
+                    let at = wgpu::ComputePassTimestampWrites {
+                        query_set: &queries,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    };
+                    tracer.trace(&gpu.device, &mut recorder, &cut, bindings, Some(at));
+                }
+                encoder.resolve_query_set(&queries, 0..2, &resolved, 0);
+                gpu.queue.submit([encoder.finish()]);
+                let words: Vec<u64> =
+                    bytemuck::cast_slice(&common::read_buffer(gpu, &resolved, 16)).to_vec();
+                times.push(
+                    (words[1] - words[0]) as f64
+                        * f64::from(gpu.queue.get_timestamp_period())
+                        * 1e-6,
+                );
+            }
+            times.sort_by(f64::total_cmp);
+            let answers: Vec<SceneHit> = bytemuck::cast_slice(&common::read_buffer(
+                gpu,
+                &buffers.hits,
+                buffers.hits.size(),
+            ))
+            .to_vec();
+            let stopped = answers.iter().filter(|h| h.t > 0.0).count();
+            let pages = answers
+                .iter()
+                .filter(|h| h.t <= 0.0 && h.far_answered())
+                .count();
+            eprintln!(
+                "SUNRAYS {name}: {:.2} ms (from {:.2}), {stopped} stopped by the walk, {pages} answered by the pages",
+                times[times.len() / 2],
+                times[0],
+            );
+        }
+    }
+}
