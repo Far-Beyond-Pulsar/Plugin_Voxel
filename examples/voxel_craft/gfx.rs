@@ -831,7 +831,11 @@ impl Gfx {
         } else {
             up
         };
-        let near = (planet.air_clearance(render_eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+        let near = (planet
+            .eye_clearance(render_eye, helio_pass_voxel_planet::eye::Made::Wait)
+            .metres
+            * 0.25)
+            .clamp(0.05, 50_000.0) as f32;
         let aspect = self.size[0] as f32 / self.size[1] as f32;
         let camera = Camera::perspective_look_to(
             render_eye,

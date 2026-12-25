@@ -1,6 +1,5 @@
 use super::{sun_pages, CopySlot, CopyState, DrawParams, CHUNKS_START, CULL_BYTES, MAX_VOLUMES};
 use glam::{DVec3, Mat4, Vec2, Vec3};
-use rustc_hash::FxHashMap;
 
 /// A sun occlusion trace view's side in texels (`sun_pages::VIEW_PAGES`
 /// pages).
@@ -46,9 +45,6 @@ pub(super) struct SunOcclusion {
     pub(super) empty: wgpu::Buffer,
     /// The pages' planner, on its own thread a frame ahead.
     pub(super) pages: sun_pages::SunPlanner,
-    /// Each volume's placement when last seen (a move changes the
-    /// occluders where it was and is).
-    pub(super) placed: FxHashMap<u16, crate::volume::VolumeTransform>,
     /// The last frame drawn, and the frame since which the residency has
     /// been settled (`ChunkWorld::settled`).
     pub(super) drawn_frame: u64,
@@ -141,7 +137,6 @@ impl SunOcclusion {
                 wgpu::BufferUsages::COPY_SRC,
             ),
             pages: sun_pages::SunPlanner::spawn(voxel),
-            placed: FxHashMap::default(),
             drawn_frame: 0,
             settled_since: None,
         }
@@ -271,28 +266,97 @@ pub struct Targets {
     pub distance: wgpu::Texture,
     /// Where each ray left its last box without a hit (R32Float).
     pub(super) exits: wgpu::Texture,
-    /// The sky's visibility at each hit, denoised, for the gbuffer
-    /// (R32Float).
-    pub sky: wgpu::Texture,
     /// The normal each hit is lit with and its sky sample (Rgba16Float;
     /// zero where no terrain hit is shown).
     pub normal: wgpu::Texture,
-    /// The sky denoiser's history, this frame's and the last in turn
-    /// (`denoised`'s parity), two words a pixel (rows of the frame): the
-    /// sky's long mean, second moment, short mean and frames accumulated
-    /// (four halves); the hits they are for: view depth, packed normal.
-    pub(super) history: [wgpu::Buffer; 2],
-    pub(super) geometry: [wgpu::Buffer; 2],
-    pub(super) right_history: Option<[wgpu::Buffer; 2]>,
-    pub(super) right_geometry: Option<[wgpu::Buffer; 2]>,
+    /// What the screen's sky rays write and their denoiser keeps, while the
+    /// view casts them ([`ViewInput::own_sky`]; [`Self::sync_sky`]).
+    pub sky: Option<SkyTargets>,
+}
+
+/// The screen's sky visibility: its samples, the denoiser's history and the
+/// result the gbuffer takes (44 bytes a pixel, so held only while the view
+/// casts sky rays of its own).
+pub struct SkyTargets {
+    /// The sky's visibility at each hit, denoised, for the gbuffer
+    /// (R32Float).
+    pub visibility: wgpu::Texture,
+    /// A sky visibility sample a 4x4 block: visibility, distance
+    /// (Rg32Float).
+    pub(super) samples: wgpu::Texture,
+    /// An eye's history (the camera's; a stereo pair's right, once drawn).
+    pub(super) eyes: [Option<SkyHistory>; 2],
     /// The filters' sky mean and variance (two halves = 1 u32/px), in turn:
     /// the history's, the first pass's, the second's.
     pub(super) filtered: [wgpu::Buffer; 2],
-    /// Frames denoised into these targets.
-    pub(super) denoised: [u64; 2],
-    /// A sky visibility sample a 4x4 block: visibility, distance
-    /// (Rg32Float).
-    pub(super) sky_samples: wgpu::Texture,
+}
+
+/// The sky denoiser's history of one eye, this frame's and the last in turn
+/// (`frames`' parity), two words a pixel (rows of the frame).
+pub(super) struct SkyHistory {
+    /// The sky's long mean, second moment, short mean and frames accumulated
+    /// (four halves).
+    pub(super) terms: [wgpu::Buffer; 2],
+    /// The hits they are for: view depth, packed normal.
+    pub(super) geometry: [wgpu::Buffer; 2],
+    /// Frames denoised into them.
+    pub(super) frames: u64,
+}
+
+impl SkyHistory {
+    fn new(device: &wgpu::Device, pixels: u64) -> Self {
+        Self {
+            terms: pixel_buffers(device, "chunk sky history", pixels * 8),
+            geometry: pixel_buffers(device, "chunk sky history hits", pixels * 8),
+            frames: 0,
+        }
+    }
+}
+
+fn pixel_buffers(device: &wgpu::Device, label: &str, size: u64) -> [wgpu::Buffer; 2] {
+    std::array::from_fn(|_| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    })
+}
+
+impl SkyTargets {
+    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+        let texture = |label: &str, size: [u32; 2], format: wgpu::TextureFormat| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        Self {
+            visibility: texture("chunk sky", size, wgpu::TextureFormat::R32Float),
+            samples: texture(
+                "chunk sky samples",
+                size.map(|n| n.div_ceil(4)),
+                wgpu::TextureFormat::Rg32Float,
+            ),
+            eyes: [None, None],
+            filtered: pixel_buffers(device, "chunk sky filtered", pixels * 4),
+        }
+    }
 }
 
 impl Targets {
@@ -330,16 +394,6 @@ impl Targets {
         };
         let a = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let s = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let buffer = |label: &str, bytes: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: pixels * bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        let pair = |label: &str, bytes: u64| [buffer(label, bytes), buffer(label, bytes)];
         let colour_extent = if plain_colour { size } else { [1, 1] };
         Self {
             size,
@@ -359,29 +413,8 @@ impl Targets {
                 wgpu::TextureFormat::R32Float,
                 s | wgpu::TextureUsages::RENDER_ATTACHMENT,
             ),
-            sky: texture("chunk sky", size, wgpu::TextureFormat::R32Float, s),
-            history: pair("chunk sky history", 8),
-            geometry: pair("chunk sky history hits", 8),
-            right_history: None,
-            right_geometry: None,
-            filtered: pair("chunk sky filtered", 4),
-            denoised: [0; 2],
             normal: texture("chunk normal", size, wgpu::TextureFormat::Rgba16Float, s),
-            sky_samples: device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("chunk sky samples"),
-                size: wgpu::Extent3d {
-                    width: size[0].div_ceil(4),
-                    height: size[1].div_ceil(4),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg32Float,
-                usage: s,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            }),
+            sky: None,
         }
     }
 
@@ -409,23 +442,21 @@ impl Targets {
         true
     }
 
-    pub(super) fn ensure_right_history(&mut self, device: &wgpu::Device) {
-        if self.right_history.is_some() {
-            return;
+    /// Holds the sky's targets while the view casts sky rays (`wanted`),
+    /// with eye `eye`'s history, and counts a frame denoised into it.
+    /// Returns whether targets went (bind groups over them are stale).
+    pub(super) fn sync_sky(&mut self, device: &wgpu::Device, wanted: bool, eye: usize) -> bool {
+        if !wanted {
+            return self.sky.take().is_some();
         }
-        let pixels = u64::from(self.size[0]) * u64::from(self.size[1]);
-        let pair = |label: &str| {
-            std::array::from_fn(|_| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: pixels * 8,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                })
-            })
-        };
-        self.right_history = Some(pair("chunk sky history right"));
-        self.right_geometry = Some(pair("chunk sky history hits right"));
+        let size = self.size;
+        let sky = self
+            .sky
+            .get_or_insert_with(|| SkyTargets::new(device, size));
+        sky.eyes[eye]
+            .get_or_insert_with(|| SkyHistory::new(device, u64::from(size[0]) * u64::from(size[1])))
+            .frames += 1;
+        false
     }
 }
 
@@ -503,11 +534,6 @@ impl CaptureState {
         &self.targets.distance
     }
 
-    /// Sky occlusion texture from the most recent [`super::ChunkWorld::draw_capture`] pass.
-    pub fn sky_texture(&self) -> &wgpu::Texture {
-        &self.targets.sky
-    }
-
     pub(super) fn ensure_buffers(
         &mut self,
         device: &wgpu::Device,
@@ -571,5 +597,8 @@ pub struct CaptureView<'a> {
     pub mirrored: bool,
     pub clip_plane: [f32; 4],
     pub space: Option<u32>,
+    /// How far each pixel's sky rays walk, as the primary view's
+    /// ([`super::ChunkWorld::set_sky_reach`]): this view's graph's own.
+    pub sky_reach: Option<f32>,
     pub scene_depth: Option<&'a wgpu::TextureView>,
 }

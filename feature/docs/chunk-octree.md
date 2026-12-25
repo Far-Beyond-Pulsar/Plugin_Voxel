@@ -67,13 +67,15 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
 - **Lighting across volumes.** Any ray can walk any volume from where it
   enters it (`enter_volume`: a sphere's ceiling ball, a plane's band
   between its edges; the walk finds its cell there: see
-  [Ray streams](#ray-streams)). Each volume that can matter adds a pass in its own
-  pipelines (`ChunkWorld::cross_volumes`): its sun shadow on the others'
-  hits and the meshes, ANDed in, over the rectangle the shadow can fall in
-  (`shadow_cross`; pixels the sun's occlusion pages lit are left: every
-  volume is traced into them); foliage's probes, where it stands on the ground
-  found or holds it (`ground_probe_cross`). Single-volume worlds run and
-  build none of them.
+  [Ray streams](#ray-streams)). The sun's pages hold every volume, so one
+  volume's shadow on the others' ground and on the meshes is read with its
+  own. Foliage's probes, where it stands on the ground found or holds it, add
+  a pass a volume in its own pipelines (`ChunkWorld::cross_volumes`,
+  `ground_probe_cross`). Single-volume worlds run and build none of them.
+- **The sun's pages belong to one volume**, the one the eye was nearest when
+  their epoch began (`sun_pages::EpochGrid`): a planet that moves or spins
+  carries them, and its spin is to them a turning sun. Every volume is traced
+  into them, so one that moves over it is traced again where it was and is.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see
@@ -133,6 +135,13 @@ things follow:
   are out by far less than a pixel.
 - **One walk** serves every level, from a hand's breadth to orbit, planes
   and spheres, pixels, shadows and ray streams.
+
+The pixels' rays start at the eye too: their matrix is the frame's projection
+of the view's turn alone (`trace_camera`), never the frame's own with the
+eye's place taken out again. What an f32 leaves of that place (0.1 mm a
+kilometre from the frame's origin) turned every ray by centimetres 500 m off;
+the published depth lay off the terrain, and a pixel's sun ray no longer
+found the step it stood on (dark stripes over far hills).
 
 Leaving a box names the side crossed, and the next cell is the one across it
 whatever `t` rounds to; past a face's edge it is the cell across the edge
@@ -460,7 +469,7 @@ not evicted before it is gone.
    enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
    finds the drawn node there: the seed's own chunk, or a neighbour's or
    another level's where margins overlap. Inside a chunk, an integer DDA
-   through the 64-tree: an empty child crossed in one step, a full one a hit
+   through the 64-tree: an empty child (or 2x2x2 of them, `empty_run`) crossed in one step, a full one a hit
    where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
@@ -737,7 +746,7 @@ offers that to its graph (`stream::offer`).
   scene materials, the shore's swash, emission; not metallic; a
   dielectric's reflectance; a material that lets light through a thin
   two-sided surface letting its share through, tinted by its colour). The
-  publish multiplies in the screen's sky samples; a hit has none. Two of
+  publish takes in the screen's sky samples where it casts them; a hit has none. Two of
   the publish's inputs moved to the surface, where a hit has them too: a
   natural step lights with its own stored slope before the slope a
   neighbouring shading sample lends (the lent one is its own cell's, a few
@@ -756,7 +765,12 @@ offers that to its graph (`stream::offer`).
   the one whose texel is its width (the finest such), walks its first two
   texels of that level in every volume and takes what the pages let through
   past that, multiplied in by the cut's first volume's dispatch
-  (`RAY_VOLUME_FIRST`), read a texel up the sun. Decided by the ray's footprint
+  (`RAY_VOLUME_FIRST`), read a texel up the sun. A page whose ground just
+  changed says so until it is traced again (`SUN_OCCLUSION_CHANGED`), and a
+  ray there walks on instead: read, it shaded a falling tree with the crown
+  that stood there. So does a page traced through a coarser cut the ground
+  moved more than `OFF_TEXELS` of its texels from (a forest's far canopy, now
+  its trees): read, it drew dark patches with straight edges in a flight. Decided by the ray's footprint
   and page residency alone. Rays ask for no pages: the pixels' and the
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where
@@ -805,10 +819,17 @@ offers that to its graph (`stream::offer`).
   (`ChunkWorld::probe_ground` says): while the pipelines compile or before
   the primary volume's cut is drawn the batch stays unanswered and
   placement asks again, rather than placing tiles from hits nothing wrote.
-- **The pixels' sky rays** stop at the frame's
-  `lighting::indirect_occlusion` distance (GI: twice its finest probe
+- **The pixels' sky rays** stop at the graph's
+  `lighting::indirect_occlusion` distance (GI's probes: twice their finest
   spacing), read when the chunk node builds; without one, at
-  `SKY_RANGE_CELLS` cells.
+  `SKY_RANGE_CELLS` cells. Where the indirect diffuse resolves occlusion
+  nearer than half a voxel (GI's gather, whose rays leave the pixels
+  themselves) the screen casts none: no samples, no denoiser, none of its
+  44 bytes a pixel (`Targets::sky`), and the gbuffer's occlusion is the
+  corners' and the materials' (`voxel_surface`), which has no noise. GI
+  divides a traced surface's own occlusion out of its light anyway, so what
+  the rays added there was their grain. A capture view follows its own
+  graph's distance.
 - **Every volume**: a dispatch a volume with drawn chunks, the stream's
   indirect groups each; a ray that misses a volume's ceiling ball costs it
   the test. Masks: a volume that has moved is `MASK_MOVABLE`, else

@@ -879,6 +879,8 @@ pub struct VoxelCapturePass {
     view: helio_core::ViewDescription,
     state: CaptureState,
     last_jitter: Vec2,
+    /// How far each pixel's sky rays walk ([`Self::with_sky_reach`]).
+    sky_reach: Option<f32>,
 }
 
 impl VoxelCapturePass {
@@ -890,7 +892,15 @@ impl VoxelCapturePass {
             view,
             state: CaptureState::new(device, size),
             last_jitter: Vec2::ZERO,
+            sky_reach: None,
         }
+    }
+
+    /// How far each pixel's sky rays walk, by this view's own indirect
+    /// diffuse ([`ChunkPass::set_sky_reach`]).
+    pub fn with_sky_reach(mut self, reach: Option<f32>) -> Self {
+        self.sky_reach = reach;
+        self
     }
 }
 
@@ -954,6 +964,7 @@ impl RenderPass for VoxelCapturePass {
                 mirrored: self.view.mirrored,
                 clip_plane: camera.clip_plane,
                 space: camera.coordinate_space(),
+                sky_reach: self.sky_reach,
                 scene_depth: Some(&depth),
             },
         );
@@ -1102,6 +1113,14 @@ fn primary_volume<'a>(
 /// mesh projection which accepts geometry relative to any origin. Pair that
 /// eye-relative matrix with the active camera's absolute position: the
 /// frame's world origin plus the camera's position in the frame.
+///
+/// The matrix is the projection of the view's turn alone. Taking the eye's
+/// place back out of `view_proj` leaves what an f32 rounds off of it, 0.1 mm
+/// a kilometre from the frame's origin: nothing where a point is drawn, but
+/// `pixel_ray` unprojects a point 0.2 m away, so every ray turned with it, by
+/// centimetres on hills 500 m off. The depth published there lay off the
+/// terrain, and a pixel's sun ray no longer found the step it stood on
+/// (stripes: each step in its neighbour's shade).
 fn trace_camera(
     camera: &helio_core::GpuCameraUniforms,
     world_origin: DVec3,
@@ -1109,9 +1128,11 @@ fn trace_camera(
     let at = Vec3::from_slice(&camera.position_near[..3]);
     let eye = world_origin + at.as_dvec3();
     let from_eye = Mat4::from_translation(at);
+    let mut turn = Mat4::from_cols_array(&camera.view);
+    turn.w_axis = glam::Vec4::W;
     (
         eye,
-        Mat4::from_cols_array(&camera.view_proj) * from_eye,
+        Mat4::from_cols_array(&camera.proj) * turn,
         // Previous VP is rebased into the CURRENT frame coordinates by Helio.
         Mat4::from_cols_array(&camera.prev_view_proj) * from_eye,
     )
@@ -1193,6 +1214,61 @@ mod stereo_tests {
                         let distance = world_point.distance(eye);
                         assert!((eye + ray.as_dvec3() * distance).distance(world_point) < 0.005);
                     }
+                }
+            }
+        }
+    }
+
+    /// The terrain a pixel's ray meets lies where the frame's camera draws
+    /// it, wherever the eye is about the frame's origin: far better than the
+    /// 1e-5 of its distance a sun ray's origin may lie off its surface
+    /// (`scene_surface_offset`).
+    #[test]
+    fn rays_meet_what_the_camera_draws_far_from_the_origin() {
+        let origin = DVec3::new(0.0, 6_371_328.0, 0.0);
+        for at in [
+            Vec3::new(0.0, -159.1, 0.0),
+            Vec3::new(900.3, 1000.7, -870.9),
+            Vec3::new(-1023.9, 511.3, 77.7),
+        ] {
+            for turn in 0..40 {
+                let forward =
+                    glam::Quat::from_rotation_y(turn as f32 * 0.157) * Vec3::new(0.0, -0.05, -1.0);
+                let proj = helio_core::depth::perspective(1.05, 16.0 / 9.0, 0.1);
+                let view = glam::camera::rh::view::look_to_mat4(at, forward.normalize(), Vec3::Y);
+                let camera = helio_core::GpuCameraUniforms::new(
+                    view,
+                    proj,
+                    at,
+                    0.1,
+                    1e7,
+                    0,
+                    [0.0; 2],
+                    proj * view,
+                );
+                let (_, vp, _) = trace_camera(&camera, origin);
+                let rays = super::super::ray_plane(vp, [2560, 1440]);
+                let exact = (proj.as_dmat4() * {
+                    let mut turn = view.as_dmat4();
+                    turn.w_axis = glam::DVec4::W;
+                    turn
+                })
+                .inverse();
+                for (x, y) in [(0.0f32, 0.0f32), (31.0, 1290.0), (2559.0, 5.0)] {
+                    let ndc = Vec2::new(
+                        (x + 0.5) / 2560.0 * 2.0 - 1.0,
+                        1.0 - (y + 0.5) / 1440.0 * 2.0,
+                    );
+                    let expected = exact.project_point3(ndc.extend(0.5).as_dvec3()).normalize();
+                    let ray = vp.inverse().project_point3(ndc.extend(0.5)).normalize();
+                    let off = (ray.as_dvec3() - expected).length();
+                    assert!(off < 1e-6, "a pixel's ray is {off:.1e} off at {at}");
+                    let plane = (Vec3::from_slice(&rays[0])
+                        + Vec3::from_slice(&rays[1]) * x
+                        + Vec3::from_slice(&rays[2]) * y)
+                        .normalize();
+                    let off = (plane.as_dvec3() - expected).length();
+                    assert!(off < 1e-6, "the rays' plane is {off:.1e} off at {at}");
                 }
             }
         }

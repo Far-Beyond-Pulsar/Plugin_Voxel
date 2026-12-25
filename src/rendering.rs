@@ -3,6 +3,7 @@
 
 use engine_backend::scene::SceneRowsRegistration;
 use engine_backend::subsystems::render::RenderFeatureRegistration;
+use helio_pass_voxel_planet::bodies::VOXEL_BODIES;
 use helio_pass_voxel_planet::engine::VOXEL_FRAME;
 use pulsar_settings::project::rendering::SettingsGroupRegistration;
 use pulsar_world_registry::ScenePayloadRegistration;
@@ -39,5 +40,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         publish: voxel_component::runtime::publish_payload,
         settling: voxel_component::runtime::settling,
         // Its sun samples rotate over blocks of pixels for TSR to integrate.
+    });
+
+    // The rocks of asteroid fields and what fell off terrains, for the pass
+    // that draws voxel bodies.
+    p.add(ScenePayloadRegistration {
+        origin: p.origin(),
+        key: VOXEL_BODIES.key(),
+        publish: voxel_component::bodies::publish_payload,
+        settling: voxel_component::bodies::settling,
+        // Bodies fade between their levels of detail pixel by pixel.
     });
 }

@@ -8,9 +8,17 @@
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
 //!   (`helio_pass_voxel_planet::engine::VOXEL_FRAME`).
+//! - Asteroid fields ([`asteroids`]): thousands of floating rocks as one
+//!   component, drawn (`helio_pass_voxel_planet::bodies::VOXEL_BODIES`), dug
+//!   and moved by physics.
+//! - What falls when a dig leaves it hanging ([`falling`]), which are bodies
+//!   as an asteroid field's rocks are ([`bodies`]).
+//! - How the players of a multiplayer game hear what the server dug
+//!   ([`online`]).
 //! - The materials a terrain extends the built-in ones with ([`materials`])
 //!   and what its ground looks like with them (`ground_look`).
-//! - Where a terrain is solid, for other plugins ([`solids`]).
+//! - Where a terrain is solid, for other plugins ([`solids`]), and how a
+//!   planet pulls ([`gravity`]).
 //! - File formats: the edit journal (in the component) and its file beside
 //!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
@@ -21,25 +29,32 @@
 //!
 //! This crate registers nothing itself: the plugin's root crate
 //! (`voxel_plugin`) submits the component classes, the feature, its
-//! settings, the material names, the scene subsystem, the solids and the frame payload,
+//! settings, the material names, the scene subsystem, the solids, the gravity, the logs players are told of and the frame payload,
 //! in one place.
 
+pub mod asteroids;
+pub mod bodies;
 pub mod component;
 mod component_runtime;
 pub mod edit_files;
+pub mod falling;
 pub mod features;
+pub mod gravity;
 #[cfg(feature = "gpu")]
 mod ground_look;
 pub mod materials;
+pub mod online;
 pub mod others;
 pub mod presets;
 pub mod records;
 pub mod runtime;
 pub mod sculpt;
+pub mod shapes;
 pub mod solids;
 pub mod sync;
 pub mod world;
 
+pub use asteroids::{AsteroidFieldComponent, AsteroidForm, RockEdit};
 pub use component::*;
 pub use features::*;
 // The rows of the scene materials the ground shows (`ground_look`).
@@ -48,6 +63,7 @@ pub use helio_mats::instance::register_columns;
 /// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
+pub use shapes::{VoxelBlockForm, VoxelBlockShape};
 
 use helio_voxel_world::terrain::material;
 

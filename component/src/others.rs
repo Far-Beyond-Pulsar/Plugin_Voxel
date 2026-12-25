@@ -1,5 +1,5 @@
 //! The other kinds a voxel world composes (a preset's sky, sun, wind, haze,
-//! ground cover and look; the sun its terrain is lit by) are reached by
+//! sea, ground cover and look; the sun its terrain is lit by) are reached by
 //! class name and property through the world registry, the path scripts
 //! take: voxel links none of their crates, so it requires none of their
 //! plugins, and a project without one simply has no such instance. What a
@@ -15,6 +15,8 @@ pub const ATMOSPHERE: &str = "AtmosphereComponent";
 pub const WIND: &str = "WindComponent";
 /// A medium filling the world (`pulsar.fog`).
 pub const GLOBAL_FOG: &str = "GlobalFogComponent";
+/// A water (`pulsar.water`): a world's sea is on its terrain's object.
+pub const WATER: &str = "WaterVolumeComponent";
 /// A foliage layer (`pulsar.foliage`): ground cover is its `Block` kind.
 pub const FOLIAGE: &str = "FoliageComponent";
 /// A light (`pulsar.lights`): the sun is its enabled `Directional` one.

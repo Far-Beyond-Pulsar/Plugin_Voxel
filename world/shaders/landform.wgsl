@@ -98,6 +98,7 @@ fn ridge_display_support(shift: u32, effective_level: u32) -> i32 {
 }
 
 const LANDFORM_GRAD_SHIFT: u32 = 18u; // landform::GRAD_SHIFT
+const LANDFORM_RIDGE_STEEPEST: i32 = 0x1fffffff; // landform::RIDGE_STEEPEST
 const LANDFORM_STRIPES: i32 = 2;
 
 fn landform_per_span(d: i32, shift: u32) -> i32 {
@@ -341,8 +342,11 @@ fn landform_ridge(l: u32, o: LandformOctave, nd: vec4<i32>, tracked: bool, gain:
     let v = mul_fine(rr, lf_weight[l]);
     if tracked {
         // The crest's sign flip is softened over |n| < 1/4.
-        let dr = mul_fine3(landform_per_span3(-nd.yzw, o.shift), clamp(n * 4, -FINE_ONE, FINE_ONE));
-        let dv = mul_fine3(mul_fine3(dr, r) * 2, lf_weight[l]) + mul_fine3(lf_dweight[l], rr);
+        let steepest = vec3<i32>(LANDFORM_RIDGE_STEEPEST >> (max(LANDFORM_GRAD_SHIFT, o.shift) - o.shift));
+        let d = clamp(nd.yzw, -steepest, steepest);
+        let dr = mul_fine3(landform_per_span3(-d, o.shift), clamp(n * 4, -FINE_ONE, FINE_ONE));
+        let sum = mul_fine3(mul_fine3(dr, r) * 2, lf_weight[l]) + mul_fine3(lf_dweight[l], rr);
+        let dv = clamp(sum, vec3<i32>(-LANDFORM_RIDGE_STEEPEST), vec3<i32>(LANDFORM_RIDGE_STEEPEST));
         lf_dweight[l] = mul_fine3(dv * 2, soft_inside(v * 2, FINE_ONE / 4, FINE_ONE - 1));
         lf_dvalue[l] += mul_fine3(dv, o.amplitude);
     }

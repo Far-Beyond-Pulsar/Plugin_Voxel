@@ -41,9 +41,33 @@ draw phases and api crates.
   included, so a fluid stands on it without knowing what it is, and a body or a character collides with
   its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),
   and NPCs walk on it, around its trees and rocks. It says what it is made of at each place (grass, snow, the
-  planks of a wall), so steps, impacts and walls sound of it; a world's own materials do not say yet.
+  planks of a wall), so steps, impacts and walls sound of it; a world's own materials do not say yet. A planet also tells its floors all the way round (`round_footing`),
+  which navigation does not read yet: NPCs walk around its top only.
+- **Is a place to stand, all the way round**: a planet pulls toward its centre out to its reach (`pulsar_gravity`),
+  so bodies, characters, cameras and particles near it take its up, and ground that moves carries what stands on it.
+  A level holds any number of worlds; **Add a Planet** in the terrain's panel puts one in the sky of the first, with
+  its own gravity and air.
+- **Builds with slabs, stairs, panels and posts**: a block fills some of its cell's eight half cells, for rays, bodies,
+  walkers and the picture alike; the Sculpt tool and scripts place them (`VoxelTerrainComponent::block_shapes`).
+- **Lets fall what a dig leaves hanging**: a felled tree, an undermined ledge. The piece is a body with the weight of its
+  materials, can be dug and lies where it fell when the level is saved ([falling pieces](world/docs/falling.md)).
+- **Has asteroid fields**: an `AsteroidFieldComponent` is a ball or a ring of up to 50,000 floating rocks of voxels that
+  turn, share a few dozen shapes and are dug one at a time ([free-form bodies](world/docs/bodies.md)). Physics takes in
+  those near something that moves (`pulsar_solids::loose`).
 - **Its standalone hosts also compose**: `helio-pass-decal` (decals); `helio-pass-volumetric-fog` (fog); `helio-pass-foliage-gbuffer, helio-pass-foliage-place` (foliage); `helio-pass-gi` (gi); `helio-pass-flare, helio-pass-lens` (lens); `helio-light-api, helio-light-host` (lights); `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit` (meshes); `helio-pass-corona` (particles); `helio-pass-portal-cull, helio-pass-portal-instances` (portals); `helio-pass-post-volumes` (post); `helio-pass-sky` (sky); `helio-pass-sprite-batch` (sprites); `helio-pass-water-sim` (water) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
+
+## Digging in a multiplayer game
+
+The server digs and builds, and every player sees it, whoever joins late too: a terrain's edits and an asteroid field's
+are logs `pulsar_game::net` sends piece by piece (`component/src/online.rs`). On a player's machine `set_block`,
+`fill_sphere`, `dig_rocks` and the like return an error. To let a player dig, give their character an event that runs on
+the server and dig in it. The server takes that event only from the player whose character it is, at most 60 calls a
+second, but what is in it is theirs to say, so check it there: how far the point is from the character, how large the
+hole is, and how long ago the last one was. Block events fire on every machine; give drops on the server.
+
+Not built: guessing a player's own dig before the server answers (it shows after the way there and back), worlds in
+zones (the server says so once in its log), and rocks that physics pushed (each machine moves its own).
 
 ## Building and testing
 

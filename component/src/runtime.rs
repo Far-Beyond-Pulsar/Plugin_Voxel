@@ -17,7 +17,9 @@
 //! ([`crate::sync`]), asks each terrain's runtime for the world the
 //! terrain describes, turns the edits a build applied into the terrain's
 //! block events, and stamps sculpt samples whose picks were answered
-//! ([`crate::sculpt`]).
+//! ([`crate::sculpt`]). It steps the asteroid fields too
+//! ([`crate::asteroids::field`]) and keeps the pieces that fell off terrains
+//! ([`crate::falling`]).
 //!
 //! What the renderer draws is what the runtimes publish: every frame the
 //! scene's voxel worlds go to the voxel pass as a payload
@@ -39,6 +41,7 @@ use helio_voxel_world::frame::{
     MaterialTextures, PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
 use helio_voxel_world::queries::WorldQueries;
+use helio_voxel_world::shape::BlockShapes;
 use helio_voxel_world::terrain::{TerrainAppearance, material};
 use helio_voxel_world::{Brush, Planet, VoxelVolume};
 use pulsar_scene_model::shown::is_shown;
@@ -46,6 +49,7 @@ use pulsar_scenedb::{Entity, World};
 
 #[cfg(feature = "gpu")]
 use crate::ground_look::GroundLooks;
+use crate::shapes::block_shapes;
 use crate::sync::VoxelWorldSync;
 use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
@@ -60,6 +64,9 @@ const MAX_PENDING_EVENTS: usize = 10_000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldTarget {
     pub source: WorldSource,
+    /// The shapes of its blocks: nothing of the ground follows from them, so
+    /// a world takes others as it takes edits.
+    pub shapes: BlockShapes,
     pub edits: VoxelEditJournal,
 }
 
@@ -201,6 +208,8 @@ pub struct TerrainWorld {
     look_settling: std::sync::atomic::AtomicBool,
     /// The world shown as solid ground for other plugins.
     solids: Arc<crate::solids::TerrainSolids>,
+    /// What fell off it.
+    fallen: Arc<crate::falling::Fallen>,
     /// Brick walks wait for their bricks instead of answering later (tests).
     wait_for_bricks: std::sync::atomic::AtomicBool,
 }
@@ -281,6 +290,7 @@ impl TerrainWorld {
             look: Mutex::default(),
             look_settling: Default::default(),
             solids: Arc::default(),
+            fallen: Arc::default(),
             wait_for_bricks: Default::default(),
         }
     }
@@ -436,6 +446,11 @@ impl TerrainWorld {
         &self.solids
     }
 
+    /// What fell off the terrain ([`crate::falling`]).
+    pub fn fallen(&self) -> &Arc<crate::falling::Fallen> {
+        &self.fallen
+    }
+
     /// Ask for the world `target` describes, unless it is shown, being built
     /// (the next step asks again if it changed meanwhile) or failed.
     fn want(&self, target: WorldTarget) {
@@ -513,6 +528,9 @@ impl TerrainWorld {
                             let _ = self.queries.set(Arc::new(queries));
                         }
                     }
+                    let since = applied.as_ref();
+                    self.fallen
+                        .landed(&world, since.map(|(base, brushes)| (base, &brushes[..])));
                     state.shown = Some(Arc::new(world));
                     if let Some((base, brushes)) = applied {
                         self.count(base, brushes);
@@ -614,7 +632,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
             let undone = base.target.edits.len() - alike;
             (undone <= base.planet.edits().undoable()).then_some((base, alike, undone))
         });
-    let (planet, how, applied) = match shared {
+    let (mut planet, how, applied) = match shared {
         Some((base, alike, undone)) => {
             let mut planet = (*base.planet).clone();
             for _ in 0..undone {
@@ -639,6 +657,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
             None,
         ),
     };
+    planet.set_shapes(target.shapes.clone());
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     if ms >= 20.0 {
         tracing::warn!("VOXEL_WORLD {how} in {ms:.1} ms ({} edits)", edits.len());
@@ -678,7 +697,11 @@ pub fn entity_target(
     // journal on it: `sync::sync_edit_journals`).
     let mut edits = component.edits.clone();
     edits.on_grid(grid_fingerprint(&source.recipe.grid()?));
-    Ok(WorldTarget { source, edits })
+    Ok(WorldTarget {
+        source,
+        shapes: block_shapes(&component.block_shapes),
+        edits,
+    })
 }
 
 /// Queue the block events of edits shown in `entity`'s world.
@@ -773,14 +796,17 @@ impl VoxelWorlds {
         let mut landed = false;
         for (entity, runtime) in &runtimes {
             landed |= runtime.receive() | runtime.again();
+            runtime.fallen.receive();
             queue_events(world, *entity, runtime.counted());
         }
+        landed |= crate::asteroids::field::receive(world);
         #[cfg(feature = "gpu")]
         {
             landed |= self.looks.receive();
         }
         if landed || self.revision != Some(world.revision()) {
             self.want(world);
+            crate::asteroids::field::want(world);
             #[cfg(feature = "gpu")]
             self.looks.step(world);
             self.revision = Some(world.revision());
@@ -794,6 +820,7 @@ impl VoxelWorlds {
         world
             .query::<&VoxelTerrainRuntime>()
             .any(|(_, runtime)| runtime.0.building() || runtime.0.counting())
+            || crate::asteroids::field::settling(world)
     }
 
     /// Give every enabled terrain a runtime and ask it for its world; drop
@@ -828,6 +855,21 @@ impl VoxelWorlds {
             match target {
                 Ok(target) => runtime.want(target),
                 Err(error) => runtime.reject(error),
+            }
+            // Without a place, the object is on its way out.
+            if let (Some(terrain), Ok((at, _))) = (
+                world.get::<VoxelTerrainComponent>(entity),
+                crate::world::owner_transform(world, entity),
+            ) {
+                let object = pulsar_scene_model::attachments::owner_of(world, entity);
+                let at = pulsar_solids::Placement {
+                    position: at.position,
+                    rotation: at.rotation,
+                };
+                let shown = runtime.shown();
+                runtime
+                    .fallen
+                    .follow(terrain, object.unwrap_or(entity), at, shown);
             }
         }
     }
@@ -909,11 +951,7 @@ fn publish_frame(world: &World, problems: &mut Vec<String>) -> Option<Arc<Planet
 /// the direction it travels, its owner's rotation of -Y. The light must be
 /// lit the way the scene join lights it: enabled, and its owner shown.
 pub fn scene_sun(world: &World) -> Option<Vec3> {
-    // The level's suns by name (`crate::others`): voxel links no light type.
-    let owner = crate::others::suns(world).into_iter().find_map(|sun| {
-        let owner = pulsar_scene_model::attachments::owner_of(world, sun)?;
-        is_shown(world, owner).then_some(owner)
-    })?;
+    let owner = scene_sun_owner(world)?;
     let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)?;
     let rotation = glam::Quat::from_euler(
         glam::EulerRot::YXZ,
@@ -922,6 +960,15 @@ pub fn scene_sun(world: &World) -> Option<Vec3> {
         transform.rotation[2].to_radians(),
     );
     (rotation * Vec3::Y).try_normalize()
+}
+
+/// The object whose light is the scene's sun ([`scene_sun`]).
+pub fn scene_sun_owner(world: &World) -> Option<Entity> {
+    // The level's suns by name (`crate::others`): voxel links no light type.
+    crate::others::suns(world).into_iter().find_map(|sun| {
+        let owner = pulsar_scene_model::attachments::owner_of(world, sun)?;
+        is_shown(world, owner).then_some(owner)
+    })
 }
 
 /// The scene's voxel worlds as the frame payload under
@@ -981,6 +1028,7 @@ mod tests {
                 },
                 features: Default::default(),
             },
+            shapes: BlockShapes::default(),
             edits: VoxelEditJournal::default(),
         }
     }

@@ -2,6 +2,7 @@
 //! the shaders: the terrain program composed with the world helpers, checked
 //! against the CPU field.
 use crate::planet::Planet;
+use crate::shape::BlockShapes;
 use crate::terrain::TerrainProgram;
 use bytemuck::{Pod, Zeroable};
 use glam::IVec4;
@@ -49,6 +50,8 @@ pub(crate) struct ChunkMaterials {
     faces: [FacesGpu; MATERIALS],
     variation: [VariationGpu; MATERIALS],
     detail: [f32; 4],
+    /// `BlockShapes::packed`.
+    pub(crate) shapes: [u32; MATERIALS / 4],
 }
 
 /// `VoxelVariation` of chunk_draw.wgsl: how the voxel terrain varies a
@@ -65,10 +68,11 @@ pub(crate) struct VariationGpu {
 /// colour, roughness, emission as the colour times its strength, and two-
 /// sided foliage for a material that lets light through), what its faces
 /// show (`textures`), the voxel's own variation of it (patch tints) and its
-/// detail weights. sRGB is public, so colours convert once, not per pixel.
+/// detail weights, and its blocks' `shapes`. sRGB is public, so colours convert once, not per pixel.
 pub(crate) fn material_table(
     appearance: &TerrainAppearance,
     textures: &[MaterialTextures],
+    shapes: &BlockShapes,
 ) -> Box<ChunkMaterials> {
     let clean = |v: f32| {
         if v.is_finite() {
@@ -157,6 +161,7 @@ pub(crate) fn material_table(
         faces,
         variation,
         detail: appearance.detail.map(clean),
+        shapes: shapes.packed(),
     })
 }
 
@@ -380,6 +385,25 @@ impl RegionPool {
         }
     }
 
+    /// Whether `planet`'s ground over base cell `cell` answers at once.
+    /// Otherwise its regions are being made off the frame. (Regions on the
+    /// GPU that the planet no longer keeps are not made for this pool again:
+    /// those few it makes when asked.)
+    pub(crate) fn is_made(&mut self, planet: &crate::Planet, cell: crate::grid::Cell) -> bool {
+        let column = crate::terrain::Column {
+            face: cell.face,
+            i: cell.i,
+            j: cell.j,
+            level: 0,
+        };
+        if planet.field().is_made(column) {
+            return true;
+        }
+        let keys = self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
+        self.request(&keys);
+        self.resident(&keys)
+    }
+
     /// Have region `key` made off the frame ([`crate::region_makers`]),
     /// unless it is being made.
     fn make(&mut self, key: [u32; 2]) {
@@ -489,6 +513,12 @@ pub fn validation_sources() -> Vec<(String, String)> {
         .field(&grid, 1)
         .expect("Earth terrain");
     let program = crate::terrain::TerrainField::program(&field);
+    let bodies = crate::bodies::draw_source(false);
+    let textured = crate::chunks::scene::scene_source(&bodies, 64);
+    let bodies = [
+        ("voxel bodies".to_owned(), bodies),
+        ("voxel bodies (scene materials)".to_owned(), textured),
+    ];
     Form::ALL
         .into_iter()
         .flat_map(|world| [(world, false), (world, true)])
@@ -512,6 +542,7 @@ pub fn validation_sources() -> Vec<(String, String)> {
                 })
                 .map(move |(label, source)| (format!("{label} ({form})"), source))
         })
+        .chain(bodies)
         .collect()
 }
 
@@ -521,21 +552,30 @@ pub fn validation_sources() -> Vec<(String, String)> {
 pub struct Form {
     pub plane: bool,
     pub smooth: bool,
+    /// Some of its blocks are no cubes (`helio_voxel_world::shape`): only
+    /// drawing differs, and only such a world's walks pay for it.
+    pub shaped: bool,
 }
 
 impl Form {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 6;
     pub const ALL: [Self; Self::COUNT] = [
-        Self::new(false, false),
-        Self::new(true, false),
-        Self::new(false, true),
-        Self::new(true, true),
+        Self::new(false, false, false),
+        Self::new(true, false, false),
+        Self::new(false, true, false),
+        Self::new(true, true, false),
+        Self::new(false, false, true),
+        Self::new(true, false, true),
     ];
-    const fn new(plane: bool, smooth: bool) -> Self {
-        Self { plane, smooth }
+    const fn new(plane: bool, smooth: bool, shaped: bool) -> Self {
+        Self {
+            plane,
+            smooth,
+            shaped,
+        }
     }
     pub fn of(grid: &crate::grid::Grid) -> Self {
-        Self::new(grid.is_plane(), grid.is_smooth())
+        Self::new(grid.is_plane(), grid.is_smooth(), grid.is_shaped())
     }
     /// Columns (and layers) of samples a chunk of 64 cells has a side: a
     /// smooth world's cells have a sample on every corner.
@@ -590,13 +630,14 @@ impl Form {
     }
     /// Its place in [`Self::ALL`].
     pub const fn index(self) -> usize {
-        self.plane as usize + 2 * self.smooth as usize
+        self.plane as usize + 2 * self.smooth as usize + 4 * self.shaped as usize
     }
 }
 
 impl std::fmt::Display for Form {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.smooth { "smooth " } else { "" })?;
+        f.write_str(if self.shaped { "shaped " } else { "" })?;
         f.write_str(if self.plane { "plane" } else { "sphere" })
     }
 }
@@ -692,7 +733,13 @@ fn terrain_region_word(slot: u32, i: u32) -> u32 {{
 "
     ));
     // World shape: 0 sphere, 1 plane; whether its samples are the cells'
-    // corners (`grid::Surface`).
+    // corners (`grid::Surface`), and whether some of its blocks are no cubes,
+    // which only materials past the built-in ones may be.
+    s.push_str(&format!(
+        "const SHAPES: bool = {};\nconst OWN_MATERIALS: u32 = {}u;\n",
+        form.shaped,
+        crate::terrain::material::COUNT
+    ));
     s.push_str(&format!("const SHAPE: u32 = {};\nconst PLANE_FACE: u32 = 2u;\nfn is_plane() -> bool {{ return SHAPE == 1u; }}\nconst SMOOTH: bool = {};\n", if form.plane { "1u" } else { "0u" }, form.smooth));
     s
 }
@@ -1397,7 +1444,7 @@ mod wide_tests {
         appearance.materials[1].metallic = 0.75;
         appearance.materials[2].metallic = 2.5;
         appearance.materials[3].metallic = f32::NAN;
-        let rows = super::material_table(&appearance, &[]).rows;
+        let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
         assert_eq!(rows[0].roughness_metallic[1], 0.0);
         assert_eq!(rows[1].roughness_metallic[1], 0.75);
         assert_eq!(rows[2].roughness_metallic[1], 1.0);
@@ -1427,6 +1474,7 @@ mod wide_tests {
                 tile_m: 2.0,
                 scatter: true,
             }],
+            &super::BlockShapes::default(),
         );
         let grass = &table.faces[GRASS as usize];
         assert_eq!(grass.face.map(|f| f.row), [7, 8, 7]);

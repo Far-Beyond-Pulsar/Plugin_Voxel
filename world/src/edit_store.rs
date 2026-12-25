@@ -94,7 +94,7 @@ impl CellEdit {
                 },
             ),
             BrushOp::Paint if inside && most > 0 => Self::of(least, most, Some(material)),
-            BrushOp::Paint => self,
+            BrushOp::Paint | BrushOp::Fell => self,
         }
     }
 
@@ -612,6 +612,16 @@ impl EditStore {
             }
         }
         changed
+    }
+
+    /// Make air of base cells, by brick. Returns the bricks changed.
+    pub fn carve(&mut self, bricks: &[(BrickKey, Mask)]) -> Vec<BrickKey> {
+        for (key, cells) in bricks {
+            let mut brick = self.brick(key).map(Packed::unpack).unwrap_or_default();
+            brick.take(&Reach::Cells(*cells), BrushOp::Remove, 0);
+            self.set(*key, Some(brick));
+        }
+        bricks.iter().map(|(key, _)| *key).collect()
     }
 
     /// The cells of `level` brush `fb` holds, by brick: what baking it at
@@ -1303,7 +1313,7 @@ mod tests {
                 match op {
                     Remove => distance = distance.min(-depth),
                     Add => distance = distance.max(depth),
-                    Paint => {}
+                    Paint | Fell => {}
                 }
                 if distance < 0 {
                     m = 0;

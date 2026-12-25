@@ -172,7 +172,7 @@ fn voxel_scene_face(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, i
         return SceneFace(MATERIAL_NO_TEXTURE, vec2<f32>(0.0), 0.0, vec2<f32>(1.0));
     }
     let tile_m = voxel_materials.faces[material_slot(m)].tile_m;
-    let tile = max(i32(round(tile_m / params.planet.y)), 1);
+    let tile = max(i32(round(tile_m / voxel_side())), 1);
     let span = f32(1u << min(level, 15u));
     let base = cell << vec3<u32>(min(level, 15u));
     // u along the face's first index, v down its second (down a side).
@@ -198,7 +198,7 @@ fn voxel_scene_face(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, i
     // A texture's pixels on screen; a texel a half pixel wide (not a whole
     // one): TSR averages the jittered samples, so the detail the mip would
     // have averaged away is rebuilt.
-    let tile_px = f32(tile) * params.planet.y / max(pixel_m, 1e-6);
+    let tile_px = f32(tile) * voxel_side() / max(pixel_m, 1e-6);
     return SceneFace(row, uv, tile_px, turned);
 }
 

@@ -1,7 +1,8 @@
 //! The surface of a query brick as triangles, for what collides with it.
 //!
 //! A block world's is the faces of its solid cells that touch air, those in
-//! one plane merged into rectangles; a smooth world's is where its samples'
+//! one plane merged into rectangles (of half cells where a block has another
+//! shape than a cube: [`crate::shape`]); a smooth world's is where its samples'
 //! blend is zero, a vertex a cell ([surface nets][nets]). Both are placed by
 //! the grid itself, so bricks meet on any face of a planet. Triangles face out
 //! of the solid.
@@ -15,6 +16,7 @@
 
 use crate::grid::Grid;
 use crate::queries::{BrickKey, QUERY_BRICK};
+use crate::shape::BlockShape;
 use crate::smooth::{self, Corners};
 use glam::{DVec3, IVec3, Vec3};
 use rustc_hash::FxHashMap;
@@ -26,17 +28,23 @@ const SIDE: i32 = REACH.end - REACH.start;
 
 /// Those cells' distances to the surface, positive in the solid. A block
 /// world is not asked about the cells that touch the brick at an edge only.
-pub(crate) struct Samples(Vec<i8>);
+pub(crate) struct Samples {
+    distances: Vec<i8>,
+    /// Their blocks' shapes, where one is not a cube.
+    shapes: Option<Vec<BlockShape>>,
+}
 
 impl Samples {
     /// Reads them, `None` where one is not known.
     pub(crate) fn read(
         smooth: bool,
-        mut distance: impl FnMut(IVec3) -> Option<i32>,
+        mut cell: impl FnMut(IVec3) -> Option<(i32, BlockShape)>,
     ) -> Option<Self> {
-        let first = distance(IVec3::ZERO);
+        const CELLS: usize = (SIDE * SIDE * SIDE) as usize;
+        let first = cell(IVec3::ZERO);
         let mut known = first.is_some();
-        let mut samples = vec![first.unwrap_or(0) as i8; (SIDE * SIDE * SIDE) as usize];
+        let mut distances = vec![first.map_or(0, |(distance, _)| distance) as i8; CELLS];
+        let mut shapes: Option<Vec<BlockShape>> = None;
         for z in REACH {
             for y in REACH {
                 for x in REACH {
@@ -48,14 +56,19 @@ impl Samples {
                         continue;
                     }
                     let at = IVec3::new(x, y, z);
-                    match distance(at) {
-                        Some(d) => samples[Self::index(at)] = d as i8,
-                        None => known = false,
+                    let Some((distance, shape)) = cell(at) else {
+                        known = false;
+                        continue;
+                    };
+                    distances[Self::index(at)] = distance as i8;
+                    if distance > 0 && !shape.is_cube() {
+                        shapes.get_or_insert_with(|| vec![BlockShape::CUBE; CELLS])
+                            [Self::index(at)] = shape;
                     }
                 }
             }
         }
-        known.then_some(Self(samples))
+        known.then_some(Self { distances, shapes })
     }
 
     fn index(at: IVec3) -> usize {
@@ -63,16 +76,25 @@ impl Samples {
     }
 
     fn at(&self, at: IVec3) -> i32 {
-        i32::from(self.0[Self::index(at)])
+        i32::from(self.distances[Self::index(at)])
     }
 
     fn solid(&self, at: IVec3) -> bool {
         self.at(at) > 0
     }
 
+    /// Whether half cell `at` (from the brick's first) is filled.
+    fn filled(&self, at: IVec3) -> bool {
+        let cell = at.div_euclid(IVec3::splat(2));
+        let half = (at - 2 * cell).to_array().map(|v| v as usize);
+        let shapes = self.shapes.as_ref();
+        self.solid(cell) && shapes.is_none_or(|shapes| shapes[Self::index(cell)].has(half))
+    }
+
     /// Whether nothing of a surface can be in them.
     fn uniform(&self) -> bool {
-        self.0.iter().all(|d| *d > 0) || self.0.iter().all(|d| *d <= 0)
+        self.shapes.is_none()
+            && (self.distances.iter().all(|d| *d > 0) || self.distances.iter().all(|d| *d <= 0))
     }
 }
 
@@ -150,27 +172,31 @@ pub(crate) fn skin(grid: &Grid, key: BrickKey, samples: &Samples) -> Option<Skin
         let end = IVec3::splat(QUERY_BRICK) + IVec3::new(last(i).into(), last(j).into(), 0);
         net(&mut quads, samples, end);
     } else {
-        faces(&mut quads, samples);
+        match samples.shapes {
+            Some(_) => faces::<{ 2 * QUERY_BRICK as usize }>(&mut quads, |at| samples.filled(at)),
+            None => faces::<{ QUERY_BRICK as usize }>(&mut quads, |at| samples.solid(at)),
+        }
     }
     (!quads.skin.triangles.is_empty()).then_some(quads.skin)
 }
 
-/// The faces between a solid cell of the brick and air, a plane at a time.
-fn faces(quads: &mut Quads, samples: &Samples) {
-    const N: usize = QUERY_BRICK as usize;
+/// The faces between what is `solid` in the brick and air, a plane at a time,
+/// the brick `N` steps across.
+fn faces<const N: usize>(quads: &mut Quads, solid: impl Fn(IVec3) -> bool) {
+    let step = f64::from(QUERY_BRICK) / N as f64;
     let mut corners = FxHashMap::<IVec3, u32>::default();
     for axis in 0..3 {
         let (n, u, v) = (AXES[axis], AXES[(axis + 1) % 3], AXES[(axis + 2) % 3]);
-        for layer in 0..QUERY_BRICK {
+        for layer in 0..N as i32 {
             for out in [false, true] {
                 let beyond = if out { n } else { -n };
                 // A bit a cell along u, a row along v.
-                let mut open = [0u32; N];
+                let mut open = [0u64; N];
                 for (y, row) in open.iter_mut().enumerate() {
-                    for x in 0..QUERY_BRICK {
+                    for x in 0..N as i32 {
                         let cell = n * layer + u * x + v * y as i32;
-                        let shows = samples.solid(cell) && !samples.solid(cell + beyond);
-                        *row |= u32::from(shows) << x;
+                        let shows = solid(cell) && !solid(cell + beyond);
+                        *row |= u64::from(shows) << x;
                     }
                 }
                 let plane = n * (layer + i32::from(out));
@@ -180,7 +206,7 @@ fn faces(quads: &mut Quads, samples: &Samples) {
                         // over it that have them all.
                         let x = open[y].trailing_zeros();
                         let wide = (!(open[y] >> x)).trailing_zeros();
-                        let run = ((1u32 << wide) - 1) << x;
+                        let run = ((1u64 << wide) - 1) << x;
                         let mut end = y;
                         while end < N && open[end] & run == run {
                             open[end] &= !run;
@@ -192,7 +218,7 @@ fn faces(quads: &mut Quads, samples: &Samples) {
                             let at = plane + u * x + v * y;
                             *corners
                                 .entry(at)
-                                .or_insert_with(|| quads.vertex(at.as_dvec3()))
+                                .or_insert_with(|| quads.vertex(at.as_dvec3() * step))
                         });
                         quads.quad(around, out);
                     }
@@ -264,6 +290,7 @@ mod tests {
     use super::*;
     use crate::edits::{Brush, BrushOp, BrushShape};
     use crate::queries::{region, Resident, WorldQueries};
+    use crate::shape::BlockShapes;
     use crate::{Matter, Planet, PlanetRecipe, Surface};
     use std::sync::Arc;
 
@@ -274,8 +301,9 @@ mod tests {
         }
     }
 
-    /// Bricks over the ground at `at`, with a hole dug in it.
-    fn ground(surface: Surface, at: DVec3) -> (Arc<Planet>, Vec<BrickKey>) {
+    /// Bricks over the ground at `at`, with a hole dug in it, and in the hole
+    /// heaps of blocks of other shapes than cubes when `shaped`.
+    fn ground(surface: Surface, shaped: bool, at: DVec3) -> (Arc<Planet>, Vec<BrickKey>) {
         let mut planet = Planet::new(recipe(surface)).unwrap();
         let top = planet.surface_point_of(at, 0.0, Matter::Ground);
         planet
@@ -288,6 +316,30 @@ mod tests {
                 height: 0.0,
             })
             .unwrap();
+        if shaped {
+            let forms = [
+                BlockShape::STAIRS,
+                BlockShape::SLAB,
+                BlockShape::POST.turned(2),
+                BlockShape::STAIRS.turned(1).flipped(),
+            ];
+            let ids = (100..).zip(forms);
+            planet.set_shapes(BlockShapes::new(ids.clone()));
+            let (a, b) = planet.grid().up(top).any_orthonormal_pair();
+            for (material, _) in ids {
+                let side = f64::from(material - 100) - 1.5;
+                planet
+                    .apply(Brush {
+                        center: (top + a * side * 0.5 + b * side * 0.2).to_array(),
+                        radius: 0.4,
+                        shape: BrushShape::Sphere,
+                        op: BrushOp::Add,
+                        material,
+                        height: 0.0,
+                    })
+                    .unwrap();
+            }
+        }
         let keys = region(&planet, top, 5.0).into_iter().collect();
         (Arc::new(planet), keys)
     }
@@ -337,9 +389,13 @@ mod tests {
     /// edge.
     #[test]
     fn rays_meet_a_skin_where_they_meet_the_world() {
-        for surface in [Surface::Blocks, Surface::Smooth] {
+        for (surface, shaped) in [
+            (Surface::Blocks, false),
+            (Surface::Blocks, true),
+            (Surface::Smooth, false),
+        ] {
             for at in [DVec3::new(0.2, 1.0, 0.1), DVec3::new(1.0, 1.0, 0.13)] {
-                let (planet, keys) = ground(surface, at.normalize());
+                let (planet, keys) = ground(surface, shaped, at.normalize());
                 let skins = skins(&planet, &keys);
                 assert!(!skins.is_empty());
                 let voxel = planet.grid().voxel_size();
@@ -359,7 +415,8 @@ mod tests {
                         continue;
                     }
                     cast += 1;
-                    let met = meetings(&skins, from, along);
+                    let mut met = meetings(&skins, from, along);
+                    met.retain(|(t, _)| *t < 5.0);
                     match (hit, met.first()) {
                         (Some(hit), Some((t, normal))) => {
                             inward += usize::from(normal.dot(along) > 0.0);

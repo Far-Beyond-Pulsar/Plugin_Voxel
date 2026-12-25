@@ -40,6 +40,7 @@ use bytemuck::{Pod, Zeroable};
 use classify::{brick_nodes, brush_meets, span_half, EditView, Ranges};
 pub use classify::{Footprint, Kind, NodeKey};
 use glam::{DMat3, DVec3, Mat4, Vec2, Vec3};
+use helio_scene_join::origin_pair;
 use rustc_hash::{FxHashMap, FxHashSet};
 pub use volumes::{VolumeId, MAX_VOLUMES};
 use wgpu::util::DeviceExt;
@@ -395,13 +396,6 @@ const RAY_VOLUME_FIRST: u32 = 32;
 const RAY_VOLUME_PAGES_SHIFT: u32 = 16;
 const RAY_PAGES_MIXED: u32 = 0x1ff;
 
-/// A planet-centred position as a high and a low f32 part.
-fn split(v: DVec3) -> ([f32; 4], [f32; 4]) {
-    let hi = v.as_vec3();
-    let lo = (v - hi.as_dvec3()).as_vec3();
-    (hi.extend(0.0).to_array(), lo.extend(0.0).to_array())
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct DrawParams {
@@ -551,6 +545,21 @@ struct ViewInput {
     /// Eye-relative world clip plane `[nx, ny, nz, d_eye]`; zero `xyz` disables clipping.
     clip_plane: [f32; 4],
     space: Option<u32>,
+    /// The sky rays a camera's pixels cast, in `DrawParams::sky`'s x: how
+    /// far (metres; 0: the lighting's own reach), or [`NO_SKY_RAYS`].
+    sky_reach: f32,
+}
+
+/// `DrawParams::sky`'s x for a view that casts no sky rays: an orthographic
+/// one, or one whose frame's indirect diffuse resolves occlusion at the
+/// pixel ([`ChunkWorld::own_sky_reach`]).
+const NO_SKY_RAYS: f32 = -1.0;
+
+impl ViewInput {
+    /// Whether the view's pixels cast sky rays of their own, denoised.
+    fn own_sky(&self) -> bool {
+        self.sky_reach >= 0.0
+    }
 }
 
 /// Convert a frame-space clip plane `(n_world, d_frame)` (`dot(n, p) + d >= 0`
@@ -606,13 +615,16 @@ pub const EARTH_SUN_ANGULAR_RADIUS: f32 = 0.004675;
 const ATMOSPHERE_SUN_DISK: u64 = 28;
 
 /// `DrawParams::rays` for `view_proj` (eye-relative) at `size` pixels: the
-/// pixels' rays as `pixel_ray` makes them, scaled to a view depth unit.
+/// pixels' rays as `pixel_ray` makes them, scaled to a view depth unit. In
+/// f64: a step is the difference of two pixels' rays, and what it rounds off
+/// grows with every pixel across the picture.
 fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
+    let view_proj = view_proj.as_dmat4();
     let inverse = view_proj.inverse();
-    let ray = |x: f32, y: f32| {
-        let ndc = glam::Vec4::new(
-            (x + 0.5) / size[0] as f32 * 2.0 - 1.0,
-            1.0 - (y + 0.5) / size[1] as f32 * 2.0,
+    let ray = |x: f64, y: f64| {
+        let ndc = glam::DVec4::new(
+            (x + 0.5) / f64::from(size[0]) * 2.0 - 1.0,
+            1.0 - (y + 0.5) / f64::from(size[1]) * 2.0,
             0.5,
             1.0,
         );
@@ -622,9 +634,12 @@ fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
     };
     let (origin, x, y) = (ray(0.0, 0.0), ray(1.0, 0.0), ray(0.0, 1.0));
     [
-        origin.extend((view_proj * glam::Vec4::W).w).to_array(),
-        (x - origin).extend(0.0).to_array(),
-        (y - origin).extend(0.0).to_array(),
+        origin
+            .extend((view_proj * glam::DVec4::W).w)
+            .as_vec4()
+            .to_array(),
+        (x - origin).extend(0.0).as_vec4().to_array(),
+        (y - origin).extend(0.0).as_vec4().to_array(),
     ]
 }
 
@@ -638,7 +653,8 @@ const PAGES_SETTLE_FRAMES: u64 = 180;
 struct FaceEye {
     /// For each index, in the plane of its axis and the face's normal: the
     /// cosine and the sine of the eye's angle from the normal, its distance
-    /// from the centre line, and where in its cell it is.
+    /// from the centre line (from behind the face, its negative at the
+    /// angle through that line), and where in its cell it is.
     index: [[f32; 4]; 2],
     /// Its cell; where in its layer (f32 bits).
     cell: [i32; 4],
@@ -665,10 +681,15 @@ impl FaceEye {
                     [1.0, 0.0, 0.0],
                 )
             } else {
-                let angle = across.atan2(normal);
+                // Behind the face, from the direction through the centre
+                // line: its cells are then within three eighths of a turn
+                // of the eye's, never half a turn off on either side, where
+                // the shader's angle from it would jump by a whole one.
+                let side = if normal < 0.0 { -1.0 } else { 1.0 };
+                let angle = (side * across).atan2(side * normal);
                 (
                     grid.index_of_angle(angle),
-                    [angle.cos(), angle.sin(), across.hypot(normal)],
+                    [angle.cos(), angle.sin(), side * across.hypot(normal)],
                 )
             };
             out.cell[axis] = at.floor() as i32;
@@ -745,7 +766,7 @@ fn chunk_static(
         (past + 0.5) as f32
     };
     let columns = m.as_mat3();
-    let (origin_hi, origin_lo) = split(origin);
+    let (origin_hi, origin_lo) = origin_pair(origin);
     let flags = u32::from(m.determinant() < 0.0) | (tile.level << 8);
     ChunkStatic {
         m: [
@@ -838,7 +859,9 @@ impl Eye {
 
 /// Distance from `eye` to the tile's columns between layers `range` (level
 /// cells): to the nearest point when the eye is over the tile's face and
-/// near it ([`Eye::offset`]), else to its centre less its half-diagonal.
+/// near it ([`Eye::offset`]), else to its centre less the farthest of its
+/// corners: a bound never past its nearest point. A face's tiles are skewed,
+/// so their diagonals differ, up to by 1.7 times beside a cube corner.
 fn tile_distance(grid: &Grid, tile: Footprint, range: (i32, i32), eye: &Eye) -> f64 {
     if let Some(offset) = eye.offset(tile, range) {
         return offset.length();
@@ -851,8 +874,13 @@ fn tile_distance(grid: &Grid, tile: Footprint, range: (i32, i32), eye: &Eye) -> 
     let w = f64::from(CHUNK) * s;
     let (k0, k1) = (f64::from(range.0) * s, f64::from(range.1) * s);
     let c = grid.position(tile.face, [i0 + w / 2.0, j0 + w / 2.0, (k0 + k1) / 2.0]);
-    let corner = grid.position(tile.face, [i0, j0, k0]);
-    ((c - eye.position).length() - (corner - c).length()).max(0.0)
+    // Outward ones: the layers' lower corners lie nearer the middle.
+    let corners = [[i0, j0], [i0 + w, j0], [i0, j0 + w], [i0 + w, j0 + w]];
+    let half = corners
+        .map(|[i, j]| (grid.position(tile.face, [i, j, k1]) - c).length())
+        .into_iter()
+        .fold(0.0, f64::max);
+    ((c - eye.position).length() - half).max(0.0)
 }
 
 fn loaded(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -1470,29 +1498,6 @@ fn every_setting_reaches_the_configuration() {
     }
 }
 
-struct CachedSceneGroup {
-    version: (u64, u64),
-    shore_fields: Option<wgpu::TextureView>,
-    shore_params: Option<wgpu::Buffer>,
-    materials: wgpu::BindGroup,
-    shore: wgpu::BindGroup,
-}
-
-/// Publishing with the host's scene materials (`scene`; each form's
-/// pipeline is its `DrawPipelines::publish_scene`).
-struct SceneState {
-    layout: wgpu::BindGroupLayout,
-    shore_params_layout: wgpu::BindGroupLayout,
-    /// Entries of the texture table the pipeline was built for.
-    capacity: u32,
-    /// Bound when the frame has no water fields. `state.x` disables swash.
-    _swash_fallback_texture: wgpu::Texture,
-    swash_fallback_view: wgpu::TextureView,
-    swash_fallback_params: wgpu::Buffer,
-    /// The bind group of the inputs' version and bound shore resources.
-    group: std::sync::Mutex<Option<CachedSceneGroup>>,
-}
-
 /// What [`ChunkWorld::sync_edits`] did with a volume's edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditSync {
@@ -1577,17 +1582,16 @@ pub struct ChunkWorld {
     /// Generation's layouts, shared by every volume's pipelines.
     gen_layout: wgpu::BindGroupLayout,
     gen_pipeline_layout: wgpu::PipelineLayout,
-    /// Generation pipelines by their source's fingerprint: volumes of one
-    /// terrain program and form share them.
-    gen_cache:
-        FxHashMap<u64, std::sync::Weak<helio_core::compile::Compiling<volumes::GenPipelines>>>,
     layouts: volumes::DrawLayouts,
     /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
-    /// from when a volume of that form comes.
-    pipelines: [Option<helio_core::compile::Compiling<volumes::DrawPipelines>>; Form::COUNT],
+    /// from when a volume of that form comes. These and the ones below are
+    /// shared with the device's other renderers (`Compiling::shared`).
+    pipelines: [Option<std::sync::Arc<helio_core::compile::Compiling<volumes::DrawPipelines>>>;
+        Form::COUNT],
     /// Each form's passes lighting other volumes' points, compiled once the
     /// world holds more than one volume ([`Self::pipelines_ready`]).
-    cross: [Option<helio_core::compile::Compiling<volumes::CrossPipelines>>; Form::COUNT],
+    cross: [Option<std::sync::Arc<helio_core::compile::Compiling<volumes::CrossPipelines>>>;
+        Form::COUNT],
     /// Each form's ray stream kernels, each compiled once a scheduled
     /// stream needs it ([`Self::want_rays`], in the order the streams need
     /// them: `rays::RayKernel::order`); the eye of the last camera draw
@@ -1598,7 +1602,7 @@ pub struct ChunkWorld {
     ray_eye: wgpu::Buffer,
     ray_cut: Option<std::sync::Arc<rays::RayCut>>,
     /// The world's own pipelines (chunk table, records, leaf pool).
-    base: helio_core::compile::Compiling<BasePipelines>,
+    base: std::sync::Arc<helio_core::compile::Compiling<BasePipelines>>,
     /// Whether every pipeline the volumes held need is ready: the world
     /// generates and draws only then ([`Self::update`]).
     drawable: bool,
@@ -1607,6 +1611,8 @@ pub struct ChunkWorld {
     uv_grid_sampler: wgpu::Sampler,
     /// The scene depth of a draw given none: no meshes (1x1, cleared).
     no_scene_depth: wgpu::TextureView,
+    /// Bound where a view casts no sky rays (never read there).
+    no_sky: wgpu::TextureView,
     /// Foliage ground probes (`chunks::ground`): the probe frame and the
     /// asked tiles' places.
     probe_frame: wgpu::Buffer,
@@ -1619,14 +1625,14 @@ pub struct ChunkWorld {
     /// drawn finer, since the last [`ChunkWorld::draw_sun_occlusion`]: the
     /// sun's occlusion pages whose rays cross them are traced again (at
     /// once; in the background).
-    occluder_changes: Vec<[DVec3; 2]>,
-    occluder_refined: Vec<[DVec3; 2]>,
+    occluder_changes: Vec<sun_pages::ChangedBox>,
+    occluder_refined: Vec<sun_pages::ChangedBox>,
     /// CPU time of the last update's occluder boxes (ms; `SunPageStats`).
     occluder_ms: f64,
     ground_later: Vec<(u64, NodeKey)>,
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
-    scene: Option<SceneState>,
+    scene: Option<scene::SceneState>,
     /// How far each pixel's sky rays walk (metres; `set_sky_reach`).
     sky_reach: Option<f32>,
     /// How surfaces are lit (`set_lighting`).
@@ -2166,7 +2172,7 @@ fn draw_source(form: Form, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
+    (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::TURN as f32))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
@@ -2357,22 +2363,26 @@ impl ChunkWorld {
         });
         let layouts = volumes::DrawLayouts::new(device);
         let (uv_grid_view, uv_grid_sampler) = create_uv_grid(device, queue);
+        let texel = |label: &str, format: wgpu::TextureFormat| {
+            view(&device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            }))
+        };
         // Zeroed: the reversed depth's far, no mesh anywhere.
-        let no_scene_depth = view(&device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("chunk no scene depth"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        }));
+        let no_scene_depth = texel("chunk no scene depth", DEPTH_FORMAT);
+        let no_sky = texel("chunk no sky", wgpu::TextureFormat::R32Float);
         let probe_frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk probe frame"),
             size: std::mem::size_of::<ground::ProbeFrame>() as u64,
@@ -2387,47 +2397,7 @@ impl ChunkWorld {
         });
         // The publish textured by the host's scene materials, where the
         // device has texture binding arrays (its pipelines are a form's).
-        let scene = scene::texture_capacity(device).map(|capacity| {
-            let fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Chunk Disabled Water Swash Fields"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 2,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let fallback_view = fallback_texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("Chunk Disabled Water Swash Fields View"),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                base_array_layer: 0,
-                array_layer_count: Some(2),
-                ..Default::default()
-            });
-            let fallback_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Chunk Disabled Water Swash Parameters"),
-                contents: bytemuck::cast_slice(&[0.0f32; 8]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            SceneState {
-                layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("chunk scene materials"),
-                    entries: &scene::layout_entries(capacity),
-                }),
-                shore_params_layout: scene::shore_params_layout(device),
-                capacity,
-                _swash_fallback_texture: fallback_texture,
-                swash_fallback_view: fallback_view,
-                swash_fallback_params: fallback_params,
-                group: std::sync::Mutex::new(None),
-            }
-        });
+        let scene = scene::SceneState::new(device);
 
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -2498,9 +2468,12 @@ impl ChunkWorld {
                 records_layout.clone(),
                 pool_layout.clone(),
             ];
-            helio_core::compile::Compiling::start(device, "voxel world pipelines", move |device| {
-                BasePipelines::new(device, &layouts)
-            })
+            helio_core::compile::Compiling::shared(
+                device,
+                (),
+                "voxel world pipelines",
+                move |device| BasePipelines::new(device, &layouts),
+            )
         };
         // The pools' buffers are copied into larger ones when they grow.
         let g = s | wgpu::BufferUsages::COPY_SRC;
@@ -2512,7 +2485,6 @@ impl ChunkWorld {
             wide64,
             gen_layout,
             gen_pipeline_layout,
-            gen_cache: FxHashMap::default(),
             layouts,
             pipelines: [const { None }; Form::COUNT],
             cross: [const { None }; Form::COUNT],
@@ -2529,6 +2501,7 @@ impl ChunkWorld {
             uv_grid_view,
             uv_grid_sampler,
             no_scene_depth,
+            no_sky,
             probe_frame,
             probe_tiles,
             ground_changes: Vec::new(),
@@ -3259,9 +3232,22 @@ impl ChunkWorld {
     /// levels), within the budget. Edits the change log cannot bridge
     /// (another history, or one past the changes it keeps) regenerate the
     /// volume's resident nodes in place ([`Self::resync_edits`]):
-    /// [`EditSync::Resynced`]. None when there is no such volume.
+    /// [`EditSync::Resynced`]. None when there is no such volume, or its
+    /// blocks took their first shape that is no cube, or lost the last
+    /// (another form's pipelines draw it: to be added again).
     pub fn sync_edits(&mut self, id: VolumeId, planet: &Planet) -> Option<EditSync> {
         let mut vol = self.take_volume(id.0)?;
+        if vol.grid.is_shaped() != planet.grid().is_shaped() {
+            self.put_volume(vol);
+            return None;
+        }
+        if vol.shapes != *planet.shapes() {
+            vol.shapes = planet.shapes().clone();
+            let at = std::mem::offset_of!(crate::engine::ChunkMaterials, shapes);
+            let shapes = vol.shapes.packed();
+            self.queue
+                .write_buffer(&vol.materials, at as u64, bytemuck::bytes_of(&shapes));
+        }
         let sync = self.sync_volume_edits(&mut vol, planet);
         self.put_volume(vol);
         Some(sync)
@@ -4664,7 +4650,20 @@ impl ChunkWorld {
                 .chain(finer.iter().map(|k| (k, true)))
             {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
-                    let b = world_box(node_box(&vol.grid, *key), &vol.transform);
+                    // Refined, a face moves by its cell at most, but where
+                    // a forest's canopy becomes its trees.
+                    let off = if refined {
+                        let voxel = vol.grid.voxel_size();
+                        let canopy = vol.features.canopy_refined(key.level.into());
+                        voxel * f64::from(key.level).exp2().max(f64::from(canopy))
+                    } else {
+                        f64::INFINITY
+                    };
+                    let b = sun_pages::ChangedBox {
+                        volume: key.volume,
+                        local: node_box(&vol.grid, *key),
+                        off,
+                    };
                     if refined {
                         self.occluder_refined.push(b);
                     } else {
@@ -4955,7 +4954,7 @@ impl ChunkWorld {
             ),
             level: node.level,
             entered: Some(2 * axis + u32::from(!down)),
-            material: (cell >> 21) & 31,
+            material: (cell >> 21) & 127,
         })
     }
 
@@ -5424,7 +5423,7 @@ impl ChunkWorld {
             }
         };
         let grid = vol.map(|(vol, _)| vol);
-        let (eye_hi, eye_lo) = split(eye);
+        let (eye_hi, eye_lo) = origin_pair(eye);
         let near = if v.ortho.is_some() { 0.0 } else { v.near };
         DrawParams {
             view_proj: view_proj.to_cols_array_2d(),
@@ -5504,13 +5503,7 @@ impl ChunkWorld {
                 },
                 (self.cell_pixels() as f32).to_bits(),
             ],
-            // A camera's pixels' sky rays (`set_sky_reach`).
-            sky: [
-                self.sky_reach.filter(|_| v.ortho.is_none()).unwrap_or(0.0),
-                self.sun_angular_radius,
-                0.0,
-                0.0,
-            ],
+            sky: [v.sky_reach, self.sun_angular_radius, 0.0, 0.0],
             ortho: ortho.map_or([0.0; 4], |(dir, offset)| dir.extend(offset).to_array()),
             history: [
                 v.jitter[0].x - v.jitter[1].x,
@@ -5656,7 +5649,7 @@ impl ChunkWorld {
     fn form_pipelines(&self, form: Form) -> &volumes::DrawPipelines {
         self.pipelines[form.index()]
             .as_ref()
-            .and_then(helio_core::compile::Compiling::ready)
+            .and_then(|c| c.ready())
             .expect("a held volume's form has its pipelines ready")
     }
 
@@ -5673,7 +5666,7 @@ impl ChunkWorld {
         let volume = self.volumes[usize::from(index)].as_ref();
         self.cross[Form::of(&volume.expect("a held volume").grid).index()]
             .as_ref()
-            .and_then(helio_core::compile::Compiling::ready)
+            .and_then(|c| c.ready())
             .expect("a world of more than one volume has its cross pipelines")
     }
 
@@ -5703,15 +5696,13 @@ impl ChunkWorld {
                 if !forms[form] || self.cross[form].is_some() {
                     continue;
                 }
-                let Some(draw) = self.pipelines[form]
-                    .as_ref()
-                    .and_then(helio_core::compile::Compiling::ready)
-                else {
+                let Some(draw) = self.pipelines[form].as_ref().and_then(|c| c.ready()) else {
                     continue;
                 };
                 let (layouts, module) = (self.layouts.clone(), draw.module.clone());
-                self.cross[form] = Some(helio_core::compile::Compiling::start(
+                self.cross[form] = Some(helio_core::compile::Compiling::shared(
                     &self.device,
+                    draw.key,
                     "voxel cross-volume pipelines",
                     move |device| volumes::CrossPipelines::new(device, &layouts, &module),
                 ));
@@ -5722,10 +5713,7 @@ impl ChunkWorld {
                 if !forms[form] {
                     continue;
                 }
-                let Some(draw) = self.pipelines[form]
-                    .as_ref()
-                    .and_then(helio_core::compile::Compiling::ready)
-                else {
+                let Some(draw) = self.pipelines[form].as_ref().and_then(|c| c.ready()) else {
                     continue;
                 };
                 let scene = draw
@@ -5736,13 +5724,15 @@ impl ChunkWorld {
                 self.ray_pipelines[form].start(
                     &self.device,
                     &self.layouts,
-                    &draw.module,
+                    draw,
                     self.rays_wanted,
                     scene,
                 );
             }
         }
-        fn built<T: Send + Sync + 'static>(c: &Option<helio_core::compile::Compiling<T>>) -> bool {
+        fn built<T: Send + Sync + 'static>(
+            c: &Option<std::sync::Arc<helio_core::compile::Compiling<T>>>,
+        ) -> bool {
             c.as_ref().is_some_and(|c| c.ready().is_some())
         }
         self.base.ready().is_some()
@@ -5867,7 +5857,7 @@ impl ChunkWorld {
             self.ray_cut = None;
             return;
         }
-        let (hi, lo) = split(v.eye);
+        let (hi, lo) = origin_pair(v.eye);
         self.uploads
             .write(encoder, &self.ray_eye, 0, bytemuck::cast_slice(&[hi, lo]));
         let count = self.volumes.iter().flatten().count() as u32;
@@ -5928,6 +5918,7 @@ impl ChunkWorld {
             .sun_occlusion
             .as_ref()
             .expect("a camera draw has the sun's occlusion pages");
+        let targets = self.targets.as_ref().expect("a camera draw has targets");
         self.ray_cut = Some(std::sync::Arc::new(rays::RayCut {
             volumes,
             pipelines: self.ray_pipelines.clone(),
@@ -5937,6 +5928,7 @@ impl ChunkWorld {
                 self.layouts.ray_surfaces.clone(),
             ],
             eye: self.ray_eye.clone(),
+            picture: self.gpu_cache.view(&targets.visibility),
             sun: rays::SunPages {
                 frame: o.frame.clone(),
                 atlas: o.atlas_view.clone(),
@@ -6066,10 +6058,10 @@ impl ChunkWorld {
             return;
         }
         let toward = sun.as_dvec3().normalize();
-        let Some(voxel) = self
+        let Some((primary, voxel)) = self
             .primary
             .and_then(|p| self.volumes[usize::from(p)].as_ref())
-            .map(|v| v.grid.voxel_size())
+            .map(|v| (v.index, v.grid.voxel_size()))
         else {
             return;
         };
@@ -6107,26 +6099,22 @@ impl ChunkWorld {
             frame,
             eye,
             sun: toward,
+            volumes: self
+                .volumes
+                .iter()
+                .flatten()
+                .map(|v| sun_pages::Placed {
+                    volume: v.index,
+                    transform: v.transform,
+                    radius: v.bounds,
+                })
+                .collect(),
+            primary,
             settled,
             asked: Vec::new(),
             changes,
             refined,
         };
-        // Volumes moved since: where they were and are now.
-        for vol in self.volumes.iter().flatten() {
-            let last = o.placed.insert(vol.index, vol.transform);
-            if last.is_some_and(|t| t != vol.transform) {
-                match vol.bounds {
-                    Some(r) => {
-                        for t in [last.unwrap(), vol.transform] {
-                            job.changes
-                                .push([t.position - DVec3::splat(r), t.position + DVec3::splat(r)]);
-                        }
-                    }
-                    None => job.changes.push([DVec3::splat(-1e30), DVec3::splat(1e30)]),
-                }
-            }
-        }
         // The pages asked for, back (self-describing header + bitset copied for
         // the planner's thread).
         let hdr_bytes = SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize;
@@ -6173,6 +6161,9 @@ impl ChunkWorld {
             .pages
             .try_take()
             .map_or_else(Default::default, |p| (p.windows, p.rows, Some(p.parts)));
+        let volumes = &self.volumes;
+        o.pages
+            .place(|v| Some(volumes[usize::from(v)].as_ref()?.transform));
         laps[2] = clock.elapsed().as_secs_f64() * 1e3;
         // Room in the ring for every view's every volume.
         let passes = (windows.len() * self.volumes.iter().flatten().count()) as u64;
@@ -6332,7 +6323,7 @@ impl ChunkWorld {
     /// Traces `window`'s pages as an orthographic view along the current
     /// epoch's sun, through each volume it sees a pass (their parameters
     /// from the ring's pass `at` on), and copies them into their physical
-    /// pages; their near plane (world distance along the sun).
+    /// pages; their near plane ([`sun_pages::EpochGrid::depth`]).
     fn trace_occlusion_view(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -6421,6 +6412,7 @@ impl ChunkWorld {
             mirrored: false,
             clip_plane: [0.0; 4],
             space: None,
+            sky_reach: NO_SKY_RAYS,
         };
         let rects: Vec<[u32; 4]> = window
             .pages
@@ -6486,7 +6478,7 @@ impl ChunkWorld {
                 page_extent,
             );
         }
-        near
+        e.depth(origin)
     }
 
     /// The sun's occlusion as published (`draw_sun_occlusion`): the atlas,
@@ -6950,8 +6942,6 @@ impl ChunkWorld {
             capture.last_groups.clear();
             return;
         }
-        capture.targets.denoised[0] += 1;
-
         let drawn = self.drawn_set.list.len() as u32;
         let input = ViewInput {
             frame: view.frame,
@@ -6967,7 +6957,11 @@ impl ChunkWorld {
             mirrored: view.mirrored,
             clip_plane: eye_relative_clip_plane(view.clip_plane, view.eye_frame),
             space: view.space,
+            sky_reach: self.own_sky_reach(view.sky_reach),
         };
+        if capture.targets.sync_sky(&self.device, input.own_sky(), 0) {
+            capture.gpu_cache.clear();
+        }
 
         let mut prev = Vec::with_capacity(self.volumes.len());
         let mut moved = false;
@@ -7113,24 +7107,15 @@ impl ChunkWorld {
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
         let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: sky & normals");
-        let (distance, visibility, normal, sky) = (
+        let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
             cache.view(&targets.normal),
-            cache.view(&targets.sky_samples),
         );
-        let sky_group = cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk sky samples"),
-                layout: &self.layouts.sky_sample,
-                entries: &[
-                    view_entry(4, &distance),
-                    view_entry(7, &visibility),
-                    view_entry(15, &sky),
-                ],
-            },
-        );
+        let sky = targets
+            .sky
+            .as_ref()
+            .map_or_else(|| self.no_sky.clone(), |sky| cache.view(&sky.samples));
         let shade_normals_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -7152,7 +7137,19 @@ impl ChunkWorld {
                 end_of_pass_write_index: Some(QUERIES * ring + index),
             })
         };
-        {
+        if targets.sky.is_some() {
+            let sky_group = cache.bind_group(
+                &self.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("chunk sky samples"),
+                    layout: &self.layouts.sky_sample,
+                    entries: &[
+                        view_entry(4, &distance),
+                        view_entry(7, &visibility),
+                        view_entry(15, &sky),
+                    ],
+                },
+            );
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("chunk sky samples"),
                 timestamp_writes: None,
@@ -7268,15 +7265,13 @@ impl ChunkWorld {
                 .map_or(1.0, |v| v.grid.voxel_size());
             self.sun_occlusion = Some(SunOcclusion::new(&self.device, voxel));
         }
+        let eye_index = eye_index.min(1);
+        let sky_reach = self.own_sky_reach(self.sky_reach);
         let targets = self.targets.as_mut().unwrap();
-        if targets.sync_plain_colour(&self.device, self.plain_colour) {
+        let recoloured = targets.sync_plain_colour(&self.device, self.plain_colour);
+        if targets.sync_sky(&self.device, sky_reach >= 0.0, eye_index) || recoloured {
             self.gpu_cache.clear();
         }
-        let eye_index = eye_index.min(1);
-        if eye_index == 1 {
-            targets.ensure_right_history(&self.device);
-        }
-        targets.denoised[eye_index] += 1;
         if self.timing_now.is_none() {
             self.claim_timing(frame);
         }
@@ -7298,6 +7293,7 @@ impl ChunkWorld {
             mirrored: false,
             clip_plane: [0.0; 4],
             space,
+            sky_reach,
         };
         let (moved, prev) = self.volume_motions(encoder, &input, eye_index);
         let timing_ring = self
@@ -7511,8 +7507,9 @@ impl ChunkWorld {
     /// centre (overhangs included), the same segments below that. Features taller than
     /// that start the walk in them: no ground under a tree's trunk or in a building.
     ///
-    /// Whether the queries were answered: not while the pipelines compile or before
-    /// the primary volume's cut is drawn, when `hits` is left as it was and the asker
+    /// Whether the queries were answered: not while the pipelines compile, before
+    /// the primary volume's cut is drawn, or while the terrain under a tile is being
+    /// made (a frame does not make it), when `hits` is left as it was and the asker
     /// asks again (`helio_foliage_api::GroundLink::answer` is for answered batches).
     #[allow(clippy::too_many_arguments)]
     #[must_use]
@@ -7539,7 +7536,7 @@ impl ChunkWorld {
         else {
             return false;
         };
-        let vol = self.volumes[usize::from(primary)].as_ref().unwrap();
+        let vol = self.volumes[usize::from(primary)].as_mut().unwrap();
         let (grid, transform) = (vol.grid, vol.transform);
         let queries_in_all = tiles
             .iter()
@@ -7548,6 +7545,7 @@ impl ChunkWorld {
             .max()
             .unwrap_or(0);
         let margin = planet.overhang_height() + PROBE_MARGIN_M;
+        let mut waiting = false;
         let places: Vec<[f32; 2]> = tiles
             .iter()
             .take(PROBE_TILES)
@@ -7563,6 +7561,10 @@ impl ChunkWorld {
                     .into_iter()
                     .map(|(u, v)| {
                         let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
+                        if !vol.regions.is_made(planet, cell) {
+                            waiting = true;
+                            return f64::NEG_INFINITY;
+                        }
                         // The natural column's top, not `column_top_bound`: the probe
                         // walks from the first drawn chunk under its start, and a
                         // bound tens of metres over the ground (the field's cheap
@@ -7580,6 +7582,9 @@ impl ChunkWorld {
                 ]
             })
             .collect();
+        if waiting {
+            return false;
+        }
         if places.is_empty() || queries_in_all == 0 {
             return true;
         }
@@ -7660,7 +7665,11 @@ impl ChunkWorld {
         self.queue.write_buffer(
             &vol.materials,
             0,
-            bytemuck::bytes_of(&*crate::engine::material_table(appearance, textures)),
+            bytemuck::bytes_of(&*crate::engine::material_table(
+                appearance,
+                textures,
+                &vol.shapes,
+            )),
         );
     }
 
@@ -7696,31 +7705,36 @@ impl ChunkWorld {
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
     ) {
-        let eye_index = eye_index.min(1);
-        let (now, last) = (
-            (targets.denoised[eye_index] & 1) as usize,
-            (!targets.denoised[eye_index] & 1) as usize,
-        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("chunk sky denoise"),
+            timestamp_writes: timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
+                query_set: set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(QUERIES * ring + 11),
+            }),
+        });
+        // No sky rays, nothing to denoise (the pass still writes its time:
+        // every query of a frame is resolved).
+        let Some(sky) = &targets.sky else {
+            return;
+        };
+        let kept = sky.eyes[eye_index.min(1)]
+            .as_ref()
+            .expect("the drawn eye's history (Targets::sync_sky)");
+        let now = (kept.frames & 1) as usize;
+        let last = 1 - now;
         let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
             cache.view(&targets.normal),
         );
-        let (history_pair, geometry_pair) = if eye_index == 1 {
-            (
-                targets.right_history.as_ref().unwrap(),
-                targets.right_geometry.as_ref().unwrap(),
-            )
-        } else {
-            (&targets.history, &targets.geometry)
-        };
         let (history, history_last, geometry, geometry_last) = (
-            &history_pair[now],
-            &history_pair[last],
-            &geometry_pair[now],
-            &geometry_pair[last],
+            &kept.terms[now],
+            &kept.terms[last],
+            &kept.geometry[now],
+            &kept.geometry[last],
         );
-        let filtered = &targets.filtered;
+        let filtered = &sky.filtered;
         let temporal = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -7776,18 +7790,10 @@ impl ChunkWorld {
                     entry(46, &filtered[0]),
                     entry(47, geometry),
                     view_entry(2, &cache.view(&targets.colour)),
-                    view_entry(49, &cache.view(&targets.sky)),
+                    view_entry(49, &cache.view(&sky.visibility)),
                 ],
             },
         );
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("chunk sky denoise"),
-            timestamp_writes: timing.map(|(set, _, ring)| wgpu::ComputePassTimestampWrites {
-                query_set: set,
-                beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(QUERIES * ring + 11),
-            }),
-        });
         // 16x16 pixels a workgroup.
         pass.set_bind_group(0, group, &[]);
         for (pipeline, bind) in [
@@ -7822,6 +7828,26 @@ impl ChunkWorld {
         self.sky_reach = reach;
     }
 
+    /// The sky rays a view's pixels cast (`ViewInput::sky_reach`) in a frame
+    /// whose indirect diffuse resolves occlusion from `reach` metres. One
+    /// that resolves it nearer than half the smallest voxel (GI's rays from
+    /// the pixels themselves) leaves nothing a cube could add, so the
+    /// terrain casts none and denoises none: what is nearest to a face, its
+    /// corners, `voxel_surface` holds without noise. The plain-colour
+    /// preview is lit by nothing else and keeps them.
+    fn own_sky_reach(&self, reach: Option<f32>) -> f32 {
+        let voxel = self
+            .volumes
+            .iter()
+            .flatten()
+            .map(|v| v.grid.voxel_size() as f32)
+            .fold(f32::INFINITY, f32::min);
+        match reach {
+            Some(reach) if !self.plain_colour && reach < 0.5 * voxel => NO_SKY_RAYS,
+            reach => reach.unwrap_or(0.0),
+        }
+    }
+
     /// How surfaces are lit from the next draw on.
     pub fn set_lighting(&mut self, lighting: LightingConfig) {
         self.lighting = lighting;
@@ -7850,71 +7876,9 @@ impl ChunkWorld {
         &self,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
-        let (s, i) = self
-            .scene
-            .as_ref()
-            .zip(inputs)
-            .filter(|(s, i)| i.texture_views.len() <= s.capacity as usize)?;
-        let mut cached = s.group.lock().unwrap();
-        let cache_hit = cached.as_ref().is_some_and(|entry| {
-            entry.version == i.version
-                && entry.shore_fields.as_ref() == i.water_shore_fields
-                && entry.shore_params.as_ref() == i.water_shore_params
-        });
-        if !cache_hit {
-            let group = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk scene materials"),
-                    layout: &s.layout,
-                    entries: &{
-                        let mut entries = vec![wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: i.materials.as_entire_binding(),
-                        }];
-                        scene::table_binding(s.capacity).append_bind_group_entries(
-                            &mut entries,
-                            2,
-                            i.texture_views,
-                            i.sampler,
-                            i.entries,
-                            i.graph_textures,
-                        );
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: scene::SHORE_FIELDS_BINDING,
-                            resource: wgpu::BindingResource::TextureView(
-                                i.water_shore_fields.unwrap_or(&s.swash_fallback_view),
-                            ),
-                        });
-                        entries
-                    },
-                },
-            );
-            let shore_params = self.gpu_cache.bind_group(
-                &self.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("chunk water shore parameters"),
-                    layout: &s.shore_params_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: i
-                            .water_shore_params
-                            .unwrap_or(&s.swash_fallback_params)
-                            .as_entire_binding(),
-                    }],
-                },
-            );
-            *cached = Some(CachedSceneGroup {
-                version: i.version,
-                shore_fields: i.water_shore_fields.cloned(),
-                shore_params: i.water_shore_params.cloned(),
-                materials: group,
-                shore: shore_params,
-            });
-        }
-        cached
-            .as_ref()
-            .map(|entry| (entry.materials.clone(), entry.shore.clone()))
+        self.scene
+            .as_ref()?
+            .bind(&self.device, &self.gpu_cache, inputs?)
     }
 
     /// [`Self::publish`], textured by the host's scene materials where
@@ -8029,6 +7993,10 @@ impl ChunkWorld {
         depth: &wgpu::TextureView,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) {
+        let sky = targets
+            .sky
+            .as_ref()
+            .map_or_else(|| self.no_sky.clone(), |sky| cache.view(&sky.visibility));
         let resolve_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -8051,7 +8019,7 @@ impl ChunkWorld {
                         binding: 14,
                         resource: wgpu::BindingResource::TextureView(&cache.view(&targets.normal)),
                     },
-                    view_entry(28, &cache.view(&targets.sky)),
+                    view_entry(28, &sky),
                     view_entry(25, &self.uv_grid_view),
                     wgpu::BindGroupEntry {
                         binding: 26,
@@ -8409,6 +8377,90 @@ mod tests {
             streak = next_streak;
         }
         assert_eq!(bg, vec![1, 2, 3]);
+    }
+
+    /// Every point of a face is at its own index from the eye, wherever the
+    /// eye is: from behind a face, half of it came a whole turn off, and
+    /// showed as bare rock at a moon's limb.
+    #[test]
+    fn a_face_seen_from_behind_it_is_in_its_place() {
+        use super::{FaceEye, Grid};
+        let grid = Grid::new(1_737_400.0, 0.1).unwrap();
+        let cells = f64::from(grid.cells());
+        let delta = std::f64::consts::FRAC_PI_2 / cells;
+        for eye in [
+            DVec3::new(0.0, 5_741_400.0, 100_000.0),
+            DVec3::new(-3.0, 5_741_400.0, -100_000.0),
+            DVec3::new(2_100_000.0, 1_900_000.0, -2_000_000.0),
+        ] {
+            for face in 0..6 {
+                let [n, a, b] = crate::grid::face_axes(face);
+                let on = FaceEye::new(&grid, face, eye);
+                for p in 0..81 {
+                    let index = [p % 9, p / 9].map(|p| cells * f64::from(p) / 8.0);
+                    let ground = grid.position(face, [index[0], index[1], 0.0]);
+                    // As `grid_ray` and `grid_at` find it.
+                    let org = ground - eye;
+                    for (axis, along) in [a, b].into_iter().enumerate() {
+                        let [c, s, r, frac] = on.index[axis].map(f64::from);
+                        let (o, normal) = (org.dot(along), org.dot(n));
+                        let across = o * c - normal * s;
+                        let angle = across.atan2(r + o * s + normal * c);
+                        let at = f64::from(on.cell[axis]) + frac + angle / delta;
+                        let off = (at - index[axis]).abs() / cells;
+                        assert!(off < 1e-6, "face {face} {eye:?}: {at} for {}", index[axis]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A tile is never thought farther than its nearest point, or ground
+    /// before the horizon passes for ground behind it: a tile's first corner
+    /// may be nearer its middle than the others.
+    #[test]
+    fn a_tile_is_never_thought_farther_than_it_is() {
+        use super::{Footprint, Grid, CHUNK};
+        let grid = Grid::new(1_737_400.0, 0.1).unwrap();
+        let cells = f64::from(grid.cells());
+        let top = (cells / f64::from(CHUNK)).log2().ceil() as u32;
+        let range = |level: u32| (-(20_000 >> level) - 1, (20_000 >> level) + 1);
+        for eye in [
+            DVec3::new(0.0, 5_741_400.0, 100_000.0),
+            DVec3::new(2_100_000.0, 1_900_000.0, -2_000_000.0),
+            DVec3::new(-1_800_000.0, 30_000.0, 10_000.0),
+        ] {
+            let eye = super::Eye::new(&grid, eye);
+            for level in [top - 1, top - 2, top - 4] {
+                let s = f64::from(1u32 << level);
+                let w = f64::from(CHUNK) * s;
+                let tiles = (cells / w).ceil() as i32;
+                for n in 0..tiles * tiles * 6 {
+                    let tile = Footprint {
+                        volume: 0,
+                        face: (n / (tiles * tiles)) as u8,
+                        level,
+                        cx: n % tiles,
+                        cy: n / tiles % tiles,
+                    };
+                    let (lo, hi) = range(level);
+                    let nearest = (0..17 * 17 * 2)
+                        .map(|p| {
+                            let at = |c: i32, p: i32| {
+                                (f64::from(c) * w + w * f64::from(p) / 16.0).min(cells)
+                            };
+                            let k = if p < 17 * 17 { lo } else { hi };
+                            let (i, j) = (at(tile.cx, p % 17), at(tile.cy, p / 17 % 17));
+                            let point = grid.position(tile.face, [i, j, f64::from(k) * s]);
+                            (point - eye.position).length()
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let thought = super::tile_distance(&grid, tile, (lo, hi), &eye);
+                    // The near frame's own error: 1 % at its reach.
+                    assert!(thought <= nearest * 1.02, "{tile:?}: {thought} > {nearest}");
+                }
+            }
+        }
     }
 
     #[test]

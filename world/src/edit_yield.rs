@@ -92,6 +92,8 @@ fn after(op: BrushOp, material: u32, before: u32) -> u32 {
         BrushOp::Add => material,
         BrushOp::Paint if before != material::AIR => material,
         BrushOp::Paint => material::AIR,
+        // What falls is neither broken nor placed.
+        BrushOp::Fell => before,
     }
 }
 
@@ -100,6 +102,9 @@ impl Planet {
     /// Call it before applying the brush.
     pub fn edit_yield(&self, brush: &Brush) -> Result<EditYield, String> {
         let faces = brush.resolve(self.grid())?;
+        if brush.op == BrushOp::Fell {
+            return Ok(EditYield::default());
+        }
         // The first level whose cells it spans at most `COUNT_RADIUS` of.
         let radius_cells = faces.iter().map(|fb| fb.radius_half / 2).max().unwrap_or(0);
         let level = (0..31)

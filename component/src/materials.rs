@@ -62,12 +62,14 @@ impl<'de> serde::Deserialize<'de> for VoxelMaterialRef {
     }
 }
 
-fn to_json<T: serde::Serialize>(value: &T) -> pulsar_reflection::ReflectResult<serde_json::Value> {
+pub(crate) fn to_json<T: serde::Serialize>(
+    value: &T,
+) -> pulsar_reflection::ReflectResult<serde_json::Value> {
     serde_json::to_value(value)
         .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
 }
 
-fn from_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn from_json<T: serde::de::DeserializeOwned>(
     value: serde_json::Value,
 ) -> pulsar_reflection::ReflectResult<T> {
     serde_json::from_value(value)
@@ -222,6 +224,21 @@ impl VoxelMaterial {
         }
     }
 
+    /// It with the look `look`, its name, textures and number as they are.
+    #[must_use]
+    pub fn with_look(self, look: &MaterialAppearance) -> Self {
+        Self {
+            name: self.name,
+            texture: self.texture,
+            side_texture: self.side_texture,
+            bottom_texture: self.bottom_texture,
+            tile_m: self.tile_m,
+            scatter: self.scatter,
+            colour_from_texture: self.colour_from_texture,
+            ..Self::styled(self.material.0, look)
+        }
+    }
+
     /// Whether it is one of the terrain's own materials, not a built-in one.
     pub fn is_own(&self) -> bool {
         self.material.0 >= material::COUNT
@@ -320,16 +337,7 @@ impl ReflectedListItem for VoxelMaterial {
         *self = edited;
         if starts {
             let look = &TerrainAppearance::default().materials[self.material.0 as usize];
-            *self = Self {
-                name: std::mem::take(&mut self.name),
-                texture: std::mem::take(&mut self.texture),
-                side_texture: std::mem::take(&mut self.side_texture),
-                bottom_texture: std::mem::take(&mut self.bottom_texture),
-                tile_m: self.tile_m,
-                scatter: self.scatter,
-                colour_from_texture: self.colour_from_texture,
-                ..Self::styled(self.material.0, look)
-            };
+            *self = std::mem::take(self).with_look(look);
         }
         starts
     }
@@ -403,6 +411,24 @@ pub fn name_of(materials: &[VoxelMaterial], id: u32) -> String {
         )
 }
 
+/// What a cubic metre of material `id` weighs, in kilograms, for the bodies
+/// made of it; a level's own materials are as heavy as rock.
+pub fn density(id: u32) -> f64 {
+    match id {
+        material::GRASS | material::DIRT | material::DRY_GRASS => 1500.0,
+        material::SAND | material::REGOLITH | material::MARE | material::EJECTA => 1600.0,
+        material::SNOW => 300.0,
+        material::ICE => 917.0,
+        material::WATER => 1000.0,
+        material::GRAVEL | material::CLAY | material::BRICK => 1800.0,
+        material::SANDSTONE => 2300.0,
+        material::BASALT | material::DARK_STONE | material::LAVA => 2900.0,
+        material::WOOD | material::PLANKS | material::BIRCH_BARK | material::DRY_WOOD => 700.0,
+        material::LEAVES | material::NEEDLES | material::SAGE => 150.0,
+        _ => 2700.0,
+    }
+}
+
 /// What the built-in materials are to walk on, to hit and to hear through, in
 /// id order after air: the surface types that physics materials name too.
 const SURFACES: [&str; material::NAMES.len()] = [
@@ -441,6 +467,9 @@ const SURFACES: [&str; material::NAMES.len()] = [
     "grass",
     "wood",
     "grass",
+    "ice",
+    // Lava that went cold.
+    "stone",
 ];
 
 /// The surface type of material `id` ([`pulsar_solids::Solid::surface`]). A
@@ -509,7 +538,7 @@ mod tests {
                 id
             );
         }
-        assert!(serde_json::from_str::<VoxelMaterialRef>("\"Lava\"").is_err());
+        assert!(serde_json::from_str::<VoxelMaterialRef>("\"Cheese\"").is_err());
     }
 
     #[test]

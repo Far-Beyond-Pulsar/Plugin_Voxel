@@ -1,9 +1,9 @@
 //! Natural features grown as stamps of shapes (`crate::stamp`): trees of
-//! several species, bushes, desert shrubs, cacti, boulders and impact
-//! craters, for a world's feature set (`crate::features`). Trunks and
-//! branches are tapered capsules, crowns sparse leaf balls with broken edges
-//! (light and sky show through), conifers stacked cones, craters an air bowl
-//! inside a lumpy rim.
+//! several species, bushes, desert shrubs, cacti, boulders, impact craters,
+//! rock arches and spires, for a world's feature set (`crate::features`).
+//! Trunks and branches are tapered capsules, crowns sparse leaf balls with
+//! broken edges (light and sky show through), conifers stacked cones,
+//! craters an air bowl inside a lumpy rim, arches a chain of lumpy limbs.
 //!
 //! Sizes are in metres and every generator takes the world's voxel size: a
 //! stamp's offsets are cells, its anchor the first layer over the ground
@@ -113,6 +113,24 @@ impl Builder {
         let part = Part {
             sparse,
             rough: self.cells(rough),
+            ..Part::solid(shape, material)
+        };
+        self.stamp.add(part);
+    }
+
+    /// Rock from `a` to `b` (m), its outline broken into blocks as large as
+    /// a third of it is wide.
+    fn rock(&mut self, a: DVec3, b: DVec3, ra: f64, rb: f64, material: u32) {
+        let r = ra.max(rb);
+        let shape = Shape::Capsule {
+            a: self.at(a),
+            b: self.at(b),
+            radius: [self.cells(ra), self.cells(rb)],
+        };
+        let part = Part {
+            rough: self.cells(r * 0.06),
+            lump: self.cells(r * 0.22),
+            lump_size: self.cells(r * 0.35).round().max(1.0) as u32,
             ..Part::solid(shape, material)
         };
         self.stamp.add(part);
@@ -548,6 +566,92 @@ pub fn crater(
     b.stamp
 }
 
+/// Metres an arch or a spire goes on under the ground it stands on, over its
+/// size: ground that falls away under one leg does not leave it in the air.
+const ROOT: f64 = 0.22;
+
+/// A natural arch of `rock` grown from `seed`, `width` metres (a range) from
+/// one foot to the other: two feet that lean in to a span thinnest at its
+/// top, banded with `band` (0: not), broken blocks under it.
+pub fn arch(rock: u32, band: u32, seed: u64, voxel: f64, width: [f64; 2]) -> Stamp {
+    let mut rng = Rng::new(seed ^ 0x51_a6c4);
+    let mut b = Builder::new(voxel);
+    let width = rng.uniform(width[0], width[1]);
+    let height = width * rng.uniform(0.42, 0.62);
+    let foot = width * rng.uniform(0.11, 0.15);
+    let crown = foot * rng.uniform(0.45, 0.65);
+    let half = width * 0.5 - foot;
+    // One foot is stouter, and the span's top is off the middle.
+    let lean = rng.uniform(-0.25, 0.25);
+    let bow = width * rng.uniform(-0.06, 0.06);
+    let steep = rng.uniform(0.2, 1.0);
+    let point = |u: f64| {
+        let x = half * (u + lean * (1.0 - u * u) * 0.5);
+        let y = (height - crown) * (1.0 - u * u * (1.0 + steep * (u.abs() - 1.0)));
+        DVec3::new(x, y, bow * (1.0 - u * u))
+    };
+    let thick = |u: f64| {
+        let share = u * u;
+        (crown + (foot - crown) * share) * (1.0 + 0.8 * lean * u)
+    };
+    let joints = 12;
+    let at = |n: i32| f64::from(n) * 2.0 / f64::from(joints) - 1.0;
+    for n in 0..joints {
+        let (u, v) = (at(n), at(n + 1));
+        let banded = band != 0 && rng.uniform(0.0, 1.0) < 0.3;
+        let material = if banded { band } else { rock };
+        b.rock(point(u), point(v), thick(u), thick(v), material);
+    }
+    for side in [-1.0, 1.0] {
+        let (top, r) = (point(side) + DVec3::Y * foot * 0.4, thick(side));
+        let under = DVec3::new(side * foot * 0.5, -ROOT * width, 0.0);
+        b.rock(top, top + under, r, r * 1.35, rock);
+    }
+    for _ in 0..rng.int(2, 5) {
+        let s = foot * rng.uniform(0.15, 0.4);
+        let c = DVec3::new(
+            half * rng.uniform(-0.7, 0.7),
+            -s * 0.2,
+            width * rng.uniform(-0.2, 0.2),
+        );
+        b.rock(c, c, s, s, rock);
+    }
+    b.stamp
+}
+
+/// A spire of `rock` grown from `seed`, `height` metres tall (a range):
+/// uneven storeys on a wide foot under a block of `cap` that outlasted them
+/// (0: none, it tapers to a point).
+pub fn spire(rock: u32, cap: u32, seed: u64, voxel: f64, height: [f64; 2]) -> Stamp {
+    let mut rng = Rng::new(seed ^ 0x3e_91d7);
+    let mut b = Builder::new(voxel);
+    let height = rng.uniform(height[0], height[1]);
+    let wide = height * rng.uniform(0.09, 0.14);
+    let storeys = 6;
+    let step = height / f64::from(storeys);
+    let tilt = direction(rng.uniform(0.0, std::f64::consts::TAU), 0.0) * height * 0.05;
+    let axis = |y: f64| tilt * (y / height).powi(2) + DVec3::Y * y;
+    let foot = DVec3::Y * -ROOT * height;
+    b.rock(foot, axis(step * 0.5), wide * 2.0, wide * 1.15, rock);
+    let mut below = wide * 1.15;
+    for n in 0..storeys {
+        let (y, top) = (f64::from(n) * step, f64::from(n + 1) * step);
+        let tapers = if cap == 0 { 0.95 } else { 0.35 };
+        let share = 1.0 - tapers * top / height;
+        let above = wide * share * rng.uniform(0.8, 1.15);
+        // A narrow neck between two storeys, as soft rock wears.
+        b.rock(axis(y), axis(top - step * 0.3), below, above, rock);
+        below = (above * 0.85).max(voxel);
+    }
+    if cap != 0 {
+        let r = wide * rng.uniform(0.9, 1.25);
+        let c = axis(height);
+        let across = direction(rng.uniform(0.0, std::f64::consts::TAU), 0.0) * r * 0.4;
+        b.rock(c - across, c + across, r * 0.8, r * 0.8, cap);
+    }
+    b.stamp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +729,45 @@ mod tests {
             let (lo, hi) = extent(&s);
             assert!((0.3..1.4).contains(&hi.y), "shrub {seed}: {}", hi.y);
             assert!(hi.x - lo.x > hi.y, "shrub {seed}: wider than tall");
+        }
+    }
+
+    /// An arch stands on two feet with a way through under its span, a spire
+    /// is much taller than wide, and both go on under the ground; at their
+    /// largest they are within a stamp's reach.
+    #[test]
+    fn arches_have_a_way_through_and_spires_are_tall() {
+        let rock = material::SANDSTONE;
+        for seed in 0..6 {
+            let s = arch(rock, material::CLAY, seed, VOXEL, [24.0, 60.0]);
+            s.compile().expect("within a stamp's reach");
+            assert_eq!(s, arch(rock, material::CLAY, seed, VOXEL, [24.0, 60.0]));
+            let (lo, hi) = extent(&s);
+            assert!(hi.y > 8.0 && lo.y < -4.0, "arch {seed}: {lo} to {hi}");
+            let solid = |x: f64, y: f64| {
+                let cell = |v: f64| (v / VOXEL).floor() as i32;
+                let deep = cell(lo.z)..=cell(hi.z);
+                let mut across = deep.map(|z| s.get([cell(x), cell(y), z]));
+                across.any(|cell| matches!(cell, Some(Some(_))))
+            };
+            // Up the middle: air, then the span; feet on both sides.
+            let high = hi.y;
+            assert!((1..5).all(|n| !solid(0.0, high * 0.12 * f64::from(n) + 2.0)));
+            assert!((0..30).any(|n| solid(0.0, high * (1.0 - 0.015 * f64::from(n)))));
+            for side in [lo.x, hi.x] {
+                assert!(solid(side * 0.8, 1.0), "arch {seed}: a foot");
+            }
+        }
+        for seed in 0..6 {
+            for cap in [0, material::DARK_STONE] {
+                let s = spire(rock, cap, seed, VOXEL, [12.0, 30.0]);
+                s.compile().expect("within a stamp's reach");
+                let (lo, hi) = extent(&s);
+                assert!(hi.y > 11.0, "spire {seed}: {}", hi.y);
+                assert!(hi.x - lo.x < 0.8 * hi.y, "spire {seed}: {lo} to {hi}");
+                let top = s.cells().into_iter().max_by_key(|(p, _)| p[1]).unwrap();
+                assert_eq!(top.1, Some(if cap == 0 { rock } else { cap }));
+            }
         }
     }
 

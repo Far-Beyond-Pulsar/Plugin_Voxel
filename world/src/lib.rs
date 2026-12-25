@@ -24,9 +24,17 @@
 //!   drawn world.
 //! * [`volume`] — worlds placed in a scene by f64 transforms, any number
 //!   of them, queried by world positions.
+//! * [`eye`] — how high an eye is over the ground and how much air is around
+//!   it, answered at once where a frame asks.
+//! * [`fall`] — what a dig leaves hanging on nothing, found and made a body.
+//! * [`body`] — free-form bodies: asteroids and broken-off pieces, a box of
+//!   voxels with no ground under it and no up.
+pub mod body;
 pub mod edit_store;
 pub mod edit_yield;
 pub mod edits;
+pub mod eye;
+pub mod fall;
 pub mod feature_recipe;
 pub mod features;
 pub mod fingerprint;
@@ -41,7 +49,9 @@ pub mod planet_maps;
 pub mod queries;
 pub mod relief;
 mod ridge_envelope;
+pub mod shape;
 pub mod skin;
+mod skyline;
 pub mod smooth;
 pub mod stamp;
 pub mod terrain;

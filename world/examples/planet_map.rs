@@ -19,7 +19,8 @@
 //!
 //! `HELIO_PLANET_MAP_LAYERS=<json>` pictures another layer stack (Earth's
 //! settings JSON, e.g. with another climate), `HELIO_PLANET_MAP_SEED`
-//! another planet than 7's; `HELIO_PLANET_MAP_GLOBAL=0` leaves the planet
+//! another planet than 7's, `HELIO_PLANET_MAP_RADIUS` one of another size
+//! (metres); `HELIO_PLANET_MAP_GLOBAL=0` leaves the planet
 //! itself out.
 use glam::{DVec3, IVec3};
 use helio_voxel_world::grid::{face_of, Grid, DOMAIN_UNIT};
@@ -313,7 +314,8 @@ fn main() {
         .unwrap_or_default();
     let seed = setting("SEED").map_or(7, |s| s.parse().expect("a seed"));
     let started = std::time::Instant::now();
-    let grid = Grid::new(6_371_000.0, 0.1).expect("the default planet's grid");
+    let radius = setting("RADIUS").map_or(6_371_000.0, |s| s.parse().expect("a radius in metres"));
+    let grid = Grid::new(radius, 0.1).expect("the planet's grid");
     let field = stack.field(&grid, seed).expect("the stack's field");
     println!("field in {:.2} s", started.elapsed().as_secs_f64());
     if let Some(maps) = field.maps() {

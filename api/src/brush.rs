@@ -20,6 +20,9 @@ pub enum VoxelBrushOp {
     Add,
     /// Recolour existing solid cells with `material`.
     Paint,
+    /// Take away what hangs together with the cell at the centre, if nothing
+    /// holds it there. The radius says how far it may reach.
+    Fell,
 }
 
 /// One journal entry.

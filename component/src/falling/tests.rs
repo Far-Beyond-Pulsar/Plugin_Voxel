@@ -1,0 +1,342 @@
+//! A dig that leaves something hanging, in a scene whose game runs; where
+//! physics would take the pieces is told by hand.
+
+use std::time::{Duration, Instant};
+
+use pulsar_scene_model::{NewInstance, Transform, attachments};
+use pulsar_scenedb::replication::SharedChangeTracker;
+
+use super::*;
+use crate::runtime::{VoxelTerrainRuntime, VoxelWorlds};
+use helio_voxel_world::terrain::material::STONE;
+
+struct Scene {
+    world: World,
+    worlds: VoxelWorlds,
+    terrain: Entity,
+}
+
+fn cube(center: [f64; 3], radius: f64, op: VoxelBrushOp) -> VoxelBrushEdit {
+    VoxelBrushEdit {
+        center,
+        radius,
+        shape: VoxelBrushShape::Cube,
+        op,
+        material: if op == VoxelBrushOp::Add { STONE } else { 0 },
+        height: 0.0,
+    }
+}
+
+/// The ground is the generator's own, whose top is between these heights here.
+const GROUND: [f64; 2] = [-3.0, 2.0];
+
+/// Cubes of `radius` from in the ground up to `top`, on one another.
+fn stem(at: [f64; 2], radius: f64, top: f64) -> impl Iterator<Item = VoxelBrushEdit> {
+    let count = ((top - GROUND[0]) / (2.0 * radius)).ceil() as i32;
+    (0..count).map(move |n| {
+        let y = top - radius - f64::from(n) * 2.0 * radius;
+        cube([at[0], y, at[1]], radius, VoxelBrushOp::Add)
+    })
+}
+
+/// A block of stone 2 m wide, from 3 m to 5 m, on a stem of 1 m.
+fn block() -> VoxelTerrainComponent {
+    let mut terrain = VoxelTerrainComponent::plane(256.0);
+    terrain.voxel_size = 0.25;
+    terrain.edits.extend(
+        0,
+        stem([0.0, 0.0], 0.5, 3.0).chain([cube([0.0, 4.0, 0.0], 1.0, VoxelBrushOp::Add)]),
+    );
+    terrain
+}
+
+const STEM: [f64; 3] = [0.0, 2.5, 0.0];
+/// The block's voxels.
+const BLOCK: usize = 8 * 8 * 8;
+
+impl Scene {
+    fn new(component: VoxelTerrainComponent) -> Self {
+        let mut world = World::new();
+        world.attach_change_tracker(SharedChangeTracker::new());
+        let object = world.spawn();
+        world.insert(object, Transform::default());
+        let instance = NewInstance::new("VoxelTerrainComponent");
+        let terrain = attachments::spawn_instance(&mut world, object, instance).unwrap();
+        world.insert(terrain, component);
+        let mut scene = Self {
+            world,
+            worlds: VoxelWorlds::default(),
+            terrain,
+        };
+        scene.until("its world was never built", |scene| {
+            !scene.worlds.step(&mut scene.world)
+        });
+        scene.settle();
+        scene
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done(self) {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Nothing is on its way; the game does not go on.
+    fn settle(&mut self) {
+        self.until("the pieces never came", |scene| {
+            let builds = scene.worlds.step(&mut scene.world);
+            !builds && !scene.fallen().settling()
+        });
+    }
+
+    fn runtime(&self) -> Arc<TerrainWorld> {
+        VoxelTerrainRuntime::of(&self.world, self.terrain).unwrap()
+    }
+
+    fn fallen(&self) -> Arc<Fallen> {
+        self.runtime().fallen().clone()
+    }
+
+    fn terrain(&self) -> &VoxelTerrainComponent {
+        self.world.get(self.terrain).unwrap()
+    }
+
+    fn change<T>(&mut self, change: impl FnOnce(&mut VoxelTerrainComponent) -> T) -> T {
+        change(&mut self.world.get_mut(self.terrain).unwrap())
+    }
+
+    fn frame(&mut self) {
+        let gravity = Gravity::level(DVec3::NEG_Y * 9.81);
+        let runtime = self.runtime();
+        step(
+            &mut self.world,
+            self.terrain,
+            &runtime,
+            1.0 / 60.0,
+            &gravity,
+        );
+        self.worlds.step(&mut self.world);
+    }
+
+    /// The game runs until nothing is on its way.
+    fn play(&mut self) {
+        let mut quiet = 0;
+        self.until("the game never came to rest", |scene| {
+            scene.frame();
+            let fallen = scene.fallen();
+            let waits = !fallen.state().digs.is_empty();
+            let goes = scene.runtime().building() || fallen.settling() || waits;
+            quiet = if goes { 0 } else { quiet + 1 };
+            quiet > 3
+        });
+    }
+
+    fn dig(&mut self, at: [f64; 3], radius: f64) {
+        let edit = cube(at, radius, VoxelBrushOp::Remove);
+        append_edits(&mut self.world, self.terrain, vec![edit]).unwrap();
+        self.play();
+    }
+
+    fn solid(&self, at: [f64; 3]) -> bool {
+        let planet = self.runtime().world().unwrap();
+        planet.solid_point(DVec3::from_array(at), helio_voxel_world::Matter::All)
+    }
+
+    /// The pieces' voxels, the largest first.
+    fn voxels(&self) -> Vec<usize> {
+        let fallen = self.fallen();
+        let state = fallen.state();
+        let voxels = |body: &Body| Some(body.shape.as_ref()?.voxels as usize);
+        let mut all: Vec<_> = state.bodies.list().iter().filter_map(voxels).collect();
+        all.sort_by_key(|n| std::cmp::Reverse(*n));
+        all
+    }
+
+    /// What physics is told falls.
+    fn falling(&self) -> Vec<LooseId> {
+        let mut placed = Vec::new();
+        sources(&self.world, &mut placed);
+        let mut falling = Vec::new();
+        for source in placed {
+            source.source.falling(&mut falling);
+        }
+        falling
+    }
+
+    /// Physics left piece `id` `down` metres lower, still.
+    fn lands(&mut self, id: LooseId, down: f64) {
+        let fallen = self.fallen();
+        let mut at = fallen.body(id).unwrap().at;
+        at.position.y -= down;
+        fallen.moved(&[LooseMoved {
+            id,
+            at,
+            velocity: glam::Vec3::ZERO,
+            spin: glam::Vec3::ZERO,
+            rests: true,
+            left: true,
+        }]);
+    }
+}
+
+#[test]
+fn a_block_falls_when_its_stem_is_dug_and_holds_again_when_that_is_undone() {
+    let mut scene = Scene::new(block());
+    scene.play();
+    assert!(scene.voxels().is_empty() && scene.solid([0.0, 4.0, 0.0]));
+    let before = scene.terrain().edits.len();
+    scene.dig(STEM, 0.5);
+    assert_eq!(scene.voxels(), [BLOCK]);
+    assert!(!scene.solid([0.0, 4.0, 0.0]), "it left the ground");
+    assert_eq!(scene.terrain().edits.len(), before + 2, "a dig and a fall");
+
+    // It is where it was, whole.
+    let [id] = scene.falling()[..] else {
+        panic!("{:?}", scene.falling());
+    };
+    let body = scene.fallen().body(id).unwrap();
+    let middle = body.at.to_world(body.weight.centre.as_dvec3());
+    assert!(middle.distance(DVec3::Y * 4.0) < 1e-3, "{middle}");
+    assert!((body.weight.mass / body.weight.mass.round() - 1.0).abs() < 1e-3);
+    assert_eq!((body.velocity, body.gravity), (glam::Vec3::ZERO, 1.0));
+
+    // At rest nobody is told of it, until it is dug under.
+    scene.lands(id, 1.0);
+    scene.play();
+    assert!(scene.falling().is_empty());
+    scene.dig([0.0, 1.5, 0.0], 0.5);
+    assert_eq!(scene.falling(), [id]);
+
+    // The dig under the block undone, and the others with it.
+    let keys = scene.terrain().edits.keys_from(before);
+    assert!(scene.change(|terrain| terrain.edits.remove(&keys)));
+    scene.play();
+    assert!(scene.voxels().is_empty() && scene.solid([0.0, 4.0, 0.0]));
+    assert!(scene.terrain().fallen.is_empty());
+}
+
+/// What draws a piece hears of its shape before it is out of the ground, and
+/// of a level that may drop some before the game begins.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_piece_is_told_of_before_it_falls() {
+    let mut scene = Scene::new(block());
+    let frame = |scene: &Scene| {
+        let payload = crate::bodies::publish_payload(&scene.world, &mut Vec::new())?;
+        Some(payload.downcast_ref::<BodiesFrame>().unwrap().clone())
+    };
+    let first = frame(&scene).expect("a level whose ground may break");
+    assert!(first.expects && first.bodies.is_empty());
+    scene.frame();
+    let dig = cube(STEM, 0.6, VoxelBrushOp::Remove);
+    append_edits(&mut scene.world, scene.terrain, vec![dig]).unwrap();
+    let mut before = first;
+    scene.until("the block never fell", |scene| {
+        scene.frame();
+        let now = frame(scene).unwrap();
+        if let [block] = &now.bodies[..] {
+            let told = before.coming.iter();
+            assert_eq!(told.filter(|s| Arc::ptr_eq(s, &block.shape)).count(), 1);
+            return true;
+        }
+        before = now;
+        false
+    });
+}
+
+#[test]
+fn a_piece_breaks_where_it_is_dug_and_comes_back_with_the_level() {
+    let mut scene = Scene::new(block());
+    scene.play();
+    scene.dig(STEM, 0.5);
+    let [id] = scene.falling()[..] else {
+        panic!("{:?}", scene.falling());
+    };
+    scene.lands(id, 1.0);
+    // Through its middle, all across: two halves are left.
+    let across = |n: i32| {
+        let ball = |z: i32| VoxelBrushEdit {
+            center: [0.0, 2.0 + f64::from(n) * 0.25, f64::from(z) * 0.25],
+            radius: 0.4,
+            shape: VoxelBrushShape::Sphere,
+            op: VoxelBrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        };
+        (-5..=5).map(ball).collect::<Vec<_>>()
+    };
+    let cut: Vec<_> = (-1..=9).flat_map(across).collect();
+    append_edits(&mut scene.world, scene.terrain, cut).unwrap();
+    scene.play();
+    let halves = scene.voxels();
+    assert_eq!(halves.len(), 2, "{halves:?}");
+    assert!(halves[1] > BLOCK / 5 && halves[0] + halves[1] < BLOCK);
+    for (n, id) in scene.falling().into_iter().enumerate() {
+        scene.lands(id, 0.25 * (n + 1) as f64);
+    }
+    scene.play();
+
+    let kept = scene.terrain().clone();
+    assert_eq!(kept.fallen.len(), 2);
+    assert!(kept.fallen.iter().all(|piece| piece.rests));
+    let text = serde_json::to_string(&kept).unwrap();
+    let again = Scene::new(serde_json::from_str(&text).unwrap());
+    assert_eq!(again.voxels(), halves);
+    assert_eq!(again.terrain().fallen, kept.fallen);
+    let places = |scene: &Scene| {
+        let state = scene.fallen();
+        let state = state.state();
+        let mut places: Vec<_> = state
+            .there()
+            .filter_map(|n| state.bodies.origin(n))
+            .collect();
+        places.sort_by(|a, b| a.position.y.total_cmp(&b.position.y));
+        places
+    };
+    for (a, b) in places(&scene).into_iter().zip(places(&again)) {
+        assert!(a.position.distance(b.position) < 1e-9, "{a:?} {b:?}");
+    }
+    assert!(again.falling().is_empty());
+}
+
+#[test]
+fn what_is_small_drops_and_is_gone_and_only_so_many_pieces_stay() {
+    let mut terrain = block();
+    // Crumbs of a voxel on stalks of one, and a row of small blocks on stems.
+    let crumb = GROUND[1] + 0.625;
+    for n in 0..4 {
+        let x = 6.0 + f64::from(n) * 2.0;
+        let stalk = stem([x + 0.125, 0.125], 0.125, crumb + 0.125);
+        terrain.edits.extend(0, stalk);
+        terrain.edits.extend(0, stem([x, 6.0], 0.25, 2.5));
+        let small = cube([x, 3.0, 6.0], 0.5, VoxelBrushOp::Add);
+        terrain.edits.push(0, small);
+    }
+    terrain.most_pieces = 3;
+    let mut scene = Scene::new(terrain);
+    scene.play();
+    for n in 0..4 {
+        let x = 6.0 + f64::from(n) * 2.0;
+        scene.dig([x + 0.125, crumb - 0.25, 0.125], 0.1);
+        assert_eq!(scene.fallen().state().shards.len(), 1, "crumb {n}");
+        assert!(!scene.solid([x + 0.125, crumb, 0.125]));
+        for _ in 0..95 {
+            scene.frame();
+        }
+        assert_eq!(scene.fallen().state().shards.len(), 0, "crumb {n}");
+    }
+    assert!(scene.voxels().is_empty() && scene.falling().is_empty());
+    for n in 0..4 {
+        let x = 6.0 + f64::from(n) * 2.0;
+        scene.dig([x, 2.25, 6.0], 0.25);
+        assert_eq!(scene.voxels().len(), (n as usize + 1).min(3));
+    }
+
+    // A terrain that says so lets things hang.
+    scene.change(|terrain| terrain.falling = false);
+    scene.play();
+    scene.dig(STEM, 0.5);
+    assert!(scene.solid([0.0, 4.0, 0.0]) && scene.voxels().len() == 3);
+}

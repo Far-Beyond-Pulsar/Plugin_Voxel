@@ -110,6 +110,8 @@ impl Cell {
 pub struct Grid {
     shape: Shape,
     surface: Surface,
+    /// Some of its blocks are no cubes.
+    shaped: bool,
     /// Planet radius (0 for planes).
     radius: f64,
     cells: i32,
@@ -176,6 +178,7 @@ impl Grid {
         Ok(Self {
             shape: Shape::Sphere,
             surface: Surface::Blocks,
+            shaped: false,
             radius,
             cells: cells as i32,
             levels,
@@ -229,6 +232,7 @@ impl Grid {
         Ok(Self {
             shape,
             surface: Surface::Blocks,
+            shaped: false,
             radius: 0.0,
             cells: cells as i32,
             levels,
@@ -247,6 +251,15 @@ impl Grid {
     }
     pub fn surface(&self) -> Surface {
         self.surface
+    }
+    /// Whether some of its blocks are no cubes ([`crate::shape`]).
+    pub fn is_shaped(&self) -> bool {
+        self.shaped
+    }
+    #[must_use]
+    pub fn with_shapes(mut self, shaped: bool) -> Self {
+        self.shaped = shaped && !self.is_smooth();
+        self
     }
     pub fn is_smooth(&self) -> bool {
         self.surface == Surface::Smooth

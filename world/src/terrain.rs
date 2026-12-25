@@ -137,10 +137,13 @@ pub mod material {
     pub const DRY_WOOD: u32 = 25;
     /// The turf of dry lands: steppe, savanna, prairie.
     pub const DRY_GRASS: u32 = 26;
+    /// Glacier ice, and molten rock, which glows.
+    pub const ICE: u32 = 27;
+    pub const LAVA: u32 = 28;
     /// Built-in ids, air included (every terrain program shares them, so a
     /// painted material means the same on any world). A world's own
     /// materials take the ids from here to [`super::MATERIALS`].
-    pub const COUNT: u32 = 27;
+    pub const COUNT: u32 = 29;
     /// Flag on a ground material: a single-voxel fleck of a surface (mud
     /// in a meadow) that blends into grass once its cell is about a pixel
     /// wide instead of tinting the distant ground.
@@ -176,6 +179,8 @@ pub mod material {
         "Sage",
         "DryWood",
         "DryGrass",
+        "Ice",
+        "Lava",
     ];
 
     /// Whether `id` is a solid material's: a built-in one's or one a world
@@ -302,6 +307,13 @@ pub trait TerrainField: Send + Sync + 'static {
     /// A field may share work between neighbouring columns of a level
     /// (the two-rate field's nodes): it is a column's, not a point's.
     fn height(&self, column: Column) -> i32;
+    /// Whether [`Self::height`] of `column` answers at once. False where the
+    /// field first has to make something that takes a frame or more (the
+    /// tile of worn ground a column lies on, [`crate::relief`]): who must not
+    /// wait takes a coarser level, and has a worker ask for this one.
+    fn is_made(&self, _column: Column) -> bool {
+        true
+    }
     /// A height at least `column`'s, cheaper where the field can leave out
     /// terms that only lower it (a landform's streams): what bounds want
     /// without the exact surface.
@@ -457,10 +469,12 @@ impl Default for TerrainAppearance {
             [146, 150, 116],
             [110, 94, 78],
             [158, 143, 90],
+            [164, 200, 216],
+            [255, 104, 30],
         ];
         let roughness = [
             0.9, 0.94, 0.96, 0.84, 0.93, 0.78, 0.35, 0.9, 0.88, 0.82, 0.97, 0.94, 0.92, 0.86, 0.86,
-            0.85, 0.95, 0.95, 0.93, 0.85, 0.8, 0.85, 0.9, 0.8, 0.92, 0.9, 0.94,
+            0.85, 0.95, 0.95, 0.93, 0.85, 0.8, 0.85, 0.9, 0.8, 0.92, 0.9, 0.94, 0.4, 0.8,
         ];
         let unit = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
         let mut materials: Box<[MaterialAppearance; MATERIALS]> =
@@ -486,6 +500,13 @@ impl Default for TerrainAppearance {
             unit([158, 143, 90]),
             unit([118, 122, 70]),
         ]);
+        // Ice is white where it is weathered and blue where it is dense.
+        materials[ICE as usize].patches = Some([
+            unit([196, 216, 224]),
+            unit([164, 200, 216]),
+            unit([120, 172, 200]),
+        ]);
+        materials[LAVA as usize].emission = 5.0;
         // Weathered and fresh stone: lichen-warm, the rock's grey, darker.
         materials[STONE as usize].patches = Some([
             unit([160, 157, 149]),

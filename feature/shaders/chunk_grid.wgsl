@@ -24,8 +24,10 @@ const PLANE_FACE: i32 = 2;
 
 // The eye on one face's grid (`FaceEye` of chunks/mod.rs). For each index,
 // in the plane of its axis and the face's normal: the cosine and the sine of
-// the eye's angle from the normal, its distance from the centre line, and
-// where in its cell it is (cells, [0, 1)); a plane's: only the last.
+// the eye's angle from the normal, its distance from the centre line (from
+// behind the face, its negative at the angle through that line: the face's
+// cells are then never half a turn from it), and where in its cell it is
+// (cells, [0, 1)); a plane's: only the last.
 struct FaceEye {
     i: vec4<f32>,
     j: vec4<f32>,
@@ -315,18 +317,6 @@ fn cell_exit(key: vec4<i32>, c: vec3<i32>, org: vec3<f32>, dir: vec3<f32>) -> f3
     let level = u32(key_level(key.x));
     let lo = (key.yzw * 64 + c) << vec3<u32>(level);
     return grid_exit(grid_ray(key.x & 7, org, dir), lo, lo + vec3<i32>(1 << level), 0.0).t + 0.01 * cell_size(i32(level));
-}
-
-// A cell's axes: the grid's derivatives at its centre (m0..m2: metres of
-// the volume's frame a cell along each index) and their inverse's rows
-// (i0..i2: cells a metre), which take cell-space normals out.
-struct CellAxes {
-    m0: vec3<f32>,
-    m1: vec3<f32>,
-    m2: vec3<f32>,
-    i0: vec3<f32>,
-    i1: vec3<f32>,
-    i2: vec3<f32>,
 }
 
 // The axes of cell `cell` of chunk `slot`.
