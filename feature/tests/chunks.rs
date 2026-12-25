@@ -743,9 +743,9 @@ fn find_cave(planet: &Planet) -> Option<(DVec3, Vec3)> {
 /// [`matches`] for an eye in a cave, printing what each side has there on
 /// a mismatch: the CPU's cells and primitives over the eye's column, the
 /// GPU's resident chunks over it.
-fn cave_matches(gpu: &Gpu, planet: &Planet, eye: DVec3, forward: Vec3) {
+fn cave_matches(gpu: &Gpu, planet: &Planet, eye: DVec3, forward: Vec3, capacity: Capacity) {
     let view = View::new(eye, forward, [320, 180]);
-    let mut world = World::new(gpu, planet);
+    let mut world = World::with_capacity(gpu, planet, capacity);
     let (compared, mismatched) = compare(gpu, &mut world, planet, &view);
     if mismatched * 1000 > compared {
         let (cell, _) = planet.grid().locate(eye);
@@ -782,7 +782,7 @@ fn cave_view_matches_canonical_cpu_ray_casts() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
     let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
-    cave_matches(&gpu, &planet, eye, forward);
+    cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
 /// Caves 600 m deep: networks far under the ground.
@@ -799,7 +799,13 @@ fn deep_cave_view_matches_canonical_cpu_ray_casts() {
     })
     .unwrap();
     let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
-    cave_matches(&gpu, &planet, eye, forward);
+    // The view wants more chunks than TEST_CAPACITY holds, whose scale (3)
+    // then lets cells in the compared range be coarser than level 0.
+    let capacity = Capacity {
+        chunks: 49152,
+        ..TEST_CAPACITY
+    };
+    cave_matches(&gpu, &planet, eye, forward, capacity);
 }
 
 /// Lava tubes on the Moon: wide flat-floored passages under the regolith.
@@ -813,7 +819,7 @@ fn lava_tube_view_matches_canonical_cpu_ray_casts() {
     })
     .unwrap();
     let (eye, forward) = find_cave(&planet).expect("a lava tube near the test sites");
-    cave_matches(&gpu, &planet, eye, forward);
+    cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
 /// An eye over a cliff shape, looking up the slope: a column whose cells

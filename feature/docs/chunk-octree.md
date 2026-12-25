@@ -261,7 +261,8 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   from before a growth are ignored).
 - **Settled.** A plan counts only for the eye and view it was made for,
   with nothing requested, no event unplanned, the scale at rest and the
-  last fade ended. Hosts render until then.
+  last fade ended. Nor does one whose nodes found no room count: chunks out
+  of the cut make it, once they are idle for `IDLE_FRAMES`. Hosts render until then.
 
 ## Generation
 

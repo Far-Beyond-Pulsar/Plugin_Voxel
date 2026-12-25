@@ -247,6 +247,15 @@ pub struct Plan {
     pub worst: Option<Footprint>,
 }
 
+impl Plan {
+    /// Whether the plan leaves nothing to the next ones: no footprint held
+    /// back, and all it waits for asked for. (Nodes that find no room wait
+    /// for chunks out of the cut to be idle for [`IDLE_FRAMES`].)
+    fn at_rest(&self) -> bool {
+        !self.held_back && self.requests.len() == self.waiting
+    }
+}
+
 /// How many nodes the plans of a job may still change in the cut, each way
 /// (`MAX_SWITCHES`).
 #[derive(Clone, Copy, Debug)]
@@ -1225,7 +1234,7 @@ pub struct Plans {
     pub ms: f64,
     /// How many times `lod_pixels` the budget lets cells cover ([`Scale`]),
     /// and whether the next plan for the same eyes would be the same (the
-    /// scale is, and nothing was held back).
+    /// scale is, and every plan [`Plan::at_rest`]).
     pub scale: f64,
     pub steady: bool,
 }
@@ -1374,14 +1383,14 @@ impl Worker {
                     let made_at = scale.value;
                     scale.settle(job.budget);
                     fit(&mut planning, &mut volumes, job.budget, job.frame);
-                    let held_back = volumes.iter().any(|v: &Planned| v.plan.held_back);
+                    let at_rest = volumes.iter().all(|v: &Planned| v.plan.at_rest());
                     let plans = Plans {
                         volumes,
                         events_seen: job.events_seen,
                         frame: job.frame,
                         ms: started.elapsed().as_secs_f64() * 1e3,
                         scale: made_at,
-                        steady: scale.value == made_at && !held_back,
+                        steady: scale.value == made_at && at_rest,
                     };
                     if outbox.send(plans).is_err() {
                         break;
@@ -1728,7 +1737,7 @@ mod tests {
             for _ in 0..2000 {
                 let before = self.scale.value;
                 let plan = self.step(eye, DVec3::ZERO, view);
-                if plan.requests.is_empty() && !plan.held_back && self.scale.value == before {
+                if plan.requests.is_empty() && plan.at_rest() && self.scale.value == before {
                     return plan;
                 }
             }
