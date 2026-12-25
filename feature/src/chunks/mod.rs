@@ -4660,11 +4660,7 @@ impl ChunkWorld {
                     let lo = f64::from(key.cz) * side;
                     self.occluder_changes.push(sun_pages::ChangedBox {
                         volume: key.volume,
-                        corners: footprint_corners(
-                            &vol.grid,
-                            key.footprint(),
-                            [lo, lo + side],
-                        ),
+                        corners: footprint_corners(&vol.grid, key.footprint(), [lo, lo + side]),
                         off: f64::INFINITY,
                     });
                 }
@@ -4676,11 +4672,7 @@ impl ChunkWorld {
                 let levels = self.volumes[usize::from(k.volume)]
                     .as_ref()
                     .map_or(0, |v| v.grid.levels());
-                let (lo, hi) = self
-                    .nodes
-                    .get(k)
-                    .and_then(|c| c.z)
-                    .unwrap_or((0, CHUNK));
+                let (lo, hi) = self.nodes.get(k).and_then(|c| c.z).unwrap_or((0, CHUNK));
                 let layer = f64::from(k.level).exp2();
                 let z = [lo, hi].map(|z| f64::from(k.cz * CHUNK + z) * layer);
                 let up = if k.level + 1 < levels {
