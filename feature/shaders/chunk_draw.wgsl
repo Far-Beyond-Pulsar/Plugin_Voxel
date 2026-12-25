@@ -44,6 +44,10 @@ struct DrawParams {
     // is solid (a plane: the eye's height over it); z: a plane's eye height
     // over its band's bottom, under which nothing is its world's.
     ceiling: vec4<f32>,
+    // How high the drawn cells stand (m over the eye, along its up) within
+    // FIRST_TOP base cells of the eye's vertical, within twice that and so
+    // on, twelve rings, the last without an end (`tops.rs`).
+    tops: array<vec4<f32>, 3>,
     // The planet's radius and voxel (m); by how many of its cells a ray's way
     // across a base chunk bends from a line in them (`walk_pieces`); the
     // angle of a base cell.
@@ -863,6 +867,48 @@ fn walk_pieces(level: i32) -> u32 {
     return u32(clamp(ceil(sqrt(50.0 * params.planet.z * f32(1u << u32(level)))), 1.0, 32.0));
 }
 
+// From where on the ray org + t dir meets nothing more: over the volume's
+// ceiling and rising (the squared radius q0 + 2 b t + t^2 only grows once
+// b + t > 0; a plane's height q0 + b t once b > 0), or over everything drawn
+// about it (`params.tops`): rising, its way out from the eye's vertical is
+// less than what it was at org and as much again as it went across, so in
+// each ring it can meet what stands there only until it leaves the ring or
+// is over the ring's top, whichever is first, and in no ring past the last
+// it left lower than its top.
+fn clear_from(org: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let never = 3.0e38;
+    var from_ceiling = never;
+    if PLANE_WORLD {
+        if dir.y > 0.0 { from_ceiling = max(-(params.ceiling.x + org.y) / dir.y, 0.0); }
+    } else {
+        let q0 = params.ceiling.x + 2.0 * params.up.w * dot(params.up.xyz, org) + dot(org, org);
+        let b = params.up.w * dot(params.up.xyz, dir) + dot(org, dir);
+        let root = sqrt(max(b * b - q0, 0.0));
+        from_ceiling = max(select(root - b, -q0 / max(b + root, 1e-30), b > 0.0), 0.0);
+    }
+    let rise = dot(params.up.xyz, dir);
+    if rise <= 1e-6 { return from_ceiling; }
+    let height = dot(params.up.xyz, org);
+    let away = length(org - params.up.xyz * height);
+    let across = max(length(dir - params.up.xyz * rise), 1e-6);
+    let first = FIRST_TOP * params.planet.y;
+    var clear = 0.0;
+    var into = 0.0;
+    // (Past the ceiling no ring counts: the last's top is a coarse box's.)
+    for (var n = 0u; n < 3u && into < from_ceiling; n++) {
+        let radii = first * exp2(f32(4u * n)) * vec4<f32>(1.0, 2.0, 4.0, 8.0);
+        var out = max((radii - away) / across, vec4<f32>(0.0));
+        if n == 2u { out.w = never; }
+        let over = (params.tops[n] - height) / rise;
+        let entered = vec4<f32>(into, out.xyz);
+        let needed = (over > entered) & (entered < vec4<f32>(from_ceiling));
+        let until = select(vec4<f32>(0.0), min(over, out), needed);
+        clear = max(clear, max(max(until.x, until.y), max(until.z, until.w)));
+        into = out.w;
+    }
+    return min(from_ceiling, clear);
+}
+
 // The walk of ray org + t dir (org eye-relative, dir unit) from t_start to
 // t_end through the drawn cut, for a pixel of dither `r`, over at most
 // `boxes` boxes (`counted`: in the counting build's counters, as `pixel`):
@@ -873,15 +919,8 @@ fn walk_pieces(level: i32) -> u32 {
 // left when `grid_exit` says, into the cell across that side, whatever
 // `t` rounds to: the walk needs no box to agree with the next.
 fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes: u32, from_level: i32, from_slot: u32, counted: bool, pixel: vec2<u32>) -> WalkEnd {
-    // Over the ceiling and rising, a ray meets nothing more (the squared
-    // radius q0 + 2 b t + t^2 only grows once b + t > 0; a plane's height
-    // q0 + b t once b > 0): it ends there, t -1.
-    var q0 = params.ceiling.x + 2.0 * params.up.w * dot(params.up.xyz, org) + dot(org, org);
-    var b = params.up.w * dot(params.up.xyz, dir) + dot(org, dir);
-    if PLANE_WORLD {
-        q0 = params.ceiling.x + org.y;
-        b = dir.y;
-    }
+    // Past there it meets nothing more: it ends, t -1.
+    let clear = clear_from(org, dir);
     var spot = grid_spot(org, dir, t_start);
     var t = t_start;
     var level = from_level;
@@ -891,8 +930,7 @@ fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes:
     var last = pack_place(vec3<i32>(0), 2u, false);
     var chunk = 0u;
     for (; chunk < boxes; chunk++) {
-        let over = select(b + t > 0.0 && q0 + t * (2.0 * b + t) > 0.0, b > 0.0 && q0 + b * t > 0.0, PLANE_WORLD);
-        if over { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
+        if t >= clear { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
         // Off a plane's edge: in by its side, or past it for good.
         if !spot.ok {
             let ray = grid_ray(spot.face, org, dir);

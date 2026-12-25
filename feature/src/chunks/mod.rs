@@ -17,6 +17,7 @@ mod drawn;
 mod kernels;
 mod sun_pages;
 mod targets;
+mod tops;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
 pub use sun_pages::SunPageStats;
@@ -425,6 +426,9 @@ struct DrawParams {
     /// over the ceiling), from f64; z: a plane's eye height over its band's
     /// bottom (its world's lowest solid).
     ceiling: [f32; 4],
+    /// How high the drawn cells stand about the eye, ring by ring
+    /// ([`tops`]).
+    tops: [[f32; 4]; tops::TOPS / 4],
     /// The planet's radius and voxel (m); by how many of its cells a ray's
     /// way across a base chunk bends ([`bend`]); a base cell's angle.
     planet: [f32; 4],
@@ -2231,6 +2235,7 @@ fn draw_source(form: Form, counting: bool) -> String {
                 ""
             },
         )
+        .replace("FIRST_TOP", &format!("{:?}", tops::FIRST_TOP))
         .replace("FADE_TICKS", &drawn::FADE_TICKS.to_string())
         .replace("PLANE_WORLD", if form.plane { "true" } else { "false" })
         .replace("SCENE_MATERIALS", scene::STUB)
@@ -4560,6 +4565,21 @@ impl ChunkWorld {
             clock = std::time::Instant::now();
         };
         let now = self.fade_clock;
+        // The nodes over those no longer drawn: a new node that is none of
+        // them is finer than what was drawn there.
+        let mut over_removed = FxHashSet::default();
+        for &r in &removed {
+            let Some(vol) = self.volumes[usize::from(r.volume)].as_ref() else {
+                continue;
+            };
+            let mut k = r;
+            while k.level + 1 < vol.grid.levels() {
+                k = k.parent();
+                if !over_removed.insert(k) {
+                    break;
+                }
+            }
+        }
         // 4. This frame's drawn nodes and the table entries that changed. The ground
         // under drawn nodes whose chunk changed (generated, dug) changes for foliage now
         // and again once a switch's fade ends; under nodes drawn finer than before, once
@@ -4574,17 +4594,6 @@ impl ChunkWorld {
             .and_then(|p| self.volumes[usize::from(p)].as_ref())
         {
             let (grid, transform, volume) = (primary.grid, primary.transform, primary.index);
-            let levels = grid.levels();
-            let mut over_removed = FxHashSet::default();
-            for &r in removed.iter().filter(|k| k.volume == volume) {
-                let mut k = r;
-                while k.level + 1 < levels {
-                    k = k.parent();
-                    if !over_removed.insert(k) {
-                        break;
-                    }
-                }
-            }
             let finer: FxHashSet<NodeKey> = added
                 .iter()
                 .map(|a| a.0)
@@ -4629,19 +4638,6 @@ impl ChunkWorld {
         // again (a still view's cut breathes; the finer pages stand).
         let occluders = std::time::Instant::now();
         if self.sun_occlusion.is_some() {
-            let mut over_removed = FxHashSet::default();
-            for &r in &removed {
-                let Some(vol) = self.volumes[usize::from(r.volume)].as_ref() else {
-                    continue;
-                };
-                let mut k = r;
-                while k.level + 1 < vol.grid.levels() {
-                    k = k.parent();
-                    if !over_removed.insert(k) {
-                        break;
-                    }
-                }
-            }
             let added_keys: FxHashSet<NodeKey> = added.iter().map(|a| a.0).collect();
             let changed = self
                 .changed_nodes
@@ -5498,6 +5494,14 @@ impl ChunkWorld {
                     [(eye.length_squared() - c * c) as f32, 0.0, 0.0, 0.0]
                 }
                 None => [0.0; 4],
+            },
+            tops: match vol {
+                Some((vol, _)) if v.ortho.is_none() => {
+                    let tops = self.drawn_set.tops(vol.index, eye);
+                    std::array::from_fn(|n| std::array::from_fn(|c| tops[n * 4 + c]))
+                }
+                // The sun's pages are drawn by rays that fall.
+                _ => [[f32::MAX; 4]; tops::TOPS / 4],
             },
             planet: grid.map_or([0.0; 4], |g| {
                 [

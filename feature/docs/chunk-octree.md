@@ -4,7 +4,7 @@ The terrain is drawn from **chunk trees**: 64³-cell chunks generated on the
 GPU from the terrain contract, kept in an octree per cube face whose cut
 rays decide, and rasterized as boxes that rays enter only inside one chunk.
 Code: `src/chunks/` (`mod.rs`: `ChunkWorld`; `classify.rs`, `residency.rs`,
-`drawn.rs`, `pass.rs`, `scene.rs`), `shaders/chunk_generate.wgsl`,
+`drawn.rs`, `tops.rs`, `pass.rs`, `scene.rs`), `shaders/chunk_generate.wgsl`,
 `shaders/chunk_draw.wgsl`, `shaders/chunk_table.wgsl`.
 
 ## Volumes
@@ -490,7 +490,13 @@ not evicted before it is gone.
    Across a cube face's edge the walk continues on the face beyond
    (`across_edge`). Over
    the ceiling (`Planet::outer_radius` and 16 m) and rising, a ray meets
-   nothing more and ends: the sky. A ray ends a thousandth past its
+   nothing more and ends: the sky. So it does over everything drawn about
+   it (`clear_from`): twelve rings about the eye's vertical, each twice as
+   wide as the last, say how high the cut stands in them (`tops.rs`, from
+   the table's content boxes; found again when the eye has moved a little,
+   raised by the nodes drawn since). It is the same answer sooner: a ray
+   toward a sun 50 degrees up climbed 6 to 8 boxes of air to a ceiling the
+   planet's highest mountain sets, and now ends after 2 or 3. A ray ends a thousandth past its
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit
    that close is in front): terrain behind meshes is neither drawn nor
    reported, and picks there find none.
