@@ -1,6 +1,6 @@
 //! GI's settings for an A/B run of a voxel example: `HELIO_GI_<KEY>`, the
 //! `gi` settings group's setting in capitals (`HELIO_GI_QUALITY=probes`,
-//! `HELIO_GI_PIXEL_REUSE=0`, `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE=80`,
+//! `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE=80`,
 //! `HELIO_GI_REFLECTIONS=off`), over the example's own GI settings. The
 //! choices are GI's (`helio_pass_gi::GiSettings::with_choices`).
 
