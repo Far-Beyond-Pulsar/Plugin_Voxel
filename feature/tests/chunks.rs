@@ -4642,9 +4642,11 @@ fn moon_pole_rays_end_on_chunks() {
         },
     );
     world.jitter = Some(0);
-    // Residency as the renderer's pass runs it (generation within its
-    // budget a frame, over hundreds of frames).
+    // Residency as the renderer's pass runs it, over hundreds of frames, but
+    // for its budget in milliseconds: how much a frame makes is not this
+    // machine's speed.
     let config = ResidencyConfig {
+        generate_ms: None,
         plan: residency::PlanConfig {
             pixel_angle: view.pixel_angle(),
             ..ResidencyConfig::default().plan
