@@ -10,24 +10,31 @@
 //! world's queries hold it ([`WorldQueries::skin`]). Blocks are in the
 //! terrain's own frame, so one that moves keeps them.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
+use helio_voxel_world::terrain::material;
 use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::round::{Ball, RoundArea};
 use pulsar_solids::{
-    Block, BlockId, ChangeLog, ColumnArea, Footing, Frame, Met, PlacedSource, Placement, Ray,
-    Region, SolidColumns, SolidSource, Surface,
+    Block, BlockId, ChangeLog, ColumnArea, Footing, Met, Owner, PlacedSource, Placement, Ray,
+    Region, SolidColumns, SolidSource, Surface, UNNAMED,
 };
 
+use crate::materials::surface_of;
 use crate::runtime::VoxelTerrainRuntime;
 use crate::{VoxelTerrainComponent, VoxelWorldShape};
 
 /// The most a terrain's vertical may lean from the world's where it answers:
 /// the sine of one degree.
 const LEAN: f64 = 0.017_452;
+
+/// Metres under its top that a solid stretch of a column is what it is said to
+/// be made of.
+const DEEP: f64 = 0.5;
 
 /// A terrain's solid ground, and what changed in it.
 #[derive(Default)]
@@ -38,8 +45,6 @@ struct State {
     shown: Option<(Arc<Planet>, VolumeTransform)>,
     /// The cells of the world shown, kept where they are asked for.
     queries: Option<Arc<WorldQueries>>,
-    /// The object it moves with.
-    object: Option<Entity>,
     /// Where the world will be, before there is one.
     coming: Option<Region>,
     /// In the world.
@@ -67,11 +72,10 @@ impl TerrainSolids {
         self.state().coming = Some(place);
     }
 
-    /// Answers for `planet`, placed by `transform` with `object`, from now
-    /// on; its surface from `queries`, which were given it before.
+    /// Answers for `planet`, placed by `transform`, from now on; its surface
+    /// from `queries`, which were given it before.
     pub fn show(
         &self,
-        object: Entity,
         planet: &Arc<Planet>,
         transform: VolumeTransform,
         queries: Option<&Arc<WorldQueries>>,
@@ -80,7 +84,6 @@ impl TerrainSolids {
         if state.queries.is_none() {
             state.queries = queries.cloned();
         }
-        state.object = Some(object);
         let (moved, edited) = match &state.shown {
             Some((old, at)) if Arc::ptr_eq(old, planet) => (*at != transform, Some(Vec::new())),
             Some((old, at)) => (*at != transform, changed_places(old, planet)),
@@ -195,6 +198,11 @@ fn fill_columns(
         }
     }
     let nothing = Standing::default();
+    // The half layers down to where a run is asked what it is made of.
+    let deep = 2 * (DEEP / grid.voxel_size()).ceil().max(1.0) as i32;
+    // By patches of a metre, this many cells wide.
+    let wide = (1.0 / grid.voxel_size()).round().max(1.0) as i32;
+    let mut land: HashMap<(u8, [i32; 2]), &'static str> = HashMap::new();
     for &Column {
         index,
         cell,
@@ -215,8 +223,26 @@ fn fill_columns(
         let features = standing.iter().find(|(face, _)| *face == cell.face);
         let features = features.map_or(&nothing, |(_, standing)| standing);
         for (bottom, top) in planet.solid_halves_with(features, cell, at) {
+            // A wall on the ground is one run with it: what counts is what
+            // stands out, and not the turf on top of it.
+            let half = bottom.map_or(top - deep, |bottom| (top - deep).max((bottom + top) / 2));
+            let made_of = Cell {
+                k: half.div_euclid(2),
+                ..cell
+            };
+            let surface = match planet.given_material(made_of) {
+                Some(given) => surface_of(given),
+                // The land's own changes little from one to the next, and
+                // takes as long to tell as all the rest.
+                None => {
+                    let patch = [cell.i, cell.j].map(|v| v.div_euclid(wide));
+                    *land
+                        .entry((cell.face, patch))
+                        .or_insert_with(|| surface_of(planet.terrain_material(made_of)))
+                }
+            };
             let bottom = bottom.map_or(f64::NEG_INFINITY, height);
-            out.add(index, bottom, height(top));
+            out.add_of(index, bottom, height(top), surface);
         }
     }
 }
@@ -264,13 +290,10 @@ impl SolidSource for TerrainSolids {
         self.state().changes.since(cursor, out)
     }
 
-    fn frame(&self) -> Option<Frame> {
+    fn frame(&self) -> Option<Placement> {
         let state = self.state();
         let (_, transform) = state.shown.as_ref()?;
-        Some(Frame {
-            at: placement(*transform),
-            object: state.object?,
-        })
+        Some(placement(*transform))
     }
 
     fn coming(&self) -> Option<Region> {
@@ -280,6 +303,29 @@ impl SolidSource for TerrainSolids {
 
     fn block_changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
         self.state().block_changes.since(cursor, out)
+    }
+
+    fn surface_at(&self, point: DVec3, out: Vec3) -> &'static str {
+        let (planet, queries) = {
+            let state = self.state();
+            let Some((planet, _)) = &state.shown else {
+                return UNNAMED;
+            };
+            (planet.clone(), state.queries.clone())
+        };
+        let grid = planet.grid();
+        let into = -out.as_dvec3() * grid.voxel_size();
+        // Half a cell in is the one that was hit. A smooth surface may lie
+        // further from the centres it goes around.
+        let mut cells = [0.5, 1.0, 1.5]
+            .into_iter()
+            .map(|depth| grid.locate(point + into * depth).0);
+        let material = |cell: Cell| match queries.as_ref().map(|q| q.material(cell)) {
+            Some(Resident::Ready(material)) => material,
+            _ => planet.material(cell),
+        };
+        let solid = cells.find_map(|cell| Some(material(cell)).filter(|m| *m != material::AIR));
+        solid.map_or(UNNAMED, surface_of)
     }
 
     fn blocks(&self, region: &Region, out: &mut Vec<(BlockId, Region)>) {
@@ -405,13 +451,9 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
                 if let (Some(planet), Ok(transform)) =
                     (planet, crate::world::terrain_transform(world, entity))
                 {
-                    let object = pulsar_scene_model::attachments::owner_of(world, entity);
-                    runtime.solids().show(
-                        object.unwrap_or(entity),
-                        &planet,
-                        transform,
-                        runtime.shared_queries(),
-                    );
+                    runtime
+                        .solids()
+                        .show(&planet, transform, runtime.shared_queries());
                 }
                 runtime.solids().clone()
             }
@@ -421,6 +463,10 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
         };
         out.push(PlacedSource {
             id: entity.bits(),
+            of: Some(Owner {
+                object: pulsar_scene_model::attachments::object_of(world, entity),
+                component: entity,
+            }),
             source,
         });
     }
@@ -433,8 +479,6 @@ mod tests {
     use helio_voxel_world::PlanetRecipe;
     use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
     use pulsar_solids::round::OnFace;
-
-    const OBJECT: Entity = Entity::DANGLING;
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
@@ -473,7 +517,7 @@ mod tests {
         assert_eq!(solids.coming(), Some(place));
         assert!(solids.frame().is_none());
         let planet = Arc::new(planet());
-        solids.show(OBJECT, &planet, VolumeTransform::IDENTITY, None);
+        solids.show(&planet, VolumeTransform::IDENTITY, None);
         assert!(solids.coming().is_none() && solids.frame().is_some());
     }
 
@@ -504,7 +548,7 @@ mod tests {
         );
         let room = DVec3::new(100.0, surface(100.0, -50.0) - 8.0, -50.0);
         let dug = Arc::new(dig(&planet, place.to_local(room), 2.0));
-        solids.show(OBJECT, &dug, place, None);
+        solids.show(&dug, place, None);
         let columns = floors(&solids, area).unwrap();
         let voxel = planet.grid().voxel_size();
         for (column, [x, z]) in area.centres() {
@@ -567,7 +611,7 @@ mod tests {
         assert_eq!(solids.round_footing(&anywhere, &mut out), Footing::Loading);
         assert!(solids.ball().is_none());
         let place = VolumeTransform::new(DVec3::X * 7.0e6, DQuat::from_rotation_x(2.0));
-        solids.show(OBJECT, &dug, place, None);
+        solids.show(&dug, place, None);
         assert_eq!(solids.ball(), Some(Ball { radius }));
         let half = 8.0 * cell;
         let edge = RoundArea::EDGE - half;
@@ -645,7 +689,7 @@ mod tests {
         let mut out = SolidColumns::default();
         assert_eq!(solids.footing(&area, &mut out), Footing::Loading);
         let place = VolumeTransform::from_position(DVec3::Y * -planet.grid().radius());
-        solids.show(OBJECT, &planet, place, None);
+        solids.show(&planet, place, None);
         assert_eq!(solids.footing(&area, &mut out), Footing::Known);
         let mut footing = Vec::new();
         out.open(area.len(), |spans| footing.push(spans.to_vec()));
@@ -674,14 +718,14 @@ mod tests {
         let place = VolumeTransform::from_position(DVec3::new(5.0, 0.0, 0.0));
         let solids = TerrainSolids::default();
         let mut regions = Vec::new();
-        solids.show(OBJECT, &first, place, None);
+        solids.show(&first, place, None);
         let cursor = solids.changes(0, &mut regions);
         assert_eq!(std::mem::take(&mut regions), [Region::EVERYWHERE]);
 
         let at = DVec3::new(0.0, first.grid().radius(), 0.0);
         let dug = Arc::new(dig(&first, at, 3.0));
         for shown in [&dug, &dug, &first] {
-            solids.show(OBJECT, shown, place, None);
+            solids.show(shown, place, None);
         }
         let cursor = solids.changes(cursor, &mut regions);
         assert_eq!(regions.len(), 2, "the dig and its undo");
@@ -694,22 +738,90 @@ mod tests {
             );
         }
 
-        solids.show(OBJECT, &first, VolumeTransform::IDENTITY, None);
+        solids.show(&first, VolumeTransform::IDENTITY, None);
         solids.changes(cursor, &mut regions);
         assert_eq!(std::mem::take(&mut regions), [Region::EVERYWHERE]);
 
         // Its blocks know no move.
         let cursor = solids.block_changes(0, &mut regions);
         assert_eq!(std::mem::take(&mut regions), [Region::EVERYWHERE]);
-        solids.show(OBJECT, &first, place, None);
+        solids.show(&first, place, None);
         solids.block_changes(cursor, &mut regions);
         assert!(regions.is_empty(), "{regions:?}");
-        solids.show(OBJECT, &dug, VolumeTransform::IDENTITY, None);
+        solids.show(&dug, VolumeTransform::IDENTITY, None);
         solids.block_changes(cursor, &mut regions);
         let [dug] = regions[..] else {
             panic!("{regions:?}");
         };
         assert!(((dug.min + dug.max) * 0.5).distance(at) < 1.0e-6, "{dug:?}");
+    }
+
+    /// Turf is grass, what is built on it is what it is built of, and what is
+    /// dug away shows what is under it: for what hits it and for what is
+    /// heard through it, however the planet is turned.
+    #[test]
+    fn a_place_says_what_it_is_made_of() {
+        let up = DVec3::Y;
+        for surface in [
+            helio_voxel_world::grid::Surface::Blocks,
+            helio_voxel_world::grid::Surface::Smooth,
+        ] {
+            let recipe = PlanetRecipe {
+                surface,
+                ..PlanetRecipe::default()
+            };
+            let mut planet = Planet::new(recipe).unwrap();
+            let top = planet.surface_point(up, 0.0);
+            let voxel = planet.grid().voxel_size();
+            let brush = |centre: DVec3, op, material| Brush {
+                center: centre.to_array(),
+                radius: 2.0,
+                shape: BrushShape::Cube,
+                op,
+                material,
+                height: 0.0,
+            };
+            // Snow all around, a wooden block in it, and a hole.
+            planet
+                .apply(Brush {
+                    radius: 12.0,
+                    ..brush(top, BrushOp::Paint, material::SNOW)
+                })
+                .unwrap();
+            let block = top + up * 1.0;
+            planet
+                .apply(brush(block, BrushOp::Add, material::PLANKS))
+                .unwrap();
+            let place = VolumeTransform::from_position(DVec3::Y * -planet.grid().radius());
+            let planet = Arc::new(planet);
+            let solids = TerrainSolids::default();
+            let at = |solids: &TerrainSolids, from: DVec3, along: DVec3| {
+                let hit = planet.raycast(from, along, 20.0).expect("a hit");
+                solids.surface_at(from + along * hit.distance, -along.as_vec3())
+            };
+            assert_eq!(solids.surface_at(DVec3::ZERO, Vec3::Y), UNNAMED);
+            solids.show(&planet, place, None);
+            let aside = top + DVec3::X * 7.0 + up * 6.0;
+            assert_eq!(at(&solids, aside, -up), "snow", "{surface:?}");
+            assert_eq!(at(&solids, block + up * 8.0, -up), "wood", "{surface:?}");
+            let beside = block + DVec3::X * 8.0 + up * 1.0;
+            assert_eq!(at(&solids, beside, -DVec3::X), "wood", "{surface:?}");
+
+            // One column through the block, and one through the snow.
+            let world = place.to_world(top);
+            let area = ColumnArea {
+                min: [world.x - 3.5, world.z - 3.5],
+                cell: 7.0,
+                size: [2, 1],
+            };
+            let mut out = SolidColumns::default();
+            assert!(solids.columns(&area, &mut out));
+            let mut made_of = Vec::new();
+            out.solid(area.len(), |column| {
+                made_of.push(column.last().unwrap().surface)
+            });
+            assert_eq!(made_of, ["wood", "snow"], "{surface:?} {voxel}");
+        }
     }
 
     /// The blocks around a place hold the ground there, wherever the planet
@@ -730,7 +842,7 @@ mod tests {
         let dug = Arc::new(dig(&first, top, 0.8));
         for shown in [&first, &dug] {
             queries.publish(shown.clone());
-            solids.show(OBJECT, shown, place, Some(&queries));
+            solids.show(shown, place, Some(&queries));
             let mut blocks = Vec::new();
             solids.blocks(&region, &mut blocks);
             assert!((4..=64).contains(&blocks.len()), "{} blocks", blocks.len());
@@ -744,7 +856,7 @@ mod tests {
                     }
                 };
                 let corner = |v: u32| surface.origin + surface.vertices[v as usize].as_dvec3();
-                let frame = solids.frame().expect("a world is shown").at;
+                let frame = solids.frame().expect("a world is shown");
                 for triangle in &surface.triangles {
                     let corners = triangle.map(corner);
                     let inside = |p: &DVec3| bounds.holds(&Region::around(*p, DVec3::ZERO));

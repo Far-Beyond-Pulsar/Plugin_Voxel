@@ -429,6 +429,58 @@ pub fn density(id: u32) -> f64 {
     }
 }
 
+/// What the built-in materials are to walk on, to hit and to hear through, in
+/// id order after air: the surface types that physics materials name too.
+const SURFACES: [&str; material::NAMES.len()] = [
+    "grass",
+    "dirt",
+    "stone",
+    "sand",
+    "snow",
+    // Water: cells of it are no body of water.
+    pulsar_solids::UNNAMED,
+    "gravel",
+    // Sandstone and dark stone.
+    "stone",
+    "stone",
+    "wood",
+    // Leaves.
+    "grass",
+    // Clay.
+    "mud",
+    // Brick.
+    "stone",
+    // Planks.
+    "wood",
+    // Cobble.
+    "stone",
+    // The Moon's: dust, dust, rubble, and rock.
+    "sand",
+    "sand",
+    "gravel",
+    "stone",
+    "stone",
+    "stone",
+    // Needles, birch bark, sage, dry wood, dry grass.
+    "grass",
+    "wood",
+    "grass",
+    "wood",
+    "grass",
+    "ice",
+    // Lava that went cold.
+    "stone",
+];
+
+/// The surface type of material `id` ([`pulsar_solids::Solid::surface`]). A
+/// terrain's own materials have none.
+pub fn surface_of(id: u32) -> &'static str {
+    let index = (id as usize).checked_sub(1);
+    index
+        .and_then(|index| SURFACES.get(index).copied())
+        .unwrap_or(pulsar_solids::UNNAMED)
+}
+
 /// The built-in solid materials: their numbers and names.
 pub fn built_in() -> impl Iterator<Item = (u32, &'static str)> {
     (1..).zip(material::NAMES)

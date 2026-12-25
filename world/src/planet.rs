@@ -1770,14 +1770,20 @@ impl Planet {
             Seen::Ground(corners) => smooth::holds(&corners, cell, at),
         }
     }
+    /// The material that an edit or a feature gave base cell `cell`, or
+    /// [`material::AIR`]; `None` where it is the land's own
+    /// ([`Self::terrain_material`]).
+    pub fn given_material(&self, cell: Cell) -> Option<u32> {
+        match self.sample_kind(0, cell.face, cell.i, cell.j, cell.k) {
+            (0, _) => Some(material::AIR),
+            (_, 0) => None,
+            (_, given) => Some(given),
+        }
+    }
     /// Resolved material of a base cell (0 for air).
     pub fn material(&self, cell: Cell) -> u32 {
-        let (kind, material) = self.sample_kind(0, cell.face, cell.i, cell.j, cell.k);
-        match kind {
-            0 => material::AIR,
-            _ if material != 0 => material,
-            _ => self.terrain_material(cell),
-        }
+        self.given_material(cell)
+            .unwrap_or_else(|| self.terrain_material(cell))
     }
     /// The solid runs `[bottom, top)` of base column `(i, j)`, in layers from
     /// the lowest up: its ground and edits, features left out. The first has
