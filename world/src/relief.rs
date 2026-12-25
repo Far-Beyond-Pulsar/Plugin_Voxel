@@ -151,19 +151,17 @@ impl<V> Cache<V> {
         if let Some(value) = self.made(key) {
             return value;
         }
+        // Frames read what is made while threads that stand back for them make
+        // more: such a thread holds the entries for writing no longer than it
+        // must, lest it lose its turn there. What to let go is found while
+        // others read, and freed after.
+        let old = self.least_used();
+        let mut gone = Vec::with_capacity(old.len());
         let cell = {
             let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
             let now = self.clock.fetch_add(1, Relaxed) + 1;
             if entries.len() >= self.limit && !entries.contains_key(&key) {
-                // The least recently used eighth.
-                let mut used: Vec<(u64, TileKey)> = entries
-                    .iter()
-                    .map(|(k, e)| (e.used.load(Relaxed), *k))
-                    .collect();
-                used.sort_unstable();
-                for (_, k) in used.iter().take(self.limit / 8 + 1) {
-                    entries.remove(k);
-                }
+                gone.extend(old.iter().filter_map(|k| entries.remove(k)));
             }
             let e = entries.entry(key).or_insert_with(|| Entry {
                 value: Arc::default(),
@@ -171,7 +169,23 @@ impl<V> Cache<V> {
             });
             e.value.clone()
         };
+        drop(gone);
         cell.get_or_init(|| Arc::new(make())).clone()
+    }
+    /// The least recently used eighth, once the cache is full.
+    fn least_used(&self) -> Vec<TileKey> {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        if entries.len() < self.limit {
+            return Vec::new();
+        }
+        let mut used: Vec<(u64, TileKey)> = entries
+            .iter()
+            .map(|(k, e)| (e.used.load(Relaxed), *k))
+            .collect();
+        drop(entries);
+        used.sort_unstable();
+        used.truncate(self.limit / 8 + 1);
+        used.into_iter().map(|(_, k)| k).collect()
     }
 }
 

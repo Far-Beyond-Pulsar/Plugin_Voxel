@@ -45,6 +45,12 @@ pub fn property(
     pulsar_world_registry::get_component_property(world, instance, class, 0, name).ok()
 }
 
+/// `instance`'s data as a level saves it: also what the registry cannot read
+/// as one property, a list of a plugin's own type.
+pub fn data(world: &World, instance: Entity) -> Option<serde_json::Value> {
+    pulsar_world_registry::instance_record(world, instance, None).map(|record| record.data)
+}
+
 /// Whether `instance`'s property `name` is `value`.
 pub fn property_is(
     world: &World,

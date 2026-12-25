@@ -3221,8 +3221,8 @@ fn sun_disc_sine() -> f32 {
 // and the surface's own slope up to 1.3 across the filter stays its own.
 const PAGE_WALK_TEXELS: f32 = 2.0;
 
-// The sun's turn (rad) past which the pages start a new epoch
-// (`sun_pages::TURN`, put in from Rust): how far a ray toward the turning
+// The most the sun may turn (rad) before the pages start a new epoch
+// (`sun_pages::MAX_TURN`, put in from Rust): how far a ray toward the turning
 // sun may be from the current epoch's, which then asks for its pages.
 const PAGE_TURN: f32 = PAGE_TURN_VALUE;
 
@@ -3333,17 +3333,19 @@ fn sun_band_point(p: vec3<f32>, dir: vec3<f32>, toward: vec3<f32>, b: SunBand) -
 }
 
 // What the pages let through of a pixel's ray from camera-relative `p` past
-// its first stretch's start, where every stretch's page is resident and its
-// ground unchanged: (share, how far it walks, blocker_dist_m); y == 0: it
-// walks all the way.
+// the first stretch from whose start on every stretch's page is resident and
+// its ground unchanged: (share, how far it walks, blocker_dist_m); y == 0: it
+// walks all the way. The farthest stretch first: a page the eye has just
+// come to is missing up close, and the ray walks only as far as the next.
 fn banded_occlusion(ray: SceneRay, p: vec3<f32>) -> vec3<f32> {
     let none = vec3<f32>(1.0, 0.0, 0.0);
     if !pages_hold(ray) { return none; }
     var share = 1.0;
+    var walk = 0.0;
     var dist = 0.0;
-    for (var k = 0u; k < SUN_BANDS; k++) {
-        let b = sun_band(k);
-        if b.from_t <= 0.0 || b.level >= u32(sun_occlusion_frame.info.y) { return none; }
+    for (var n = SUN_BANDS; n > 0u; n--) {
+        let b = sun_band(n - 1u);
+        if b.from_t <= 0.0 || b.level >= u32(sun_occlusion_frame.info.y) { break; }
         var read = false;
         for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
             if sun_occlusion_frame.epochs[e].right.w == 0.0 { continue; }
@@ -3352,17 +3354,17 @@ fn banded_occlusion(ray: SceneRay, p: vec3<f32>) -> vec3<f32> {
             let r = sun_occlusion_read_level_with_distance(at, vec3<f32>(0.0), e, b.level);
             if r.y == 0.0 { continue; }
             read = true;
-            if r.x < share && (k + 1u == SUN_BANDS || r.z <= 3.0 * b.from_t) {
+            if r.x <= share && r.x < 1.0 && (n == SUN_BANDS || r.z <= 3.0 * b.from_t) {
                 share = r.x;
                 dist = b.from_t + r.z;
             }
             break;
         }
-        if !read { return none; }
+        if !read { break; }
+        // (A read's bias hides what stands within a texel of its start.)
+        walk = b.from_t + b.texel;
     }
-    // (A read's bias hides what stands within a texel of its start.)
-    let b = sun_band(0u);
-    return vec3<f32>(share, b.from_t + b.texel, dist);
+    return vec3<f32>(share, walk, dist);
 }
 
 // What the sun's pages let through of an occlusion ray past camera-relative
