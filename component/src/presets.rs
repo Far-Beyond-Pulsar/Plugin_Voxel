@@ -231,7 +231,13 @@ impl Plan {
 
 /// Whether an instance is ground cover of a voxel world.
 fn is_ground_cover(world: &World, foliage: Entity) -> bool {
-    others::variant(world, foliage, FOLIAGE, "kind") == Some("Block")
+    // A volume with a file holds the level's own stored plants: never ground cover.
+    let stored = others::property(world, foliage, FOLIAGE, "file")
+        .is_some_and(|file| file.as_str().is_some_and(|file| !file.is_empty()));
+    let blocks = others::property(world, foliage, FOLIAGE, "plants")
+        .and_then(|plants| plants.as_array().cloned())
+        .is_some_and(|plants| plants.iter().any(|plant| plant["kind"] == "blocks"));
+    !stored && blocks
 }
 
 /// Whether a post-process volume is a level's look: enabled and unbound.

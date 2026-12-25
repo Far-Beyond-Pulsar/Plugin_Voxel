@@ -17,8 +17,8 @@ pub const WIND: &str = "WindComponent";
 pub const GLOBAL_FOG: &str = "GlobalFogComponent";
 /// A water (`pulsar.water`): a world's sea is on its terrain's object.
 pub const WATER: &str = "WaterVolumeComponent";
-/// A foliage layer (`pulsar.foliage`): ground cover is its `Block` kind.
-pub const FOLIAGE: &str = "FoliageComponent";
+/// A foliage volume (`pulsar.foliage`): ground cover is its `blocks` plant types.
+pub const FOLIAGE: &str = "FoliageVolume";
 /// A light (`pulsar.lights`): the sun is its enabled `Directional` one.
 pub const LIGHT: &str = "LightComponent";
 /// A post-process volume (`pulsar.post`): the look is its enabled unbound one.
