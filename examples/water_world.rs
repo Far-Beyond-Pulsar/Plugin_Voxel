@@ -384,7 +384,6 @@ impl Showcase {
                 sim.set_ocean_rest_height(REST_Y)
                     .expect("match the ocean volume rest plane");
                 // Match `defaultOceanParams()` and the JS Spray defaults exactly.
-                sim.set_wind([0.939_692_6, 0.342_020_15], 9.0);
                 sim.set_ocean_spectrum(OceanSpectrum::default());
                 sim.set_spray_settings(WaterSpraySettings::default());
             });
