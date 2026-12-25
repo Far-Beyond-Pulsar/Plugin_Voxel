@@ -1391,7 +1391,8 @@ pub struct ResidencyConfig {
     pub footprints_per_frame: usize,
     /// GPU milliseconds of generation a frame at 60 frames a second
     /// (against the measured cost of tiles and chunks); `ChunkPass` gives a
-    /// slower frame proportionally more, up to twice.
+    /// slower frame proportionally more, up to twice, and a coarse view up to
+    /// twice that (`generation_share`).
     pub generate_ms: Option<f64>,
     /// Milliseconds a frame may take: `ChunkPass` lets generation grow into
     /// what the last measured frame left of them on the GPU and the CPU, by

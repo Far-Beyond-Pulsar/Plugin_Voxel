@@ -5,7 +5,9 @@
 mod common;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
-use helio_pass_voxel_planet::chunks::{residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId};
+use helio_pass_voxel_planet::chunks::{
+    pass, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+};
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
@@ -8192,9 +8194,17 @@ fn coarse_ground_after_a_fast_flight() {
         (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
     let (mut spent, mut grew) = ([0.0; 4], 0.0);
     let mut fine_since = None;
+    let (mut last, mut seen_coarse) = (0.0, 0.0);
     loop {
         let t = began.elapsed().as_secs_f64();
+        // As `ChunkPass` paces it.
+        let share = pass::generation_share(None, Some(t - last), seen_coarse);
+        let config = ResidencyConfig {
+            generate_ms: config.generate_ms.map(|ms| ms * share),
+            ..config
+        };
         let stats = world.frame_with(gpu, &planet, &at(t), &config);
+        (last, seen_coarse) = (t, stats.coarse_share);
         let took = (began.elapsed().as_secs_f64() - t) * 1e3;
         if took > longest {
             (longest, parts) = (took, stats.cpu_ms);
