@@ -1,5 +1,5 @@
 //! The voxel terrain's pass is a node of render graphs: registered by the
-//! plugin's root (through its render feature), pins found by the probe from what
+//! plugin's root (through its render feature), its pins the ports
 //! the pass declares, built from a graph asset, and absent, with the reason,
 //! while the plugin is disabled.
 
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use engine_backend::subsystems::render::helio_renderer::{pipelines, render_features};
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
-use helio_graph_asset::{NodeInstance, PinKind, validate};
+use helio_graph_asset::{NodeInstance, validate};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 const VOXEL_NODE: &str = "helio.pass.voxel_chunks";
@@ -95,9 +95,10 @@ fn voxel_pass_count(asset: &helio_graph_asset::GraphAsset) -> Option<usize> {
     let graph = helio_graph_asset::compile(asset, &registry, &mut env)
         .unwrap_or_else(|errors| panic!("the graph builds: {errors:?}"));
     Some(
-        (0..graph.pass_count())
-            .filter_map(|index| graph.pass_declaration(index))
-            .filter(|pass| pass.type_name.contains("ChunkPass"))
+        graph
+            .pass_states()
+            .into_iter()
+            .filter(|state| state.pass == "VoxelChunks")
             .count(),
     )
 }
@@ -120,7 +121,6 @@ fn the_plugin_registers_the_node_and_the_graph_builds_it() {
         .get(VOXEL_NODE)
         .expect("the voxel node is registered");
     assert_eq!(registry.feature_of(VOXEL_NODE), Some("helio.voxel"));
-    assert!(node.generated, "pins come from what the pass declares");
     assert!(node.params.iter().any(|p| p.key == "enabled"));
     assert!(
         node.placement.is_some(),
@@ -146,28 +146,18 @@ fn the_plugin_registers_the_node_and_the_graph_builds_it() {
 }
 
 #[test]
-fn the_probe_gives_the_node_the_pins_its_pass_declares() {
+fn the_node_has_the_pins_its_pass_declares() {
     let _serial = serial();
     pulsar_plugins::deactivate();
     let registry = pipelines::graph_node_registry();
     let node = registry
         .get(VOXEL_NODE)
         .expect("the voxel node is registered");
-    let pins = node.pins(&Default::default());
-    if pipelines::graph_pin_probe().is_none() {
-        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: voxel node pins");
-        return;
-    }
-    assert!(pins.inputs.iter().any(|p| p.ty.kind == PinKind::Flow));
-    assert!(pins.outputs.iter().any(|p| p.ty.kind == PinKind::Flow));
-    let written: Vec<_> = pins
-        .outputs
-        .iter()
-        .filter(|p| p.ty.kind != PinKind::Flow)
-        .map(|p| p.resource.as_str())
-        .collect();
-    assert!(!written.is_empty(), "the pass writes resources: {pins:?}");
-    eprintln!("VOXEL_NODE_PINS {pins:?}");
+    let ports = node.ports(&Default::default());
+    assert!(
+        ports.iter().any(|port| port.label == "voxel_world"),
+        "the node makes the frame's voxel world: {ports:?}"
+    );
 }
 
 #[test]
@@ -176,12 +166,7 @@ fn a_disabled_plugin_has_no_node_and_a_graph_naming_it_says_so() {
     pulsar_plugins::deactivate();
     let with_plugin = helio_presets::graphs::registry_with(&render_features::plugin_features());
     let mut asset = asset_of(&with_plugin);
-    asset.nodes.push(NodeInstance {
-        id: "terrain".into(),
-        kind: VOXEL_NODE.into(),
-        params: Default::default(),
-        position: [0.0; 2],
-    });
+    asset.nodes.push(NodeInstance::new("terrain", VOXEL_NODE));
 
     pulsar_plugins::activate(&pulsar_plugins::resolve(
         pulsar_plugins::installed(),

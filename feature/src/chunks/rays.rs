@@ -55,8 +55,11 @@ use std::sync::{Arc, Mutex};
 
 use glam::DVec3;
 use helio_core::compile::Compiling;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::rays::stream::{Answers, RayClass, Stream, SurfaceDetail, TracerId};
+use helio_core::graph::ports::{Io, PortDecl};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::rays::stream::{
+    Answers, RayClass, Stream, StreamPorts, SurfaceDetail, TracerId,
+};
 
 use super::volumes::DrawLayouts;
 use super::{entry, split};
@@ -755,6 +758,8 @@ impl StreamTracer {
 /// A stream's terrain pass in the consumer's node: its trace, or (`surface`)
 /// its surfaces, through the cut its graph's chunk pass drew last.
 pub struct VoxelRayPass {
+    decls: Vec<PortDecl>,
+    ports: StreamPorts,
     link: Arc<RayLink>,
     /// The stream's answers this frame: short while the cut does not
     /// answer for every volume ([`RayLink::complete`]).
@@ -763,8 +768,6 @@ pub struct VoxelRayPass {
     tracer: StreamTracer,
     surface: bool,
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl VoxelRayPass {
@@ -783,26 +786,22 @@ impl VoxelRayPass {
             .with_run(stream.run)
             .with_detail(stream.detail);
         link.want(tracer.kernels());
-        let (name, writes) = if surface {
-            (
-                format!("VoxelRaySurfaces {}", stream.name),
-                stream.surfaces.into_iter().collect::<Vec<_>>(),
-            )
+        let name = if surface {
+            format!("VoxelRaySurfaces {}", stream.name)
         } else {
-            (format!("VoxelRays {}", stream.name), vec![stream.hits])
+            format!("VoxelRays {}", stream.name)
         };
-        let mut reads = vec![stream.header, stream.rays, stream.hits];
-        if !surface {
-            reads.extend(stream.origins);
-        }
+        let mut io = Io::default();
+        let ports = stream.declare_tracer(&mut io);
+        let decls = io.into_ports();
         Self {
             link,
             answers,
             tracer,
             surface,
             name: helio_frame_api::static_name(&name),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&writes),
+            decls,
+            ports,
             stream,
         }
     }
@@ -813,12 +812,8 @@ impl RenderPass for VoxelRayPass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -835,20 +830,21 @@ impl RenderPass for VoxelRayPass {
         let Some(cut) = self.link.cut() else {
             return Ok(());
         };
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.stream.hits),
-        ) else {
+        let ports = &self.ports;
+        if !(ctx.written(ports.header) && ctx.written(ports.rays) && ctx.written(ports.hits)) {
             return Ok(());
-        };
+        }
+        let header = ctx.buffer(ports.header);
+        let rays = ctx.buffer(ports.rays);
+        let hits = ctx.buffer(ports.hits);
+        let surfaces = ports.surfaces.map(|port| ctx.buffer(port));
+        let origins = ports.origins.map(|port| ctx.buffer(port));
         let stream = StreamBindings {
-            header,
-            rays,
-            hits,
-            surfaces: self.stream.surfaces.and_then(binding),
-            origins: self.stream.origins.and_then(binding),
+            header: &header,
+            rays: &rays,
+            hits: &hits,
+            surfaces: surfaces.as_ref(),
+            origins: origins.as_ref(),
         };
         let mut cmds = ctx.graphics_cmds();
         if self.surface {

@@ -63,7 +63,8 @@ use helio::{
 use helio_components::WorldRows;
 use helio_light_host::LightComponent;
 use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_foliage_place::FOLIAGE_PLACE;
+use helio_pass_voxel_planet::chunks::pass::{ChunkPass, VOXEL_CHUNKS};
 use helio_pass_voxel_planet::chunks::VolumeId;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VolumeFrame, VolumeRequests, VOXEL_FRAME};
 use helio_pass_voxel_planet::{
@@ -669,7 +670,8 @@ fn volumes_tour(flight: &mut Flight, ground: DVec3, heading: f64, seed: u64) {
         if frame % 150 == 149 {
             let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
             flight.capture(&format!("volumes_tour_{:02}", frame / 150));
-            let pass = flight.renderer.find_pass::<ChunkPass>().unwrap();
+            let chunks = flight.renderer.offered(VOXEL_CHUNKS).unwrap();
+            let pass = chunks.lock();
             eprintln!("VOLUMES frame {frame} t {t:.1} s: {}", pass.stats_line());
         }
     }
@@ -691,8 +693,8 @@ fn volumes_tour(flight: &mut Flight, ground: DVec3, heading: f64, seed: u64) {
     // The chunk pass's own stages over the last frames.
     let timings = flight
         .renderer
-        .find_pass_mut::<ChunkPass>()
-        .unwrap()
+        .offered(VOXEL_CHUNKS)
+        .unwrap().lock()
         .take_timings();
     let p50 = |f: fn(&helio_pass_voxel_planet::chunks::FrameTimings) -> f64| {
         percentile(&timings.iter().map(f).collect::<Vec<_>>(), 0.5)
@@ -812,7 +814,8 @@ fn volumes_hover(flight: &mut Flight, ground: DVec3, seed: u64) {
     let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
     flight.capture("volumes_hover");
     std::fs::write(flight.output.join("volumes_hover.csv"), csv).unwrap();
-    let pass = flight.renderer.find_pass::<ChunkPass>().unwrap();
+    let chunks = flight.renderer.offered(VOXEL_CHUNKS).unwrap();
+    let pass = chunks.lock();
     eprintln!("VOLUMES hover: {}", pass.stats_line());
 }
 
@@ -1681,8 +1684,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
         let settled = frames > 10
             && flight
                 .renderer
-                .find_pass::<ChunkPass>()
-                .is_some_and(ChunkPass::settled);
+                .offered(VOXEL_CHUNKS)
+                .is_some_and(|chunks| chunks.lock().settled());
         if settled && settled_at.is_none() {
             settled_at = Some(frames);
         }
@@ -1709,7 +1712,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
             break;
         }
     }
-    let pass = flight.renderer.find_pass_mut::<ChunkPass>().unwrap();
+    let chunks = flight.renderer.offered(VOXEL_CHUNKS).unwrap();
+    let mut pass = chunks.lock();
     eprintln!(
         "CHUNKENGINE {view} settled in {:.2} s ({} frames; held from frame {frames}): {}",
         started.elapsed().as_secs_f64(),
@@ -1775,8 +1779,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
     std::thread::sleep(std::time::Duration::from_millis(50));
     let timings = flight
         .renderer
-        .find_pass_mut::<ChunkPass>()
-        .unwrap()
+        .offered(VOXEL_CHUNKS)
+        .unwrap().lock()
         .take_timings();
     let draw: Vec<f64> = timings.iter().map(|t| t.draw).collect();
     let shade: Vec<f64> = timings.iter().map(|t| t.shade).collect();
@@ -1805,10 +1809,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
         eprintln!("[stats] {name} {value}");
     }
     // The foliage drawn: blades a LOD (the pass's last read-back counters).
-    if let Some(foliage) = flight
-        .renderer
-        .find_pass::<helio_pass_foliage_place::FoliagePlacePass>()
-    {
+    if let Some(placement) = flight.renderer.offered(FOLIAGE_PLACE) {
+        let foliage = placement.lock();
         let c = foliage.debug_counters();
         eprintln!(
             "CHUNKENGINE {view} foliage: {} tiles, visible L0 {} L1 {} L2 {} L3 {}",
@@ -2006,14 +2008,15 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
         while frames < 10
             || !flight
                 .renderer
-                .find_pass::<ChunkPass>()
-                .is_some_and(ChunkPass::settled)
+                .offered(VOXEL_CHUNKS)
+                .is_some_and(|chunks| chunks.lock().settled())
         {
             flight.draw(eye, forward);
             frames += 1;
             // Pool growth: its CPU time, and the intervals of its frame and
             // the next (the copies run on the GPU between them).
-            if let Some(pass) = flight.renderer.find_pass::<ChunkPass>() {
+            if let Some(chunks) = flight.renderer.offered(VOXEL_CHUNKS) {
+                let pass = chunks.lock();
                 let s = pass.stats();
                 let interval = last.elapsed().as_secs_f64() * 1e3;
                 if s.grow_ms > 0.1 || grew {
@@ -2024,7 +2027,8 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
             // Load progress: the frame's interval, the pass's CPU stages
             // (results, plan, evict, generate, drawn set, table) and work.
             if frames % 50 == 0 {
-                if let Some(pass) = flight.renderer.find_pass::<ChunkPass>() {
+                if let Some(chunks) = flight.renderer.offered(VOXEL_CHUNKS) {
+                    let pass = chunks.lock();
                     let s = pass.stats();
                     eprintln!("CHUNKLOAD {mode}: frame {frames} at {:.1} s, interval {:.1} ms, pass cpu {:?} ms, stages {:?} ms, waiting {} generated {} drawn {}", started.elapsed().as_secs_f64(), last.elapsed().as_secs_f64() * 1e3, pass.cpu_ms().map(|v| (v * 100.0).round() / 100.0), s.cpu_ms.map(|v| (v * 100.0).round() / 100.0), s.requests, s.generated_chunks, s.drawn_nodes);
                 }
@@ -2035,8 +2039,8 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
                     "CHUNKSTRESS {mode}: a view did not settle: {:?}",
                     flight
                         .renderer
-                        .find_pass::<ChunkPass>()
-                        .map(ChunkPass::stats)
+                        .offered(VOXEL_CHUNKS)
+                        .map(|chunks| *chunks.lock().stats())
                 );
                 break;
             }
@@ -2053,16 +2057,14 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
     );
     flight
         .renderer
-        .find_pass_mut::<ChunkPass>()
-        .unwrap()
+        .offered(VOXEL_CHUNKS)
+        .unwrap().lock()
         .take_timings();
     // Counting builds: the flight's rays only, not the load's.
-    if let Some(world) = flight
-        .renderer
-        .find_pass::<ChunkPass>()
-        .and_then(ChunkPass::world)
-    {
-        world.take_counts();
+    if let Some(chunks) = flight.renderer.offered(VOXEL_CHUNKS) {
+        if let Some(world) = chunks.lock().world() {
+            world.take_counts();
+        }
     }
     let mut csv = String::from("t,altitude_m,interval_ms,captured,coarse,worst_px,scale,waiting,generated,fading,update_cpu_ms,results_ms,plan_ms,evict_ms,generate_ms,drawn_ms,table_ms,record_ms,wait_ms,pass_prepare_ms,pass_execute_ms,grow_ms,chunk_slots,leaf_page_capacity,worker_ms,plan_age,planned,resident
 ");
@@ -2299,7 +2301,8 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
                 entry.1 += 1;
             }
         }
-        let pass = flight.renderer.find_pass_mut::<ChunkPass>().unwrap();
+        let chunks = flight.renderer.offered(VOXEL_CHUNKS).unwrap();
+        let mut pass = chunks.lock();
         let s = *pass.stats();
         let pass_cpu = pass.cpu_ms();
         if let Some(p) = pass.sun_page_stats() {
@@ -2750,13 +2753,9 @@ fn pick_probe(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3) {
             pick.map(|h| (h.distance, h.level, h.cell, h.entered)),
             cpu.map(|c| (c.distance, c.cell))
         );
-        if let (Some(c), Some(world)) = (
-            cpu,
-            flight
-                .renderer
-                .find_pass::<ChunkPass>()
-                .and_then(ChunkPass::world),
-        ) {
+        let chunks = flight.renderer.offered(VOXEL_CHUNKS);
+        let pass = chunks.as_ref().map(|chunks| chunks.lock());
+        if let (Some(c), Some(world)) = (cpu, pass.as_deref().and_then(ChunkPass::world)) {
             eprintln!(
                 "PICK {view} {},{}: chunks over the cpu cell {:?}",
                 p[0],
