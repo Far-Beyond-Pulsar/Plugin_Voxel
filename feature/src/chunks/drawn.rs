@@ -35,9 +35,13 @@
 //! changed entries are uploaded.
 
 use super::classify::{Kind, NodeKey};
+use super::cut::{
+    self, child_number, Cut, Drawn, Entry, Fade, CAME, CAME_UNDER, GONE, GONE_UNDER, SNAPPED,
+};
 use super::tops::Tops;
 use crate::grid::Grid;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 
 /// A drawn chunk, as the cull and the seed need it.
 #[derive(Clone, Copy, Debug)]
@@ -135,15 +139,6 @@ impl Content {
     }
 }
 
-/// A node of the cut, drawn.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Drawn {
-    kind: Kind,
-    chunk: Option<NodeChunk>,
-    /// A Solid node's material.
-    rock: u8,
-}
-
 impl Drawn {
     fn content(&self) -> Content {
         match (self.kind, self.chunk) {
@@ -164,20 +159,13 @@ impl Drawn {
     }
 }
 
-/// An entry of the table: a drawn node or an ancestor of one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Entry {
-    content: Content,
-    value: [i32; 4],
-}
-
-/// A node fading in or out from tick `start`, on the coarse side of its
-/// switch or the fine side.
-#[derive(Clone, Copy, Debug)]
-struct Fade {
-    start: u64,
-    incoming: bool,
-    coarse: bool,
+impl Fade {
+    /// The state of an entry fading so.
+    fn state(&self) -> i32 {
+        2 + (((self.start & START_MASK) as i32) << 2)
+            + i32::from(self.incoming)
+            + 2 * i32::from(self.coarse)
+    }
 }
 
 /// Fade starts are kept modulo this.
@@ -210,75 +198,24 @@ pub fn key_hash(k: [i32; 4]) -> u32 {
     h ^ (h >> 15)
 }
 
-/// The eight possible children of `key` (whether or not on its face).
-pub(super) fn children(key: NodeKey) -> impl Iterator<Item = (usize, NodeKey)> {
-    (0..8usize).filter(move |_| key.level > 0).map(move |n| {
-        (
-            n,
-            NodeKey {
-                volume: key.volume,
-                face: key.face,
-                level: key.level - 1,
-                cx: key.cx * 2 + (n & 1) as i32,
-                cy: key.cy * 2 + ((n >> 1) & 1) as i32,
-                cz: key.cz * 2 + (n >> 2) as i32,
-            },
-        )
-    })
-}
-
-/// Whether a node has a strict ancestor some test holds for, asked of many
-/// nodes: each ancestor is tested once, however many nodes it is over.
-/// One test a value, and nothing it reads may change between questions.
-#[derive(Default)]
-struct Under {
-    /// What was found, by parent.
-    known: FxHashMap<NodeKey, bool>,
-    way: Vec<NodeKey>,
-}
-
-impl Under {
-    /// Of a node whose volume's coarsest level is `top`.
-    fn any(&mut self, key: NodeKey, top: u32, test: impl Fn(NodeKey) -> bool) -> bool {
-        self.way.clear();
-        let mut at = key;
-        let mut found = false;
-        while at.level < top {
-            at = at.parent();
-            if let Some(&known) = self.known.get(&at) {
-                found = known;
-                break;
-            }
-            self.way.push(at);
-            if test(at) {
-                found = true;
-                break;
-            }
-        }
-        for &over in &self.way {
-            self.known.insert(over, found);
-        }
-        found
-    }
-}
-
 pub struct DrawnSet {
     /// Drawn chunks with a slot (the cull's list).
     pub list: Vec<DrawnChunk>,
     /// Index in `list` by slot.
     position: Vec<u32>,
-    drawn: FxHashMap<NodeKey, Drawn>,
-    /// The table's entries: drawn nodes and their ancestors.
-    entries: FxHashMap<NodeKey, Entry>,
+    /// The drawn nodes and their ancestors.
+    pub(super) cut: Cut,
+    /// Nodes drawn, nodes with an entry in the table, nodes fading.
+    drawn: usize,
+    entries: usize,
+    fading: usize,
     /// The coarsest nodes with an entry.
-    roots: FxHashSet<NodeKey>,
-    /// Entries whose subtree changed, to settle by level.
-    touched: Vec<NodeKey>,
-    fades: FxHashMap<NodeKey, Fade>,
-    /// Fading nodes strictly under each node (only nodes with any).
-    fade_below: FxHashMap<NodeKey, i32>,
-    /// Fades started and ended (1, -1) since `fade_below` was last counted.
-    fades_since: Vec<(NodeKey, i32)>,
+    roots: FxHashSet<u32>,
+    /// Nodes to settle, by level.
+    touched: Vec<Vec<u32>>,
+    /// Fades in the order they end: their start, node and its key. One that
+    /// ended before (`snap`) is no longer its node's.
+    ending: VecDeque<(u64, u32, NodeKey)>,
     /// Each volume's grid (`ChunkWorld`'s volume indices).
     grids: Vec<Option<Grid>>,
     /// How high the cut stands about the eyes that asked.
@@ -304,13 +241,13 @@ impl DrawnSet {
         Self {
             list: Vec::new(),
             position: vec![NONE; slots],
-            drawn: FxHashMap::default(),
-            entries: FxHashMap::default(),
+            cut: Cut::default(),
+            drawn: 0,
+            entries: 0,
+            fading: 0,
             roots: FxHashSet::default(),
             touched: Vec::new(),
-            fades: FxHashMap::default(),
-            fade_below: FxHashMap::default(),
-            fades_since: Vec::new(),
+            ending: VecDeque::new(),
             grids: Vec::new(),
             tops: Default::default(),
             table: vec![EMPTY; 2 * entries],
@@ -354,7 +291,7 @@ impl DrawnSet {
 
     /// Whether the open-addressed table is at or above a 50% load factor.
     pub fn needs_table_growth(&self) -> bool {
-        self.entries.len() * 2 >= self.table.len() / 2
+        self.entries * 2 >= self.table.len() / 2
     }
 
     /// Double the open-addressed table up to `max_entries` (a power of two),
@@ -392,6 +329,14 @@ impl DrawnSet {
             self.grids.resize(v + 1, None);
         }
         self.grids[v] = Some(grid);
+        // More levels: nodes over what were the coarsest.
+        for id in self.cut.raise(volume, grid.levels() - 1) {
+            for child in self.cut.under(id) {
+                self.roots.remove(&child);
+            }
+            self.touch(id);
+        }
+        self.settle_entries();
     }
 
     pub(super) fn grid(&self, volume: u16) -> Option<Grid> {
@@ -403,20 +348,11 @@ impl DrawnSet {
     }
 
     /// Volume `volume`'s coarsest nodes with anything drawn in them.
-    pub(super) fn roots(&self, volume: u16) -> impl Iterator<Item = NodeKey> + '_ {
+    pub(super) fn roots(&self, volume: u16) -> impl Iterator<Item = u32> + '_ {
         self.roots
             .iter()
-            .filter(move |k| k.volume == volume)
             .copied()
-    }
-
-    /// The box of node `key` anything drawn in it is in (none: nothing is).
-    pub(super) fn content(&self, key: NodeKey) -> Option<Content> {
-        self.entries.get(&key).map(|e| e.content)
-    }
-
-    pub(super) fn is_drawn(&self, key: NodeKey) -> bool {
-        self.drawn.contains_key(&key)
+            .filter(move |&id| self.cut[id].key.volume == volume)
     }
 
     /// Changes whenever the drawn chunks do.
@@ -443,90 +379,109 @@ impl DrawnSet {
         now: u64,
         mut chunk_of: impl FnMut(NodeKey) -> Option<NodeChunk>,
     ) {
-        let ended: Vec<NodeKey> = self
-            .fades
-            .iter()
-            .filter(|(_, f)| now >= f.start + FADE_TICKS)
-            .map(|(k, _)| *k)
-            .collect();
-        for key in ended {
-            self.end_fade(key);
-        }
-        // A switch the plan changes again, or one of whose nodes lost its
-        // chunk, ends at once (with every switch it overlaps).
-        if !self.fades.is_empty() {
-            let touching: Vec<NodeKey> = added
-                .iter()
-                .map(|a| a.0)
-                .chain(removed.iter().copied())
-                .chain(
-                    changed
-                        .iter()
-                        .copied()
-                        .filter(|k| self.fades.contains_key(k) && chunk_of(*k).is_none()),
-                )
-                .collect();
-            let mut over = FxHashSet::default();
-            for key in touching {
-                self.snap(key, &mut over);
+        while let Some(&(start, id, key)) = self.ending.front() {
+            if now < start + FADE_TICKS {
+                break;
+            }
+            self.ending.pop_front();
+            let node = &self.cut[id];
+            if node.key == key && node.fade.is_some_and(|f| f.start == start) {
+                self.end_fade(id);
             }
         }
-        let gone: FxHashSet<NodeKey> = removed
-            .iter()
-            .filter(|k| self.drawn.contains_key(k))
-            .copied()
-            .collect();
+        // What this update marks, to be cleared after it.
+        let mut marked: Vec<u32> = Vec::new();
+        // A switch the plan changes again, or one of whose nodes lost its
+        // chunk, ends at once (with every switch it overlaps).
+        if self.fading > 0 {
+            let lost: Vec<NodeKey> = changed
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    let fades = |id| self.cut[id].fade.is_some();
+                    self.cut.find(k).is_some_and(fades) && chunk_of(k).is_none()
+                })
+                .collect();
+            for key in added.iter().map(|a| &a.0).chain(removed).chain(&lost) {
+                self.snap(*key, &mut marked);
+            }
+        }
+        let mut gone: Vec<u32> = Vec::with_capacity(removed.len());
+        for &key in removed {
+            let Some(id) = self.cut.find(key) else {
+                continue;
+            };
+            if self.cut[id].drawn.is_some() && self.mark(id, GONE, &mut marked) {
+                gone.push(id);
+            }
+        }
+        let mut came: Vec<(u32, Kind)> = Vec::with_capacity(added.len());
+        for &(key, kind) in added {
+            let id = self.cut.make(key, self.top_level(key.volume));
+            if self.mark(id, CAME, &mut marked) {
+                came.push((id, kind));
+            } else if let Some(c) = came.iter_mut().find(|c| c.0 == id) {
+                // Added twice: as the last says.
+                c.1 = kind;
+            }
+        }
+        for &id in &gone {
+            self.mark_over(id, GONE_UNDER, &mut marked);
+        }
         // A node drawn as something else is removed, then added.
-        let came: FxHashMap<NodeKey, Kind> = added.iter().copied().collect();
-        let gone_above = self.ancestors_of(gone.iter().copied());
-        let came_above = self.ancestors_of(came.keys().copied().filter(|k| !gone.contains(k)));
-        let mut under_came = Under::default();
-        let mut under_gone = Under::default();
-        for &key in &gone {
-            if came.contains_key(&key) {
-                self.drop_node(key);
+        for &(id, _) in &came {
+            if self.cut[id].marks & GONE == 0 {
+                self.mark_over(id, CAME_UNDER, &mut marked);
+            }
+        }
+        let is_under =
+            |cut: &Cut, id: u32, mark: u8| cut.over(id).any(|a| cut[a].marks & mark != 0);
+        for &id in &gone {
+            if self.cut[id].marks & CAME != 0 {
+                self.drop_node(id);
                 continue;
             }
             // Finer nodes came under it, or a coarser one over it.
-            let coarse = came_above.contains(&key);
-            if coarse || under_came.any(key, self.top_level(key.volume), |a| came.contains_key(&a))
-            {
+            let coarse = self.cut[id].marks & CAME_UNDER != 0;
+            if coarse || is_under(&self.cut, id, CAME) {
                 self.start_fade(
-                    key,
+                    id,
                     Fade {
                         start: now,
                         incoming: false,
                         coarse,
                     },
                 );
-                self.touched.push(key);
+                self.touch(id);
             } else {
-                self.drop_node(key);
+                self.drop_node(id);
             }
         }
-        for key in changed {
-            if let Some(d) = self.drawn.get(key).copied() {
-                self.drop_node(*key);
-                self.add_node(
-                    *key,
-                    Drawn {
-                        chunk: chunk_of(*key),
-                        ..d
-                    },
-                );
+        for &key in changed {
+            let Some(id) = self.cut.find(key) else {
+                continue;
+            };
+            let Some(old) = self.cut[id].drawn else {
+                continue;
+            };
+            let chunk = chunk_of(key);
+            if old.chunk.map(|c| c.slot) != chunk.map(|c| c.slot) {
+                self.unlist(old.chunk);
+                self.list(chunk);
             }
+            self.cut[id].drawn = Some(Drawn { chunk, ..old });
+            self.touch(id);
         }
-        for (&key, &kind) in &came {
-            if self.drawn.contains_key(&key) {
+        for (id, kind) in came {
+            let node = &self.cut[id];
+            if node.drawn.is_some() {
                 continue;
             }
-            let coarse = gone_above.contains(&key);
-            if !gone.contains(&key)
-                && (coarse
-                    || under_gone.any(key, self.top_level(key.volume), |a| gone.contains(&a)))
-            {
+            let (key, marks) = (node.key, node.marks);
+            let coarse = marks & GONE_UNDER != 0;
+            if marks & GONE == 0 && (coarse || is_under(&self.cut, id, GONE)) {
                 self.start_fade(
-                    key,
+                    id,
                     Fade {
                         start: now,
                         incoming: true,
@@ -540,148 +495,126 @@ impl DrawnSet {
                 None
             };
             let rock = self.rocks.get(&key).copied().unwrap_or(0);
-            self.add_node(key, Drawn { kind, chunk, rock });
+            self.add_node(id, Drawn { kind, chunk, rock });
         }
         self.rocks.clear();
-        self.count_fades();
+        for id in marked {
+            self.cut[id].marks = 0;
+        }
         self.settle_entries();
     }
 
-    fn start_fade(&mut self, key: NodeKey, fade: Fade) {
-        if self.fades.insert(key, fade).is_none() {
-            self.fades_since.push((key, 1));
+    /// Marks `id`; whether it was not yet.
+    fn mark(&mut self, id: u32, mark: u8, marked: &mut Vec<u32>) -> bool {
+        let marks = &mut self.cut[id].marks;
+        if *marks == 0 {
+            marked.push(id);
+        }
+        let new = *marks & mark == 0;
+        *marks |= mark;
+        new
+    }
+
+    /// Marks every node over `id`.
+    fn mark_over(&mut self, id: u32, mark: u8, marked: &mut Vec<u32>) {
+        let mut at = self.cut[id].over;
+        while at != cut::NONE && self.mark(at, mark, marked) {
+            at = self.cut[at].over;
         }
     }
 
-    /// Counts the fades started and ended into the nodes over them, a level
-    /// at a time: once per node, however many of them are under it. Until
-    /// then `fade_below` counts ended fades too, which only makes `snap` look
-    /// further.
-    fn count_fades(&mut self) {
-        let mut by_level: Vec<FxHashMap<NodeKey, i32>> = Vec::new();
-        for (key, n) in std::mem::take(&mut self.fades_since) {
-            if key.level < self.top_level(key.volume) {
-                let level = key.level as usize + 1;
-                if by_level.len() <= level {
-                    by_level.resize_with(level + 1, Default::default);
-                }
-                *by_level[level].entry(key.parent()).or_default() += n;
+    fn start_fade(&mut self, id: u32, fade: Fade) {
+        self.ending.push_back((fade.start, id, self.cut[id].key));
+        if self.cut[id].fade.replace(fade).is_none() {
+            self.fading += 1;
+            self.count_fade(id, true);
+        }
+    }
+
+    /// Counts a fade of `id` that started or ended into the nodes over it.
+    fn count_fade(&mut self, id: u32, started: bool) {
+        let mut at = self.cut[id].over;
+        while at != cut::NONE {
+            let node = &mut self.cut[at];
+            if started {
+                node.fades_under += 1;
+            } else {
+                node.fades_under -= 1;
             }
-        }
-        let mut level = 0;
-        while level < by_level.len() {
-            for (key, n) in std::mem::take(&mut by_level[level]) {
-                if n == 0 {
-                    continue;
-                }
-                let below = self.fade_below.entry(key).or_default();
-                *below += n;
-                if *below == 0 {
-                    self.fade_below.remove(&key);
-                }
-                if key.level < self.top_level(key.volume) {
-                    if by_level.len() == level + 1 {
-                        by_level.push(Default::default());
-                    }
-                    *by_level[level + 1].entry(key.parent()).or_default() += n;
-                }
-            }
-            level += 1;
+            at = node.over;
         }
     }
 
-    fn take_fade(&mut self, key: NodeKey) -> Option<Fade> {
-        let fade = self.fades.remove(&key)?;
-        self.fades_since.push((key, -1));
-        Some(fade)
-    }
-
-    /// The fade of `key` ends: an outgoing node leaves.
-    fn end_fade(&mut self, key: NodeKey) {
-        if self.take_fade(key).is_some_and(|f| !f.incoming) {
-            self.drop_node(key);
+    /// The fade of `id` ends: an outgoing node leaves.
+    fn end_fade(&mut self, id: u32) {
+        let Some(fade) = self.cut[id].fade.take() else {
+            return;
+        };
+        self.fading -= 1;
+        self.count_fade(id, false);
+        if fade.incoming {
+            self.touch(id);
         } else {
-            self.touched.push(key);
+            self.drop_node(id);
         }
     }
 
     /// End the fades overlapping `key` now, and those overlapping them.
-    /// `over`: the nodes whose own fades and those over them this update
-    /// ended already.
-    fn snap(&mut self, key: NodeKey, over: &mut FxHashSet<NodeKey>) {
-        let mut work = vec![key];
-        while let Some(t) = work.pop() {
-            let mut hit: Vec<NodeKey> = Vec::new();
-            for k in std::iter::once(t).chain(self.ancestors(t)) {
-                if !over.insert(k) {
-                    break;
+    fn snap(&mut self, key: NodeKey, marked: &mut Vec<u32>) {
+        // One not there has none under it either.
+        let Some(first) = self.cut.find_at_or_over(key, self.top_level(key.volume)) else {
+            return;
+        };
+        let mut work = vec![(first, self.cut[first].key == key)];
+        let mut hit: Vec<u32> = Vec::new();
+        while let Some((from, under)) = work.pop() {
+            let mut at = from;
+            while at != cut::NONE && self.mark(at, SNAPPED, marked) {
+                if self.cut[at].fade.is_some() {
+                    hit.push(at);
                 }
-                if self.fades.contains_key(&k) {
-                    hit.push(k);
-                }
+                at = self.cut[at].over;
             }
-            if self.fade_below.contains_key(&t) {
-                let mut down = vec![t];
+            if under && self.cut[from].fades_under > 0 {
+                let mut down = vec![from];
                 while let Some(d) = down.pop() {
-                    for (_, c) in children(d) {
-                        if self.fades.contains_key(&c) {
+                    for c in self.cut.under(d) {
+                        if self.cut[c].fade.is_some() {
                             hit.push(c);
                         }
-                        if self.fade_below.contains_key(&c) {
+                        if self.cut[c].fades_under > 0 {
                             down.push(c);
                         }
                     }
                 }
             }
-            for k in hit {
-                self.end_fade(k);
-                work.push(k);
+            for id in hit.drain(..) {
+                self.end_fade(id);
+                work.push((id, true));
             }
         }
-    }
-
-    fn ancestors(&self, key: NodeKey) -> impl Iterator<Item = NodeKey> + use<> {
-        let top = self.top_level(key.volume);
-        std::iter::successors(Some(key), move |k| (k.level < top).then(|| k.parent())).skip(1)
-    }
-
-    /// Every strict ancestor of `nodes`.
-    fn ancestors_of(&self, nodes: impl Iterator<Item = NodeKey>) -> FxHashSet<NodeKey> {
-        let mut out = FxHashSet::default();
-        for key in nodes {
-            for a in self.ancestors(key) {
-                if !out.insert(a) {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
-    fn state_of(&self, key: NodeKey) -> i32 {
-        self.fades.get(&key).map_or(1, |f| {
-            2 + (((f.start & START_MASK) as i32) << 2)
-                + i32::from(f.incoming)
-                + 2 * i32::from(f.coarse)
-        })
     }
 
     /// Whether `node` is drawn.
     pub fn holds(&self, node: NodeKey) -> bool {
-        self.drawn.contains_key(&node)
+        self.cut
+            .find(node)
+            .is_some_and(|id| self.cut[id].drawn.is_some())
     }
 
     /// Whether `node` is drawn or an ancestor of a drawn node.
     pub fn in_cut(&self, node: NodeKey) -> bool {
-        self.entries.contains_key(&node)
+        self.cut
+            .find(node)
+            .is_some_and(|id| self.cut[id].entry.is_some())
     }
 
     /// Drawn nodes of volume `volume`.
     pub fn nodes_of(&self, volume: u16) -> Vec<NodeKey> {
-        self.drawn
-            .keys()
-            .filter(|k| k.volume == volume)
-            .copied()
+        self.cut
+            .iter()
+            .filter(|n| n.key.volume == volume && n.drawn.is_some())
+            .map(|n| n.key)
             .collect()
     }
 
@@ -689,161 +622,179 @@ impl DrawnSet {
     /// drawn, 0 an ancestor, else fading) and its fade (start, incoming,
     /// coarse side).
     pub fn describe(&self, node: NodeKey) -> (bool, Option<i32>, Option<(u64, bool, bool)>) {
+        let Some(node) = self.cut.find(node).map(|id| &self.cut[id]) else {
+            return (false, None, None);
+        };
         (
-            self.drawn.contains_key(&node),
-            self.entries.get(&node).map(|e| e.value[1]),
-            self.fades
-                .get(&node)
-                .map(|f| (f.start, f.incoming, f.coarse)),
+            node.drawn.is_some(),
+            node.entry.map(|e| e.value[1]),
+            node.fade.map(|f| (f.start, f.incoming, f.coarse)),
         )
     }
 
     /// Nodes drawn.
     pub fn node_count(&self) -> usize {
-        self.drawn.len()
+        self.drawn
     }
 
     /// Drawn nodes fading in or out.
     pub fn fading(&self) -> usize {
-        self.fades.len()
+        self.fading
     }
 
-    fn drop_node(&mut self, key: NodeKey) {
-        if let Some(d) = self.drawn.remove(&key) {
-            if let Some(c) = d.chunk {
-                self.remove(c.slot);
-            }
-            self.touched.push(key);
-            self.touch_below(key);
+    fn drop_node(&mut self, id: u32) {
+        if let Some(d) = self.cut[id].drawn.take() {
+            self.drawn -= 1;
+            self.unlist(d.chunk);
+            self.touch(id);
+            self.tell_under(id);
         }
     }
 
-    fn add_node(&mut self, key: NodeKey, drawn: Drawn) {
-        if let Some(c) = drawn.chunk {
-            self.version += 1;
-            self.position[c.slot as usize] = self.list.len() as u32;
-            self.list.push(DrawnChunk { slot: c.slot });
-        }
-        self.drawn.insert(key, drawn);
-        self.touched.push(key);
-        self.touch_below(key);
+    fn add_node(&mut self, id: u32, drawn: Drawn) {
+        self.drawn += 1;
+        self.list(drawn.chunk);
+        self.cut[id].drawn = Some(drawn);
+        self.touch(id);
+        self.tell_under(id);
     }
 
-    /// Touch the entries under `key` (whether a strict ancestor is drawn,
-    /// `UNDER_DRAWN`, changed for them): through entries, as each entry's
-    /// parent has one.
-    fn touch_below(&mut self, key: NodeKey) {
-        if !self.entries.contains_key(&key) {
+    /// `id` is to be settled.
+    fn touch(&mut self, id: u32) {
+        let node = &mut self.cut[id];
+        if std::mem::replace(&mut node.touched, true) {
             return;
         }
-        let mut down = vec![key];
+        let level = node.key.level as usize;
+        if self.touched.len() <= level {
+            self.touched.resize_with(level + 1, Vec::new);
+        }
+        self.touched[level].push(id);
+    }
+
+    /// Tells the nodes under `id`, drawn from now on or no longer, whether a
+    /// strict ancestor of them is (`UNDER_DRAWN`): down to those drawn
+    /// themselves, whose own nodes under them know of one anyway.
+    fn tell_under(&mut self, id: u32) {
+        let mut down = vec![id];
         while let Some(d) = down.pop() {
-            for (_, c) in children(d) {
-                if self.entries.contains_key(&c) {
-                    self.touched.push(c);
+            let node = &self.cut[d];
+            let drawn = node.drawn.is_some() || node.under_drawn;
+            for c in self.cut.under(d) {
+                let child = &mut self.cut[c];
+                if child.under_drawn == drawn {
+                    continue;
+                }
+                child.under_drawn = drawn;
+                if child.drawn.is_none() {
                     down.push(c);
                 }
+                self.touch(c);
             }
         }
     }
 
     /// Recompute the touched entries, finest first, and their ancestors
-    /// while they change; an entry with nothing drawn under it leaves.
+    /// while they change; a node with nothing drawn at or under it leaves.
     fn settle_entries(&mut self) {
-        // The nodes to settle, and whether one under them changed.
-        let mut by_level: Vec<FxHashMap<NodeKey, bool>> = vec![
-            Default::default();
-            self.grids
-                .iter()
-                .flatten()
-                .map(Grid::levels)
-                .max()
-                .unwrap_or(1)
-                as usize
-        ];
         let mut tops = std::mem::take(
             self.tops
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for key in std::mem::take(&mut self.touched) {
-            by_level[key.level as usize].insert(key, false);
-        }
-        let mut under_drawn = Under::default();
-        for level in 0..by_level.len() {
-            for (key, below_changed) in std::mem::take(&mut by_level[level]) {
-                let old = self.entries.get(&key).copied();
-                let drawn = self.drawn.get(&key).copied();
-                // A new node none under changed for has none under it.
-                let below = children(key)
-                    .take_while(|_| old.is_some() || below_changed)
-                    .filter_map(|(n, c)| self.entries.get(&c).map(|e| e.content.in_parent(n)))
-                    .reduce(Content::union);
-                let new = match (drawn, below) {
-                    (None, None) => None,
-                    (d, b) => {
-                        let content = d
-                            .map_or(Content::NOTHING, |d| d.content())
-                            .union(b.unwrap_or(Content::NOTHING));
-                        let (lo, hi) = content.packed();
-                        let under = if under_drawn.any(key, self.top_level(key.volume), |a| {
-                            self.drawn.contains_key(&a)
-                        }) {
-                            UNDER_DRAWN
-                        } else {
-                            0
-                        };
-                        let value = match d {
-                            Some(d) => [
-                                d.chunk.map_or(-1, |c| c.slot as i32),
-                                self.state_of(key),
-                                d.kind_code() | under | (lo << 8),
-                                hi | (i32::from(d.rock) << 24),
-                            ],
-
-                            None => [-1, 0, KIND_ANCESTOR | under | (lo << 8), hi],
-                        };
-                        Some(Entry { content, value })
-                    }
-                };
-                if new == old {
-                    continue;
-                }
-                let root = key.level == self.top_level(key.volume);
-                if root && new.is_some() {
-                    self.roots.insert(key);
-                } else if root {
-                    self.roots.remove(&key);
-                }
-                // What the kept tops need know: the drawn nodes themselves
-                // (an ancestor's box only holds theirs).
-                if tops.any() && (drawn.is_some() || new.is_none()) {
-                    if let (Some(d), Some(grid)) = (drawn, self.grid(key.volume)) {
-                        tops.raise(&grid, key, d.content());
-                    }
-                    if old.is_some() {
-                        tops.lower();
-                    }
-                }
-                match new {
-                    Some(e) => {
-                        self.entries.insert(key, e);
-                        self.put(key.table_key(), e.value);
-                    }
-                    None => {
-                        self.entries.remove(&key);
-                        self.take(key.table_key());
-                    }
-                }
-                if !root {
-                    by_level[level + 1].insert(key.parent(), true);
-                }
+        let mut level = 0;
+        while level < self.touched.len() {
+            let mut settle = std::mem::take(&mut self.touched[level]);
+            for id in settle.drain(..) {
+                self.settle(id, &mut tops);
             }
+            // (Its room is kept; settling a level touches none of it.)
+            self.touched[level] = settle;
+            level += 1;
         }
         *self
             .tops
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = tops;
+    }
+
+    fn settle(&mut self, id: u32, tops: &mut Tops) {
+        let node = &mut self.cut[id];
+        node.touched = false;
+        let (key, over, old, drawn) = (node.key, node.over, node.entry, node.drawn);
+        let node = &self.cut[id];
+        let below = self
+            .cut
+            .under(id)
+            .map(|c| &self.cut[c])
+            .filter_map(|c| c.entry.map(|e| e.content.in_parent(child_number(c.key))))
+            .reduce(Content::union);
+        let new = (drawn.is_some() || below.is_some()).then(|| {
+            let content = drawn
+                .map_or(Content::NOTHING, |d| d.content())
+                .union(below.unwrap_or(Content::NOTHING));
+            let (lo, hi) = content.packed();
+            let under = if node.under_drawn { UNDER_DRAWN } else { 0 };
+            let value = match drawn {
+                Some(d) => [
+                    d.chunk.map_or(-1, |c| c.slot as i32),
+                    node.fade.map_or(1, |f| f.state()),
+                    d.kind_code() | under | (lo << 8),
+                    hi | (i32::from(d.rock) << 24),
+                ],
+                None => [-1, 0, KIND_ANCESTOR | under | (lo << 8), hi],
+            };
+            Entry { content, value }
+        });
+        if new == old && new.is_some() {
+            return;
+        }
+        // What the kept tops need know: the drawn nodes themselves (an
+        // ancestor's box only holds theirs).
+        if tops.any() && (drawn.is_some() || new.is_none()) {
+            if let (Some(d), Some(grid)) = (drawn, self.grid(key.volume)) {
+                tops.raise(&grid, key, d.content());
+            }
+            if old.is_some() {
+                tops.lower();
+            }
+        }
+        self.cut[id].entry = new;
+        match new {
+            Some(e) => {
+                self.entries += usize::from(old.is_none());
+                if over == cut::NONE {
+                    self.roots.insert(id);
+                }
+                self.put(key.table_key(), e.value);
+            }
+            None => {
+                self.roots.remove(&id);
+                self.cut.leave(id);
+                if old.is_some() {
+                    self.entries -= 1;
+                    self.take(key.table_key());
+                }
+            }
+        }
+        if over != cut::NONE {
+            self.touch(over);
+        }
+    }
+
+    /// Lists a drawn node's chunk (the cull's list), and takes it off.
+    fn list(&mut self, chunk: Option<NodeChunk>) {
+        if let Some(c) = chunk {
+            self.version += 1;
+            self.position[c.slot as usize] = self.list.len() as u32;
+            self.list.push(DrawnChunk { slot: c.slot });
+        }
+    }
+
+    fn unlist(&mut self, chunk: Option<NodeChunk>) {
+        if let Some(c) = chunk {
+            self.remove(c.slot);
+        }
     }
 
     fn remove(&mut self, slot: u32) {
@@ -880,7 +831,7 @@ impl DrawnSet {
             }
             i = (i + 1) & self.mask;
         }
-        panic!("chunk_table saturated ({} entries)", self.entries.len());
+        panic!("chunk_table saturated ({} entries)", self.entries);
     }
 
     /// Remove entry `key` (present).
@@ -997,6 +948,23 @@ pub(super) mod tests {
             cy,
             cz,
         }
+    }
+
+    /// The eight possible children of `key` (whether or not on its face).
+    fn children(key: NodeKey) -> impl Iterator<Item = (usize, NodeKey)> {
+        (0..8usize).filter(move |_| key.level > 0).map(move |n| {
+            (
+                n,
+                NodeKey {
+                    volume: key.volume,
+                    face: key.face,
+                    level: key.level - 1,
+                    cx: key.cx * 2 + (n & 1) as i32,
+                    cy: key.cy * 2 + ((n >> 1) & 1) as i32,
+                    cz: key.cz * 2 + (n >> 2) as i32,
+                },
+            )
+        })
     }
 
     /// A random cut of a level-`top` root: refined with probability 2/3
@@ -1135,22 +1103,24 @@ pub(super) mod tests {
                         ];
                         // Nodes shown over p by their state.
                         let shown: Vec<NodeKey> = set
-                            .drawn
-                            .keys()
+                            .nodes_of(0)
+                            .into_iter()
                             .filter(|k| {
                                 (0..3).all(|a| {
                                     [p[0], p[1], p[2]][a] >> k.level == [k.cx, k.cy, k.cz][a]
                                 }) && choice(set.find(k.table_key()).unwrap()[1], r, frame) == 1
                             })
-                            .copied()
                             .collect();
                         assert!(shown.len() <= 1, "round {round}: {shown:?}");
                         // Each entry knows whether a strict ancestor is drawn.
-                        for key in set.entries.keys() {
+                        for key in set.cut.iter().map(|n| n.key) {
                             let under = set.find(key.table_key()).unwrap()[2] & UNDER_DRAWN != 0;
+                            let over = std::iter::successors(Some(key), |k| {
+                                (k.level < 3).then(|| k.parent())
+                            });
                             assert_eq!(
                                 under,
-                                set.ancestors(*key).any(|a| set.drawn.contains_key(&a)),
+                                over.skip(1).any(|a| set.holds(a)),
                                 "round {round} {key:?}"
                             );
                         }
@@ -1162,8 +1132,7 @@ pub(super) mod tests {
                                         l,
                                         set.find(k.table_key())
                                             .map(|v| (v[1], choice(v[1], r, frame))),
-                                        set.fades.get(&k).map(|f| (f.start, f.incoming, f.coarse)),
-                                        set.drawn.get(&k).map(|d| d.kind),
+                                        set.describe(k),
                                     )
                                 })
                                 .collect();
@@ -1200,6 +1169,10 @@ pub(super) mod tests {
             assert_eq!(set.fading(), 9);
             set
         };
+        let chunk_at = |set: &DrawnSet, k: NodeKey| {
+            let id = set.cut.find(k).expect("a node drawn");
+            set.cut[id].drawn.expect("drawn").chunk.expect("a chunk")
+        };
         let read_back: FxHashSet<NodeKey> = [finer[3].0].into_iter().collect();
 
         let mut set = switched();
@@ -1211,7 +1184,7 @@ pub(super) mod tests {
                 ..c
             })
         });
-        assert_eq!(set.drawn[&finer[3].0].chunk.unwrap().z, (10.0, 20.0));
+        assert_eq!(chunk_at(&set, finer[3].0).z, (10.0, 20.0));
         while now + step < FADE_TICKS {
             assert_eq!(set.fading(), 9, "at tick {now}");
             now += step;
@@ -1239,6 +1212,28 @@ pub(super) mod tests {
         }
         assert_eq!(FADE_TICKS.div_ceil(fade_ticks(1.0)), 4);
         assert_eq!(fade_ticks(0.0), 1);
+    }
+
+    /// A volume's nodes reach up a level more than when they were drawn: the
+    /// nodes over them join, and once nothing is drawn all of them leave.
+    #[test]
+    fn a_volume_of_more_levels_takes_its_nodes_along() {
+        let mut set = DrawnSet::new(64, 64);
+        set.set_volume(0, grid_up_to(1));
+        let low = [node(1, 0, 0, 0), node(1, 3, 0, 0)];
+        let solid = low.map(|k| (k, Kind::Solid));
+        set.update(&solid, &[], &Default::default(), 0, |_| None);
+        assert_eq!(set.roots(0).count(), 2);
+        set.set_volume(0, grid_up_to(3));
+        let roots: Vec<NodeKey> = set.roots(0).map(|id| set.cut[id].key).collect();
+        assert_eq!(roots, [node(3, 0, 0, 0)]);
+        for key in [node(2, 0, 0, 0), node(2, 1, 0, 0), roots[0]] {
+            assert!(set.in_cut(key) && !set.holds(key), "{key:?}");
+            assert!(set.find(key.table_key()).is_some(), "{key:?}");
+        }
+        set.update(&[], &low, &Default::default(), 1, |_| None);
+        assert_eq!((set.cut.iter().count(), set.roots(0).count()), (0, 0));
+        assert_eq!((set.entries, set.drawn, set.fading), (0, 0, 0));
     }
 
     /// Every entry's content is the union of what is drawn under it.
@@ -1279,7 +1274,7 @@ pub(super) mod tests {
             );
             last = drawn.clone();
             // The expected content of every node over the cut, in level-0 cells.
-            for (key, e) in &set.entries {
+            for (key, e) in set.cut.iter().map(|n| (&n.key, n.entry.unwrap())) {
                 let scale = 1 << key.level;
                 let mut want: Option<([i32; 3], [i32; 3])> = None;
                 for (k, kind) in &drawn {

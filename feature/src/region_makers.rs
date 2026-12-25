@@ -15,8 +15,8 @@
 //! ([`helio_tasks::let_others_go_first`]).
 use crate::terrain::Regions;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cmp::Reverse;
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Frames a region stays wanted without being asked for again: who waits for
 /// one asks every frame, and a frame that asks for less (its plan is being
@@ -27,6 +27,11 @@ const KEEP: u64 = 30;
 pub(crate) type Made = Vec<([u32; 2], Vec<u32>)>;
 
 /// What one pool waits for.
+///
+/// The frames' asks are kept whole and in order, and looked at only by the
+/// thread that takes the next: a frame hands its own over without a look at
+/// each key, and nobody holds the lock for long, for a frame must not wait
+/// until a thread that stands back for others has run.
 struct Queue {
     id: u64,
     source: Regions,
@@ -34,32 +39,61 @@ struct Queue {
     words: usize,
     /// The frames that asked.
     frame: u64,
-    /// Asked for and not begun: the frame that asked last, and how many it
-    /// asked for before.
-    waiting: FxHashMap<[u32; 2], (u64, Reverse<u32>)>,
+    /// What each frame asked for and is not begun, the latest last.
+    asks: VecDeque<Ask>,
+    /// Begun: the frame it was.
+    begun: FxHashMap<[u32; 2], u64>,
     making: FxHashSet<[u32; 2]>,
     made: Made,
 }
 
+/// One frame's.
+struct Ask {
+    frame: u64,
+    keys: std::vec::IntoIter<[u32; 2]>,
+}
+
 impl Queue {
-    fn ask(&mut self, keys: impl Iterator<Item = [u32; 2]>) {
+    fn new(id: u64, source: Regions, words: usize) -> Self {
+        Self {
+            id,
+            source,
+            words,
+            frame: 0,
+            asks: VecDeque::new(),
+            begun: FxHashMap::default(),
+            making: FxHashSet::default(),
+            made: Vec::new(),
+        }
+    }
+
+    /// A frame asks for `keys`: the asks too old to keep.
+    fn ask(&mut self, keys: Vec<[u32; 2]>) -> impl Drop {
         self.frame += 1;
         let frame = self.frame;
-        for (key, before) in keys.zip(0..) {
-            // Asked for twice in a frame: the first counts.
-            let asked = self.waiting.get(&key).is_some_and(|w| w.0 == frame);
-            if !asked && !self.making.contains(&key) {
-                self.waiting.insert(key, (frame, Reverse(before)));
-            }
+        if !keys.is_empty() {
+            let keys = keys.into_iter();
+            self.asks.push_back(Ask { frame, keys });
         }
-        self.waiting.retain(|_, asked| asked.0 + KEEP > frame);
+        let old = self.asks.partition_point(|a| a.frame + KEEP <= frame);
+        self.begun.retain(|_, begun| *begun + KEEP > frame);
+        self.asks.drain(..old).collect::<Vec<_>>()
     }
 
     fn next(&mut self) -> Option<[u32; 2]> {
-        let key = *self.waiting.iter().max_by_key(|(_, asked)| **asked)?.0;
-        self.waiting.remove(&key);
-        self.making.insert(key);
-        Some(key)
+        while let Some(ask) = self.asks.back_mut() {
+            // (One begun since that frame, for a later one or for its own.)
+            let key = ask.keys.find(|k| {
+                self.begun.get(k).is_none_or(|&b| b < ask.frame) && !self.making.contains(k)
+            });
+            if let Some(key) = key {
+                self.begun.insert(key, self.frame);
+                self.making.insert(key);
+                return Some(key);
+            }
+            self.asks.pop_back();
+        }
+        None
     }
 }
 
@@ -117,6 +151,17 @@ impl Makers {
         self.queues.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// For a frame: `None` while a maker has them. One that stands back for
+    /// others may not run for seconds on a full processor, and what it holds
+    /// then would hold up the frame.
+    fn queues_at_once(&self) -> Option<MutexGuard<'_, Queues>> {
+        match self.queues.try_lock() {
+            Ok(queues) => Some(queues),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn job(&self) -> Job {
         let mut queues = self.queues();
         loop {
@@ -142,34 +187,33 @@ impl Wanted {
         let mut queues = MAKERS.queues();
         queues.ids += 1;
         let id = queues.ids;
-        queues.all.push(Queue {
-            id,
-            source,
-            words,
-            frame: 0,
-            waiting: FxHashMap::default(),
-            making: FxHashSet::default(),
-            made: Vec::new(),
-        });
+        queues.all.push(Queue::new(id, source, words));
         Self { id }
     }
 
-    /// What this frame waits for, the first first.
-    pub(crate) fn ask(&self, keys: impl Iterator<Item = [u32; 2]>) {
-        let waiting = {
-            let mut queues = MAKERS.queues();
-            let queue = queues.of(self.id).expect("a pool's queue");
-            queue.ask(keys);
-            !queue.waiting.is_empty()
+    /// What this frame waits for, the first first. Never waits for a maker:
+    /// the next frame asks again.
+    pub(crate) fn ask(&self, keys: Vec<[u32; 2]>) {
+        let waiting = !keys.is_empty();
+        let old = {
+            let Some(mut queues) = MAKERS.queues_at_once() else {
+                return;
+            };
+            queues.of(self.id).expect("a pool's queue").ask(keys)
         };
+        // (Freed with the lock given back.)
+        drop(old);
         if waiting {
             MAKERS.asked.notify_all();
         }
     }
 
-    /// What was made since the last call.
+    /// What was made since the last call (nothing yet while a maker has the
+    /// queues: it is there for the next).
     pub(crate) fn made(&self) -> Made {
-        let mut queues = MAKERS.queues();
+        let Some(mut queues) = MAKERS.queues_at_once() else {
+            return Vec::new();
+        };
         let queue = queues.of(self.id).expect("a pool's queue");
         std::mem::take(&mut queue.made)
     }
@@ -181,8 +225,16 @@ impl Drop for Wanted {
     }
 }
 
+/// How many make regions: as many as there are cores where two threads share
+/// one. A flight keeps them all busy, and one on every hardware thread leaves
+/// none for the frame: it is slowed by the one it shares its core with, and
+/// waits for its turn after every pause.
+fn makers() -> usize {
+    helio_tasks::parallelism().div_ceil(2)
+}
+
 fn spawn() {
-    for n in 0..helio_tasks::parallelism().max(1) {
+    for n in 0..makers() {
         helio_tasks::spawn_service(
             helio_tasks::ServiceSpec::new(
                 format!("Voxel terrain regions {n}"),
@@ -259,36 +311,47 @@ mod tests {
             holding.recv().unwrap();
         }
         let wanted = Wanted::new(Regions(Arc::new(Ramp)), 4);
-        wanted.ask((0..100).map(|key| [key, 0]));
         let started = Instant::now();
-        let mut made = Vec::new();
+        let mut made = FxHashMap::default();
         while made.len() < 100 {
             assert!(started.elapsed() < Duration::from_secs(30), "still waiting");
+            // As frames do: what is not there yet is asked for again.
+            let missing = keys(0..100).into_iter().filter(|k| !made.contains_key(k));
+            wanted.ask(missing.collect());
             std::thread::sleep(Duration::from_millis(1));
             made.extend(wanted.made());
         }
         drop(closed);
-        made.sort_unstable();
-        for (key, (at, words)) in made.into_iter().enumerate() {
-            let key = key as u32;
-            assert_eq!((at, words), ([key, 0], vec![key, key + 1, key + 2, 0]));
+        for ([key, _], words) in made {
+            assert_eq!(words, [key, key + 1, key + 2, 0]);
         }
+    }
+
+    /// A maker that got the queues and then no turn on a full processor does
+    /// not hold up a frame.
+    #[test]
+    fn a_frame_does_not_wait_for_a_maker() {
+        let wanted = Wanted::new(Regions(Arc::new(Ramp)), 4);
+        let (held, holding) = mpsc::channel();
+        let (done, finished) = mpsc::channel::<()>();
+        let maker = std::thread::spawn(move || {
+            let _queues = MAKERS.queues();
+            held.send(()).unwrap();
+            finished.recv().unwrap();
+        });
+        holding.recv().unwrap();
+        wanted.ask(keys(0..1));
+        assert!(wanted.made().is_empty());
+        done.send(()).unwrap();
+        maker.join().unwrap();
     }
 
     fn queue(id: u64) -> Queue {
-        Queue {
-            id,
-            source: Regions(Arc::new(Ramp)),
-            words: 4,
-            frame: 0,
-            waiting: FxHashMap::default(),
-            making: FxHashSet::default(),
-            made: Vec::new(),
-        }
+        Queue::new(id, Regions(Arc::new(Ramp)), 4)
     }
 
-    fn keys(keys: std::ops::Range<u32>) -> impl Iterator<Item = [u32; 2]> {
-        keys.map(|key| [key, 0])
+    fn keys(keys: std::ops::Range<u32>) -> Vec<[u32; 2]> {
+        keys.map(|key| [key, 0]).collect()
     }
 
     /// After a flight from one place to another, what is asked for there is
@@ -300,7 +363,7 @@ mod tests {
         queue.ask(keys(0..4));
         assert_eq!(queue.next(), Some([0, 0]));
         // 0 is being made: not again.
-        queue.ask([[9, 0], [8, 0], [9, 0], [0, 0], [2, 0]].into_iter());
+        queue.ask(vec![[9, 0], [8, 0], [9, 0], [0, 0], [2, 0]]);
         let order: Vec<_> = std::iter::from_fn(|| queue.next()).collect();
         assert_eq!(order, [[9, 0], [8, 0], [2, 0], [1, 0], [3, 0]]);
 
@@ -308,10 +371,19 @@ mod tests {
         for _ in 1..KEEP {
             queue.ask(keys(20..21));
         }
-        assert_eq!(queue.waiting.len(), 4);
+        // The first of these asks is let go with this one.
         queue.ask(keys(20..21));
         assert_eq!(queue.next(), Some([20, 0]));
         assert_eq!(queue.next(), None);
+        // Made, lost and asked for again: made again.
+        queue.making.clear();
+        queue.ask(keys(20..21));
+        assert_eq!(queue.next(), Some([20, 0]));
+        assert_eq!(queue.next(), None);
+        for _ in 0..KEEP {
+            queue.ask(Vec::new());
+        }
+        assert!(queue.asks.is_empty() && queue.begun.is_empty());
     }
 
     /// Several worlds share the threads: none waits for another's queue.

@@ -17,7 +17,8 @@
 //! it need be, until it is found again.
 
 use super::classify::NodeKey;
-use super::drawn::{children, Content, DrawnSet};
+use super::cut::Entry;
+use super::drawn::{Content, DrawnSet};
 use super::CHUNK;
 use crate::grid::Grid;
 use glam::DVec3;
@@ -32,7 +33,7 @@ pub const FIRST_TOP: f64 = 64.0;
 const SLACK: f64 = 16.0;
 /// Questions tops are kept for once nodes left the cut.
 const KEPT: u32 = 64;
-/// Eyes whose tops are kept (a world's views).
+/// Eyes whose tops are kept of a volume (a world's views).
 const EYES: usize = 4;
 
 /// The ring holding what is `away` from the eye's vertical, the first's
@@ -60,7 +61,7 @@ struct Found {
 /// A node to look at, by its top (base cells).
 struct Open {
     top: i64,
-    key: NodeKey,
+    id: u32,
     content: Content,
 }
 
@@ -94,6 +95,13 @@ struct Standing {
     small: bool,
 }
 
+/// The radial height (m) of the top of what `key` holds: a cell over it, for
+/// the walks' rounding.
+fn top_of(grid: &Grid, key: NodeKey, content: Content) -> f64 {
+    let cells = f64::from(key.cz) * f64::from(CHUNK) + f64::from(content.hi[2]);
+    (cells * f64::from(1u32 << key.level) + 1.0) * grid.voxel_size()
+}
+
 impl Found {
     fn about(volume: u16, eye: DVec3, grid: &Grid, slack: f64) -> Self {
         Self {
@@ -118,8 +126,7 @@ impl Found {
             ]
         };
         let (lo, hi) = (at(content.lo), at(content.hi));
-        // A cell over it, for the walks' rounding.
-        let top = (hi[2] + 1.0) * grid.voxel_size();
+        let top = top_of(grid, key, content);
         // A ball about its content: from the middle along the grid's axes,
         // whose cells are nowhere wider than at a face's middle.
         let middle = grid.position(key.face, [0, 1, 2].map(|a| (lo[a] + hi[a]) / 2.0));
@@ -168,7 +175,10 @@ impl Tops {
         if content.is_empty() {
             return;
         }
-        for f in self.found.iter_mut().filter(|f| f.volume == key.volume) {
+        // No ring is lower than the first: most nodes stand under it.
+        let top = top_of(grid, key, content);
+        let under = |f: &Found| f.volume == key.volume && f.tops[0] < top;
+        for f in self.found.iter_mut().filter(|f| under(f)) {
             let s = f.standing(grid, key, content);
             f.raise(&s);
         }
@@ -207,8 +217,9 @@ impl DrawnSet {
             // A ring nothing stands in says nothing of the height.
             let slack = if high.is_finite() { high / 8.0 } else { 0.0 };
             let (found, _) = self.find_tops(volume, &grid, eye, slack.max(least));
-            if kept.found.len() == EYES {
-                kept.found.remove(0);
+            let mut of_volume = (0..kept.found.len()).filter(|&n| kept.found[n].volume == volume);
+            if let (Some(oldest), Some(_)) = (of_volume.next(), of_volume.nth(EYES - 2)) {
+                kept.found.remove(oldest);
             }
             kept.found.push(found);
         }
@@ -227,32 +238,34 @@ impl DrawnSet {
         let mut found = Found::about(volume, eye, grid, slack);
         let mut looked = 0;
         let mut open = BinaryHeap::new();
-        let put = |open: &mut BinaryHeap<Open>, key: NodeKey| {
-            if let Some(content) = self.content(key).filter(|c| !c.is_empty()) {
-                let top =
-                    (i64::from(key.cz) * i64::from(CHUNK) + i64::from(content.hi[2])) << key.level;
-                open.push(Open { top, key, content });
+        let put = |open: &mut BinaryHeap<Open>, id: u32| {
+            let node = &self.cut[id];
+            if let Some(Entry { content, .. }) = node.entry.filter(|e| !e.content.is_empty()) {
+                let top = (i64::from(node.key.cz) * i64::from(CHUNK) + i64::from(content.hi[2]))
+                    << node.key.level;
+                open.push(Open { top, id, content });
             }
         };
-        for key in self.roots(volume) {
-            put(&mut open, key);
+        for id in self.roots(volume) {
+            put(&mut open, id);
         }
         // The highest first: the first node that stands for a ring is its top,
         // and that of every ring past it until one farther in was higher.
-        while let Some(node) = open.pop() {
+        while let Some(Open { id, content, .. }) = open.pop() {
             looked += 1;
-            let s = found.standing(grid, node.key, node.content);
+            let node = &self.cut[id];
+            let s = found.standing(grid, node.key, content);
             if s.top <= found.tops[s.ring] {
                 continue;
             }
-            if s.small || self.is_drawn(node.key) {
+            if s.small || node.drawn.is_some() {
                 found.raise(&s);
                 if s.ring == 0 {
                     break;
                 }
             }
             if !s.small {
-                for (_, child) in children(node.key) {
+                for child in self.cut.under(id) {
                     put(&mut open, child);
                 }
             }

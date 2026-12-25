@@ -8815,11 +8815,11 @@ fn pixel_sun_rays_cost() {
     })
     .unwrap();
     let size = [1280u32, 720];
-    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
-    let eye = view.eye;
-    let up = eye.normalize();
+    let up = land(&planet, 4, 0.37, 0.61);
     let side = up.any_orthonormal_vector();
-    for degrees in [50.0f64, 32.0, 15.0] {
+    for (degrees, moving) in [(50.0f64, false), (32.0, false), (15.0, false), (32.0, true)] {
+        let mut view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+        let mut eye = view.eye;
         let a = degrees.to_radians();
         let sun = (up * a.sin() + (side * 0.6 + up.cross(side) * 0.8) * a.cos()).normalize();
         let mut world = ray_world_with(gpu, &planet, Capacity::default());
@@ -8827,35 +8827,39 @@ fn pixel_sun_rays_cost() {
         world.sun_occlusion = true;
         world.settle(gpu, &planet, &view);
         world.settle_sun_pages(gpu, &planet, &view);
-        let m = view.view_proj(&planet);
-        let first: Vec<SceneRay> = (0..size[0] * size[1])
-            .map(|k| {
-                let dir = view.pixel_dir(m, k % size[0], k / size[0]);
-                common::scene_ray(eye, eye, dir, 1e30, 0.0)
-            })
-            .collect();
-        let (hits, surfaces) =
-            common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &first, None, 0);
         let mut next = units(0xbb67_ae85_84ca_a73b);
-        // A ray a pixel; none (no reach) from the sky and faces turned away.
-        let rays: Vec<SceneRay> = first
-            .iter()
-            .enumerate()
-            .map(|(k, r)| {
-                let none = SceneRay { t_max: 0.0, ..*r };
-                let Some((t, false)) = terrain_hit(&hits[k]) else {
-                    return none;
-                };
-                let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
-                if n.dot(sun) <= 0.0 {
-                    return none;
-                }
-                let dir = DVec3::from_array(r.dir.map(f64::from));
-                let toward = (sun + next() * 0.0046).normalize();
-                let width = (t * dir.dot(view.forward.as_dvec3()) * view.pixel_angle()) as f32;
-                leaving(eye, eye + dir * t, n, toward, width)
-            })
-            .collect();
+        let mut pixel_rays = |world: &World, view: &View| {
+            let eye = view.eye;
+            let m = view.view_proj(&planet);
+            let first: Vec<SceneRay> = (0..size[0] * size[1])
+                .map(|k| {
+                    let dir = view.pixel_dir(m, k % size[0], k / size[0]);
+                    common::scene_ray(eye, eye, dir, 1e30, 0.0)
+                })
+                .collect();
+            let (hits, surfaces) =
+                common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &first, None, 0);
+            // A ray a pixel; none (no reach) from the sky and faces turned away.
+            first
+                .iter()
+                .enumerate()
+                .map(|(k, r)| {
+                    let none = SceneRay { t_max: 0.0, ..*r };
+                    let Some((t, false)) = terrain_hit(&hits[k]) else {
+                        return none;
+                    };
+                    let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+                    if n.dot(sun) <= 0.0 {
+                        return none;
+                    }
+                    let dir = DVec3::from_array(r.dir.map(f64::from));
+                    let toward = (sun + next() * 0.0046).normalize();
+                    let width = (t * dir.dot(view.forward.as_dvec3()) * view.pixel_angle()) as f32;
+                    leaving(eye, eye + dir * t, n, toward, width)
+                })
+                .collect::<Vec<SceneRay>>()
+        };
+        let mut rays = pixel_rays(&world, &view);
         // The pages the rays read are traced once asked for, one ray in four a
         // frame.
         let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
@@ -8882,7 +8886,34 @@ fn pixel_sun_rays_cost() {
             );
             world.frame(gpu, &planet, &view, None);
         }
-        world.settle_sun_pages(gpu, &planet, &view);
+        if moving {
+            // 10 m/s over the ground at 30 frames a second, two seconds long,
+            // each frame's rays asking for what they read.
+            let ahead =
+                (view.forward.as_dvec3() - up * view.forward.as_dvec3().dot(up)).normalize();
+            for _ in 0..60 {
+                let to = planet.surface_point((view.eye + ahead / 3.0).normalize(), 1.7);
+                view.eye = to;
+                world.frame(gpu, &planet, &view, None);
+                rays = pixel_rays(&world, &view);
+                common::trace_stream(
+                    gpu,
+                    &world.chunks,
+                    RayClass::Occlusion,
+                    to,
+                    &rays,
+                    Some(&asked),
+                    0,
+                );
+            }
+            eye = view.eye;
+            eprintln!(
+                "SUNRAYS after two seconds at 10 m/s: {:?}",
+                world.chunks.sun_page_stats()
+            );
+        } else {
+            world.settle_sun_pages(gpu, &planet, &view);
+        }
         let pages = world.chunks.read_sun_occlusion().expect("drawn");
         let finest = pages.frame.info[0];
         let wide = |r: &SceneRay| r.width() >= finest;
@@ -9003,7 +9034,7 @@ fn pixel_sun_rays_cost() {
                 times[times.len() / 2],
                 times[0],
             );
-            if name == "narrow" {
+            if name == "narrow" && !moving {
                 // What the pages answer that was walked before.
                 let (mut n, mut lit, mut was, mut off) = (0, 0.0, 0.0, 0);
                 for (k, a) in answers.iter().enumerate() {
