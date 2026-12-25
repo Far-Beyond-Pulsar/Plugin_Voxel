@@ -944,6 +944,21 @@ impl EditState {
     }
 }
 
+/// Slots a workgroup of `evict` takes (`chunk_generate.wgsl`).
+const EVICT_GROUP: usize = 64;
+
+/// `buffer`, or a larger one in its place, holds `bytes` a frame writes anew.
+fn make_room(device: &wgpu::Device, buffer: &mut wgpu::Buffer, label: &str, bytes: u64) {
+    if bytes > buffer.size() {
+        *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.next_power_of_two(),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
+}
+
 /// A frame's generation jobs and what they upload.
 #[derive(Default)]
 struct GenBatch {
@@ -1722,6 +1737,11 @@ pub struct ChunkWorld {
     record_at: FxHashMap<u32, usize>,
     records_layout: wgpu::BindGroupLayout,
     records_buffer: wgpu::Buffer,
+    /// The batch's brush references, evicted slots and baked bricks, each
+    /// grown to the most a batch had.
+    refs_buffer: wgpu::Buffer,
+    evictions_buffer: wgpu::Buffer,
+    baked_refs_buffer: wgpu::Buffer,
     /// The free leaf pages (a stack, `leaf_alloc` its count) and each
     /// slot's pages.
     free_pages: wgpu::Buffer,
@@ -2639,6 +2659,9 @@ impl ChunkWorld {
             record_at: FxHashMap::default(),
             records_layout,
             records_buffer: buffer("chunk records", (16 + 256 * RECORD_BYTES) as u64, s),
+            refs_buffer: buffer("chunk brush refs", 4096, s),
+            evictions_buffer: buffer("chunk evictions", 4096, s),
+            baked_refs_buffer: buffer("chunk baked refs", 4096, s),
             free_pages: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk free pages"),
                 contents: bytemuck::cast_slice(
@@ -2972,14 +2995,7 @@ impl ChunkWorld {
         }
     }
 
-    fn gen_group(
-        &self,
-        vol: &volumes::Volume,
-        brush_refs: &wgpu::Buffer,
-        evictions: &wgpu::Buffer,
-        baked_refs: &wgpu::Buffer,
-        baked_cells: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
+    fn gen_group(&self, vol: &volumes::Volume) -> wgpu::BindGroup {
         self.gpu_cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -3005,7 +3021,7 @@ impl ChunkWorld {
                     entry(5, &self.chunk_jobs),
                     entry(6, &self.column_masks),
                     entry(7, &vol.brushes),
-                    entry(8, brush_refs),
+                    entry(8, &self.refs_buffer),
                     entry(9, &self.chunk_meta),
                     entry(10, &self.mids),
                     entry(11, &self.mid_leaves),
@@ -3017,10 +3033,10 @@ impl ChunkWorld {
                     entry(17, &self.mid_materials),
                     entry(19, &self.job_results),
                     entry(20, &self.free_pages),
-                    entry(21, evictions),
+                    entry(21, &self.evictions_buffer),
                     entry(24, &self.leaf_pages),
-                    entry(22, baked_refs),
-                    entry(23, baked_cells),
+                    entry(22, &self.baked_refs_buffer),
+                    entry(23, &vol.brick_cache.buffer),
                     entry(28, &self.cell_materials),
                     entry(29, &self.detail_pages),
                     entry(30, &self.detail_cells),
@@ -4250,38 +4266,22 @@ impl ChunkWorld {
         // GPU: blocks of evicted chunks back to their free lists, then the
         // tiles' columns, the chunks' columns and trees.
         let buffers_scope = helio_core::CpuScope::new("VoxelChunks: generate: job buffers");
-        let refs_buffer = self.gpu_cache.buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("chunk brush refs"),
-                contents: bytemuck::cast_slice(if refs.is_empty() { &[0u32][..] } else { &refs }),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
-        let evictions_buffer = self.gpu_cache.buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("chunk evictions"),
-                contents: bytemuck::cast_slice(if evictions.is_empty() {
-                    &[u32::MAX][..]
-                } else {
-                    &evictions
-                }),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
-        let baked_refs_buffer = self.gpu_cache.buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("chunk baked refs"),
-                contents: bytemuck::cast_slice(if baked_refs.is_empty() {
-                    &[u32::MAX][..]
-                } else {
-                    &baked_refs
-                }),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
+        // Kept buffers, so that the generation's bind group is the last
+        // frame's. The eviction's groups are whole: what is past the last
+        // slot names none.
+        let mut evicted = evictions.clone();
+        evicted.resize(evicted.len().next_multiple_of(EVICT_GROUP), u32::MAX);
+        for (buffer, label, words) in [
+            (&mut self.refs_buffer, "chunk brush refs", &refs),
+            (&mut self.evictions_buffer, "chunk evictions", &evicted),
+            (&mut self.baked_refs_buffer, "chunk baked refs", &baked_refs),
+        ] {
+            if !words.is_empty() {
+                make_room(&self.device, buffer, label, words.len() as u64 * 4);
+                self.uploads
+                    .write(encoder, buffer, 0, bytemuck::cast_slice(words));
+            }
+        }
         drop(buffers_scope);
         {
             helio_core::cpu_scope!("VoxelChunks: generate: brick cache upload");
@@ -4292,13 +4292,7 @@ impl ChunkWorld {
             vol.regions.flush(&self.queue);
             vol.regions.send_asks();
         }
-        let group = self.gen_group(
-            &vol,
-            &refs_buffer,
-            &evictions_buffer,
-            &baked_refs_buffer,
-            &vol.brick_cache.buffer,
-        );
+        let group = self.gen_group(&vol);
         if !tile_jobs.is_empty() {
             self.uploads.write(
                 encoder,
@@ -4398,9 +4392,9 @@ impl ChunkWorld {
                 timestamp_writes: stamp(Some(0), 8),
             });
             pass.set_bind_group(0, &group, &[]);
-            if !evictions.is_empty() {
+            if !evicted.is_empty() {
                 pass.set_pipeline(&gen.evict);
-                pass.dispatch_workgroups((evictions.len() as u32).div_ceil(64), 1, 1);
+                pass.dispatch_workgroups((evicted.len() / EVICT_GROUP) as u32, 1, 1);
             }
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_nodes);
@@ -4734,14 +4728,12 @@ impl ChunkWorld {
         let changes = self.drawn_set.take_changes();
         if !changes.is_empty() {
             let bytes = 16 + std::mem::size_of_val(&changes[..]) as u64;
-            if bytes > self.table_changes.size() {
-                self.table_changes = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("chunk table changes"),
-                    size: bytes.next_power_of_two(),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            }
+            make_room(
+                &self.device,
+                &mut self.table_changes,
+                "chunk table changes",
+                bytes,
+            );
             let head = [(changes.len() / 3) as i32, 0, 0, 0];
             self.uploads
                 .write(encoder, &self.table_changes, 0, bytemuck::cast_slice(&head));
@@ -4821,14 +4813,12 @@ impl ChunkWorld {
         }
         let count = self.records.len();
         let bytes = 16 + (count * RECORD_BYTES) as u64;
-        if bytes > self.records_buffer.size() {
-            self.records_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk records"),
-                size: bytes.next_power_of_two(),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
+        make_room(
+            &self.device,
+            &mut self.records_buffer,
+            "chunk records",
+            bytes,
+        );
         let head = [count as i32, 0, 0, 0];
         self.uploads.write(
             encoder,
