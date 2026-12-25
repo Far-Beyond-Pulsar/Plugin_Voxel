@@ -1,3 +1,15 @@
 # voxel plugin, level editor UI - lol
 
 LevelEditor.Undo.Sculpt: "SQUISH"
+
+# Property categories (keyed by the English text)
+"Caves": "Cavez"
+"Cliffs": "Cliffz"
+"Climate": "Climet"
+"Editing": "Editin"
+"Environment": "Enviromint"
+"Features": "Featurz"
+"Generation": "Makin Stuffz"
+"Materials": "Materialz"
+"Terrain": "Terrain"
+"World": "Wurld"

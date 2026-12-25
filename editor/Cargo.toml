@@ -9,6 +9,7 @@ license = "MPL-2.0"
 name = "voxel_editor"
 
 [dependencies]
+pulsar_plugins = { workspace = true }
 voxel_component = { workspace = true }
 helio-pass-voxel-planet = { workspace = true }
 # The worlds picked.
