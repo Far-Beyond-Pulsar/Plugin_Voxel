@@ -82,6 +82,8 @@ pub fn tracer() -> Tracer {
         supported: Arc::new(draws_terrain),
         trace: add(false),
         surface: add(true),
+        // Its walls stop every nearest-hit ray that meets them.
+        way: helio_frame_api::rays::stream::no_way(),
     }
 }
 

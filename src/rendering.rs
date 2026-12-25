@@ -40,7 +40,6 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         publish: voxel_component::runtime::publish_payload,
         settling: voxel_component::runtime::settling,
         // Its sun samples rotate over blocks of pixels for TSR to integrate.
-        temporal: true,
     });
 
     // The rocks of asteroid fields and what fell off terrains, for the pass
