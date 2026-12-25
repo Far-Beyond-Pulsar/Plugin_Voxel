@@ -71,6 +71,12 @@ pub const RELEASE_FRAMES: u64 = 300;
 /// some frames, not in one.
 const MAX_RELEASE: usize = 4096;
 
+/// Nodes a plan refines at most, and those it coarsens: what one frame draws
+/// anew. A fast flight coarsens tens of thousands at once; the footprints
+/// past this keep what they are drawn as until the next plans. Each way has
+/// its own, so ground that coarsens behind the eye holds none back in view.
+const MAX_SWITCHES: usize = 2048;
+
 /// Requests a plan lists at most (more than a frame generates).
 pub const MAX_REQUESTS: usize = 4096;
 
@@ -227,6 +233,9 @@ pub struct Plan {
     pub requests: Vec<NodeKey>,
     /// Nodes waiting to be generated in all.
     pub waiting: usize,
+    /// Footprints that would be refined or coarsened now wait for the next
+    /// plan (`MAX_SWITCHES`).
+    pub held_back: bool,
     /// Footprints the plan visited.
     pub visits: usize,
     /// Drawn footprints in view whose cells project larger than wanted, as
@@ -236,6 +245,21 @@ pub struct Plan {
     /// the finest level), and that footprint.
     pub worst_px: f64,
     pub worst: Option<Footprint>,
+}
+
+/// How many nodes the plans of a job may still change in the cut, each way
+/// (`MAX_SWITCHES`).
+#[derive(Clone, Copy, Debug)]
+struct Switches {
+    refined: usize,
+    coarsened: usize,
+}
+
+impl Switches {
+    const JOB: Self = Self {
+        refined: MAX_SWITCHES,
+        coarsened: MAX_SWITCHES,
+    };
 }
 
 /// A plan's eyes, view and lists, for its visits.
@@ -248,6 +272,10 @@ struct Visit<'a> {
     guarded: f64,
     frame: u64,
     scale: &'a mut Scale,
+    /// What the plan may still change in the cut, and whether it would have
+    /// changed more.
+    switches: &'a mut Switches,
+    held_back: bool,
     /// Nodes to generate, by how much.
     wanted: Vec<(f64, NodeKey)>,
     visits: usize,
@@ -624,7 +652,8 @@ impl Planner {
 
     /// Plan for an eye at `eye` moving at `velocity`: walk the cut from the
     /// roots, refining and coarsening it. `scale`: the budget's, for this
-    /// plan, and what it wants for the next's.
+    /// plan, and what it wants for the next's. `switches`: what the job's
+    /// plans may still change in the cut.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &mut self,
@@ -634,6 +663,7 @@ impl Planner {
         view: Option<View>,
         frame: u64,
         scale: &mut Scale,
+        switches: &mut Switches,
     ) -> Plan {
         let guarded = view.map_or(-1.0, |v| {
             (v.cos_half.clamp(-1.0, 1.0).acos() + VIEW_GUARD)
@@ -650,6 +680,8 @@ impl Planner {
             guarded,
             frame,
             scale,
+            switches,
+            held_back: false,
             wanted: Vec::new(),
             visits: 0,
             shown: 0,
@@ -663,6 +695,7 @@ impl Planner {
         }
         let mut plan = Plan {
             waiting: v.wanted.len(),
+            held_back: v.held_back,
             visits: v.visits,
             coarse_share: v.coarse as f64 / v.shown.max(1) as f64,
             worst_px: v.worst.map_or(0.0, |w| w.0),
@@ -702,12 +735,33 @@ impl Planner {
         }
         let whole = self.branches[i as usize].layers.iter().all(Layer::shows);
         let ready = refine && self.children(i).all(|c| self.ready(i, c));
-        if refine && !ready {
+        // A footprint that would change more nodes than the plan may stays as
+        // it is drawn. One that stays open has its children looked at, so a
+        // large coarsening goes on from below, a part a plan.
+        let held_back = if ready && !open {
+            let left = &mut v.switches.refined;
+            let held_back = *left == 0;
+            *left = left.saturating_sub(self.children_nodes(i));
+            held_back
+        } else if open && !ready && whole {
+            let left = &mut v.switches.coarsened;
+            // (And its own, drawn in their place.)
+            let drawn = self.drawn_under(i, *left) + self.branches[i as usize].layers.len();
+            let held_back = drawn > *left;
+            if !held_back {
+                *left -= drawn;
+            }
+            held_back
+        } else {
+            false
+        };
+        v.held_back |= held_back;
+        if refine && (!ready || held_back) {
             self.request_children(i, error, v);
         }
         let stays = open && !whole;
         let b = &mut self.branches[i as usize];
-        b.open = ready || stays;
+        b.open = if held_back { open } else { ready || stays };
         let waits = if b.open {
             // What its nodes were before an edit split them, their children
             // are until their chunks come.
@@ -806,6 +860,30 @@ impl Planner {
                         p.cz == l.cz >> 1 && matches!(p.drawn, Some(Kind::Solid | Kind::Empty))
                     })
             })
+    }
+
+    /// How many nodes are drawn under branch `i`, counted until they are more
+    /// than `most`.
+    fn drawn_under(&self, i: u32, most: usize) -> usize {
+        let mut drawn = 0;
+        for c in self.children(i) {
+            let b = &self.branches[c as usize];
+            drawn += b.layers.iter().filter(|l| l.drawn.is_some()).count();
+            if b.open && drawn <= most {
+                drawn += self.drawn_under(c, most - drawn);
+            }
+            if drawn > most {
+                break;
+            }
+        }
+        drawn
+    }
+
+    /// Nodes of branch `i`'s children in all.
+    fn children_nodes(&self, i: u32) -> usize {
+        self.children(i)
+            .map(|c| self.branches[c as usize].layers.len())
+            .sum()
     }
 
     /// Chunks branch `i`'s children take in all.
@@ -1144,7 +1222,8 @@ pub struct Plans {
     pub frame: u64,
     pub ms: f64,
     /// How many times `lod_pixels` the budget lets cells cover ([`Scale`]),
-    /// and whether the next plan's is the same.
+    /// and whether the next plan for the same eyes would be the same (the
+    /// scale is, and nothing was held back).
     pub scale: f64,
     pub steady: bool,
 }
@@ -1259,6 +1338,7 @@ impl Worker {
                     }
                     let started = std::time::Instant::now();
                     let mut volumes = Vec::with_capacity(job.volumes.len());
+                    let mut switches = Switches::JOB;
                     for v in job.volumes {
                         let Some(p) = planning.get_mut(&v.volume) else {
                             continue;
@@ -1269,9 +1349,15 @@ impl Worker {
                         for event in v.events {
                             p.planner.apply(event);
                         }
-                        let plan = p
-                            .planner
-                            .plan(&p.grid, v.eye, v.velocity, v.view, job.frame, &mut scale);
+                        let plan = p.planner.plan(
+                            &p.grid,
+                            v.eye,
+                            v.velocity,
+                            v.view,
+                            job.frame,
+                            &mut scale,
+                            &mut switches,
+                        );
                         volumes.push(Planned {
                             volume: v.volume,
                             plan,
@@ -1286,13 +1372,14 @@ impl Worker {
                     let made_at = scale.value;
                     scale.settle(job.budget);
                     fit(&mut planning, &mut volumes, job.budget, job.frame);
+                    let held_back = volumes.iter().any(|v: &Planned| v.plan.held_back);
                     let plans = Plans {
                         volumes,
                         events_seen: job.events_seen,
                         frame: job.frame,
                         ms: started.elapsed().as_secs_f64() * 1e3,
                         scale: made_at,
-                        steady: scale.value == made_at,
+                        steady: scale.value == made_at && !held_back,
                     };
                     if outbox.send(plans).is_err() {
                         break;
@@ -1592,9 +1679,10 @@ mod tests {
             let grid = self.grid;
             let (frame, budget) = (self.frame, self.budget);
             let mut scale = self.scale.clone();
-            let plan = self
-                .planner()
-                .plan(&grid, eye, velocity, view, frame, &mut scale);
+            let mut switches = Switches::JOB;
+            let plan =
+                self.planner()
+                    .plan(&grid, eye, velocity, view, frame, &mut scale, &mut switches);
             scale.settle(budget);
             self.scale = scale;
             let mut volumes = [Planned {
@@ -1638,7 +1726,7 @@ mod tests {
             for _ in 0..2000 {
                 let before = self.scale.value;
                 let plan = self.step(eye, DVec3::ZERO, view);
-                if plan.requests.is_empty() && self.scale.value == before {
+                if plan.requests.is_empty() && !plan.held_back && self.scale.value == before {
                     return plan;
                 }
             }
@@ -1725,6 +1813,7 @@ mod tests {
         sim.assert_covers_once();
         let near = sim.resident.len();
         sim.pace = usize::MAX;
+        while sim.step(up, DVec3::ZERO, None).held_back {}
         for _ in 0..RELEASE_FRAMES + 10 {
             sim.step(up, DVec3::ZERO, None);
         }
@@ -1733,6 +1822,40 @@ mod tests {
             "{} of {near}",
             sim.resident.len()
         );
+    }
+
+    /// An eye that jumps from the ground to orbit and back changes the cut a
+    /// part a plan, the ground drawn once all the while, and ends as fine as
+    /// wanted and no finer.
+    #[test]
+    fn a_large_switch_goes_over_some_plans() {
+        let mut sim = Sim::new();
+        let near = sim.at(0.0, 0.0, 150.0);
+        sim.settle(near, None);
+        let fine = sim.drawn.len();
+        let high = near.normalize() * (sim.grid.radius() + 400_000.0);
+        for eye in [high, near] {
+            let (mut plans, mut most) = (0, 0);
+            let settled = loop {
+                let plan = sim.step(eye, DVec3::ZERO, None);
+                sim.assert_covers_once();
+                most = most.max(plan.added.len() + plan.removed.len());
+                plans += 1;
+                assert!(plans < 200, "does not end");
+                if !plan.held_back && plan.requests.is_empty() {
+                    break plan;
+                }
+            };
+            let drawn = sim.drawn.len();
+            assert!(settled.worst_px <= 1.0, "{}", settled.worst_px);
+            if eye == high {
+                assert!(drawn * 2 < fine, "{drawn} of {fine}");
+            } else {
+                assert!(drawn.abs_diff(fine) * 50 < fine, "{drawn}, not {fine}");
+            }
+            assert!(most <= 2 * MAX_SWITCHES + MAX_SWITCHES / 8, "{most}");
+            assert!(plans > 2, "{plans} plans: nothing to spread");
+        }
     }
 
     /// The chunks never pass the budget, whatever is asked (`step` checks
@@ -1951,6 +2074,7 @@ mod tests {
                     Some(view),
                     frame,
                     &mut scale,
+                    &mut { Switches::JOB },
                 );
                 ms.push(started.elapsed().as_secs_f64() * 1e3);
                 for k in &plan.removed {

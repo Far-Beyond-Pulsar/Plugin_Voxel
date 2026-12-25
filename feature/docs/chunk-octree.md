@@ -231,6 +231,11 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
   rises at once and falls 2% a plan. Requests past the budget are not made,
   so the pools never overflow while the scale moves.
+- **A large switch goes over some plans.** A plan refines `MAX_SWITCHES`
+  (2048) nodes and coarsens as many, at most; footprints past that stay as
+  they are drawn. A fast climb coarsens tens of thousands: drawn anew in one
+  frame they cost its CPU 2 microseconds each. What stays open has its
+  children looked at, so a large coarsening goes on from below.
 - **A footprint switches as one.** All its nodes change level together: a
   coarse cell's ground, rounded, may lie in the node above or below.
 - **Readiness.** A footprint is drawn as its children once every Mixed
