@@ -17,6 +17,12 @@ requires = [
   { id = "pulsar.materials.api", optional = true },
   # The shore fields its terrain is shaded wet by.
   { id = "pulsar.water.api", optional = true },
+  { id = "pulsar.sky.classes", optional = true },
+  { id = "pulsar.foliage.classes", optional = true },
+  { id = "pulsar.fog.classes", optional = true },
+  { id = "pulsar.lights.classes", optional = true },
+  { id = "pulsar.post.classes", optional = true },
+  { id = "pulsar.water.classes", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it
