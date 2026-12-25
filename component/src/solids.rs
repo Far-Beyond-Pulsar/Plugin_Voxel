@@ -12,7 +12,7 @@
 //! terrain's own frame, so one that moves keeps them.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::{DVec3, Vec3};
 use helio_voxel_world::queries::{changed_places, BrickKey, Resident, WorldQueries, QUERY_BRICK};
@@ -433,9 +433,6 @@ fn brick_bounds(grid: &Grid, key: BrickKey) -> Region {
     Region { min, max }
 }
 
-/// Shows no world: a terrain that has no runtime yet.
-static UNKNOWN: LazyLock<Arc<TerrainSolids>> = LazyLock::new(Arc::default);
-
 /// Where the ground of a terrain that has no world yet will be.
 fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Region {
     match crate::world::owner_transform(world, entity) {
@@ -474,7 +471,11 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
                 runtime.solids().clone()
             }
             // Its runtime comes with the scene's next step.
-            None if crate::world::is_generated(terrain) => UNKNOWN.clone(),
+            None if crate::world::is_generated(terrain) => {
+                let solids = TerrainSolids::default();
+                solids.expect(coming(world, entity, terrain));
+                Arc::new(solids)
+            }
             None => continue,
         };
         out.push(PlacedSource {
@@ -494,6 +495,7 @@ mod tests {
     use glam::DQuat;
     use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
     use helio_voxel_world::PlanetRecipe;
+    use pulsar_scene_model::attachments::ComponentOwner;
     use pulsar_solids::round::OnFace;
 
     fn planet() -> Planet {
@@ -535,6 +537,22 @@ mod tests {
         let planet = Arc::new(planet());
         solids.show(&planet, VolumeTransform::IDENTITY, None);
         assert!(solids.coming().is_none() && solids.frame().is_some());
+    }
+
+    /// Before its first step too: a lake on it would be laid flat.
+    #[test]
+    fn a_terrain_with_no_runtime_is_coming() {
+        let mut world = World::new();
+        let planet = world.spawn();
+        let terrain = VoxelTerrainComponent::planet(1200.0);
+        world.spawn_bundle((terrain, ComponentOwner::new(planet, true)));
+        let mut found = Vec::new();
+        sources(&world, &mut found);
+        let [source] = found.as_slice() else {
+            panic!("{} sources", found.len())
+        };
+        let place = source.source.coming().expect("on its way");
+        assert!(place.holds(&Region::around(DVec3::X * 1200.0, DVec3::ONE)));
     }
 
     /// Around a planet's top, columns are open above the ground its own
