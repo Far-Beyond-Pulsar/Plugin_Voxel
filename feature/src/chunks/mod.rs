@@ -4268,6 +4268,7 @@ impl ChunkWorld {
         {
             helio_core::cpu_scope!("VoxelChunks: generate: regions flush");
             vol.regions.flush(&self.queue);
+            vol.regions.send_asks();
         }
         let group = self.gen_group(
             &vol,
@@ -7583,6 +7584,8 @@ impl ChunkWorld {
             })
             .collect();
         if waiting {
+            // No plan may be asking: nothing else sends these.
+            vol.regions.send_asks();
             return false;
         }
         if places.is_empty() || queries_in_all == 0 {
