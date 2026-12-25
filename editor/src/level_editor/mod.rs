@@ -135,8 +135,8 @@ pub fn terrain_hit(world: &World, object: Entity, ray: &PickRay) -> Option<RayTe
     })))
 }
 
-/// Frames an object's first enabled voxel terrain over its ground (`None`
-/// when the object holds none).
+/// Frames an object's first enabled voxel terrain over its ground, by day for
+/// an eye that comes from elsewhere (`None` when the object holds none).
 pub fn frame_terrain(
     world: &World,
     object: Entity,
@@ -152,10 +152,11 @@ pub fn frame_terrain(
         Ok(t) => t,
         Err(error) => return Some(Err(error)),
     };
+    let sun = voxel_component::runtime::scene_sun(world).map(|sun| sun.as_dvec3().normalize());
     Some(
         voxel_component::world::terrain_world(world, terrain)
             .map(|planet| {
-                voxel_component::world::frame_view_in(&planet, transform, eye, forward, 30.0)
+                voxel_component::world::frame_view_in(&planet, transform, eye, forward, 30.0, sun)
             })
             .map_err(|error| error.to_string()),
     )
