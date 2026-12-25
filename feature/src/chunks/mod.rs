@@ -5115,9 +5115,9 @@ impl ChunkWorld {
     }
 
     /// Whether the residency has settled ([`Self::residency_settled`]) and
-    /// the sun's occlusion pages with it: none asked for and missing, none
-    /// whose terrain changed, none traced through a coarser cut still to
-    /// trace again (or the atlas is full, or [`PAGES_SETTLE_FRAMES`] went by
+    /// the sun's occlusion pages with it: none asked for left to trace
+    /// (missing, over changed terrain, or traced through a coarser cut;
+    /// [`SunPageStats::left`]) after the last frame's (or the atlas is full, or [`PAGES_SETTLE_FRAMES`] went by
     /// since the residency settled: what it cannot finish never holds a
     /// host's wait). Shots and tests that wait for this see converged
     /// shadows.
@@ -5125,12 +5125,11 @@ impl ChunkWorld {
         self.drawable
             && self.residency_settled()
             && self.sun_occlusion.as_ref().is_none_or(|o| {
-                let s = o.pages.stats;
                 // The stats of a plan made for the settled residency (the
                 // planner runs a frame or more behind): an earlier plan's
                 // have not queued the coarse pages a settled cut retraces.
-                (o.pages.stats_current() && s.missing == 0 && s.stale == 0 && s.coarse == 0)
-                    || s.out_of_pages
+                (o.pages.stats_current() && o.pages.stats.left == 0)
+                    || o.pages.stats.out_of_pages
                     || o.settled_since
                         .is_some_and(|f| o.drawn_frame + 1 >= f + PAGES_SETTLE_FRAMES)
             })

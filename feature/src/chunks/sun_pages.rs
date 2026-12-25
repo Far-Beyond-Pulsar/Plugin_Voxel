@@ -419,6 +419,11 @@ pub struct SunPageStats {
     pub coarse: usize,
     pub prefetch: usize,
     pub traced: usize,
+    /// Pages asked for (missing, stale or coarse) that the plan leaves to
+    /// later frames. What it traces is done in the frame that takes it,
+    /// before the frame draws: a page one of a still view's random sun rays
+    /// asks for, once in many frames, leaves nothing to wait for.
+    pub left: usize,
     pub views: usize,
     pub epochs: usize,
     pub out_of_pages: bool,
@@ -1106,6 +1111,7 @@ impl SunPages {
             }
         }
         stats.traced = views.iter().map(|v| v.pages.len()).sum();
+        stats.left = self.epochs[0].todo.len();
         stats.views = views.len();
         stats.resident = self.epochs.iter().map(|e| e.resident.len()).sum();
         self.stats = stats;
@@ -1576,6 +1582,27 @@ mod tests {
         assert_eq!(views[0].level, 3);
         let eye_page = asking.eye_pages[3];
         assert_eq!(views[0].pages[0].0.page, [eye_page[0] + 10, eye_page[1]]);
+        // The frame that takes the plan traces the page: none is left.
+        assert_eq!((pages.stats.missing, pages.stats.left), (1, 0));
+        // More pages than a frame traces: left until the last are.
+        frame += 1;
+        let row = 3 * (WINDOW * WINDOW) as usize / 32;
+        words[row..row + 8].fill(u32::MAX);
+        pages.asked(&Asking { frame, ..asking }, &words);
+        let mut waited = 0;
+        loop {
+            pages.begin(frame, eye, sun, 0);
+            pages.plan(frame, true);
+            let stats = pages.stats;
+            assert!(stats.missing <= stats.left + stats.traced, "{stats:?}");
+            if stats.left == 0 {
+                break;
+            }
+            waited += 1;
+            frame += 1;
+            assert!(waited < 30, "{stats:?}");
+        }
+        assert!(waited > 1, "{waited} frames for 256 pages");
     }
 
     #[test]
