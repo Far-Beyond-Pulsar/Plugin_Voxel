@@ -13,7 +13,7 @@
 //! ([`EyeAnswer::waiting`]), for a worker to ask with [`Made::Wait`].
 
 use crate::grid::Cell;
-use crate::planet::{Matter, Planet};
+use crate::planet::{cached, Matter, Planet};
 use glam::DVec3;
 
 /// Whether a question may make the ground it needs.
@@ -35,6 +35,37 @@ pub struct EyeAnswer {
 
 /// The share of a distance its answer may be off by.
 const SHARE: f64 = 1.0 / 16.0;
+
+/// The generated ground's distances measured last, a few eyes' worth. An eye
+/// that moved a metre has a metre less air at the least, so until it moved
+/// [`SHARE`] of the air measured around it, no ground is read again: far over
+/// the ground that is hundreds of columns a question.
+#[derive(Debug, Default)]
+pub(crate) struct ClearAir {
+    /// Where, and how far the ground was from there.
+    measured: [Option<(DVec3, f64)>; 4],
+    /// The entry the next one replaces.
+    next: usize,
+}
+
+impl ClearAir {
+    /// The air around `eye` at the least, where one measured is near enough.
+    fn around(&self, eye: DVec3) -> Option<f64> {
+        self.measured
+            .iter()
+            .flatten()
+            .filter_map(|&(at, metres)| {
+                let moved = at.distance(eye);
+                (moved <= metres * SHARE).then_some(metres - moved)
+            })
+            .reduce(f64::max)
+    }
+
+    fn put(&mut self, eye: DVec3, metres: f64) {
+        self.measured[self.next] = Some((eye, metres));
+        self.next = (self.next + 1) % self.measured.len();
+    }
+}
 
 impl Planet {
     /// The level to read ground for an answer off by `error` metres at most.
@@ -121,6 +152,30 @@ impl Planet {
             };
         }
         let (cell, _) = self.grid().locate(eye);
+        let ground = cached(&self.clear).around(eye);
+        let ground = match ground {
+            Some(metres) => EyeAnswer {
+                metres,
+                waiting: false,
+            },
+            None => {
+                let measured = self.ground_clearance(eye, cell, made);
+                if !measured.waiting {
+                    cached(&self.clear).put(eye, measured.metres);
+                }
+                measured
+            }
+        };
+        // Additions stand above the generated ground: a near plane a quarter
+        // of the height over it clipped a wall built beside the eye.
+        EyeAnswer {
+            metres: self.addition_clearance(eye, cell, ground.metres),
+            ..ground
+        }
+    }
+
+    /// [`Self::eye_clearance`] of the generated ground alone, measured.
+    fn ground_clearance(&self, eye: DVec3, cell: Cell, made: Made) -> EyeAnswer {
         let voxel = self.grid().voxel_size();
         let over = f64::from(self.features_above()) * voxel + self.overhang_height();
         let mut level = self.level_within(f64::INFINITY);
@@ -138,13 +193,7 @@ impl Planet {
             }
             level = finer;
         };
-        let beside = self.ground_beside(eye, ground, over, made);
-        // Additions stand above the generated ground: a near plane a quarter
-        // of the height over it clipped a wall built beside the eye.
-        EyeAnswer {
-            metres: self.addition_clearance(eye, cell, beside.metres),
-            ..beside
-        }
+        self.ground_beside(eye, ground, over, made)
     }
 
     /// `under`, or less where the ground around `eye` comes nearer than the
@@ -226,6 +275,34 @@ mod tests {
         assert!(clear.metres <= air.metres, "{clear:?} over {air:?}");
         assert_eq!(planet.eye_height(eye, Matter::Ground, Made::Now), height);
         assert_eq!(planet.eye_clearance(eye, Made::Now), air);
+    }
+
+    /// A flying eye's questions read the ground now and then, not each time,
+    /// and answer no more air than is there: as a fresh world measures it, or
+    /// a sixteenth less.
+    #[test]
+    fn a_flight_s_questions_share_the_air_measured() {
+        let planet = earth();
+        let up = DVec3::new(0.3, 0.8, -0.5).normalize();
+        let along = up.any_orthonormal_vector();
+        let start = planet.surface_point_of(up, 460.0, Matter::Ground);
+        let mut measured = 0;
+        for n in 0..300 {
+            let eye = start + along * (f64::from(n) * 0.4);
+            let before = cached(&planet.clear).next;
+            let air = planet.eye_clearance(eye, Made::Wait).metres;
+            measured += i32::from(cached(&planet.clear).next != before);
+            if n % 25 == 0 {
+                let fresh = planet.ground_clearance(eye, planet.grid().locate(eye).0, Made::Wait);
+                // The ground sampled from two places differs by its samples.
+                let off = 3.0 * SHARE * fresh.metres;
+                assert!(
+                    (air - fresh.metres).abs() <= off,
+                    "{air} m of air, measured {fresh:?} {n} steps on"
+                );
+            }
+        }
+        assert!((1..=20).contains(&measured), "measured {measured} times");
     }
 
     /// Far over the ground the height is off by a sixteenth at most, and the

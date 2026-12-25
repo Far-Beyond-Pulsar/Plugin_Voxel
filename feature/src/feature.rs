@@ -93,7 +93,6 @@ impl Feature for VoxelFeature {
     }
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
-        registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mats::MATERIALS);
         registrar.ray_tracer(tracer());
         registrar.ray_tracer(crate::bodies::tracer());

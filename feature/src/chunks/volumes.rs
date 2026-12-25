@@ -1221,7 +1221,7 @@ impl ChunkWorld {
         // Its planner from the next update (with that update's settings).
         self.unplanned.push(index16);
         self.motion_version += 1;
-        self.drawn_set.set_top_level(index16, grid.levels() - 1);
+        self.drawn_set.set_volume(index16, grid);
         self.volumes[index] = Some(Volume {
             tag,
             index: index16,

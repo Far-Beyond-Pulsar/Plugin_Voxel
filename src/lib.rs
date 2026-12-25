@@ -48,6 +48,9 @@ pub mod editor;
 /// Everything the plugin registers (runtime always, editor with the `editor`
 /// feature), through the builder the kernel hands the plugin's root.
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // The property categories, translated where shown.
+    #[cfg(feature = "editor")]
+    voxel_editor::register_translations(p);
     // The icon the editor shows beside this plugin (Extensions window).
     #[cfg(feature = "editor")]
     p.add(pulsar_plugins::PluginIcon {

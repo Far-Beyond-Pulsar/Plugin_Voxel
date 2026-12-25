@@ -44,6 +44,10 @@ struct DrawParams {
     // is solid (a plane: the eye's height over it); z: a plane's eye height
     // over its band's bottom, under which nothing is its world's.
     ceiling: vec4<f32>,
+    // How high the drawn cells stand (m over the eye, along its up) within
+    // FIRST_TOP base cells of the eye's vertical, within twice that and so
+    // on, twelve rings, the last without an end (`tops.rs`).
+    tops: array<vec4<f32>, 3>,
     // The planet's radius and voxel (m); by how many of its cells a ray's way
     // across a base chunk bends from a line in them (`walk_pieces`); the
     // angle of a base cell.
@@ -863,6 +867,48 @@ fn walk_pieces(level: i32) -> u32 {
     return u32(clamp(ceil(sqrt(50.0 * params.planet.z * f32(1u << u32(level)))), 1.0, 32.0));
 }
 
+// From where on the ray org + t dir meets nothing more: over the volume's
+// ceiling and rising (the squared radius q0 + 2 b t + t^2 only grows once
+// b + t > 0; a plane's height q0 + b t once b > 0), or over everything drawn
+// about it (`params.tops`): rising, its way out from the eye's vertical is
+// less than what it was at org and as much again as it went across, so in
+// each ring it can meet what stands there only until it leaves the ring or
+// is over the ring's top, whichever is first, and in no ring past the last
+// it left lower than its top.
+fn clear_from(org: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let never = 3.0e38;
+    var from_ceiling = never;
+    if PLANE_WORLD {
+        if dir.y > 0.0 { from_ceiling = max(-(params.ceiling.x + org.y) / dir.y, 0.0); }
+    } else {
+        let q0 = params.ceiling.x + 2.0 * params.up.w * dot(params.up.xyz, org) + dot(org, org);
+        let b = params.up.w * dot(params.up.xyz, dir) + dot(org, dir);
+        let root = sqrt(max(b * b - q0, 0.0));
+        from_ceiling = max(select(root - b, -q0 / max(b + root, 1e-30), b > 0.0), 0.0);
+    }
+    let rise = dot(params.up.xyz, dir);
+    if rise <= 1e-6 { return from_ceiling; }
+    let height = dot(params.up.xyz, org);
+    let away = length(org - params.up.xyz * height);
+    let across = max(length(dir - params.up.xyz * rise), 1e-6);
+    let first = FIRST_TOP * params.planet.y;
+    var clear = 0.0;
+    var into = 0.0;
+    // (Past the ceiling no ring counts: the last's top is a coarse box's.)
+    for (var n = 0u; n < 3u && into < from_ceiling; n++) {
+        let radii = first * exp2(f32(4u * n)) * vec4<f32>(1.0, 2.0, 4.0, 8.0);
+        var out = max((radii - away) / across, vec4<f32>(0.0));
+        if n == 2u { out.w = never; }
+        let over = (params.tops[n] - height) / rise;
+        let entered = vec4<f32>(into, out.xyz);
+        let needed = (over > entered) & (entered < vec4<f32>(from_ceiling));
+        let until = select(vec4<f32>(0.0), min(over, out), needed);
+        clear = max(clear, max(max(until.x, until.y), max(until.z, until.w)));
+        into = out.w;
+    }
+    return min(from_ceiling, clear);
+}
+
 // The walk of ray org + t dir (org eye-relative, dir unit) from t_start to
 // t_end through the drawn cut, for a pixel of dither `r`, over at most
 // `boxes` boxes (`counted`: in the counting build's counters, as `pixel`):
@@ -873,15 +919,8 @@ fn walk_pieces(level: i32) -> u32 {
 // left when `grid_exit` says, into the cell across that side, whatever
 // `t` rounds to: the walk needs no box to agree with the next.
 fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes: u32, from_level: i32, from_slot: u32, counted: bool, pixel: vec2<u32>) -> WalkEnd {
-    // Over the ceiling and rising, a ray meets nothing more (the squared
-    // radius q0 + 2 b t + t^2 only grows once b + t > 0; a plane's height
-    // q0 + b t once b > 0): it ends there, t -1.
-    var q0 = params.ceiling.x + 2.0 * params.up.w * dot(params.up.xyz, org) + dot(org, org);
-    var b = params.up.w * dot(params.up.xyz, dir) + dot(org, dir);
-    if PLANE_WORLD {
-        q0 = params.ceiling.x + org.y;
-        b = dir.y;
-    }
+    // Past there it meets nothing more: it ends, t -1.
+    let clear = clear_from(org, dir);
     var spot = grid_spot(org, dir, t_start);
     var t = t_start;
     var level = from_level;
@@ -891,8 +930,7 @@ fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes:
     var last = pack_place(vec3<i32>(0), 2u, false);
     var chunk = 0u;
     for (; chunk < boxes; chunk++) {
-        let over = select(b + t > 0.0 && q0 + t * (2.0 * b + t) > 0.0, b > 0.0 && q0 + b * t > 0.0, PLANE_WORLD);
-        if over { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
+        if t >= clear { return WalkEnd(false, -1.0, NONE, vec3<i32>(0), 0u, 0u, 0u); }
         // Off a plane's edge: in by its side, or past it for good.
         if !spot.ok {
             let ray = grid_ray(spot.face, org, dir);
@@ -3258,6 +3296,75 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32
     return none;
 }
 
+// How far along a pixel's ray toward the sun the pages take over from its
+// walk, and how they answer it: in SUN_BANDS stretches, each four times as
+// long as the last. The sun's disc blurs what stands at `a` along the ray by
+// 2 a sine, so past the `a` where that is a texel of level SUN_BAND_LEVEL the
+// pages are as sharp as the shadow (6.7 m for the Sun), and four times
+// farther two levels coarser are. Each stretch is read down the column
+// through the ray's own point at twice its start, and only what stands
+// within the stretch counts (the last: anything past it), so rays toward
+// points of the disc spread as they do walked: a far ridge's shadow keeps
+// its penumbra. (A shadow map traced by the light's samples, as Unreal's
+// virtual shadow maps are, with one read a scale.)
+const SUN_BANDS: u32 = 4u;
+const SUN_BAND_LEVEL: u32 = 1u;
+
+// Level and start of stretch `k` (m along the ray; 0: a sun without a disc,
+// which nothing blurs).
+struct SunBand {
+    level: u32,
+    texel: f32,
+    from_t: f32,
+}
+
+fn sun_band(k: u32) -> SunBand {
+    let level = max(SUN_BAND_LEVEL, sun_occlusion_min_level()) + 2u * k;
+    let texel = sun_occlusion_frame.info.x * exp2(f32(level));
+    let sine = sun_disc_sine();
+    return SunBand(level, texel, select(0.0, 0.5 * texel / max(sine, 1e-6), sine > 1e-4));
+}
+
+// Where stretch `b` of a ray from camera-relative `p` is read: at its start
+// along the pages' sun `toward`, across from it by the ray's drift at twice
+// that.
+fn sun_band_point(p: vec3<f32>, dir: vec3<f32>, toward: vec3<f32>, b: SunBand) -> vec3<f32> {
+    return p + (2.0 * dir - toward) * b.from_t;
+}
+
+// What the pages let through of a pixel's ray from camera-relative `p` past
+// its first stretch's start, where every stretch's page is resident and its
+// ground unchanged: (share, how far it walks, blocker_dist_m); y == 0: it
+// walks all the way.
+fn banded_occlusion(ray: SceneRay, p: vec3<f32>) -> vec3<f32> {
+    let none = vec3<f32>(1.0, 0.0, 0.0);
+    if !pages_hold(ray) { return none; }
+    var share = 1.0;
+    var dist = 0.0;
+    for (var k = 0u; k < SUN_BANDS; k++) {
+        let b = sun_band(k);
+        if b.from_t <= 0.0 || b.level >= u32(sun_occlusion_frame.info.y) { return none; }
+        var read = false;
+        for (var e = 0u; e < SUN_OCCLUSION_EPOCH_COUNT; e++) {
+            if sun_occlusion_frame.epochs[e].right.w == 0.0 { continue; }
+            let at = sun_band_point(p, ray.dir, -sun_occlusion_frame.epochs[e].forward.xyz, b);
+            if !pages_answer(ray, e, b.level, at, PAGE_DRIFT * b.texel, true) { continue; }
+            let r = sun_occlusion_read_level_with_distance(at, vec3<f32>(0.0), e, b.level);
+            if r.y == 0.0 { continue; }
+            read = true;
+            if r.x < share && (k + 1u == SUN_BANDS || r.z <= 3.0 * b.from_t) {
+                share = r.x;
+                dist = b.from_t + r.z;
+            }
+            break;
+        }
+        if !read { return none; }
+    }
+    // (A read's bias hides what stands within a texel of its start.)
+    let b = sun_band(0u);
+    return vec3<f32>(share, b.from_t + b.texel, dist);
+}
+
 // What the sun's pages let through of an occlusion ray past camera-relative
 // `p`, where its walk ended short of its reach without meeting anything (it
 // ran out of boxes, `stream_boxes`, or off the cut), `along` its walked
@@ -3307,18 +3414,26 @@ fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32, receiver_n: vec3<f32>)
 
 // The pixels' rays (`SCENE_ORIGIN_SURFACE`) ask for the current epoch's
 // pages they read (`paged_occlusion`, at camera-relative `p` read `lifted`
-// up the ray, `width` the footprint `paged_occlusion` reads at), as the
-// pixels' shading does (`sun_occlusion_request`): rays as wide as a texel at least, toward the epoch's sun within its disc and its turn
+// up the ray, `width` the footprint `paged_occlusion` reads at; narrower than
+// a texel, `banded_occlusion`), as the pixels' shading does
+// (`sun_occlusion_request`): rays toward the epoch's sun within its disc and its turn
 // (PAGE_TURN), one in four a frame (a page spans many rays; the planner's
 // budget is the pages' own, 48 a frame). Rays from other surfaces (GI's
 // hits, the reference's) ask none: their footprints would churn pages for
 // what no pixel shows (0.19 ms a frame of page traces on voxel_craft).
 fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
     let finest = sun_occlusion_frame.info.x;
-    if !pages_hold(ray) || width < finest || ((index ^ params.table.w) & 3u) != 0u { return; }
+    let turn = index ^ params.table.w;
+    if !pages_hold(ray) || (turn & 3u) != 0u { return; }
     if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
     let toward = -sun_occlusion_frame.epochs[0].forward.xyz;
     if dot(ray.dir, toward) <= 0.0 || length(cross(ray.dir, toward)) > sun_disc_sine() + PAGE_TURN { return; }
+    if width < finest {
+        // A narrow one's stretches (`banded_occlusion`), one a turn.
+        let b = sun_band((turn >> 2u) % SUN_BANDS);
+        if b.from_t > 0.0 { sun_occlusion_request(sun_band_point(p, ray.dir, toward, b), b.texel); }
+        return;
+    }
     let level = max(sun_occlusion_level(0.5 * width), sun_occlusion_min_level());
     let texel = finest * exp2(f32(level));
     sun_occlusion_request(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), texel);
@@ -3367,7 +3482,9 @@ fn steps_start(s: RayStart, ray: SceneRay) -> f32 {
 // volume, and what the pages let through past that is multiplied in once a
 // ray for every volume they hold (`scene_occlusion_far`); one whose walk ends
 // short of its reach without a hit takes the pages past where it stopped
-// (`far_occlusion`), never "lit", once a ray too. A ray that names the
+// (`far_occlusion`), never "lit", once a ray too. A pixel's ray narrower than
+// the pages' texels walks its first metres and is answered by them past
+// that (`banded_occlusion`). A ray that names the
 // surface it leaves (`SCENE_ORIGIN_SURFACE`: a pixel's; or a hit of this
 // tracer's, GI's and the reference's) and is found on the terrain's own face
 // within the contract's bound (twice `scene_surface_offset`) passes the
@@ -3422,9 +3539,14 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let first = (params.volume.w & RAY_VOLUME_FIRST) != 0u;
     let paged_origin = p + page_lift + ray.dir * past;
     if pixel && first { ask_ray_pages(i, ray, paged_origin, footprint); }
-    let paged = paged_occlusion(ray, paged_origin, footprint, receiver_n);
+    // (share, how far it walks first, blocker_dist_m)
+    var paged = paged_occlusion(ray, paged_origin, footprint, receiver_n);
+    paged.y *= PAGE_WALK_TEXELS;
+    if pixel && width > 0.0 && footprint < sun_occlusion_frame.info.x {
+        paged = banded_occlusion(ray, paged_origin);
+    }
     var reach = ray.t_max;
-    if paged.y > 0.0 { reach = min(reach, past + PAGE_WALK_TEXELS * paged.y); }
+    if paged.y > 0.0 { reach = min(reach, past + paged.y); }
     let end = stream_walk(i, ray, start, reach);
     if end.hit {
         stream_hits[i] = scene_occlusion_at(row, vec3<f32>(0.0), end.end.t);
@@ -3443,7 +3565,7 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
             if far < 1.0 {
                 // True occluder distance from `sun_occlusion_read_level_with_distance`,
                 // falling back to the walked-band distance only if unavailable.
-                blocker_dist = select(max(past + PAGE_WALK_TEXELS * paged.y, 1.0), max(past + paged.z, 1.0), paged.z > 0.0);
+                blocker_dist = select(max(past + paged.y, 1.0), max(past + paged.z, 1.0), paged.z > 0.0);
             }
         } else if walks && end.end.t >= 0.0 && end.end.t < reach {
             let walked = max(end.end.t - past, 0.0);
