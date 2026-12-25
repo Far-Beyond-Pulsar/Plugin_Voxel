@@ -5146,7 +5146,7 @@ fn surface_errors(
     }
     // The share let through from behind, tinted by its colour (the frame's
     // two-sided surface: `SURFACE_FLAG_TWO_SIDED`).
-    let share = m.transmission.clamp(0.0, 1.0);
+    let share = m.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX);
     let through = s.transmission();
     if (0..3).any(|c| (through[c] - base[c] * share).abs() > 1.0 / 255.0 + base[c] * share / 256.0)
     {
