@@ -1,3 +1,15 @@
 # voxel plugin, level editor UI - hi
 
 LevelEditor.Undo.Sculpt: "तराशें"
+
+# Property categories (keyed by the English text)
+"Caves": "गुफाएँ"
+"Cliffs": "चट्टानें"
+"Climate": "जलवायु"
+"Editing": "संपादन"
+"Environment": "परिवेश"
+"Features": "भू-आकृतियाँ"
+"Generation": "निर्माण"
+"Materials": "सामग्री"
+"Terrain": "भूभाग"
+"World": "विश्व"

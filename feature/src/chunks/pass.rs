@@ -147,6 +147,25 @@ pub struct ChunkPass {
     rays: Arc<super::rays::RayLink>,
 }
 
+/// What of `generate_ms` a frame may take, for `frame_ms` (what it should
+/// last), `interval` (seconds since the last one) and the share of the ground
+/// in view still coarser than wanted.
+///
+/// Generation keeps its pace per second at any frame rate: `generate_ms` is a
+/// 60th of a second's share, scaled to the frame (a 165 Hz frame generates
+/// 0.36 of it, so a fast display does not spend half its frame generating).
+/// A frame is as long as it lasts, not as it should: at 35 frames a second on
+/// that display it is 1.7 of it. Up to twice, and up to twice that where all
+/// of the ground in view is coarse: big blocks are gone sooner for some
+/// frames a little longer.
+pub fn generation_share(frame_ms: Option<f64>, interval: Option<f64>, coarse: f64) -> f64 {
+    let seconds = match (frame_ms.map(|ms| ms / 1000.0), interval) {
+        (Some(paced), Some(measured)) => Some(paced.max(measured)),
+        (paced, measured) => paced.or(measured),
+    };
+    seconds.map_or(1.0, |s| (s * 60.0).clamp(0.25, 2.0)) * (1.0 + coarse)
+}
+
 impl ChunkPass {
     /// The most the pass's world may hold (default: [`Capacity::default`]).
     pub fn with_capacity(mut self, capacity: Capacity) -> Self {
@@ -636,15 +655,8 @@ impl ChunkPass {
         config.frame_ms = config
             .frame_ms
             .or_else(|| ctx.frame_budget_ms().map(f64::from));
-        // Generation keeps its pace per second at any frame rate:
-        // `generate_ms` is a 60th of a second's share, scaled to the frame
-        // (a 165 Hz frame generates 0.36 of it, so a fast display does not
-        // spend half its frame generating). With no pace known, the measured
-        // interval sizes it, a slow frame generating for longer, up to twice.
-        let frame_seconds = config.frame_ms.map(|ms| ms / 1000.0).or(interval);
-        config.generate_ms = config
-            .generate_ms
-            .map(|ms| ms * frame_seconds.map_or(1.0, |s| (s * 60.0).clamp(0.25, 2.0)));
+        let share = generation_share(config.frame_ms, interval, self.stats.coarse_share);
+        config.generate_ms = config.generate_ms.map(|ms| ms * share);
         // It grows into what the last measured frame left of `frame_ms` on
         // the GPU and the CPU (its own generation counted in), by half a
         // millisecond a frame at most (measurements lag), up to three times
@@ -662,6 +674,7 @@ impl ChunkPass {
             self.budget_ms = Some(budget);
             config.generate_ms = Some(budget);
         }
+        ctx.begin_gpu_scope(encoder, "VoxelChunks: generate");
         self.stats = {
             helio_core::cpu_scope!("VoxelChunks: update");
             if let Some(seconds) = interval {
@@ -676,6 +689,7 @@ impl ChunkPass {
                 &config,
             )
         };
+        ctx.end_gpu_scope(encoder, "VoxelChunks: generate");
         world.set_sky_reach(self.sky_reach);
         world.set_lighting(self.lighting);
         // The atmosphere's sun disk sizes the shadows' penumbrae.
@@ -685,7 +699,9 @@ impl ChunkPass {
         // volumetric fog): the pages its readers asked for and lack.
         {
             helio_core::cpu_scope!("VoxelChunks: sun occlusion");
+            ctx.begin_gpu_scope(encoder, "VoxelChunks: sun occlusion");
             world.draw_sun_occlusion(encoder, ctx.frame_num, trace_eye, frame.sun);
+            ctx.end_gpu_scope(encoder, "VoxelChunks: sun occlusion");
         }
         let draw_scope = helio_core::CpuScope::new("VoxelChunks: draw");
         world.draw_for_eye(
@@ -701,6 +717,7 @@ impl ChunkPass {
             Some(&depth),
             eye_index,
             camera.coordinate_space(),
+            ctx,
         );
         drop(draw_scope);
         let ground_scope = helio_core::CpuScope::new("VoxelChunks: foliage ground");
@@ -714,7 +731,11 @@ impl ChunkPass {
             if let (Some(queries), Some(planet)) = (&queries, planet) {
                 // An unanswered batch is asked again: the hits of a world
                 // that cannot draw yet are no ground's.
-                if world.probe_ground(encoder, queries, &hits, &question.tiles, planet, at) {
+                ctx.begin_gpu_scope(encoder, "VoxelChunks: foliage ground");
+                let asked =
+                    world.probe_ground(encoder, queries, &hits, &question.tiles, planet, at);
+                ctx.end_gpu_scope(encoder, "VoxelChunks: foliage ground");
+                if asked {
                     self.foliage_ground.answer(question.batch);
                 }
             }
@@ -723,7 +744,9 @@ impl ChunkPass {
         self.rays.publish(world.ray_cut_with_scene(scene_inputs));
         {
             helio_core::cpu_scope!("VoxelChunks: publish scene");
+            ctx.begin_gpu_scope(encoder, "VoxelChunks: publish");
             world.publish_scene(encoder, gbuffer, &depth, scene_inputs);
+            ctx.end_gpu_scope(encoder, "VoxelChunks: publish");
         }
         helio_core::cpu_scope!("VoxelChunks: picks");
         // Picks along rays from this camera's eye: each volume's, at the
@@ -1330,5 +1353,25 @@ mod stereo_tests {
             let jittered = Mat4::from_translation(jitter.extend(0.0)) * proj;
             assert_eq!(frustum_cos_half(jittered, jitter), still);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generation_share;
+
+    #[test]
+    fn a_slow_frame_on_a_fast_display_generates_for_as_long_as_it_lasts() {
+        let (fast, slow) = (Some(1000.0 / 165.0), Some(1.0 / 35.0));
+        // On pace: the display's frame.
+        assert!((generation_share(fast, Some(1.0 / 165.0), 0.0) - 60.0 / 165.0).abs() < 1e-9);
+        // Behind it: the frame's own length, as with no pace known.
+        let behind = generation_share(fast, slow, 0.0);
+        assert!((behind - 60.0 / 35.0).abs() < 1e-9);
+        assert_eq!(behind, generation_share(None, slow, 0.0));
+        // Back from a pause, twice at most; on coarse ground, twice that.
+        assert_eq!(generation_share(fast, Some(5.0), 0.0), 2.0);
+        assert_eq!(generation_share(fast, Some(5.0), 1.0), 4.0);
+        assert_eq!(generation_share(None, None, 0.0), 1.0);
     }
 }

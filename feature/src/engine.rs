@@ -103,7 +103,14 @@ pub(crate) fn material_table(
             base,
             emission,
         );
-        let transmission = clean(m.transmission);
+        // A leaf's transmission is a multiple of its colour, not a share of
+        // the light: keep it up to the row's bound (the frame's surface
+        // bounds the light through by energy).
+        let transmission = if m.transmission.is_finite() {
+            m.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX)
+        } else {
+            0.0
+        };
         if transmission > 0.0 {
             row.foliage(transmission)
         } else {
@@ -236,10 +243,11 @@ pub(crate) struct RegionPool {
     /// Regions made since the last flush, and whether the table changed.
     pending: Vec<(u32, Vec<u32>)>,
     table_dirty: bool,
-    /// Regions being made off the frame ([`Self::reserve`]), and those made
-    /// and not yet in the pool.
-    making: rustc_hash::FxHashSet<[u32; 2]>,
-    made: std::sync::Arc<crate::region_makers::Made>,
+    /// What makes the missing ones off the frame, those this frame asked for
+    /// so far, and those made that found no room yet.
+    wanted: Option<crate::region_makers::Wanted>,
+    asks: Vec<[u32; 2]>,
+    roomless: rustc_hash::FxHashMap<[u32; 2], Vec<u32>>,
 }
 
 impl RegionPool {
@@ -273,6 +281,9 @@ impl RegionPool {
             head.copy_from_slice(bytemuck::cast_slice(&head_words));
         }
         buffer.unmap();
+        let wanted = source
+            .clone()
+            .map(|source| crate::region_makers::Wanted::new(source, words));
         Self {
             source,
             words,
@@ -283,8 +294,9 @@ impl RegionPool {
             free: (0..capacity as u32).rev().collect(),
             pending: Vec::new(),
             table_dirty: false,
-            making: Default::default(),
-            made: Default::default(),
+            wanted,
+            asks: Vec::new(),
+            roomless: Default::default(),
         }
     }
 
@@ -404,14 +416,11 @@ impl RegionPool {
         self.resident(&keys)
     }
 
-    /// Have region `key` made off the frame ([`crate::region_makers`]),
-    /// unless it is being made.
+    /// Have region `key` made off the frame ([`crate::region_makers`]), after
+    /// those asked for before it.
     fn make(&mut self, key: [u32; 2]) {
-        let Some(source) = &self.source else {
-            return;
-        };
-        if self.making.insert(key) {
-            crate::region_makers::make(source.clone(), key, self.words, &self.made);
+        if !self.roomless.contains_key(&key) {
+            self.asks.push(key);
         }
     }
 
@@ -447,20 +456,29 @@ impl RegionPool {
     /// its regions is not reserved, so `reserve` alone would never admit
     /// the first ones.
     pub(crate) fn admit(&mut self, frame: u64) {
-        let mut done = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
-        if done.is_empty() {
+        let Some(wanted) = &self.wanted else {
+            return;
+        };
+        self.roomless.extend(wanted.made());
+        // One made on the frame meanwhile ([`Self::reserve_now`]).
+        self.roomless.retain(|k, _| !self.resident.contains_key(k));
+        if self.roomless.is_empty() {
             return;
         }
-        let fit = self.room(done.len(), frame);
-        let rest = done.split_off(fit);
+        let fit = self.room(self.roomless.len(), frame);
+        let mut done: Vec<_> = self.roomless.drain().collect();
+        self.roomless.extend(done.split_off(fit));
         for (k, w) in done {
-            self.making.remove(&k);
             self.place(k, w, frame);
         }
-        self.made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(rest);
+    }
+
+    /// Hand over what was asked for since the last time (once a frame, when
+    /// all has been: the threads take the latest first).
+    pub(crate) fn send_asks(&mut self) {
+        if let Some(wanted) = &self.wanted {
+            wanted.ask(self.asks.drain(..));
+        }
     }
 
     /// Upload the regions made and the table, if it changed (before the
@@ -1436,6 +1454,19 @@ mod wide_tests {
             let s = super::hardware_wide(&text);
             assert!(s.contains("u64(a) * u64(b)") && !s.contains("mid_carry"));
         }
+    }
+
+    #[test]
+    fn material_table_keeps_a_leafs_transmission_up_to_the_row_bound() {
+        let mut appearance = crate::terrain::TerrainAppearance::default();
+        appearance.materials[1].transmission = 2.4;
+        appearance.materials[2].transmission = 70.0;
+        appearance.materials[3].transmission = f32::NAN;
+        let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
+        assert_eq!(rows[0].transmission(), 0.0, "an opaque material stays opaque");
+        assert_eq!(rows[1].transmission(), 2.4);
+        assert_eq!(rows[2].transmission(), helio_mats::TRANSMISSION_MAX);
+        assert_eq!(rows[3].transmission(), 0.0, "not a number is no transmission");
     }
 
     #[test]
