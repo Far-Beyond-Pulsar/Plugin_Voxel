@@ -22,7 +22,7 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
 
 - **One chunk pool.** A node key carries its volume (`NodeKey::volume`,
   bits 16 and up of the chunk table's key x), so slots, leaf and detail
-  pages, the chunk table, the drawn cut, kept chunks and the readbacks are
+  pages, the chunk table, the drawn cut and the readbacks are
   shared; eviction under pressure takes each volume's share by the chunks
   it holds.
 - **One planner.** Its thread plans every volume a job (`residency::
@@ -35,8 +35,8 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   brushes and baked bricks. One volume generates a frame: those with edits
   first, then those with requests, in turn.
 - **Pipelines compile off the frame.** A volume's generation pipelines, its
-  form's drawing pipelines and, once a second volume comes, the passes
-  lighting across volumes are compile jobs (`helio_core::compile`) started
+  form's drawing pipelines and, once a second volume comes, foliage's
+  ground probe across volumes are compile jobs (`helio_core::compile`) started
   when the volume is added; the world neither generates nor draws until they
   are ready (`ChunkWorld::pipelines_ready`) and is not settled meanwhile. A
   world made outside a frame (tests, tools) waits for them
@@ -44,26 +44,25 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
 - **One tracer, a pass a volume.** A view traces its volumes nearest first
   (by their bounds; the primary one always), each by the same kernels with
   its own `DrawParams`: the eye in its frame, the camera's projections
-  composed with its rotation, the sun and the scene's lights turned into
+  composed with its rotation, the sun turned into
   it (`to_local`), the last frame's projection from where its transform
   had its points (moving volumes write their own motion vectors). A later
   volume's seed keeps only boxes nearer than the hits already found, and
   its trace walks no farther than them, so the nearest hit of any volume
   wins per pixel, hidden volumes cost little, and volumes may overlap (a
   ship landed in the ground). Every pass reads the meshes' depth the same
-  way (Drawing 1, 2): meshes hide every volume; only the first pass keeps a
-  hidden pixel's chunk (its pass walks the meshes' points). A chunk's box stays in its volume's
+  way (Drawing 1, 2): meshes hide every volume. A chunk's box stays in its volume's
   coordinates: a moving or spinning volume rewrites none. A later pass's
   kernels run only over its volume's rectangle on the screen
   (`DrawParams::rect`: the projected box of its bounding ball, origin on
   32 pixels; the whole view when the box reaches behind the eye), so a
   volume costs by the pixels it may cover, as rasterised bodies do.
 - **Shading per volume.** Every shading kernel runs a dispatch a volume
-  and takes the hits of its pass's volume (`ours`; the pixels no volume
-  hits, the first pass's): sun, sky and local lights walk the hit's own
-  volume (a volume shadows itself exactly). Normals leave in the world's
-  axes (`to_world`); the denoiser runs once in the world's frame,
-  reprojecting each hit by its volume's motion (`motions`).
+  and takes the hits of its pass's volume (`pass_pixel`; the pixels no
+  volume hits, the first pass's): sky rays walk the hit's own volume.
+  Normals leave in the world's axes (`to_world`); the denoiser runs once in
+  the world's frame, reprojecting each hit by its volume's motion
+  (`previous_projection`). Direct light is not shaded here: see Drawing 3.
 - **Lighting across volumes.** Any ray can walk any volume from where it
   enters it (`enter_volume`: a sphere's ceiling ball, a plane's band
   between its edges; the walk finds its cell there: see
@@ -195,7 +194,7 @@ cells may not show:
   widened by `DESCENT` (2) cells, and a Mixed node whose chunk comes back
   empty is still refined (drawn as air).
 - **Caves.** A column's volume extent is empty where a level cannot show
-  a cave ([`volumes.md`](volumes.md)). A node uniform at its own level
+  a cave ([`volumes.md`](../../world/docs/volumes.md)). A node uniform at its own level
   under which a finer level measured a cave is `split`
   (`residency::Layer`): rock itself, refined with its footprint.
 - **Small edits.** A brush under half a cell is inactive at a level, and
@@ -280,7 +279,7 @@ again: after a fast flight big blocks go sooner for some longer frames. Against 
 cost of a footprint's columns and of a chunk (`GenCost`), at most
 `footprints_per_frame` footprints. Nodes edits changed go first (coarsest,
 then drawn ones nearest first), then the plan's requests, a footprint's
-nodes together; kept chunks come back by copy. A frame evaluates a share of
+nodes together. A frame evaluates a share of
 the candidate blocks trees stand by; past it, footprints that need no new
 block go on.
 
@@ -295,11 +294,10 @@ lists the footprints it computes first, then those it reads from the pool.
 
 Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
 
-1. `pack_main`, `evict`: edited chunks being evicted are packed (see
-   [Edits](#edits)); evicted chunks' leaf and detail pages go back on the
-   free stacks.
+1. `evict`: evicted chunks' leaf and detail pages go back on the free
+   stacks.
 2. `tile_nodes_main`: the two-rate field's nodes of each computed footprint
-   ([`two-rate-field.md`](two-rate-field.md)).
+   ([`two-rate-field.md`](../../world/docs/two-rate-field.md)).
 3. `tile_slope_nodes_main`, `tile_columns_main`, `tile_slope_heights_main`,
    `tile_slopes_main`: each column's height, surface word and volume
    extent, and the footprint's measured ranges by quarter (each a child
@@ -310,9 +308,9 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
 4. `tile_caves_main`, `tile_volumes_main`: the footprint's cave
    primitives from its regions' networks, then each column's volume
    extent (cliff band, caves over it) and the measured volume range
-   ([`volumes.md`](volumes.md)).
+   ([`volumes.md`](../../world/docs/volumes.md)).
 5. `tile_features_main`: the footprint's feature placements
-   ([`features.md`](features.md)), its ranges raised over them.
+   ([`features.md`](../../world/docs/features.md)), its ranges raised over them.
 6. `chunk_columns_main`: each column's 64 cells in a chunk as a 64-bit mask
    (bit z: layer `64 cz + z`): the heightfield, cliff shapes and caves,
    features, then the edits in order (large brushes, baked cells, recent
@@ -323,7 +321,6 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
    column, its exposed cells' materials; `chunk_build_main`: the chunk's
    64-tree, leaf pairs and slopes, detail pages, top plane and box
    height, into leaf pages off the free stack.
-8. `restore_main`: kept chunks copied back in.
 
 Results come back a frame later without waiting (a readback ring):
 measured footprint ranges reclassify their nodes, empty chunks free their
@@ -344,12 +341,12 @@ stand-ins:
   the cut's ancestors.
 - **What shows meanwhile.** An edited node keeps drawing its old chunk
   until its new one is generated; a node an edit made Mixed (a crater's
-  floor, a mound over the ground) is drawn as it was (rock or air: the
-  planner's `stand_in`, handed down to its children) without holding its
+  floor, a mound over the ground) is drawn as it was (rock or air, handed
+  down to its children) without holding its
   parent back; one too coarse for the eye in view hands that to its
   children instead, so the edit is generated at the level the eye wants.
   Rock an edit added where there was air (a mound's inside) stays air
-  while its footprint's new surface is generated (`ADDED_ROCK_WAITS`). So
+  while its footprint's new surface is generated. So
   an edit never shows a coarse ancestor in its place (it once drew flat
   polygons hundreds of metres across for seconds after a big stroke).
   Rock a ray meets (Solid nodes) draws the brush that filled
@@ -381,7 +378,7 @@ save holds only the edits.
 
 `Planet::material` is the canonical material of a base cell (picks, a
 dig's yield, gameplay). Generation evaluates `ground_material` with the
-same inputs (its climate from the planet maps, [`planet-maps.md`](planet-maps.md)):
+same inputs (its climate from the planet maps, [`planet-maps.md`](../../world/docs/planet-maps.md)):
 
 - **Point.** Each evaluation (a column's top cell, its soil and rock
   samples) uses its cell's volume point.
@@ -479,8 +476,8 @@ not evicted before it is gone.
    (`INSIDE_SEED`) starts its walk where its ray starts, never at the seed.
    A box past the pixel's mesh (the scene's depth before the chunks
    publish, read by the fragment, not depth-tested: see Publish) is marked
-   hidden rather than discarded: the pixel traces nothing, and keeps the
-   box as its chunk for the mesh point's walks (3, 4).
+   hidden (`BEHIND_MESH`) rather than discarded: the nearest still wins, and
+   the pixel traces nothing.
 2. **Trace** (compute): each pixel's ray walks the drawn cut from where it
    enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
    finds the drawn node there: the seed's own chunk, or a neighbour's or
@@ -511,78 +508,41 @@ not evicted before it is gone.
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit
    that close is in front): terrain behind meshes is neither drawn nor
    reported, and picks there find none.
-3. **Sun shadows**: walks toward the sun from a quarter of the hits (one a
-   2x2 block, the pixel moving each frame), a hundredth of a cell off their
-   face, each towards a point of the sun's disk (the atmosphere's angular
-   radius, else Earth's 0.27 degrees; a pixel's own R2 sequence over the
-   frames), so a penumbra widens with the occluder's distance. Every hit takes the sample of its block or a neighbouring one that
-   walked within four of its cells; the rest (silhouettes) are listed and
-   walk in an indirect dispatch of their own. Mesh pixels (with no hit
-   behind them, the rays ending at the mesh) walk from the mesh point
-   (`mesh_walk`), placed in the chunk the ray ended in, so terrain shadows
-   fall on meshes. The denoiser (7) turns the samples into
-   Helio's `directional_visibility`; its deferred lighting applies it.
-   `set_steady_shadows` walks every hit instead, 32 rays over the disk
-   (the denoiser passes the walks' own on: the reference for its error).
-   Meshes in front of the terrain walk towards the disk's centre.
-4. **Local lights' shadows**: the terrain shadows Helio's point and spot
-   lights the same way (meshes cast into the lights' shadow maps). With a
-   frame's lights (`SceneLights`: the scene's lights, light culling's tile
-   lists), a hit of each 2x2 block walks to every shadowed light of its
-   tile's list that reaches it, the walk ending at the light
-   (`local_sample`); each hit takes its block's or a neighbour's word
-   within reach, else walks its own; mesh pixels in front of the terrain
-   walk from the mesh point. Bit i of a pixel's word (`local_seen`) is
-   the tile's light i (the first 32); the denoiser (7) turns them into
-   Helio's `local_visibility`, by which deferred lighting scales each
-   light.
-5. **Sky visibility**: four cosine-weighted rays about the planet's up
-   from one hit a 4x4 block, 48 cells long, turned each frame; each hit
-   takes its block's or a neighbour's sample.
-6. **Publish** (below).
-7. **Denoising** (`temporal`, `filter_first`, `filter_second`,
-   `resolve`; `local_gate`, `local_temporal`, `local_filter`; cf.
-   NVIDIA's SIGMA). Each term (sun, sky, each local light) accumulates
-   along the hits' motion: the last frame's history at the hit's point
-   reprojected (`prev_view_proj`, its jitter replaced by this frame's).
-   A still camera (the projections differ by their jitter alone, to their
-   rounding: `DrawParams::rays`) reads the texel it lands on; a moving one
-   reads sharp (Catmull-Rom less its corners) over the texels of the same
-   surface (view depth within its slope, normal within 37 degrees),
-   bilinear where some are not, none past a disocclusion. A pixel's own
-   sample (its walk, once a sample block's cycle) weighs 1, a neighbour's
-   lent one 0.05, so the history keeps to the pixel's own shadow. Past a
-   disocclusion (a turned view, a moved camera) the sun's history begins
-   from the mean of this frame's samples in the 9x9 pixels around, worth a
-   cycle of the pixel's own samples (ReBLUR's history fix, SVGF's spatial
-   estimate for short histories), not from its one sample: most often a
-   neighbour's lent one, which with nothing accumulated showed at full
-   weight until the pixel's own samples came (a lit leaf's sample lent into
-   a canopy's shade: speckles for a few frames after every camera move). A long
-   history (32 frames for the sun, 64 for the sky, 16 for a light) and a
-   short one (a cycle: 4, 8, 4) are kept; the sun's and the lights' are
-   clamped to the range of this frame's samples in the 9x9 pixels around,
-   so a moved sun or light, or an edit, shows at once where the samples
-   agree; where the short history leaves the long one (beside a moved
-   shadow's edge), the long one restarts from it. Two 3x3 à-trous passes
-   (steps 1 and 2; one for lights) then filter the terms of pixels not yet
-   settled, weighing neighbours by their distance off the pixel's plane,
-   their normal and how far their value lies in the term's standard
-   deviations (its mean's variance: the binary sun's m(1 - m), the sky's
-   moments, over the frames accumulated; a fresh history's widened);
-   settled ones pass as they are. `resolve` reads the result where this
-   frame's jitter put each pixel's sample (TSR takes a pixel's value as of
-   that point; read at its centre, TSR would blur it by the jitter's
-   spread). A pixel tracks the four lights of least scene index that reach
-   it, each an entry of its history; `local_visibility` is three words a
-   pixel: those lights' tile slots, their visibility (a byte each), the
-   other slots' bits. Without a point or spot light in the scene the
-   lights' passes do not run (`local_gate`'s indirect dispatch). Meshes in
-   front of the terrain and the sky pass their own walks on. The
-   denoiser's data are storage buffers (wgpu bounds-checks an image load
-   with two size queries) and its tiled kernels skip workgroup memory's
-   zeroing. Cost at 1920x1080 on an RTX 3060: 1.15 ms (the sampled walks:
-   3.4 ms; every hit walking: about three times those).
+3. **Direct light is not shaded here.** The frame's direct pass
+   (Plugin_Lights) lights the terrain's G-buffer like any surface and asks
+   whether a light is blocked through the frame's occlusion ray streams
+   (`RayClass::Occlusion`), which the terrain answers as one tracer among
+   the others ([Ray streams](#ray-streams)): the sun's rays from the sun's
+   occlusion pages where they are resident, else by a walk; a local light's
+   by a walk. The pages (`sun_pages.rs`) are traced before the draw
+   (`draw_sun_occlusion`), at most 48 a frame, and asked for by the frame's
+   own pixels.
+4. **Shading normals** (`shade_normals`): the normal each hit is lit with
+   (`hit_face`; zero where a mesh stands in front of it) and its sky sample.
+5. **Sky visibility** (`sky_sample`): four cosine-weighted rays (setting
+   `sky_rays`) about the planet's up from one hit a 4x4 block, 48 cells
+   long (`sky_range_cells`), turned each frame; each hit takes its block's
+   or a neighbour's sample. None are cast where the frame's indirect diffuse
+   resolves occlusion nearer than half a voxel (Ray streams, "The pixels'
+   sky rays").
+6. **Denoising the sky** (`temporal`, `filter_first`, `filter_second`,
+   `resolve`), of the terrain's own samples only. Each hit's visibility
+   accumulates along its motion: the last frame's history at its point
+   reprojected. A still camera reads the texel it lands on; a moving one
+   reads sharp (Catmull-Rom less its corners) where all the texels are of
+   the same surface (view depth within its slope, normal within 37 degrees),
+   bilinear where some are not, none past a disocclusion. A long history (64
+   frames, `sky_history_frames`) and a short one (8) are kept; where the
+   short one leaves the long one by more than a quarter, the long one
+   restarts from it. Two 3x3 à-trous passes (steps 1 and 2) filter the
+   pixels not yet settled, weighing neighbours by their distance off the
+   pixel's plane, their normal and how far their value lies in standard
+   deviations; settled ones pass as they are. `resolve` reads the result
+   where this frame's jitter put each pixel's sample (TSR takes a pixel's
+   value as of that point). The denoiser's data are storage buffers (wgpu
+   bounds-checks an image load with two size queries).
+7. **Publish** (below): the G-buffer, its ambient occlusion the lesser of
+   the surface's own and the sky's.
 
 Steps near surfaces dominate: a step heatmap (debug mode 32; with
 trace counters, `Capacity::counters`, also counted) is hot on
@@ -604,19 +564,14 @@ around the air in front of the face (across chunks by the chunk table)
 times sky visibility, crisp edges
 while a cell spans several pixels, and the shading normal. A natural step
 (air above) is lit partly with the slope's normal (`detail.w`, step
-softness: 0.75 by default) and its sun and sky rays pass its own steps.
+softness: 0.75 by default) and its sky rays pass its own steps.
 Lit by their own faces (step softness 0, the default from 2026-10-12 to
 2026-10-26), the 10 cm steps of a gentle slope drew each riser and the
 shadow it casts as a dark line: contour lines over every meadow, under
 the grass and past it, near and from the air, and rings in lunar crater
 bowls. Natural means the leaf stores the heightfield's slope (its columns
 hold natural tops): features and edits keep their own faces (softened, a
-rock field lost its form and its shadows). Local lights' rays do not pass
-the steps (only cells of a pixel or less, and no farther than the hit's
-own pixel): a lamp near the ground meets the real steps, and a grazing
-step's skip (up to 12 cells) passed what stood beside the lamp, or the
-lamp itself; on rough ground (eroded slopes' single-cell steps) a step a
-cell or two along casts a shadow several pixels long.
+rock field lost its form and its shadows).
 Helio's deferred lighting, atmosphere and TSR do the rest.
 
 It writes only the hits no mesh covers, as the shading pass found them
@@ -720,8 +675,7 @@ offers that to its graph (`stream::offer`).
   a cell past its far face, by the grid's cell sides; `THROUGH` in the start's row,
   placed again there), and an occlusion
   ray's pages answer from there too. A leaf's back thus takes what reaches
-  its far side, for rays as for the pixels' sun (`shadow`) and the local
-  lights' walks (`hit_walk`'s `through`); cells past it block as any.
+  its far side; cells past it block as any.
 - **Runs from one origin** (`Stream::run`: a stream whose rays share an
   origin, r2's camera rays first; GI's probe rays are not runs, each starts
   behind its probe along its own direction). Where a ray starts depends on its direction only when its origin
@@ -868,8 +822,8 @@ offers that to its graph (`stream::offer`).
   placement asks again, rather than placing tiles from hits nothing wrote.
 - **The pixels' sky rays** stop at the graph's
   `lighting::indirect_occlusion` distance (GI's probes: twice their finest
-  spacing), read when the chunk node builds; without one, at
-  `SKY_RANGE_CELLS` cells. Where the indirect diffuse resolves occlusion
+  spacing), read when the chunk node builds; without one, at the setting
+  `sky_range_cells`. Where the indirect diffuse resolves occlusion
   nearer than half a voxel (GI's gather, whose rays leave the pixels
   themselves) the screen casts none: no samples, no denoiser, none of its
   44 bytes a pixel (`Targets::sky`), and the gbuffer's occlusion is the
@@ -884,8 +838,7 @@ offers that to its graph (`stream::offer`).
 - **Nearest: entry and walk apart.** A nearest-hit stream's entry
   (`ray_enter_nearest`) writes each ray's start (`RayStart`, 64 bytes, the
   tracer's own buffer) and the walk's kernel (`ray_nearest`) reads it, so
-  the walk keeps the registers of the old GI probe walk (the draw's
-  `gi_trace`, deleted when GI moved to streams): in one kernel the entry's code
+  the walk's kernel stays small: in one kernel the entry's code
   cost the walk 0.13 ms on GI's rays. An occlusion stream keeps its entry
   in its kernel (`ray_occlusion`): its short walks paid more for the row
   than for the registers.
@@ -895,8 +848,7 @@ offers that to its graph (`stream::offer`).
   (the entry alone 0.19), the `Diffuse` surfaces 0.095, the `Full` ones
   0.18, the sun's rays from the probe rays' hits 0.60 walked whole and 0.14
   to 0.15 at their footprint. (2026-11-17, with the probe rays in runs from
-  their probe: nearest 1.32, entry 0.17; the old in-draw `gi_trace` on the
-  same rays 1.12; in one kernel the nearest pass took 1.39 ms.)
+  their probe: nearest 1.32, entry 0.17; in one kernel the nearest pass took 1.39 ms.)
 - **Kernels** compile off the frame per form, each once a scheduled stream
   needs it (`ChunkWorld::want_rays` with the link's `RayKernels`; their
   order above), like the cross-volume passes; drawing never waits for
@@ -908,8 +860,8 @@ A frame's profile names the pass's stages on the GPU beside `VoxelChunks`: `gene
 seed and walks of every volume), `shade` (sky samples and shading normals), `denoise`, `foliage ground` and `publish`
 (`chunks::StageScopes`; the sun's shadows are the ray streams' passes).
 
-1080p, RTX 3060, `mountain_slope` hold (2026-10-19): primary 3.06 ms, sun
-shadows and sky 1.72 ms. Generation in the cruise stress flight: about
+1080p, RTX 3060, `mountain_slope` hold (2026-10-19): primary 3.06 ms.
+Generation in the cruise stress flight: about
 15.5 us a chunk (footprint columns most of it, chunk builds 3.5 us, chunk
 columns 1.9 us). Settled test views take 3,000 to 10,000 detail pages.
 
@@ -927,10 +879,8 @@ crater, a hollowed core, an underground hall, 18 000 block edits, sealed
 edits, features); `uniform_leaves_draw_canonical_materials`,
 `dug_walls_draw_canonical_materials` and
 `edited_cells_draw_their_own_materials` draw `Planet::material` exactly;
-`edited_chunks_come_back_by_copy`,
-`edited_chunks_released_by_age_come_back_by_copy` and
-`a_loaded_world_restores_its_edited_chunks` restore edited chunks with no
-generation; `terrain_shadows_fall_on_meshes_in_front_of_it`;
+`edited_chunks_released_by_age_come_back_the_same`: an edited chunk that
+was released is generated again as it was; `terrain_shadows_fall_on_meshes_in_front_of_it`;
 `terrain_behind_meshes_is_not_traced` (hits in front of a mesh plane as
 open, none past it, half the steps). Measurements,
 ignored by default: `natural_cells_against_the_leaf_rule` (0 of 906k

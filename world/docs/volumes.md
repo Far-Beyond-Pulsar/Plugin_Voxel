@@ -6,7 +6,7 @@ overhangs on steep ground. They are part of the terrain contract like the
 heightfield: a function of the world's definition, evaluated wherever and
 at whatever level a chunk is generated, on the GPU for drawing and bit for
 bit on the CPU for queries, picks, physics and edits
-([`chunk-octree.md`](chunk-octree.md), [`two-rate-field.md`](two-rate-field.md),
+([`chunk-octree.md`](../../feature/docs/chunk-octree.md), [`two-rate-field.md`](two-rate-field.md),
 [`features.md`](features.md)).
 
 Code: `src/volumes.rs` (settings, compiled constants, the CPU evaluation),
@@ -197,7 +197,7 @@ indices and the world seed:
   side, a sinkhole on a plateau).
 
 Every edge is two capsule segments through a bend point (the midpoint
-moved by hash horizontally and vertically), its radius from `tunnel_m`.
+moved by hash horizontally and vertically), its radius between `tunnel_min_m` and `tunnel_max_m`.
 
 **Primitives.** A region's network is at most 13 primitives: capsules
 `(a, b, radius)` with a vertical squash (chambers are flattened
@@ -373,7 +373,7 @@ tiles whose regions hold no network and no cliff gate would remove it.
 
 Frame cost is unchanged in kind: the volumes only change which cells
 are solid. Under the ground the first trace round walks from the eye
-(`point_walk`), one extra walk for the pixels of an eye in a cave and
+(`DrawParams::cut.z`), one extra walk for the pixels of an eye in a cave and
 none above the ground.
 
 ## Open work
