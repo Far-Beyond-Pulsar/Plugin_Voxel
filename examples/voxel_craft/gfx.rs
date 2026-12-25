@@ -425,19 +425,23 @@ impl Gfx {
         scene.world.insert(air, sky);
         // A light ground haze, thinning with altitude over the planet, the
         // sun scatters forward through: shafts past trees and ridges (the
-        // terrain's sun occlusion shadows it).
-        let haze = scene.world.spawn();
-        scene.world.insert(
-            haze,
-            helio_pass_volumetric_fog::host_rows::GlobalFogComponent {
-                mode: 1,
-                extinction: 0.001,
-                height_falloff: 0.01,
-                anisotropy: 0.6,
-                ..Default::default()
-            }
-            .around_planet([0.0; 3], planet.grid().radius()),
-        );
+        // terrain's sun occlusion shadows it). `VOXEL_CRAFT_NO_HAZE` leaves
+        // it out: the reference path tracer's image has no air in it, so what
+        // is measured against that has none either.
+        if std::env::var_os("VOXEL_CRAFT_NO_HAZE").is_none() {
+            let haze = scene.world.spawn();
+            scene.world.insert(
+                haze,
+                helio_pass_volumetric_fog::host_rows::GlobalFogComponent {
+                    mode: 1,
+                    extinction: 0.001,
+                    height_falloff: 0.01,
+                    anisotropy: 0.6,
+                    ..Default::default()
+                }
+                .around_planet([0.0; 3], planet.grid().radius()),
+            );
+        }
         let mut post = helio_pass_postprocess::PostProcessSettings::default();
         // AgX with its punchy look: sunlit leaves and grass roll toward
         // white, not lime, and the sky stays blue.
