@@ -8099,6 +8099,98 @@ fn load_in_from_a_new_world() {
     eprintln!("LOADIN chunks resident by time (ms, chunks): {generated:?}");
 }
 
+/// How long coarse blocks stay after a fast flight elsewhere: from the
+/// ground up to 130 km in two seconds, over by 300 km in two, down to the
+/// ground in three, by the clock (what a frame costs is part of it). Prints,
+/// for each quarter second, the longest frame and its parts, how old the plan
+/// was and the share of the nodes in view that were coarser than wanted; and
+/// when the last of them went after the landing. A measurement: `--ignored
+/// --nocapture coarse_ground`.
+#[test]
+#[ignore]
+fn coarse_ground_after_a_fast_flight() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        terrain: helio_pass_voxel_planet::layers::TerrainLayers::earth().source(7),
+        features: helio_pass_voxel_planet::feature_recipe::FeatureRecipe::earth().grow(0.1, 7),
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
+    let size = [1280, 720];
+    let from = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+    let start = from.eye.normalize();
+    let side = start.any_orthonormal_vector();
+    let angle = 300_000.0 / from.eye.length();
+    let (over_ground, top) = (2.0, 130_000.0f64);
+    let at = |t: f64| {
+        let climb = |t: f64| over_ground * (top / over_ground).powf(t.clamp(0.0, 1.0));
+        let height = climb(t / 2.0).min(climb((7.0 - t) / 3.0));
+        let across = angle * ((t - 2.0) / 2.0).clamp(0.0, 1.0);
+        let up = start * across.cos() + side * across.sin();
+        let ahead = side * across.cos() - start * across.sin();
+        let eye = up * (planet.surface_point(up, 0.0).length() + height);
+        // Down at the ground while high, level at it.
+        let down = 0.1 + 0.8 * (height / 2_000.0).min(1.0);
+        View::new(eye, (ahead - up * down).as_vec3(), size)
+    };
+    let mut chunks = ChunkWorld::with_capacity(&gpu.device, &gpu.queue, Capacity::default());
+    chunks.add_volume(
+        0,
+        &planet,
+        helio_pass_voxel_planet::VolumeTransform::IDENTITY,
+    );
+    let mut world = World {
+        chunks,
+        frame: 0,
+        sun: Vec3::new(0.3, 0.8, 0.4).normalize(),
+        scene_depth: None,
+        sun_occlusion: false,
+        jitter: None,
+        last: None,
+    };
+    let config = ResidencyConfig::default();
+    let started = std::time::Instant::now();
+    while !world.chunks.settled() {
+        world.frame_with(gpu, &planet, &at(0.0), &config);
+        assert!(started.elapsed().as_secs() < 300, "the view did not settle");
+    }
+    let (began, mut slot) = (std::time::Instant::now(), 0);
+    let (mut frames, mut longest, mut parts, mut coarse, mut age) =
+        (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
+    let mut fine_since = None;
+    loop {
+        let t = began.elapsed().as_secs_f64();
+        let stats = world.frame_with(gpu, &planet, &at(t), &config);
+        let took = (began.elapsed().as_secs_f64() - t) * 1e3;
+        if took > longest {
+            (longest, parts) = (took, stats.cpu_ms);
+        }
+        frames += 1;
+        coarse = coarse.max(stats.coarse_share);
+        age = age.max(stats.plan_age);
+        if t < 7.0 || stats.coarse_share > 0.0 || stats.requests > 0 {
+            fine_since = None;
+        } else if fine_since.is_none() {
+            fine_since = Some(t - 7.0);
+        }
+        if (t * 4.0) as u32 > slot {
+            let cpu = parts.map(|v| (v * 10.0).round() / 10.0);
+            eprintln!(
+                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting",
+                f64::from(slot) / 4.0,
+                100.0 * coarse,
+                stats.requests,
+            );
+            slot = (t * 4.0) as u32;
+            (frames, longest, coarse, age) = (0, 0.0, 0.0, 0);
+        }
+        if fine_since.is_some_and(|f| t - 7.0 > f + 1.0) || t > 120.0 {
+            break;
+        }
+    }
+    eprintln!("COARSE as fine as wanted {fine_since:.2?} s after the landing");
+}
+
 /// A planner whose thread ends (a panic in it) is started again: the world
 /// hands it every volume as new and the view streams back in to the same
 /// hits. It used to keep the cut it had and never stream again.
