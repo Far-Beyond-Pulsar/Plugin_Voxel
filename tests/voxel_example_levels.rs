@@ -18,7 +18,7 @@ use std::path::Path;
 
 use engine_backend::scene::{EditorCamera, Name};
 use fog_component::GlobalFogComponent;
-use foliage_component::{FoliageComponent, FoliageSourceRow, WindComponent};
+use foliage_component::{FoliageSourceRow, FoliageVolume, WindComponent};
 use glam::DVec3;
 use helio_pass_foliage_place::GpuFoliageType;
 use helio_pass_voxel_planet::layers::TerrainLayers;
@@ -146,11 +146,13 @@ fn check(name: &str, world: Preset, flat: bool) {
 
     // The meadow, in its wind.
     let mut rows: Vec<GpuFoliageType> = level
-        .query::<&FoliageComponent>()
-        .map(|(_, foliage)| {
-            let row = FoliageSourceRow::of(foliage);
+        .query::<&FoliageVolume>()
+        .flat_map(|(_, volume)| FoliageSourceRow::of(volume).records)
+        // A record of an unused or disabled slot is zero.
+        .filter(|record| record[0] != 0)
+        .map(|record| {
             bytemuck::pod_read_unaligned(
-                &bytemuck::bytes_of(&row)[..std::mem::size_of::<GpuFoliageType>()],
+                &bytemuck::bytes_of(&record)[..std::mem::size_of::<GpuFoliageType>()],
             )
         })
         .collect();
