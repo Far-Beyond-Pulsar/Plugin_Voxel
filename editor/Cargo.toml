@@ -11,6 +11,8 @@ name = "voxel_editor"
 [dependencies]
 voxel_component = { workspace = true }
 helio-pass-voxel-planet = { workspace = true }
+# The worlds picked.
+helio-voxel-world = { workspace = true }
 helio_component = { workspace = true }
 # The file a shader-graph material's folder is known by.
 helio-mats = { workspace = true }
