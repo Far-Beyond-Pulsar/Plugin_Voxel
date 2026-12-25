@@ -4,8 +4,9 @@
 //! from the world its runtime shows.
 //!
 //! Columns are vertical, so a planet answers them only around its top, where
-//! its own vertical is the world's. What walks all the way round it asks for
-//! columns out of its middle ([`SolidSource::round_footing`]). Its surface, for what collides with it, it
+//! its own vertical is the world's. What goes on all the way round it asks for
+//! columns out of its middle ([`SolidSource::round_columns`],
+//! [`SolidSource::round_footing`]). Its surface, for what collides with it, it
 //! answers everywhere: a block is a query brick, features included, as the
 //! world's queries hold it ([`WorldQueries::skin`]). Blocks are in the
 //! terrain's own frame, so one that moves keeps them.
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use glam::{DVec3, Vec3};
-use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
+use helio_voxel_world::queries::{changed_places, BrickKey, Resident, WorldQueries, QUERY_BRICK};
 use helio_voxel_world::terrain::material;
 use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
@@ -153,6 +154,20 @@ fn fill(
     true
 }
 
+/// Adds what is solid of `matter` in each column of `area`, from the
+/// planet's middle. False, and nothing added, on a plane.
+fn fill_round(planet: &Planet, area: &RoundArea, matter: Matter, out: &mut SolidColumns) -> bool {
+    let grid = planet.grid();
+    if grid.is_plane() {
+        return false;
+    }
+    let columns = area
+        .centres()
+        .filter_map(|(index, there)| column(grid, index, there.up() * grid.radius(), 0.0));
+    fill_columns(planet, &columns.collect::<Vec<_>>(), 0.0, matter, out);
+    true
+}
+
 /// The column through `point` of the terrain's frame, if there is ground.
 fn column(grid: &Grid, index: usize, point: DVec3, aside: f64) -> Option<Column> {
     let (cell, [i, j, _]) = grid.locate(point);
@@ -271,19 +286,20 @@ impl SolidSource for TerrainSolids {
         })
     }
 
+    fn round_columns(&self, area: &RoundArea, out: &mut SolidColumns) -> bool {
+        let shown = self.state().shown.clone();
+        shown.is_some_and(|(planet, _)| fill_round(&planet, area, Matter::Ground, out))
+    }
+
     fn round_footing(&self, area: &RoundArea, out: &mut SolidColumns) -> Footing {
         let Some((planet, _)) = self.state().shown.clone() else {
             return Footing::Loading;
         };
-        let grid = planet.grid();
-        if grid.is_plane() {
-            return Footing::Components;
+        if fill_round(&planet, area, Matter::All, out) {
+            Footing::Known
+        } else {
+            Footing::Components
         }
-        let columns = area
-            .centres()
-            .filter_map(|(index, there)| column(grid, index, there.up() * grid.radius(), 0.0));
-        fill_columns(&planet, &columns.collect::<Vec<_>>(), 0.0, Matter::All, out);
-        Footing::Known
     }
 
     fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
@@ -476,8 +492,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
 mod tests {
     use super::*;
     use glam::DQuat;
-    use helio_voxel_world::PlanetRecipe;
     use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
+    use helio_voxel_world::PlanetRecipe;
     use pulsar_solids::round::OnFace;
 
     fn planet() -> Planet {
@@ -609,6 +625,7 @@ mod tests {
         };
         let anywhere = area(0, [0.0; 2]);
         assert_eq!(solids.round_footing(&anywhere, &mut out), Footing::Loading);
+        assert!(!solids.round_columns(&anywhere, &mut out));
         assert!(solids.ball().is_none());
         let place = VolumeTransform::new(DVec3::X * 7.0e6, DQuat::from_rotation_x(2.0));
         solids.show(&dug, place, None);
@@ -624,6 +641,14 @@ mod tests {
                 assert_eq!(solids.round_footing(&area, &mut out), Footing::Known);
                 let mut columns = Vec::new();
                 out.open(area.len(), |spans| columns.push(spans.to_vec()));
+                // Without what stands on the ground it is no higher.
+                out.clear();
+                assert!(solids.round_columns(&area, &mut out));
+                let mut index = 0;
+                out.open(area.len(), |spans| {
+                    assert!(spans.last().unwrap()[0] <= columns[index].last().unwrap()[0]);
+                    index += 1;
+                });
                 for (index, there) in area.centres() {
                     let up = there.up();
                     let above = up * (radius + planet.max_terrain_height() + 10.0);
