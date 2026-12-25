@@ -789,6 +789,24 @@ offers that to its graph (`stream::offer`).
   always-resident ones about the eye answer them (asked for at GI's
   footprints, the page tracer took 0.19 ms a frame on voxel_craft, where
   it takes 0.01; most rays find a resident level).
+  - **Near pixels** (`banded_occlusion`). A pixel's ray narrower than a
+    finest texel (within some 40 m at 1080 lines) walks its first 6.7 m and
+    takes the pages past that. The sun's disc blurs what stands `a` along the
+    ray by `2 a sin`: from there on a level 1 texel is as sharp as the shadow,
+    four times farther level 3 is, and so on for four stretches
+    (`sun_band`), each read once, down the column through the ray's own point
+    at twice its start; only what stands within the stretch counts. So rays
+    toward points of the disc spread as walked ones do and a far tree's
+    penumbra stays (reading the wide rays' way, once along the disc's centre,
+    draws it sharp). All four pages must be resident with their ground
+    unchanged, else the ray walks as before; pixels' rays ask for one stretch
+    each, in turn. It is virtual shadow maps traced by the light's samples
+    (Unreal's SMRT) with exact contact. Measured
+    (`near_sun_rays_take_the_pages_past_their_first_metres`, trees and a roof
+    20 m up): light 0.638 against 0.636 walked, 99.5 % of points within a
+    quarter; over open ground with the sun at 50, 32 and 15 degrees every
+    ray the same. A page holds the occluder nearest the sun, so a thick one's
+    distance is its top's (as for the wide rays).
   - **Why the walked band.** r1 answered these rays from the pages alone
     and brightened voxel_craft's shade by 3 to 8 %. `sun_pages_under_a_canopy`
     (a forest planet, 2,573 GI-shaped receivers, every level 0..12)

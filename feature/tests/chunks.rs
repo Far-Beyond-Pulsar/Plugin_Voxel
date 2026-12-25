@@ -8020,6 +8020,76 @@ fn pixels_off_the_terrain_read_the_finest_pages() {
     );
 }
 
+/// Near pixels' rays toward the sun walk their first metres and take the sun's
+/// pages past that (chunk_draw.wgsl `banded_occlusion`), and answer as rays
+/// that walk all the way do: from a forest's ground, with a solid roof 20 m up
+/// toward the sun, under the Sun's disc, sixteen rays a point toward points of
+/// the disc. The light of all of them differs by a hundredth at most, and that
+/// of a point's sixteen by a quarter at most in 97 of a hundred points: the
+/// penumbra is the walked one's. The walked answers are the same rays', before
+/// anything asked for their pages.
+#[test]
+fn near_sun_rays_take_the_pages_past_their_first_metres() {
+    const RAYS: usize = 16;
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.0046, true);
+    let sun = epoch_sun(&world);
+    let mut next = units(0x3c6e_f372_fe94_f82b);
+    let rays: Vec<SceneRay> = ground
+        .iter()
+        .flat_map(|&g| std::iter::repeat_n(g, RAYS))
+        .map(|(p, n)| leaving(eye, p, n, (sun + next() * 0.0045).normalize(), 0.01))
+        .collect();
+    let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
+    let trace = |world: &World| {
+        let class = RayClass::Occlusion;
+        common::trace_stream(gpu, &world.chunks, class, eye, &rays, Some(&asked), 0).0
+    };
+    let walked = trace(&world);
+    for _ in 0..24 {
+        trace(&world);
+        world.frame(gpu, &planet, &view, None);
+    }
+    world.settle_sun_pages(gpu, &planet, &view);
+    let paged = trace(&world);
+    let answered = |hits: &[SceneHit]| {
+        hits.iter()
+            .filter(|h| h.t > 0.0 || h.far_answered())
+            .count()
+    };
+    let light = |h: &SceneHit| if h.t > 0.0 { 0.0 } else { h.through()[0] };
+    // Met past where the walk ends now, and how far: a page holds what stands
+    // nearest the sun (a roof's top), the walk what it meets first (its foot).
+    let far: Vec<(f32, f32)> = walked
+        .iter()
+        .zip(&paged)
+        .filter(|(a, b)| a.t > 7.0 && b.t > 0.0)
+        .map(|(a, b)| (a.t, b.t))
+        .collect();
+    let near = far.iter().filter(|(a, b)| *b >= 0.9 * a).count();
+    let far = far.len();
+    let mean = |hits: &[SceneHit]| hits.iter().map(light).sum::<f32>() / hits.len() as f32;
+    let (mut close, mut soft) = (0, 0);
+    for (a, b) in walked.chunks(RAYS).zip(paged.chunks(RAYS)) {
+        let (a, b) = (mean(a), mean(b));
+        close += usize::from((a - b).abs() <= 0.25);
+        soft += usize::from(a > 0.0 && a < 1.0);
+    }
+    let points = ground.len();
+    eprintln!(
+        "{points} points, {soft} partly lit: walked {:.4}, by the pages {:.4}; {close} within a quarter; {} of {} rays answered; {far} met past 7 m, {near} of them as far or farther",
+        mean(&walked),
+        mean(&paged),
+        answered(&paged),
+        rays.len(),
+    );
+    assert!(soft > 50 && far > 10_000, "{soft} soft points, {far} rays");
+    assert!(near * 10 >= far * 9, "{near} of {far} nearer than walked");
+    assert!(answered(&paged) * 10 >= rays.len() * 9);
+    assert!((mean(&walked) - mean(&paged)).abs() <= 0.01);
+    assert!(close * 100 >= points * 97, "{close} of {points}");
+}
+
 /// What a world costs from nothing to its settled view, as a host that has
 /// just opened a level pays it (Earth with its features, the engine's
 /// capacity and residency settings, 1280x720 from the ground): making the
@@ -8197,8 +8267,8 @@ fn coarse_ground_after_a_fast_flight() {
     let (mut last, mut seen_coarse) = (0.0, 0.0);
     loop {
         let t = began.elapsed().as_secs_f64();
-        // As `ChunkPass` paces it.
-        let share = pass::generation_share(None, Some(t - last), seen_coarse);
+        // As `ChunkPass` paces it on a 60 Hz display.
+        let share = pass::generation_share(Some(1000.0 / 60.0), Some(t - last), seen_coarse);
         let config = ResidencyConfig {
             generate_ms: config.generate_ms.map(|ms| ms * share),
             ..config
@@ -8740,7 +8810,7 @@ fn pixel_sun_rays_cost() {
     let eye = view.eye;
     let up = eye.normalize();
     let side = up.any_orthonormal_vector();
-    for degrees in [50.0f64, 15.0] {
+    for degrees in [50.0f64, 32.0, 15.0] {
         let a = degrees.to_radians();
         let sun = (up * a.sin() + (side * 0.6 + up.cross(side) * 0.8) * a.cos()).normalize();
         let mut world = ray_world_with(gpu, &planet, Capacity::default());
@@ -8780,7 +8850,18 @@ fn pixel_sun_rays_cost() {
         // The pages the rays read are traced once asked for, one ray in four a
         // frame.
         let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
-        for _ in 0..8 {
+        // Before: walked all the way, where no page is there.
+        let walked = common::trace_stream(
+            gpu,
+            &world.chunks,
+            RayClass::Occlusion,
+            eye,
+            &rays,
+            Some(&asked),
+            0,
+        )
+        .0;
+        for _ in 0..24 {
             common::trace_stream(
                 gpu,
                 &world.chunks,
@@ -8913,6 +8994,24 @@ fn pixel_sun_rays_cost() {
                 times[times.len() / 2],
                 times[0],
             );
+            if name == "narrow" {
+                // What the pages answer that was walked before.
+                let (mut n, mut lit, mut was, mut off) = (0, 0.0, 0.0, 0);
+                for (k, a) in answers.iter().enumerate() {
+                    if rays[k].t_max > 0.0 && a.far_answered() && !walked[k].far_answered() {
+                        let (now, before) = (a.through()[0], walked[k].through()[0]);
+                        n += 1;
+                        lit += now;
+                        was += before;
+                        off += usize::from((now - before).abs() > 0.5);
+                    }
+                }
+                eprintln!(
+                    "SUNRAYS   {n} rays answered by the pages that walked before: lit {:.4}, before {:.4}, {off} the other way",
+                    lit / n as f32,
+                    was / n as f32,
+                );
+            }
         }
     }
 }
