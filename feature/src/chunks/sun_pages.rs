@@ -92,6 +92,18 @@ const ATLAS_LOW_PAGES: usize = (SUN_OCCLUSION_PHYSICAL as usize * 3) / 8;
 const RECENT_DEMAND_FRAMES: u64 = 2;
 const BIAS_RAISE_HOLD_FRAMES: u32 = 5;
 const BIAS_HOLD_FRAMES: u32 = 16;
+/// One pixel's sun ray in so many asks for a page a frame (`ask_ray_pages`
+/// in chunk_draw.wgsl), a power of two.
+pub(super) const ASK_SHARE: u64 = 4;
+/// The stretches a narrow ray reads the pages in (`banded_occlusion` in
+/// chunk_draw.wgsl): it asks for one of them a turn. A power of two.
+pub(super) const SUN_BANDS: u64 = 4;
+/// Frames in which the pixels' sun rays ask for the pages they read: as many
+/// as one ray takes to have each of its turns, if it keeps its row of the
+/// stream. (Rows are dealt anew a frame, so a ray may miss a turn; a page
+/// that many read is asked for all the same, and a ray without its page
+/// walks.)
+pub(super) const ASK_ROUND: u64 = ASK_SHARE * SUN_BANDS;
 
 /// Why a resident page is traced again: the cut it was traced through has
 /// refined since (in the background, once the world has settled), so far that
@@ -211,8 +223,8 @@ pub(super) struct Epoch {
     /// Pages asked for the first time since the last plan (their
     /// neighbours are prefetched: the view moving onto them).
     newly: Vec<PageKey>,
-    /// The latest frame whose requests were read for it.
-    heard: Option<u64>,
+    /// The first and the latest frame whose requests were read for it.
+    heard: Option<(u64, u64)>,
     /// The other volumes as the pages know them, placed from the epoch's
     /// ([`Self::place`]).
     others: Vec<Placed>,
@@ -654,7 +666,8 @@ impl SunPages {
             return;
         };
         let per_level = (WINDOW * WINDOW) as usize;
-        e.heard = Some(e.heard.map_or(asking.frame, |h| h.max(asking.frame)));
+        let f = asking.frame;
+        e.heard = Some(e.heard.map_or((f, f), |(a, b)| (a.min(f), b.max(f))));
         for (w, &word) in words.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
@@ -832,7 +845,7 @@ impl SunPages {
         // Dynamic VSM resolution LOD bias driven strictly by recent demand
         // (anchored to `e.heard`, independent of GPU readback latency) rather
         // than the 30-frame LRU retention window `e.asked`.
-        let ref_frame = e.heard.unwrap_or(frame);
+        let ref_frame = e.heard.map_or(frame, |h| h.1);
         let mut recent_by_level = [0usize; LEVELS];
         let mut recent_total = 0usize;
         for (k, &f) in &e.asked {
@@ -1231,6 +1244,9 @@ pub(super) struct Planned {
     /// Whether its inputs' residency was settled (`PlanJob::settled`): only
     /// such a plan has queued the pages a settled cut traces again.
     pub settled: bool,
+    /// The first and the newest frame whose requests for the current
+    /// epoch's pages the plan knew.
+    pub heard: Option<(u64, u64)>,
     pub parts: [f64; 3],
     pub spent: Vec<Vec<u32>>,
 }
@@ -1270,6 +1286,8 @@ pub(super) struct SunPlanner {
     /// ([`Planned::settled`]): its stats then count the pages a settled cut
     /// traces again; an earlier plan's do not yet.
     pub planned_settled: bool,
+    /// [`Planned::heard`] of the plan taken last.
+    heard: Option<(u64, u64)>,
     /// Request word buffers to reuse.
     pub spare: Vec<Vec<u32>>,
 }
@@ -1312,6 +1330,7 @@ impl SunPlanner {
                         lod_bias: pages.lod_bias,
                         stats: pages.stats,
                         settled: job.settled,
+                        heard: pages.current().and_then(|e| e.heard),
                         parts: [t0, t1 - t0, clock.elapsed().as_secs_f64() * 1e3 - t1],
                         spent: job.asked.drain(..).map(|(_, words)| words).collect(),
                     };
@@ -1342,6 +1361,7 @@ impl SunPlanner {
             lod_bias: 0,
             stats: SunPageStats::default(),
             planned_settled: false,
+            heard: None,
             spare: Vec::new(),
         }
     }
@@ -1358,6 +1378,7 @@ impl SunPlanner {
             self.jobs = jobs;
             self.plans = std::sync::Mutex::new(plans);
             self.nears.fill((u64::MAX, 0.0));
+            self.heard = None;
             if let Some(job) = pending.or_else(|| self.next.take()) {
                 if self.jobs.send(job).is_ok() {
                     self.in_flight = true;
@@ -1411,6 +1432,20 @@ impl SunPlanner {
         self.planned_settled || (!self.in_flight && self.next.is_none())
     }
 
+    /// Whether the plan taken last knew a whole round of requests
+    /// ([`ASK_ROUND`]) of the current epoch, from frames drawn from `since`
+    /// on: requests come back a few frames late, so the first plans of
+    /// a view that just came to rest know only some of its pages. (The newest
+    /// frame heard stands for those before it: a still view's marks no copy
+    /// took come with the next. A planner that stopped for good hears no
+    /// more: nothing to wait for.)
+    pub fn heard_round(&self, since: u64) -> bool {
+        self.stopped
+            || self
+                .heard
+                .is_some_and(|(first, last)| last + 1 >= first.max(since) + ASK_ROUND)
+    }
+
     /// The plan on its way, if it is done (never waits): its epochs and
     /// stats kept; the inputs gathered since go to the planner.
     pub fn try_take(&mut self) -> Option<Planned> {
@@ -1435,6 +1470,7 @@ impl SunPlanner {
         self.lod_bias = planned.lod_bias;
         self.stats = planned.stats;
         self.planned_settled = planned.settled;
+        self.heard = planned.heard;
         self.spare.append(&mut planned.spent);
         if let Some(next) = self.next.take() {
             self.queue(next);
@@ -1808,6 +1844,71 @@ mod tests {
             .iter()
             .filter(|&&p| thread.nears[p as usize].0 == e.id)
             .all(|&p| nears[p as usize] == (e.depth(eye) - thread.nears[p as usize].1) as f32));
+    }
+
+    #[test]
+    fn a_round_of_requests_is_heard_once_every_frame_of_it_is() {
+        let mut thread = SunPlanner::spawn(0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let words = LEVELS * (WINDOW * WINDOW) as usize / 32;
+        // A plan for `frame` that knows the requests `asked` holds.
+        let plan = |thread: &mut SunPlanner, frame, sun, asked: Vec<(Asking, Vec<u32>)>| {
+            thread.queue(PlanJob {
+                frame,
+                eye,
+                sun,
+                turn: TURN,
+                volumes: vec![ball(0, 1000.0, DVec3::ZERO, 0.0)],
+                primary: 0,
+                settled: true,
+                asked,
+                changes: Vec::new(),
+                refined: Vec::new(),
+            });
+            while thread.try_take().is_none() {
+                std::thread::yield_now();
+            }
+        };
+        let ask = |thread: &SunPlanner, frame| Asking {
+            epoch: thread.current().unwrap().id,
+            frame,
+            eye_pages: thread.eye_pages(eye),
+        };
+        assert!(!thread.heard_round(0), "no plan yet");
+        plan(&mut thread, 0, sun, Vec::new());
+        assert!(!thread.heard_round(0), "no requests yet");
+        // The view comes to rest in frame 10.
+        for drawn in 0..10 + ASK_ROUND {
+            assert!(!thread.heard_round(10), "before frame {drawn}'s requests");
+            let asking = ask(&thread, drawn);
+            plan(&mut thread, drawn + 1, sun, vec![(asking, vec![0; words])]);
+        }
+        assert!(thread.heard_round(10));
+        // A stray ray's page, asked for and traced later on, changes nothing.
+        let frame = 10 + ASK_ROUND;
+        let mut stray = vec![0; words];
+        stray[3 * (WINDOW * WINDOW) as usize / 32] = 1;
+        let asking = ask(&thread, frame);
+        plan(&mut thread, frame + 1, sun, vec![(asking, stray)]);
+        assert_eq!((thread.stats.missing, thread.stats.left), (1, 0));
+        assert!(thread.heard_round(10));
+        // The view moves and rests again; then the sun jumps to a new epoch,
+        // whose own pages are asked for anew.
+        assert!(!thread.heard_round(frame));
+        let sun = glam::DQuat::from_rotation_y(4.0 * JUMP).mul_vec3(sun);
+        // (Its first plan is taken a few frames after the one it was made for.)
+        plan(&mut thread, frame + 2, sun, Vec::new());
+        let begun = frame + 5;
+        for drawn in begun..begun + ASK_ROUND {
+            assert!(!thread.heard_round(10), "before frame {drawn}'s requests");
+            let asking = ask(&thread, drawn);
+            plan(&mut thread, drawn + 1, sun, vec![(asking, vec![0; words])]);
+        }
+        assert!(thread.heard_round(10));
+        // A planner that stopped for good hears no more.
+        thread.stopped = true;
+        assert!(thread.heard_round(u64::MAX - ASK_ROUND));
     }
 
     /// The planner's CPU in a cruise-like flight (run with --release
