@@ -17,7 +17,7 @@ use helio::{
 use helio_components::WorldRows;
 use helio_pass_foliage_place::host_rows::FoliageInteractorComponent;
 use helio_pass_sky::host_rows::AtmosphereComponent;
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::chunks::ResidencyConfig;
 use helio_pass_voxel_planet::engine::{PlanetFrame, TerrainAppearance, VOXEL_FRAME};
 use helio_pass_voxel_planet::Planet;
@@ -678,8 +678,8 @@ impl Gfx {
     /// Whether the planet pass is still generating terrain for this view.
     pub fn settled(&self) -> bool {
         self.renderer
-            .find_pass::<ChunkPass>()
-            .is_none_or(ChunkPass::settled)
+            .offered(VOXEL_CHUNKS)
+            .is_none_or(|chunks| chunks.lock().settled())
     }
 
     /// Draws a frame of `view`.
@@ -815,7 +815,8 @@ impl Gfx {
             }
         }
         if self.vr_active() {
-            if let Some(pass) = self.renderer.find_pass_mut::<ChunkPass>() {
+            if let Some(chunks) = self.renderer.offered(VOXEL_CHUNKS) {
+                let mut pass = chunks.lock();
                 pass.set_residency_eye(Some(render_eye));
             }
         }
@@ -882,7 +883,7 @@ impl Gfx {
         if dump.is_some() {
             if let Some(display) = self
                 .renderer
-                .find_pass::<helio_pass_reference::ReferenceDisplay>()
+                .offered(helio_pass_reference::REFERENCE_HANDLE)
             {
                 display.keep_tracing(true);
                 display.request_snapshot();
@@ -902,13 +903,13 @@ impl Gfx {
             timings.cycles.push(cycles as f64 * 1e-6);
             let voxel = self
                 .renderer
-                .find_pass_mut::<ChunkPass>()
-                .map(ChunkPass::take_timings)
+                .offered(VOXEL_CHUNKS)
+                .map(|chunks| chunks.lock().take_timings())
                 .unwrap_or_default();
             let stats = self
                 .renderer
-                .find_pass::<ChunkPass>()
-                .map(|pass| *pass.stats());
+                .offered(VOXEL_CHUNKS)
+                .map(|chunks| *chunks.lock().stats());
             timings.add(
                 self.renderer.timing_snapshot(),
                 &voxel,
@@ -929,8 +930,8 @@ impl Gfx {
             }
             let image = self
                 .renderer
-                .find_pass::<helio_pass_reference::ReferenceDisplay>()
-                .and_then(helio_pass_reference::ReferenceDisplay::image);
+                .offered(helio_pass_reference::REFERENCE_HANDLE)
+                .and_then(|reference| reference.image());
             if let (Some(prefix), Some(image)) = (&dump, image) {
                 let shot = std::path::Path::new(path)
                     .file_stem()

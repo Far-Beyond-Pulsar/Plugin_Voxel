@@ -12,13 +12,16 @@ use helio::{
 use helio_core::RenderPass;
 use helio_feature_api::{Feature, FeatureRegistrar, NodeDescriptor};
 use helio_frame_api::{FrameNode, Slot};
-use helio_pass_voxel_planet::chunks::pass::ChunkPass;
+use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
 use helio_pass_voxel_planet::{Planet, PlanetRecipe};
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 mod common;
+
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::PortReads;
 
 /// One test at a time may hold a wgpu device (Pulsar-Native#1647). Creating and
 /// using several devices on one adapter at once crashes some Windows drivers
@@ -47,6 +50,8 @@ fn voxel_features() -> helio_feature_api::FeatureSet {
 }
 
 struct FinalResourceConsumer {
+    decls: Vec<PortDecl>,
+    io: FinalPorts,
     expected: [u32; 2],
     observed: Arc<Mutex<Vec<[u32; 2]>>>,
 }
@@ -70,42 +75,58 @@ impl Feature for FinalConsumerFeature {
                 "Reads the frame after the output.",
                 move |build| {
                     let (width, height) = build.env.internal_size();
-                    build.graph.add_pass(Box::new(FinalResourceConsumer {
-                        expected: [width, height],
-                        observed: observed.clone(),
-                    }));
+                    build.graph.add_pass(Box::new(FinalResourceConsumer::new(
+                        [width, height],
+                        observed.clone(),
+                    )));
                     Ok(())
                 },
             )
-            .with_generated_pins()
+            .with_ports::<FinalPorts>()
             .in_slot(Slot::Output, 0),
         );
     }
 }
+/// The ports of [`FinalResourceConsumer`].
+struct FinalPorts {
+    color: Port<Texture>,
+}
+
+impl Ports for FinalPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.read("color", helio_frame_api::color::SCENE_COLOR),
+        }
+    }
+}
+
+impl FinalResourceConsumer {
+    fn new(expected: [u32; 2], observed: Arc<Mutex<Vec<[u32; 2]>>>) -> Self {
+        let (decls, io) = FinalPorts::declared(Vec::new());
+        Self {
+            decls,
+            io,
+            expected,
+            observed,
+        }
+    }
+}
+
 impl helio_core::RenderPass for FinalResourceConsumer {
     fn name(&self) -> &'static str {
         "FinalResourceConsumer"
     }
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_frame_api::color::SCENE_COLOR]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     // A resize keeps the pass: it learns the new size here.
     fn on_resize(&mut self, _device: &wgpu::Device, size: helio_core::RenderSize) {
         self.expected = size.internal;
     }
     fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        let texture = ctx
-            .resource_pool
-            .get_texture(helio_frame_api::color::SCENE_COLOR)
-            .unwrap();
+        let texture = ctx.texture(self.io.color).expect("the frame's scene colour");
         let extent = [texture.width(), texture.height()];
         assert_eq!(extent, self.expected);
-        assert!(ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(
-                helio_frame_api::color::SCENE_COLOR
-            ))
-            .is_some());
         self.observed.lock().unwrap().push(extent);
         Ok(())
     }
@@ -227,7 +248,7 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let error = validation.pop().await;
         assert!(error.is_none(), "empty graph GPU validation: {error:?}");
-        assert!(!renderer.find_pass::<ChunkPass>().unwrap().has_world());
+        assert!(!renderer.offered(VOXEL_CHUNKS).unwrap().lock().has_world());
 
         // A host's first eye can be anywhere (an editor camera starts at the
         // planet's centre): nothing to stream there.
@@ -250,11 +271,12 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         while started.elapsed().as_secs() < 300 {
             renderer.render(&centre, &view).unwrap();
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            if !renderer.find_pass::<ChunkPass>().unwrap().needs_frame() {
+            if !renderer.offered(VOXEL_CHUNKS).unwrap().lock().needs_frame() {
                 break;
             }
         }
-        let pass = renderer.find_pass::<ChunkPass>().unwrap();
+        let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
+        let pass = chunks.lock();
         assert!(
             !pass.needs_frame(),
             "the centre never settled: {}; sun pages {:?}",
@@ -270,7 +292,8 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         loop {
             renderer.render(&camera, &view).unwrap();
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let pass = renderer.find_pass::<ChunkPass>().unwrap();
+            let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
+            let pass = chunks.lock();
             if pass.has_world() {
                 frames += 1;
             }
@@ -284,7 +307,8 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         }
         let error = validation.pop().await;
         assert!(error.is_none(), "active graph GPU validation: {error:?}");
-        let pass = renderer.find_pass::<ChunkPass>().unwrap();
+        let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
+        let pass = chunks.lock();
         let stats = pass.stats();
         assert!(
             frames < 600,
@@ -304,7 +328,7 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
             renderer.render(&camera, &view).unwrap();
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             assert!(
-                !renderer.find_pass::<ChunkPass>().unwrap().needs_frame(),
+                !renderer.offered(VOXEL_CHUNKS).unwrap().lock().needs_frame(),
                 "a settled still view asked for frame {still}"
             );
         }
@@ -356,7 +380,8 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         renderer.render(&camera, &view).unwrap();
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert!(validation.pop().await.is_none());
-        let pass = renderer.find_pass::<ChunkPass>().unwrap();
+        let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
+        let pass = chunks.lock();
         assert!(!pass.has_world());
         assert!(!pass.needs_frame());
         assert!(observed
@@ -401,7 +426,7 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
                 resized_config.internal_height()
             ])
         );
-        assert!(renderer.find_pass::<ChunkPass>().unwrap().has_world());
+        assert!(renderer.offered(VOXEL_CHUNKS).unwrap().lock().has_world());
     });
 }
 
@@ -438,10 +463,10 @@ fn deferred_graph(
         bypass.len(),
         "the preset holds every kind bypassed"
     );
-    Box::new(
-        helio_graph_asset::GraphAssetPipeline::new(Arc::new(asset), registry)
-            .with_views(Preset::Deferred.views()),
-    )
+    Box::new(helio_graph_asset::GraphAssetPipeline::new(
+        Arc::new(asset),
+        registry,
+    ))
 }
 
 struct Editor {
@@ -1175,19 +1200,19 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     let started = std::time::Instant::now();
     while started.elapsed().as_secs() < 300 {
         editor.render(&camera);
-        if editor.renderer.find_pass::<ChunkPass>().unwrap().settled() {
+        if editor.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled() {
             break;
         }
     }
-    assert!(editor.renderer.find_pass::<ChunkPass>().unwrap().settled());
+    assert!(editor.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled());
     for _ in 0..16 {
         editor.render(&camera);
     }
     let before = editor.rgba();
     let chunks = editor
         .renderer
-        .find_pass::<ChunkPass>()
-        .unwrap()
+        .offered(VOXEL_CHUNKS)
+        .unwrap().lock()
         .stats()
         .resident_chunks;
     let mean = |pixels: &[[u8; 4]], channel| {
@@ -1201,7 +1226,7 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     editor.show(look(Some(appearance.clone())));
     editor
         .renderer
-        .find_pass_mut::<helio_pass_tsr::TsrPass>()
+        .offered(helio_pass_tsr::CONTROL)
         .unwrap()
         .reset_history();
     editor.render(&camera);
@@ -1218,8 +1243,8 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     assert_eq!(
         editor
             .renderer
-            .find_pass::<ChunkPass>()
-            .unwrap()
+            .offered(VOXEL_CHUNKS)
+            .unwrap().lock()
             .stats()
             .resident_chunks,
         chunks
@@ -1238,7 +1263,7 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     editor.show(look(None));
     editor
         .renderer
-        .find_pass_mut::<helio_pass_tsr::TsrPass>()
+        .offered(helio_pass_tsr::CONTROL)
         .unwrap()
         .reset_history();
     editor.render(&camera);
@@ -1254,14 +1279,14 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     );
     assert!(editor
         .renderer
-        .find_pass::<helio_pass_tsr::TsrPass>()
+        .offered(helio_pass_tsr::CONTROL)
         .is_some());
     editor.renderer.set_tsr_quality(None);
     editor.render(&camera);
     assert_eq!(editor.renderer.renderer_config().tsr_quality, None);
     assert!(editor
         .renderer
-        .find_pass::<helio_pass_tsr::TsrPass>()
+        .offered(helio_pass_tsr::CONTROL)
         .is_none());
 }
 
@@ -1321,7 +1346,7 @@ fn terrain_under_an_atmosphere_is_lit_at_every_height() {
             let started = std::time::Instant::now();
             loop {
                 editor.render(&camera);
-                let settled = editor.renderer.find_pass::<ChunkPass>().unwrap().settled();
+                let settled = editor.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled();
                 if settled || started.elapsed().as_secs() > 120 {
                     break;
                 }
@@ -1372,8 +1397,8 @@ fn the_sky_rays_reach_follows_the_indirect_diffuse() {
         Some(
             editor
                 .renderer
-                .find_pass::<ChunkPass>()
-                .unwrap()
+                .offered(VOXEL_CHUNKS)
+                .unwrap().lock()
                 .sky_reach(),
         )
     };
@@ -1455,7 +1480,8 @@ impl Editor {
             self.render(camera);
             // Settled: generated, and traced by ray streams in full (its
             // ray kernels compile off the frame).
-            let pass = self.renderer.find_pass::<ChunkPass>().unwrap();
+            let chunks = self.renderer.offered(VOXEL_CHUNKS).unwrap();
+            let pass = chunks.lock();
             if pass.settled() || started.elapsed().as_secs() > 600 {
                 eprintln!(
                     "settled {} after {:.1} s",
@@ -1473,12 +1499,15 @@ impl Editor {
 
     /// GI's clipmap and its probes' records.
     fn gi_probes(&self) -> (helio_pass_gi::Clipmap, Vec<u32>) {
-        let pass = self
+        let clipmap = *self
             .renderer
-            .find_pass::<helio_pass_gi::GiPass>()
+            .offered(helio_pass_gi::GI_CLIPMAP)
             .expect("GI runs: the terrain traces its rays");
-        let clipmap = pass.clipmap().expect("placed");
-        let words = self.read_words(pass.probes());
+        let probes = self
+            .renderer
+            .buffer_of(helio_pass_gi::GI_PROBES)
+            .expect("the probes");
+        let words = self.read_words(probes);
         let updated = (0..helio_pass_gi::PROBES)
             .filter(|i| words[(i * helio_pass_gi::PROBE_WORDS + 6) as usize] >> 8 > 0)
             .count();
@@ -1495,8 +1524,8 @@ impl Editor {
     /// The frame's indirect diffuse (`INDIRECT_DIFFUSE`): a pixel's rgb
     /// irradiance / pi and the weight it holds the pixel with.
     fn indirect_diffuse(&self) -> Option<Vec<[f32; 4]>> {
-        let pass = self.renderer.find_pass::<helio_pass_gi::GiResolvePass>()?;
-        let words = self.read_words(pass.irradiance()?);
+        let irradiance = self.renderer.buffer_of(helio_pass_gi::GI_IRRADIANCE)?;
+        let words = self.read_words(irradiance);
         Some(
             words
                 .chunks(2)
@@ -1515,10 +1544,11 @@ impl Editor {
     /// The gather's signal 0 (luminance, chroma, hit distance a traced
     /// texel), as the last frame wrote it.
     fn gather_signal(&self) -> Option<Vec<f32>> {
-        let pass = self
-            .renderer
-            .find_pass::<helio_pass_gi::GiGatherSignalPass>()?;
-        let texture = &pass.signal_textures()?[0];
+        let signal = helio_pass_gi::GiSettings::default()
+            .config()
+            .pixels?
+            .signal();
+        let texture = self.renderer.view_of(signal.input(0))?.texture();
         let (width, height) = (texture.width(), texture.height());
         let row = (width * 8).div_ceil(256) * 256;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1725,8 +1755,10 @@ fn the_pixels_gather_runs_over_terrain_without_ray_queries() {
     assert!(
         editor
             .renderer
-            .find_pass::<helio_pass_gi::GiGatherPass>()
-            .is_some(),
+            .graph_timeline()
+            .passes
+            .iter()
+            .any(|pass| pass.name == "GIGather"),
         "the gather builds with the terrain's tracer alone"
     );
     // Until the gather's own signal (its rays' hits lit from the cache)
