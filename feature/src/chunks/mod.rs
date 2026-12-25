@@ -4211,13 +4211,17 @@ impl ChunkWorld {
             let keys = vol.region_keys(fp);
             vol.regions.request(&keys);
         }
-        let mut at = 0;
+        let (mut at, mut looked) = (0, 0);
         while at < requests.len() && !full(&batch) {
             let fp = requests[at].footprint();
             let end = requests[at..]
                 .iter()
                 .position(|k| k.footprint() != fp)
                 .map_or(requests.len(), |n| at + n);
+            looked += 1;
+            if looked > 4 * most {
+                break;
+            }
             let keys = vol.region_keys(fp);
             if !vol.regions.resident(&keys) {
                 at = end;
@@ -4242,7 +4246,8 @@ impl ChunkWorld {
                     &mut stats,
                 );
             }
-            if stats.out_of_slots || vol.blocks.full() {
+            // (Past the frame's candidate blocks, those that need none more.)
+            if stats.out_of_slots {
                 break;
             }
             at = end;

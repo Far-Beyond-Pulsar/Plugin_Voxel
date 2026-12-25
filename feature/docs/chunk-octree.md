@@ -242,7 +242,10 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   child is generated; until then it is drawn itself, so nothing is ever
   missing. What an edit makes a surface shows the rock or air it was until
   its chunk comes, and rock an edit uncovers stays until the surface under
-  it has come.
+  it has come. As its children come together, they are asked for together:
+  all count as in view while their parent is, first those of the ground
+  most too coarse. (Each by its own place, ground beside the eye with a
+  quarter behind it stayed a level 2 block until all else was fine.)
 - **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
   `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
   for `IDLE_FRAMES` (32).
@@ -276,7 +279,9 @@ again: after a fast flight big blocks go sooner for some longer frames. Against 
 cost of a footprint's columns and of a chunk (`GenCost`), at most
 `footprints_per_frame` footprints. Nodes edits changed go first (coarsest,
 then drawn ones nearest first), then the plan's requests, a footprint's
-nodes together; kept chunks come back by copy.
+nodes together; kept chunks come back by copy. A frame evaluates a share of
+the candidate blocks trees stand by; past it, footprints that need no new
+block go on.
 
 A footprint's columns depend only on the terrain, so they stay on the GPU
 in the **footprint pool** (a volume's: 1024 slots at first, doubling up to

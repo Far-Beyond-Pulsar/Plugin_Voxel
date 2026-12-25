@@ -8291,14 +8291,17 @@ fn coarse_ground_after_a_fast_flight() {
         if (t * 4.0) as u32 > slot {
             let cpu = parts.map(|v| (v * 10.0).round() / 10.0);
             eprintln!(
-                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting",
+                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large",
                 f64::from(slot) / 4.0,
                 100.0 * coarse,
                 stats.requests,
+                stats.worst_px,
+                stats.worst.map_or(0, |f| f.level),
+                stats.scale,
             );
             eprintln!(
-                "COARSE         that frame: update {:.1}, draw recorded {:.1}, submit {:.1}, wait {:.1} ms (pools grown in {grew:.1}); {} slots, {:?} leaf pages, {} chunks generated",
-                spent[0], spent[1], spent[2], spent[3], stats.chunk_slots, stats.leaf_pages, stats.generated_chunks,
+                "COARSE         that frame: update {:.1}, draw recorded {:.1}, submit {:.1}, wait {:.1} ms (pools grown in {grew:.1}); {} slots, {:?} leaf pages, {} chunks generated of {}",
+                spent[0], spent[1], spent[2], spent[3], stats.chunk_slots, stats.leaf_pages, stats.generated_chunks, stats.budget,
             );
             slot = (t * 4.0) as u32;
             // The GPU's side: of the frames whose times came back since, the

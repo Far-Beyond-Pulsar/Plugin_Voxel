@@ -757,7 +757,7 @@ impl Planner {
         };
         v.held_back |= held_back;
         if refine && (!ready || held_back) {
-            self.request_children(i, error, v);
+            self.request_children(i, error, seen.is_some_and(|s| s.in_view), v);
         }
         let stays = open && !whole;
         let b = &mut self.branches[i as usize];
@@ -896,27 +896,29 @@ impl Planner {
     /// The chunks branch `i`, `error` times too coarse, waits for: its
     /// children's, and further down what they would want once drawn (an eye
     /// that dropped from orbit), while their ranges are measured or near
-    /// enough to be.
-    fn request_children(&mut self, i: u32, error: f64, v: &mut Visit) {
+    /// enough to be. `in_view`: whether branch `i` is, and with it all its
+    /// children count as in view: they take its place together or not at
+    /// all. (By their own places, ground beside the eye whose children lie
+    /// partly behind it stayed coarse until everything in view was fine.)
+    fn request_children(&mut self, i: u32, error: f64, in_view: bool, v: &mut Visit) {
         for c in self.children(i) {
             self.classify(c);
             let seen = self.look(c, v);
             let b = &mut self.branches[c as usize];
             b.used = v.frame;
-            let first = seen.is_some_and(|s| s.in_view);
             for l in &b.layers {
                 if l.kind == Kind::Mixed && l.chunk == Chunk::None {
                     // In view first, by what they need.
-                    v.wanted
-                        .push((if first { error * 1e6 } else { error }, b.fp.node(l.cz)));
+                    let first = if in_view { error * 1e6 } else { error };
+                    v.wanted.push((first, b.fp.node(l.cz)));
                 }
             }
-            let deeper = seen.map_or(0.0, |s| s.error);
+            let (deeper, in_view) = seen.map_or((0.0, false), |s| (s.error, s.in_view));
             if b.fp.level > 0 && (b.exact || b.guess < GUESS_LEVELS) && deeper > 1.0 {
                 self.make_children(c);
                 v.scale.count(deeper, self.children_chunks(c));
                 if deeper > v.scale.value {
-                    self.request_children(c, deeper, v);
+                    self.request_children(c, deeper, in_view, v);
                 }
             }
         }
@@ -1892,6 +1894,35 @@ mod tests {
         let plan = sim.settle(eye, None);
         assert_eq!(sim.scale.value, 1.0);
         assert!(plan.worst_px <= 1.0);
+    }
+
+    /// After a drop from orbit the ground in view gets fine from the coarsest
+    /// down: none of it waits for the rest because some of its children are
+    /// out of view (those come with the others, or it stays coarse).
+    #[test]
+    fn ground_partly_out_of_view_does_not_wait() {
+        let mut sim = Sim::new();
+        let eye = sim.at(3.0, 5.0, 150.0);
+        let ahead = sim.at(1000.0, 700.0, 100.0);
+        let view = View {
+            forward: (ahead - eye).normalize(),
+            cos_half: 0.6f64.cos(),
+        };
+        sim.settle(
+            eye.normalize() * (sim.grid.radius() + 400_000.0),
+            Some(view),
+        );
+        sim.pace = 60;
+        let mut worst = Vec::new();
+        loop {
+            let plan = sim.step(eye, DVec3::ZERO, Some(view));
+            worst.push(plan.worst_px);
+            if plan.requests.is_empty() && !plan.held_back {
+                break;
+            }
+        }
+        let half = worst[worst.len() / 2];
+        assert!(half < 2.5, "{half} pixels halfway through {}", worst.len());
     }
 
     /// Where the eye goes is refined ahead of it.
