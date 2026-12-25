@@ -367,6 +367,8 @@ pub fn tracer() -> Tracer {
         supported: Arc::new(draws_bodies),
         trace: add(false),
         surface: add(true),
+        // Solid blocks: nothing passes them.
+        way: helio_frame_api::rays::stream::no_way(),
     }
 }
 

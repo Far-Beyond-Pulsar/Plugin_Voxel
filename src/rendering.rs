@@ -50,6 +50,5 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         publish: voxel_component::bodies::publish_payload,
         settling: voxel_component::bodies::settling,
         // Bodies fade between their levels of detail pixel by pixel.
-        temporal: true,
     });
 }
