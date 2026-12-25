@@ -38,7 +38,8 @@ draw phases and api crates.
   draws without it.
 - **Reads other kinds through**: `helio-foliage-api` (foliage); `helio-light-api` (lights); `helio-mats` (materials).
 - **Is solid ground for the engine**: the terrain answers `pulsar_solids` (`voxel.terrain`), caves and edits
-  included, so a fluid stands on it without knowing what it is, and a body or a character collides with
+  included, so a fluid stands on it without knowing what it is, all the way round a planet
+  (`round_columns`), and a body or a character collides with
   its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),
   and NPCs walk on it, around its trees and rocks. It says what it is made of at each place (grass, snow, the
   planks of a wall), so steps, impacts and walls sound of it; a world's own materials do not say yet. A planet also tells its floors all the way round (`round_footing`),
