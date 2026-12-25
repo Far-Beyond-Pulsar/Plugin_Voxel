@@ -21,7 +21,8 @@ use helio_frame_api::{FrameNode, Phase, Slot};
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
 use crate::chunks::{
     pass::{
-        CapturePorts, ChunkNode, ChunkNodePorts, ChunkPass, FeedbackPorts, VoxelCapturePass, VoxelFeedbackPass,
+        CapturePorts, ChunkNode, ChunkNodePorts, ChunkPass, FeedbackPorts, VoxelCapturePass,
+        VoxelFeedbackPass,
     },
     Capacity, LightingConfig, ResidencyConfig,
 };
@@ -95,6 +96,8 @@ impl Feature for VoxelFeature {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mats::MATERIALS);
         registrar.ray_tracer(tracer());
+        registrar.ray_tracer(crate::bodies::tracer());
+        registrar.node(crate::bodies::node());
         registrar.node(
             NodeDescriptor::new(
                 "helio.pass.voxel_chunks",
@@ -126,8 +129,8 @@ impl Feature for VoxelFeature {
                         }
                     }
                     // The pixels' sky rays stop where the frame's indirect
-                    // diffuse resolves the sky's occlusion (none: their own
-                    // reach).
+                    // diffuse resolves the sky's occlusion, or are not cast
+                    // where it does so at the pixel (none: their own reach).
                     pass.set_sky_reach(indirect_occlusion::distance(build.env));
                     pass.set_ray_link(build.env.shared(SharedRayLink::default).0.clone());
                     build
@@ -164,7 +167,8 @@ impl Feature for VoxelFeature {
                             build.env.frame.internal_height,
                         ],
                         view,
-                    );
+                    )
+                    .with_sky_reach(indirect_occlusion::distance(build.env));
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

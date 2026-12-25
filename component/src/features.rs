@@ -1,6 +1,6 @@
 //! A voxel world's features as the inspector edits them
 //! (`VoxelTerrainComponent::features`): spawns of the engine's flora
-//! (trees, bushes, shrubs, cacti, boulders, craters), each with its rules of
+//! (trees, bushes, shrubs, cacti, boulders, craters, arches, spires), each with its rules of
 //! where it grows. Their serialized form is
 //! `helio_voxel_world::feature_recipe::FeatureRecipe`'s, field for
 //! field: a level saves the recipe, the world grows it with its seed and
@@ -43,6 +43,12 @@ pub enum VoxelGrowthForm {
     /// An impact crater Min to Max size across, its rim of Material,
     /// Blocks lumps of Second material thrown out.
     Crater,
+    /// A natural arch of Material, Min to Max size from foot to foot,
+    /// banded with Second material (0: not).
+    Arch,
+    /// A spire of Material, Min to Max size tall, under a block of Second
+    /// material (0: to a point).
+    Spire,
 }
 
 /// A tree's species (`flora::Species`).
@@ -82,7 +88,8 @@ pub struct VoxelFeatureGrowth {
     /// Leaves, another rock or thrown rocks (see the form; 0: none).
     #[property(min = 0.0, max = 127.0, step = 1.0, label = "Second material")]
     pub second_material: u32,
-    /// A boulder's size or a crater's diameter, a range.
+    /// A boulder's size, a crater's diameter, an arch's width or a spire's
+    /// height, a range.
     #[property(min = 0.01, max = 1000.0, step = 0.05, label = "Min size (m)")]
     pub min_size_m: f64,
     #[property(min = 0.01, max = 1000.0, step = 0.05, label = "Max size (m)")]
@@ -127,8 +134,8 @@ impl VoxelFeatureGrowth {
         use VoxelGrowthForm::*;
         match name {
             "species" => self.form == Tree,
-            "second_material" => matches!(self.form, Tree | Shrub | Boulder | Crater),
-            "min_size_m" | "max_size_m" => matches!(self.form, Boulder | Crater),
+            "second_material" => !matches!(self.form, Bush | Cactus),
+            "min_size_m" | "max_size_m" => matches!(self.form, Boulder | Crater | Arch | Spire),
             "blocks" => self.form == Crater,
             _ => true,
         }

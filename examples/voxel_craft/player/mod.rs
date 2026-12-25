@@ -162,7 +162,7 @@ impl Player {
             let mut vertical = if self.on_ground && vertical <= 0.0 {
                 0.0
             } else {
-                vertical - GRAVITY * dt
+                vertical + world.gravity.at(self.position).dot(frame.up) * dt
             };
             if self.on_ground && controls.jump {
                 vertical = JUMP_SPEED;

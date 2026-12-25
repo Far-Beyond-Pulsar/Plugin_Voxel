@@ -1067,6 +1067,12 @@ fn vote_top(top: u32, votes: u32, column_material: u32, detailed: bool, pick: u3
     return vec2<u32>(top, votes - 1u);
 }
 
+// Whether blocks of material `m` may be no cubes: a world's own, where it has
+// any that are (`helio_voxel_world::shape`).
+fn maybe_shaped(m: u32) -> bool {
+    return SHAPES && m >= OWN_MATERIALS;
+}
+
 // Column (cx, cy) of chunk job `n` (`job`, footprint `tile`), its leaf
 // column's leaves in `occupied` (bit lz), their material pairs at
 // `w_cells_pairs[pairs + lz]`: each exposed solid cell's material (its
@@ -1147,7 +1153,12 @@ fn column_cells(job: ChunkJob, n: u32, tile: TileJob, cx: u32, cy: u32, pairs: u
             }
             let under_air = z < 63u && !bit_at(m, z + 1u);
             let k = job.cz * 64 + i32(z);
-            let open = bit_at(exposed, z);
+            var open = bit_at(exposed, z);
+            if SHAPES && !natural && z < 63u {
+                // A block that is no cube may leave the ground under it open.
+                let over = cell_materials[cells + ((z + 1u) >> 2u)] >> (((z + 1u) & 3u) * 8u);
+                open = open || maybe_shaped(over & 0xffu);
+            }
             if own == 0u && open && natural && z == high && k == natural_top - 1 {
                 own = top_material;
             } else if own == 0u && open {
@@ -1162,7 +1173,8 @@ fn column_cells(job: ChunkJob, n: u32, tile: TileJob, cx: u32, cy: u32, pairs: u
                 let q = volume_point_half(p, sample_half(k, level));
                 own = column_ground_material(rules, q, u32(column.y) & 0xffu, column.x, depth, slope, k << level) & M_ID;
             }
-            let drawn = !full && ((z == 63u && own == surface && own == sub) || (z < 63u && own == select(sub, surface, under_air)));
+            // What a cell is shaped like is read off its own material.
+            let drawn = !full && !maybe_shaped(own) && ((z == 63u && own == surface && own == sub) || (z < 63u && own == select(sub, surface, under_air)));
             if own == 0u || drawn {
                 own = 0u;
             }

@@ -149,12 +149,16 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
         let chunks = graph
             .offered(VOXEL_CHUNKS)
             .unwrap_or_else(|| panic!("{}: the terrain's pass", preset.name()));
-        let place = graph
-            .offered(FOLIAGE_PLACE)
-            .expect("foliage placement");
+        let place = graph.offered(FOLIAGE_PLACE).expect("foliage placement");
+        // It grows there once the terrain holds a world.
+        let ground = chunks.lock().foliage_ground();
         assert!(
-            Arc::ptr_eq(place.lock().ground(), &chunks.lock().foliage_ground()),
-            "{}: foliage does not grow on the terrain's ground",
+            place
+                .lock()
+                .offered_grounds()
+                .first(|offered| std::ptr::eq(offered, &*ground))
+                .is_some(),
+            "{}: foliage is not offered the terrain's ground",
             preset.name()
         );
     }

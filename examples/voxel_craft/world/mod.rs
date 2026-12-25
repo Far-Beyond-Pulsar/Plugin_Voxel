@@ -13,6 +13,7 @@ use edits::Edit;
 use glam::DVec3;
 use helio_pass_voxel_planet::queries::{Resident, WorldQueries};
 use helio_pass_voxel_planet::{Brush, Cell, Matter, Planet, RayHit};
+use pulsar_gravity::{Gravity, Well};
 use std::sync::Arc;
 use worker::{Job, Worker};
 
@@ -23,6 +24,8 @@ const PLAYER: u64 = 1;
 pub const PLAYER_FOCUS_M: f64 = 10.0;
 
 pub struct World {
+    /// The planet's pull, as the engine's planets pull.
+    pub gravity: Gravity,
     snapshot: Arc<Planet>,
     worker: Worker,
     queries: WorldQueries,
@@ -33,7 +36,19 @@ impl World {
         let snapshot = Arc::new(planet.clone());
         let threads = std::thread::available_parallelism()
             .map_or(2, |n| n.get().saturating_sub(2).clamp(1, 4));
+        let well = Well {
+            object: pulsar_scenedb::Entity::DANGLING,
+            centre: DVec3::ZERO,
+            radius: snapshot.grid().radius(),
+            pull: crate::config::GRAVITY,
+            // The only one there is.
+            reach: snapshot.grid().radius() * 100.0,
+        };
         Self {
+            gravity: Gravity {
+                level: DVec3::ZERO,
+                wells: vec![well],
+            },
             queries: WorldQueries::new(snapshot.clone(), threads),
             snapshot,
             worker: Worker::spawn(planet),

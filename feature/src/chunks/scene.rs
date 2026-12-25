@@ -54,11 +54,11 @@ pub fn texture_capacity(device: &wgpu::Device) -> Option<u32> {
         .then_some(binding.max_textures as u32)
 }
 
-/// The lines of chunk_draw.wgsl the scene materials replace: no scene surface,
+/// The lines of chunk_look.wgsl the scene materials replace: no scene surface,
 /// and no demand to note for one (`scene_demand`: a block of 4 and no sweep).
 pub(crate) const STUB: &str = "fn voxel_scene_surface(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32, slant: f32, world_xz_from_eye: vec2<f32>) -> VoxelSceneSurface {\n    return VoxelSceneSurface(vec3<f32>(0.0), 0.0, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0), 1.0, false);\n}\nfn voxel_scene_demand(m: u32, face: u32, axis: u32, level: u32, cell: vec3<i32>, in_cell: vec3<f32>, pixel_m: f32) {}\nfn voxel_demand_block() -> u32 { return 4u; }";
 
-/// chunk_draw.wgsl with the scene materials spliced in for a texture table
+/// The draw source with the scene materials spliced in for a texture table
 /// of `capacity` entries, their texture demand note (`texture_demand.wgsl`:
 /// only `scene_demand` calls it) and Helio's specular anti-aliasing, which
 /// they shade normal maps with.
@@ -242,6 +242,145 @@ impl SceneMaterials {
     }
 }
 
+struct CachedSceneGroup {
+    version: (u64, u64),
+    shore_fields: Option<wgpu::TextureView>,
+    shore_params: Option<wgpu::Buffer>,
+    materials: wgpu::BindGroup,
+    shore: wgpu::BindGroup,
+}
+
+/// Shading with the host's scene materials: the layouts of groups 2 and 3 of
+/// a source with them spliced in ([`scene_source`]), and the frame's bind
+/// groups of them.
+pub(crate) struct SceneState {
+    pub layout: wgpu::BindGroupLayout,
+    pub shore_params_layout: wgpu::BindGroupLayout,
+    /// Entries of the texture table the pipelines are built for.
+    pub capacity: u32,
+    /// Bound when the frame has no water fields. `state.x` disables swash.
+    swash_fallback_view: wgpu::TextureView,
+    swash_fallback_params: wgpu::Buffer,
+    /// The bind group of the inputs' version and bound shore resources.
+    group: std::sync::Mutex<Option<CachedSceneGroup>>,
+}
+
+impl SceneState {
+    /// On devices with texture binding arrays ([`texture_capacity`]).
+    pub fn new(device: &wgpu::Device) -> Option<Self> {
+        use wgpu::util::DeviceExt;
+        let capacity = texture_capacity(device)?;
+        let fallback = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Chunk Disabled Water Swash Fields"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Some(Self {
+            layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("chunk scene materials"),
+                entries: &layout_entries(capacity),
+            }),
+            shore_params_layout: shore_params_layout(device),
+            capacity,
+            swash_fallback_view: fallback.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("Chunk Disabled Water Swash Fields View"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer: 0,
+                array_layer_count: Some(2),
+                ..Default::default()
+            }),
+            swash_fallback_params: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Chunk Disabled Water Swash Parameters"),
+                contents: bytemuck::cast_slice(&[0.0f32; 8]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            }),
+            group: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Groups 2 and 3 over the frame's `inputs` (none: its texture table is
+    /// larger than the pipelines' own).
+    pub fn bind(
+        &self,
+        device: &wgpu::Device,
+        cache: &helio_core::gpu_cache::GpuCache,
+        inputs: SceneMaterialInputs<'_>,
+    ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
+        let i = inputs;
+        if i.texture_views.len() > self.capacity as usize {
+            return None;
+        }
+        let mut cached = self.group.lock().unwrap();
+        let cache_hit = cached.as_ref().is_some_and(|entry| {
+            entry.version == i.version
+                && entry.shore_fields.as_ref() == i.water_shore_fields
+                && entry.shore_params.as_ref() == i.water_shore_params
+        });
+        if !cache_hit {
+            let mut entries = vec![wgpu::BindGroupEntry {
+                binding: 1,
+                resource: i.materials.as_entire_binding(),
+            }];
+            table_binding(self.capacity).append_bind_group_entries(
+                &mut entries,
+                2,
+                i.texture_views,
+                i.sampler,
+                i.entries,
+                i.graph_textures,
+            );
+            entries.push(wgpu::BindGroupEntry {
+                binding: SHORE_FIELDS_BINDING,
+                resource: wgpu::BindingResource::TextureView(
+                    i.water_shore_fields.unwrap_or(&self.swash_fallback_view),
+                ),
+            });
+            let materials = cache.bind_group(
+                device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("chunk scene materials"),
+                    layout: &self.layout,
+                    entries: &entries,
+                },
+            );
+            let shore = cache.bind_group(
+                device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("chunk water shore parameters"),
+                    layout: &self.shore_params_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: i
+                            .water_shore_params
+                            .unwrap_or(&self.swash_fallback_params)
+                            .as_entire_binding(),
+                    }],
+                },
+            );
+            *cached = Some(CachedSceneGroup {
+                version: i.version,
+                shore_fields: i.water_shore_fields.cloned(),
+                shore_params: i.water_shore_params.cloned(),
+                materials,
+                shore,
+            });
+        }
+        cached
+            .as_ref()
+            .map(|entry| (entry.materials.clone(), entry.shore.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The shore fields sit right after the table's own bindings (sampler, textures, entries),
@@ -260,12 +399,12 @@ mod tests {
     }
 
     #[test]
-    fn scene_source_replaces_chunk_draw_stub() {
-        let draw = include_str!("../../shaders/chunk_draw.wgsl").replace("\r\n", "\n");
+    fn scene_source_replaces_the_stub() {
+        let draw = include_str!("../../shaders/chunk_look.wgsl").replace("\r\n", "\n");
         let stub = super::STUB;
         assert!(
             draw.contains("SCENE_MATERIALS"),
-            "chunk_draw.wgsl must contain SCENE_MATERIALS placeholder"
+            "chunk_look.wgsl must contain SCENE_MATERIALS placeholder"
         );
         let with_stub = draw.replace("SCENE_MATERIALS", stub);
         assert!(with_stub.contains(stub));

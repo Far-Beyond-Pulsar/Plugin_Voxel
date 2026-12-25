@@ -595,6 +595,22 @@ impl CompiledFeatures {
             .map_or(0, |s| s + 1)
     }
 
+    /// The tallest canopy `level` stands for with a far form where the level
+    /// below draws the stamps (layers; 0: none): how far a forest's top falls
+    /// between its trees when `level` is refined.
+    pub fn canopy_refined(&self, level: u32) -> i32 {
+        if level == 0 {
+            return 0;
+        }
+        (0..self.spawns.len())
+            .filter(|&s| !self.drawn(s, level) && self.drawn(s, level - 1))
+            .map(|s| &self.spawns[s])
+            .filter(|s| s.far_material != 0)
+            .map(|s| s.far_height)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The far form over level column `(i, j)` of `face` (`level` > 0),
     /// whose ground (first air layer, base layers) and material are
     /// `ground`: the first spawn not drawn at `level` whose far form holds

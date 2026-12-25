@@ -1,10 +1,11 @@
 //! What a scene publishes of its voxel volumes each frame, and what a volume's
 //! owner asks of the drawn world: plain data, which whoever draws reads and
 //! answers. Without a renderer nothing is asked and nothing is answered.
+use crate::body::VoxelBody;
 use crate::planet::Planet;
 use crate::terrain::TerrainAppearance;
 use crate::volume::{VolumeTransform, VoxelVolume};
-use glam::{DVec3, Vec3};
+use glam::{DQuat, DVec3, Vec3};
 use std::sync::{Arc, Mutex};
 
 /// The voxel volumes a scene shows, as its content publishes them each frame
@@ -61,6 +62,54 @@ impl VolumeFrame {
             requests: VolumeRequests::default(),
         }
     }
+}
+
+/// The free voxel bodies a scene shows (asteroids, pieces that broke off),
+/// published each frame beside its volumes under
+/// `helio_pass_voxel_planet::bodies::VOXEL_BODIES`.
+#[derive(Clone, Default)]
+pub struct BodiesFrame {
+    /// Whose materials the bodies show ([`BodyInstance::look`]).
+    pub looks: Vec<BodyLook>,
+    pub bodies: Vec<BodyInstance>,
+    /// Bodies may come at any moment (the game runs, and its ground breaks):
+    /// what draws them gets ready, so the first is seen when it comes.
+    pub expects: bool,
+    /// The shapes of those about to come.
+    pub coming: Vec<Arc<VoxelBody>>,
+}
+
+impl BodiesFrame {
+    /// Whether there is nothing to draw, nor to get ready for.
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && !self.expects
+    }
+}
+
+/// How bodies look: as [`VolumeFrame`]'s fields of these names.
+#[derive(Clone, Default)]
+pub struct BodyLook {
+    pub appearance: Option<Arc<TerrainAppearance>>,
+    pub textures: Arc<[MaterialTextures]>,
+}
+
+/// A body where it is this frame.
+#[derive(Clone)]
+pub struct BodyInstance {
+    /// The same body from frame to frame: its motion is from where the last
+    /// frame had it.
+    pub id: u64,
+    /// Its cells. Bodies may share them; one that is dug publishes its own.
+    pub shape: Arc<VoxelBody>,
+    /// Of [`BodiesFrame::looks`].
+    pub look: u32,
+    /// Its frame's origin in the world, its turn and its size (1: the
+    /// shape's own).
+    pub position: DVec3,
+    pub rotation: DQuat,
+    pub scale: f64,
+    /// The authored coordinate space it is in (0: the world).
+    pub space: u32,
 }
 
 /// No scene material: the voxel material's own colour.

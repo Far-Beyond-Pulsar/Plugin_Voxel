@@ -32,7 +32,8 @@
 //!   (`paged_occlusion`), and one whose walk ends short of its reach without
 //!   a hit takes them past where it stopped (`far_occlusion`). A ray that
 //!   says it leaves a surface its consumer cannot name (a pixel's,
-//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face,
+//!   `SceneHit::ORIGIN_SURFACE`) is recognised on the terrain's own face
+//!   (`pixel_side`: the one the camera's ray met, else a search),
 //!   passes the steps it is lit across with their share of the light
 //!   (`steps_start`, `steps_share`); off the terrain (a mesh's pixel) the
 //!   pages answer it at their finest texels past a walked band, as the
@@ -60,9 +61,10 @@ use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as H
 use helio_frame_api::rays::stream::{
     Answers, RayClass, Stream, StreamPorts, SurfaceDetail, TracerId,
 };
+use helio_scene_join::origin_pair;
 
-use super::volumes::DrawLayouts;
-use super::{entry, split};
+use super::entry;
+use super::volumes::{DrawLayouts, DrawPipelines};
 use crate::engine::Form;
 
 /// A ray stream kernel of a form's draw source (chunk_draw.wgsl 8): each
@@ -216,7 +218,7 @@ pub struct FormRayKernels {
 
 impl FormRayKernels {
     /// Starts compiling the kernels of `wanted` not started yet over the
-    /// form's draw `module`, in their order (`RayKernel::order`): a later
+    /// form's `draw` module, in their order (`RayKernel::order`): a later
     /// order once every kernel of the earlier ones it started has finished.
     /// When `scene` is provided (`scene_module`, textures layout, shore layout),
     /// also compiles the scene-textured `ray_surface_full` pipeline.
@@ -224,7 +226,7 @@ impl FormRayKernels {
         &mut self,
         device: &wgpu::Device,
         layouts: &DrawLayouts,
-        module: &wgpu::ShaderModule,
+        draw: &DrawPipelines,
         wanted: RayKernels,
         scene: Option<(
             &wgpu::ShaderModule,
@@ -237,12 +239,13 @@ impl FormRayKernels {
             for kernel in wanted.iter().filter(|k| k.order() == order) {
                 let slot = &mut self.kernels[kernel as usize];
                 if slot.is_none() {
-                    let (layouts, module) = (layouts.clone(), module.clone());
-                    *slot = Some(Arc::new(Compiling::start(
+                    let (layouts, module) = (layouts.clone(), draw.module.clone());
+                    *slot = Some(Compiling::shared(
                         device,
+                        (draw.key, kernel as usize),
                         kernel.entry().1,
                         move |device| kernel.build(device, &layouts, &module),
-                    )));
+                    ));
                 }
                 started = true;
             }
@@ -254,8 +257,9 @@ impl FormRayKernels {
                         textures.clone(),
                         shore_params.clone(),
                     );
-                    self.scene_full = Some(Arc::new(Compiling::start(
+                    self.scene_full = Some(Compiling::shared(
                         device,
+                        (draw.key, "scene full"),
                         "voxel ray surfaces (scene full)",
                         move |device| {
                             let layout =
@@ -281,7 +285,7 @@ impl FormRayKernels {
                                 },
                             )
                         },
-                    )));
+                    ));
                     started = true;
                 }
             }
@@ -349,6 +353,9 @@ pub struct RayCut {
     /// stream's, the surfaces'.
     pub(super) layouts: [wgpu::BindGroupLayout; 3],
     pub(super) eye: wgpu::Buffer,
+    /// What the camera's rays met in that draw, a pixel each
+    /// (`Targets::visibility`): where a pixel's own ray starts.
+    pub(super) picture: wgpu::TextureView,
     /// The sun's occlusion pages, which answer occlusion rays along the sun
     /// past their first texels (chunk_draw.wgsl `paged_occlusion`).
     pub(super) sun: SunPages,
@@ -599,7 +606,7 @@ impl StreamTracer {
     /// to, written by `write` (the graph's `write_buffer`, a queue's)
     /// before the passes run.
     pub fn write_frame(&self, origin: DVec3, write: impl FnOnce(&wgpu::Buffer, &[u8])) {
-        let (origin_hi, origin_lo) = split(origin);
+        let (origin_hi, origin_lo) = origin_pair(origin);
         let frame = GpuRayFrame {
             origin_hi,
             origin_lo,
@@ -619,6 +626,10 @@ impl StreamTracer {
     ) -> wgpu::BindGroup {
         let starts =
             (self.class == RayClass::Nearest && !surface).then(|| self.starts(device, stream.rays));
+        let picture = wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(&cut.picture),
+        };
         let mut entries = vec![
             entry(67, stream.header),
             entry(68, stream.rays),
@@ -637,6 +648,7 @@ impl StreamTracer {
                     entry(73, starts),
                     entry(74, runs),
                     entry(75, stream.origins.unwrap_or(&self.no_origins)),
+                    picture,
                 ]);
                 0
             }
@@ -649,6 +661,7 @@ impl StreamTracer {
                     },
                     entry(65, &cut.sun.pages),
                     entry(66, &cut.sun.requests),
+                    picture,
                 ]);
                 1
             }

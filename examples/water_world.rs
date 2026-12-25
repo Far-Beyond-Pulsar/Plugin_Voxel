@@ -28,9 +28,8 @@ use helio_components::WorldRows;
 use helio_light_host::LightComponent;
 use helio_pass_foliage_place::host_rows::{FoliageTypeComponent, FoliageWindComponent};
 use helio_pass_foliage_place::{
-    FOLIAGE_PLACE,
     pack_kind_and_flags, FoliageKind, FoliageMaterial, GpuFoliageType, FOLIAGE_FLAG_GROUND_COLOUR,
-    FOLIAGE_FLAG_TWO_SIDED,
+    FOLIAGE_FLAG_TWO_SIDED, FOLIAGE_PLACE,
 };
 use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
@@ -239,7 +238,7 @@ impl Showcase {
             wind_response: [0.7, 0.4, 0.8],
             interaction_stiffness: 1.0,
             ground_mask: 1 << helio_pass_voxel_planet::terrain::material::GRASS,
-            density_layer: 0,
+            seed: 0,
             kind_and_flags: pack_kind_and_flags(
                 FoliageKind::Blade,
                 FOLIAGE_FLAG_TWO_SIDED | FOLIAGE_FLAG_GROUND_COLOUR,
@@ -746,14 +745,14 @@ impl AppState {
                         let pass = chunks.lock();
                         pass.stats().requests == 0 && pass.stats().coarse_share <= 0.02
                     });
-            let foliage_ready = self
-                .showcase
-                .renderer
-                .offered(FOLIAGE_PLACE)
-                .is_some_and(|placement| {
-                    let pass = placement.lock();
-                    pass.queued_tile_count() == 0 && pass.commands_recorded() > 0
-                });
+            let foliage_ready =
+                self.showcase
+                    .renderer
+                    .offered(FOLIAGE_PLACE)
+                    .is_some_and(|placement| {
+                        let pass = placement.lock();
+                        pass.queued_tile_count() == 0 && pass.commands_recorded() > 0
+                    });
             if terrain_ready && foliage_ready {
                 self.capture_stable_frames += 1;
             } else {
@@ -1033,8 +1032,7 @@ impl ApplicationHandler for App {
                             KeyCode::Digit3 => state.set_preset("underwater"),
                             KeyCode::KeyC => state.capture_requested = true,
                             KeyCode::Space => {
-                                if let Some(water) =
-                                    state.showcase.renderer.offered(WATER_CONTROL)
+                                if let Some(water) = state.showcase.renderer.offered(WATER_CONTROL)
                                 {
                                     water.apply(|sim| {
                                         let _ = sim.add_spray_impact(

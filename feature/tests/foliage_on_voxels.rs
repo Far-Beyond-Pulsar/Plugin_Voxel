@@ -11,9 +11,8 @@ use helio::{
 };
 use helio_pass_foliage_place::host_rows::FoliageTypeComponent;
 use helio_pass_foliage_place::{
-    FOLIAGE_PLACE,
     pack_kind_and_flags, unpack_blade, FoliageKind, FoliagePlacePass, GpuBladeInstance,
-    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState,
+    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState, FOLIAGE_PLACE,
 };
 use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
@@ -42,6 +41,11 @@ struct Harness {
     renderer: helio::Renderer,
     scene: pulsar_scenedb::SceneDb,
     view: wgpu::TextureView,
+    /// The foliage types, and whether every frame writes their rows again
+    /// as they are: what a game's moving objects do to rows joined from
+    /// them.
+    types: Vec<pulsar_scenedb::Entity>,
+    rewrites: bool,
 }
 
 /// A blade as placed: its type and its root in world (planet) coordinates.
@@ -91,6 +95,7 @@ impl Harness {
             scene
                 .world
                 .attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
+            let mut types = Vec::new();
             // Grass on grass, and a type keyed to sand (never seen on grass).
             for (ground, density) in [(material::GRASS, 8.0), (material::SAND, 8.0)] {
                 let mut t = GpuFoliageType {
@@ -110,6 +115,7 @@ impl Harness {
                     e,
                     FoliageTypeComponent::from(helio_pass_foliage_place::FoliageTypeRow::from(t)),
                 );
+                types.push(e);
             }
             let mut config = RendererConfig::new(SIZE[0], SIZE[1], wgpu::TextureFormat::Rgba8Unorm);
             config
@@ -165,6 +171,8 @@ impl Harness {
                 renderer,
                 scene,
                 view,
+                types,
+                rewrites: false,
             })
         })
     }
@@ -185,6 +193,10 @@ impl Harness {
         self.renderer
             .set_scene_payload(&VOXEL_FRAME, Arc::new(frame));
         for _ in 0..frames {
+            for &e in self.types.iter().filter(|_| self.rewrites) {
+                let row = *self.scene.world.get::<FoliageTypeComponent>(e).unwrap();
+                self.scene.world.insert(e, row);
+            }
             self.scene.world.flush_gpu_mirror(&self.queue);
             self.renderer.render(&camera, &self.view).unwrap();
             self.device
@@ -199,7 +211,13 @@ impl Harness {
     /// generate: the wait is by that signal, never a count of frames.
     fn settle(&mut self, planet: &Arc<Planet>, eye: DVec3, forward: DVec3, extra: usize) {
         let started = std::time::Instant::now();
-        while !self.renderer.offered(VOXEL_CHUNKS).unwrap().lock().settled() {
+        while !self
+            .renderer
+            .offered(VOXEL_CHUNKS)
+            .unwrap()
+            .lock()
+            .settled()
+        {
             assert!(
                 started.elapsed().as_secs() < 900,
                 "the planet pass never settled"
@@ -446,6 +464,16 @@ fn foliage_grows_on_the_voxel_ground() {
         sorted(again) == sorted(blades.clone()),
         "blades changed under a still camera"
     );
+    // The same types written again every frame: the grass stays. (In a game
+    // it was placed anew each frame, and none was ever there.)
+    h.rewrites = true;
+    h.run(&shared, eye, forward, 20);
+    h.rewrites = false;
+    let (written, _) = h.blades(eye);
+    assert!(
+        sorted(written) == sorted(blades.clone()),
+        "blades went when their types were written again"
+    );
     // Placed again against the same ground: the same tufts (in any order),
     // each blade within a step of its packed height. That is a 16-bit float
     // about its tile's middle, so up to 2 mm where a tile rises 4 m, and a
@@ -456,7 +484,8 @@ fn foliage_grows_on_the_voxel_ground() {
         let link = h
             .renderer
             .offered(VOXEL_CHUNKS)
-            .unwrap().lock()
+            .unwrap()
+            .lock()
             .foliage_ground();
         link.push_changes([[eye - DVec3::splat(30.0), eye + DVec3::splat(30.0)]]);
     }

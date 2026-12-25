@@ -937,12 +937,14 @@ mod tests {
                 rest.push((player.position, player.on_ground));
             }
         }
+        let moved = rest
+            .iter()
+            .map(|r| (r.0 - rest[0].0).length())
+            .fold(0.0, f64::max);
+        // Less than an f64 rounds a place on a planet to.
         assert!(
-            rest.iter().all(|r| r.1 && r.0 == rest[0].0),
-            "moved {:e} m",
-            rest.iter()
-                .map(|r| (r.0 - rest[0].0).length())
-                .fold(0.0, f64::max)
+            rest.iter().all(|r| r.1) && moved < 1e-9,
+            "moved {moved:e} m"
         );
     }
 }

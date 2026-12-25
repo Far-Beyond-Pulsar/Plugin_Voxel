@@ -5,6 +5,7 @@
 //! pipelines, built for each world form a volume brings.
 
 use super::*;
+use crate::shape::BlockShapes;
 use crate::volume::VolumeTransform;
 
 /// A volume of a [`ChunkWorld`]: its index, the `volume` of its node keys
@@ -166,6 +167,8 @@ pub(super) struct Volume {
     /// The volume layer's constants (`crate::volumes::VolumeConstants`).
     pub volumes: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    /// Its materials' blocks, as `materials` has them.
+    pub shapes: BlockShapes,
     /// Whether its materials show any of the scene's (`set_appearance`).
     pub textured: bool,
     pub views: VolumeViews,
@@ -319,6 +322,16 @@ impl DrawLayouts {
         ]
     }
 
+    /// What the camera's rays met, where a pixel's own ray starts
+    /// (chunk_draw.wgsl `pixel_side`).
+    fn picture_entry() -> wgpu::BindGroupLayoutEntry {
+        texture_entry(
+            7,
+            wgpu::TextureSampleType::Uint,
+            wgpu::ShaderStages::COMPUTE,
+        )
+    }
+
     pub(crate) fn rays_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let c = wgpu::ShaderStages::COMPUTE;
         let read = |binding| storage(binding, true, c);
@@ -332,6 +345,7 @@ impl DrawLayouts {
             write(73),
             write(74),
             read(75),
+            Self::picture_entry(),
         ]
     }
 
@@ -349,6 +363,7 @@ impl DrawLayouts {
             super::sun_occlusion_maps_entry(63),
             read(65),
             write(66),
+            Self::picture_entry(),
         ]
     }
 
@@ -663,6 +678,9 @@ pub(super) struct DrawPipelines {
     pub resolve_sky: wgpu::ComputePipeline,
     /// Foliage ground probes (the primary volume's, from where they are).
     pub ground_probe: wgpu::ComputePipeline,
+    /// Names the draw source and the scene tables it is built for: what is
+    /// compiled from [`Self::module`] is shared by it.
+    pub key: u64,
     /// The draw source's module, for the passes lighting across volumes
     /// ([`CrossPipelines`]).
     pub module: wgpu::ShaderModule,
@@ -686,6 +704,7 @@ impl DrawPipelines {
         device: &wgpu::Device,
         layouts: &DrawLayouts,
         source: &str,
+        key: u64,
         scene: Option<&(wgpu::BindGroupLayout, u32, wgpu::BindGroupLayout)>,
     ) -> Self {
         let module = helio_core::shader::module(device, "chunk draw", source);
@@ -998,6 +1017,7 @@ impl DrawPipelines {
             exits_open: exits_open.take(),
             publish_scene,
             scene_module,
+            key,
             scene_demand,
             module,
         }
@@ -1099,34 +1119,24 @@ impl ChunkWorld {
                 .scene
                 .as_ref()
                 .map(|s| (s.layout.clone(), s.capacity, s.shore_params_layout.clone()));
-            self.pipelines[form] = Some(helio_core::compile::Compiling::start(
+            let tables = scene.as_ref().map(|(_, capacity, _)| *capacity);
+            let key = crate::fingerprint::fnv64(format!("{tables:?} {source}").as_bytes());
+            self.pipelines[form] = Some(helio_core::compile::Compiling::shared(
                 &device,
-                &format!("voxel draw pipelines ({world_form})"),
-                move |device| DrawPipelines::new(device, &layouts, &source, scene.as_ref()),
+                key,
+                format!("voxel draw pipelines ({world_form})"),
+                move |device| DrawPipelines::new(device, &layouts, &source, key, scene.as_ref()),
             ));
         }
         let gen_source = generation_source(world_form, &program, self.wide64);
-        let source_key = crate::fingerprint::fnv64(gen_source.as_bytes());
-        let gen = match self
-            .gen_cache
-            .get(&source_key)
-            .and_then(std::sync::Weak::upgrade)
-        {
-            Some(gen) => gen,
-            None => {
-                let (source, gen_layout) = (gen_source, self.gen_pipeline_layout.clone());
-                let gen = std::sync::Arc::new(helio_core::compile::Compiling::start(
-                    &device,
-                    "voxel generation pipelines",
-                    move |device| {
-                        GenPipelines::new(device, &source, world_form.smooth, &gen_layout)
-                    },
-                ));
-                self.gen_cache
-                    .insert(source_key, std::sync::Arc::downgrade(&gen));
-                gen
-            }
-        };
+        // Volumes of one terrain program and form share them.
+        let gen_layout = self.gen_pipeline_layout.clone();
+        let gen = helio_core::compile::Compiling::shared(
+            &device,
+            crate::fingerprint::fnv64(gen_source.as_bytes()),
+            "voxel generation pipelines",
+            move |device| GenPipelines::new(device, &gen_source, world_form.smooth, &gen_layout),
+        );
         let volume_constants = crate::engine::volume_constants(planet);
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1162,7 +1172,8 @@ impl ChunkWorld {
             .0,
         );
         let (brushes, brush_capacity) = brush_buffer(&device, &queue, &view.faces);
-        let materials = crate::engine::material_table(&planet.field().appearance(), &[]);
+        let materials =
+            crate::engine::material_table(&planet.field().appearance(), &[], planet.shapes());
         let params = |label: &str| {
             buffer(
                 label,
@@ -1258,6 +1269,7 @@ impl ChunkWorld {
                 contents: bytemuck::bytes_of(&*materials),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
+            shapes: planet.shapes().clone(),
             textured: false,
             views: VolumeViews {
                 camera: params("chunk draw params"),

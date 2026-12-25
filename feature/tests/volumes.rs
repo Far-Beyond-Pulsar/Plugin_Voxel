@@ -128,6 +128,9 @@ struct Scene {
     /// The direction to the sun (world).
     sun: Vec3,
     last: Option<Mat4>,
+    /// Frames draw the sun's occlusion pages before the volumes, as the
+    /// pass does.
+    sun_occlusion: bool,
 }
 
 impl Scene {
@@ -158,6 +161,7 @@ impl Scene {
             frame: 0,
             sun: Vec3::new(0.3, 0.8, 0.4).normalize(),
             last: None,
+            sun_occlusion: false,
         }
     }
 
@@ -187,6 +191,10 @@ impl Scene {
             self.frame,
             &camera.config(),
         );
+        if self.sun_occlusion {
+            self.world
+                .draw_sun_occlusion(&mut recorder, self.frame, camera.eye, self.sun);
+        }
         self.world.draw(
             &mut recorder,
             self.frame,
@@ -797,6 +805,126 @@ fn a_turned_volume_is_lit_as_in_its_own_frame() {
     assert!(same_hit * 1000 >= hits * 995, "{same_hit}/{hits}");
     assert!(same_sun * 1000 >= hits * 990, "{same_sun}/{hits}");
     assert!(same_normal * 1000 >= hits * 990, "{same_normal}/{hits}");
+}
+
+/// The sun's share the occlusion pages of `scene` give each of `points`
+/// (ground's frame `t`) once every page asked for is traced (none: no page).
+fn page_light(
+    gpu: &Gpu,
+    scene: &mut Scene,
+    camera: &Camera,
+    t: &VolumeTransform,
+    points: &[DVec3],
+) -> Vec<Option<f32>> {
+    scene.settle(gpu, camera);
+    for n in 0.. {
+        scene.frame(gpu, camera, None);
+        let s = scene.world.sun_page_stats().expect("drawn");
+        if n > 8 && s.missing + s.stale + s.coarse == 0 && s.epochs == 1 {
+            break;
+        }
+        assert!(n < 2000, "the sun's pages did not settle: {s:?}");
+    }
+    let pages = scene.world.read_sun_occlusion().expect("drawn");
+    points
+        .iter()
+        .map(|&p| {
+            let p = (t.to_world(p) - camera.eye).as_vec3();
+            pages
+                .read(
+                    p.to_array(),
+                    [0.0; 3],
+                    p.length() * camera.pixel_angle() as f32,
+                )
+                .map(|r| r.lit)
+        })
+        .collect()
+}
+
+/// The ground keeps its shadows when its planet turns, and when another
+/// volume passes over it: after a second of either, held still, the sun's
+/// occlusion pages give the ground the light they give it in a scene built
+/// as it ends (Pulsar-Native #2385: a planet that had turned once stayed
+/// dark where its shadows had been).
+#[test]
+fn moved_volumes_keep_no_old_shadows() {
+    let Some(gpu) = gpu() else { return };
+    let (earth, at, ground, up, side) = wall_and_block();
+    let fwd = up.cross(side);
+    let sun = (side + up * 0.364).normalize();
+    // The ground beside the wall and under the block.
+    let points: Vec<DVec3> = (0..40)
+        .flat_map(|i| (0..40).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let p = ground + side * (f64::from(i) * 0.6 - 16.0) + fwd * (f64::from(j) * 0.4 - 8.0);
+            earth.surface_point(p.normalize(), 0.05)
+        })
+        .collect();
+    let spun =
+        move |angle: f64| VolumeTransform::new(DVec3::ZERO, DQuat::from_axis_angle(fwd, angle));
+    let passed = move |x: f64| VolumeTransform::new(at.position + fwd * x, at.rotation);
+    type Places = Box<dyn Fn(f64) -> [VolumeTransform; 2]>;
+    let moves: [(&str, Places); 2] = [
+        (
+            "the planet turns",
+            Box::new(move |f| [spun(0.05 * f), passed(0.0)]),
+        ),
+        (
+            "the block passes",
+            Box::new(move |f| [spun(0.0), passed(6.0 - 6.0 * f)]),
+        ),
+    ];
+    for (name, places) in moves {
+        let volumes = |f: f64| {
+            let [a, b] = places(f);
+            Volumes::new(vec![
+                VoxelVolume::new(1, earth.clone(), a),
+                VoxelVolume::new(5, Arc::new(block()), b),
+            ])
+        };
+        let camera = |f: f64| {
+            let t = places(f)[0];
+            Camera::placed(
+                &t,
+                ground - fwd * 18.0 + up * 12.0 - side * 2.0,
+                (fwd * 18.0 - up * 12.0).normalize(),
+                up,
+                [320, 180],
+            )
+        };
+        let scene = |f: f64| {
+            let mut scene = Scene::new(gpu, &volumes(f));
+            scene.sun_occlusion = true;
+            scene.sun = sun.as_vec3();
+            scene
+        };
+        let (end, view) = (places(1.0)[0], camera(1.0));
+        let built = page_light(gpu, &mut scene(1.0), &view, &end, &points);
+        let mut moving = scene(0.0);
+        let first = page_light(gpu, &mut moving, &camera(0.0), &places(0.0)[0], &points);
+        for n in 1..=60 {
+            let f = f64::from(n) / 60.0;
+            moving.place(&volumes(f));
+            moving.frame(gpu, &camera(f), None);
+        }
+        let moved = page_light(gpu, &mut moving, &view, &end, &points);
+        let differ = |a: &[Option<f32>], b: &[Option<f32>]| {
+            let read = a.iter().zip(b).filter_map(|(a, b)| Some(((*a)?, (*b)?)));
+            read.fold((0usize, 0usize), |(n, d), (a, b)| {
+                (n + 1, d + usize::from((a - b).abs() > 0.5))
+            })
+        };
+        let (read, wrong) = differ(&moved, &built);
+        let (_, changed) = differ(&first, &built);
+        eprintln!("{name}: {read} points read, {wrong} differ, {changed} changed by the move");
+        assert!(read > 1000, "{name}");
+        // Or the test shows nothing.
+        assert!(changed > 60, "{name}: the shadows did not move");
+        assert!(
+            wrong * 50 <= read,
+            "{name}: {wrong} of {read} points differ"
+        );
+    }
 }
 
 /// Three channels' rows as vectors.
@@ -1442,6 +1570,7 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
                 mirrored: true,
                 clip_plane,
                 space: None,
+                sky_reach: None,
                 scene_depth: None,
             },
         );
@@ -1506,6 +1635,7 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
                 mirrored: true,
                 clip_plane,
                 space: Some(99),
+                sky_reach: None,
                 scene_depth: None,
             },
         );
@@ -1517,7 +1647,7 @@ fn capture_view_renders_mirrored_clipped_reflection_without_disturbing_primary()
         empty_dists.iter().all(|&d| d <= 0.0),
         "empty space capture should have zero hits"
     );
-    assert_eq!(empty_capture.sky_texture().size().width, cam.size[0]);
+    assert_eq!(empty_capture.distance_texture().size().width, cam.size[0]);
 }
 
 /// A volume added as another goes, while plans and readbacks of the one gone

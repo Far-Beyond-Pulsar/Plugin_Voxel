@@ -62,8 +62,8 @@ use helio::{
 };
 use helio_components::WorldRows;
 use helio_light_host::LightComponent;
-use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_foliage_place::FOLIAGE_PLACE;
+use helio_pass_post_volumes::host_rows::CameraPostProcessComponent;
 use helio_pass_voxel_planet::chunks::pass::{ChunkPass, VOXEL_CHUNKS};
 use helio_pass_voxel_planet::chunks::VolumeId;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VolumeFrame, VolumeRequests, VOXEL_FRAME};
@@ -421,7 +421,12 @@ impl Flight {
         } else {
             up
         };
-        let near = (self.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+        let near = (self
+            .planet
+            .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
+            .metres
+            * 0.25)
+            .clamp(0.05, 50_000.0) as f32;
         let aspect = self.size[0] as f32 / self.size[1] as f32;
         let camera = Camera::perspective_look_to(
             eye,
@@ -694,7 +699,8 @@ fn volumes_tour(flight: &mut Flight, ground: DVec3, heading: f64, seed: u64) {
     let timings = flight
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .take_timings();
     let p50 = |f: fn(&helio_pass_voxel_planet::chunks::FrameTimings) -> f64| {
         percentile(&timings.iter().map(f).collect::<Vec<_>>(), 0.5)
@@ -1046,7 +1052,12 @@ fn chunk_hold(flight: &Flight, view: &str, eye: DVec3, forward: Vec3) {
     } else {
         up
     };
-    let near = (flight.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    let near = (flight
+        .planet
+        .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     let camera = Camera::perspective_look_at(
         Vec3::ZERO,
         forward,
@@ -1354,7 +1365,12 @@ fn chunk_dig(
     chunk_settle(flight, &mut world, eye, forward, &mut frame);
     let up = up_for(eye);
     let forward = forward.normalize();
-    let near = (flight.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    let near = (flight
+        .planet
+        .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     let camera = Camera::perspective_look_at(
         Vec3::ZERO,
         forward,
@@ -1780,7 +1796,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
     let timings = flight
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .take_timings();
     let draw: Vec<f64> = timings.iter().map(|t| t.draw).collect();
     let shade: Vec<f64> = timings.iter().map(|t| t.shade).collect();
@@ -2058,7 +2075,8 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
     flight
         .renderer
         .offered(VOXEL_CHUNKS)
-        .unwrap().lock()
+        .unwrap()
+        .lock()
         .take_timings();
     // Counting builds: the flight's rays only, not the load's.
     if let Some(chunks) = flight.renderer.offered(VOXEL_CHUNKS) {
@@ -2829,7 +2847,12 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         } else {
             up_dir
         };
-        let near = (flight.planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+        let near = (flight
+            .planet
+            .eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait)
+            .metres
+            * 0.25)
+            .clamp(0.05, 50_000.0) as f32;
         let camera = Camera::perspective_look_at(
             Vec3::ZERO,
             forward,
@@ -2911,7 +2934,7 @@ fn chunk_fly(flight: &Flight, mode: &str, ground: DVec3, heading: f64) {
         if n % 60 == 0 {
             eprintln!(
                 "CHUNKFLY {mode} t {t:5.1} alt {:9.1} coarse {:.3} requests {:5} generated {:3} drawn {:6} resident {:6} evicted {:4} slots {} leaves {}",
-                flight.planet.air_clearance(eye),
+                flight.planet.eye_clearance(eye, helio_pass_voxel_planet::eye::Made::Wait).metres,
                 stats.coarse_share,
                 stats.requests,
                 stats.generated_chunks,

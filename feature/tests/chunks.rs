@@ -10,6 +10,7 @@ use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
 use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
@@ -440,6 +441,10 @@ fn terrain_programs_are_bit_identical_to_cpu() {
         ..Layer::new(LayerKind::Cliffs)
     });
     let cliffs = cliffs.source(7);
+    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
+        let terrain = TerrainLayers::preset(name).unwrap().source(7);
+        (Shape::Sphere, 0.1, terrain)
+    });
     for (shape, size, terrain) in [
         (Shape::Sphere, 0.1, TerrainSource::default()),
         (Shape::Sphere, 0.3, TerrainSource::default()),
@@ -459,7 +464,10 @@ fn terrain_programs_are_bit_identical_to_cpu() {
         (Shape::Sphere, 0.1, cliffs.clone()),
         (Shape::Plane, 0.3, cliffs.clone()),
         (Shape::InfinitePlane, 1.0, cliffs),
-    ] {
+    ]
+    .into_iter()
+    .chain(presets)
+    {
         let planet = Planet::new(PlanetRecipe {
             shape,
             voxel_size_m: size,
@@ -1059,6 +1067,67 @@ fn box_brushes_render_exactly() {
     let eye = ground + up * 4.0 - side * 5.0 + up.cross(side) * 3.0;
     let forward = ((ground + side * 6.0) - eye).normalize().as_vec3();
     matches_exactly(&gpu, &planet, View::new(eye, forward, [320, 180]), 1000);
+}
+
+/// Heaps of slabs, stairs and posts, turned each way, seen from outside and
+/// from between them, on a planet and a plane.
+#[test]
+fn shaped_blocks_render_exactly() {
+    let Some(gpu) = gpu() else { return };
+    let plane = PlanetRecipe {
+        shape: Shape::Plane,
+        voxel_size_m: 0.5,
+        ..PlanetRecipe::default()
+    };
+    for recipe in [PlanetRecipe::default(), plane] {
+        let mut planet = Planet::new(recipe).unwrap();
+        let voxel = planet.grid().voxel_size();
+        let dir = match planet.grid().is_plane() {
+            true => DVec3::new(20.0, 0.0, 30.0),
+            false => land(&planet, 1, 0.52, 0.48),
+        };
+        let up = planet.grid().up(dir);
+        let side = up.any_orthonormal_vector();
+        let ground = planet.surface_point(dir, 0.0);
+        let forms = [
+            BlockShape::SLAB,
+            BlockShape::SLAB.flipped(),
+            BlockShape::STAIRS,
+            BlockShape::STAIRS.turned(1),
+            BlockShape::STAIRS.turned(2).flipped(),
+            BlockShape::CORNER_STAIRS.turned(3),
+            BlockShape::POST,
+            BlockShape::PANEL.turned(1),
+        ];
+        planet.set_shapes(BlockShapes::new((100..).zip(forms)));
+        for n in 0..24u32 {
+            let along = side * f64::from(n % 6) + up.cross(side) * f64::from(n / 6);
+            planet
+                .apply(Brush {
+                    center: (ground + along * voxel * 5.0 + up * voxel).to_array(),
+                    radius: voxel * (1.2 + 0.3 * f64::from(n % 4)),
+                    shape: BrushShape::Sphere,
+                    op: BrushOp::Add,
+                    material: 100 + n % forms.len() as u32,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        let mut world = World::new(&gpu, &planet);
+        let middle = ground + (side * 12.0 + up.cross(side) * 7.0) * voxel;
+        for eye in [
+            ground - side * voxel * 14.0 + up * voxel * 12.0,
+            middle + up * voxel * 2.2,
+        ] {
+            let look = (middle + up * voxel - eye + side * voxel * 6.0).normalize();
+            let view = View::new(eye, look.as_vec3(), [320, 180]);
+            let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+            assert!(compared > 1000, "{compared} pixels compared");
+            // A ray through the corner between two half cells may round to
+            // either side of it.
+            assert!(mismatched * 2000 <= compared, "{mismatched}/{compared}");
+        }
+    }
 }
 
 /// Destruction to any depth: at the bottom of a 600 m shaft, and 300 m up
@@ -2942,7 +3011,8 @@ fn read_rgba16(gpu: &Gpu, texture: &wgpu::Texture, channel: usize) -> Vec<f32> {
 /// The sky's visibility as the gbuffer takes it, and the walks' own
 /// (each pixel's block's sample).
 fn read_sky_visibility(gpu: &Gpu, world: &World) -> Vec<f32> {
-    read_f32(gpu, &world.chunks.targets().expect("drawn").sky, 1, 0)
+    let sky = world.chunks.targets().expect("drawn").sky.as_ref();
+    read_f32(gpu, &sky.expect("sky rays").visibility, 1, 0)
 }
 
 fn read_sky_samples(gpu: &Gpu, world: &World) -> Vec<f32> {
@@ -3045,6 +3115,30 @@ fn shadowed_ground() -> (Planet, View, Vec3) {
         })
         .unwrap();
     (planet, view, sun.as_vec3())
+}
+
+/// The screen casts sky rays, and holds what denoises them, only where the
+/// frame's indirect diffuse leaves the terrain occlusion to add: none where
+/// it resolves occlusion at the pixel (GI's gather offers millimetres), its
+/// own where it resolves it past a voxel (the probes) or there is none.
+#[test]
+fn sky_rays_are_cast_only_where_the_indirect_diffuse_needs_them() {
+    let Some(gpu) = gpu() else { return };
+    let (planet, view, _) = shadowed_ground();
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    let mut casts = |plain: bool, reach: Option<f32>| {
+        world.chunks.set_plain_colour(plain);
+        world.chunks.set_sky_reach(reach);
+        world.frame(gpu, &planet, &view, None);
+        world.chunks.targets().expect("drawn").sky.is_some()
+    };
+    assert!(casts(true, None));
+    assert!(casts(false, None));
+    assert!(!casts(false, Some(0.002)));
+    assert!(casts(false, Some(2.0)));
+    // The plain-colour preview is lit by nothing else.
+    assert!(casts(true, Some(0.002)));
 }
 
 /// The sky's visibility as the gbuffer takes it (denoised), against the
@@ -4530,7 +4624,11 @@ fn moon_pole_rays_end_on_chunks() {
     );
     // The camera's near plane as hosts set it (a quarter of the height
     // over the ground).
-    view.near = (planet.air_clearance(view.eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    view.near = (planet
+        .eye_clearance(view.eye, helio_voxel_world::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     eprintln!("near plane {:.2} m", view.near);
     // The view settles with ~37k chunks resident (past TEST_CAPACITY's).
     let mut world = World::with_capacity(
@@ -4906,7 +5004,11 @@ fn sun_rays_from_walls_on_chunk_sides_match_cpu_rays() {
     }
     let eye = corner + up * 2.0 - row_i * 1.2 - row_j * 1.6;
     let forward = (corner + row_i * 0.6 - eye).normalize().as_vec3();
-    let near = (planet.air_clearance(eye) * 0.25).clamp(0.05, 50_000.0) as f32;
+    let near = (planet
+        .eye_clearance(eye, helio_voxel_world::eye::Made::Wait)
+        .metres
+        * 0.25)
+        .clamp(0.05, 50_000.0) as f32;
     // The hits themselves first: the CPU's cells.
     matches_exactly(
         gpu,
@@ -8422,4 +8524,36 @@ fn level_changes_seen_in_flight() {
         }
         println!("LEVEL CHANGES {name}: light mean {:.3}% worst {:.3}%, pixels jumping mean {:.2}% worst {:.2}%", 100.0 * mean, 100.0 * worst, 100.0 * jumps, 100.0 * most);
     }
+}
+
+/// A game started in the editor draws at once with what the viewport's
+/// renderer has compiled, its ray kernels too: a second world on the device
+/// is ready without a wait (seconds of missing shadows otherwise), and
+/// settles drawing through the first's pipelines.
+#[test]
+fn a_second_world_on_a_device_compiles_nothing_again() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let editor = ray_world(gpu, &planet);
+    let mut chunks = ChunkWorld::with_capacity(&gpu.device, &gpu.queue, TEST_CAPACITY);
+    chunks.want_rays(helio_pass_voxel_planet::chunks::rays::RayKernels::ALL);
+    chunks.add_volume(
+        0,
+        &planet,
+        helio_pass_voxel_planet::VolumeTransform::IDENTITY,
+    );
+    assert!(chunks.pipelines_ready() && chunks.ray_pipelines_ready());
+    let mut game = World {
+        chunks,
+        frame: 0,
+        ..editor
+    };
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [160, 90]);
+    let config = ResidencyConfig::default();
+    let from = std::time::Instant::now();
+    while !game.chunks.settled() {
+        game.frame_with(gpu, &planet, &view, &config);
+        assert!(from.elapsed().as_secs() < 300, "the view did not settle");
+    }
+    assert!(game.chunks.chunk_count() > 0);
 }
