@@ -13,6 +13,7 @@
 mod brick_cache;
 mod candidates;
 pub mod classify;
+mod cut;
 mod drawn;
 mod kernels;
 mod sun_pages;
@@ -4198,64 +4199,42 @@ impl ChunkWorld {
         // The plan's requests, a footprint's nodes together.
         let requests_scope = helio_core::CpuScope::new("VoxelChunks: generate: plan requests");
         let requests = std::mem::take(&mut vol.plan.requests);
-        // The terrain regions of the footprints the next frames may reach,
-        // asked for together (made off the frame); a footprint whose regions
-        // are not resident yet waits while the next ones go on.
-        let mut ahead = Vec::new();
-        for k in &requests {
-            let fp = k.footprint();
-            if ahead.last() != Some(&fp) {
-                ahead.push(fp);
-                if ahead.len() >= 4 * most {
-                    break;
-                }
-            }
-        }
+        // The frame generates what it has room for of those whose terrain
+        // regions are resident. The regions of the others, and of the
+        // footprints the next frames may reach, are asked for in the same
+        // order (they are made off the frame).
         vol.regions.admit(self.frame_now);
-        for fp in ahead {
-            let keys = vol.region_keys(fp);
-            vol.regions.request(&keys);
-        }
-        let (mut at, mut looked) = (0, 0);
-        while at < requests.len() && !full(&batch) {
-            let fp = requests[at].footprint();
-            let end = requests[at..]
-                .iter()
-                .position(|k| k.footprint() != fp)
-                .map_or(requests.len(), |n| at + n);
-            looked += 1;
-            if looked > 4 * most {
-                break;
-            }
-            let keys = vol.region_keys(fp);
-            if !vol.regions.resident(&keys) {
-                at = end;
-                continue;
-            }
+        let footprints = requests.chunk_by(|a, b| a.footprint() == b.footprint());
+        let mut room = true;
+        for wanted in footprints.take(4 * most) {
             // Generated since that plan.
-            let czs: Vec<i32> = requests[at..end]
+            let czs: Vec<i32> = wanted
                 .iter()
                 .filter(|k| !self.nodes.contains_key(k))
                 .map(|k| k.cz)
                 .collect();
+            if czs.is_empty() {
+                continue;
+            }
+            let fp = wanted[0].footprint();
+            let keys = vol.region_keys(fp);
+            room &= !full(&batch);
+            if !vol.regions.request(&keys) || !room {
+                continue;
+            }
             // One that has to wait (for its candidate blocks) lets the next
             // ones go on.
-            if !czs.is_empty() {
-                self.queue_footprint(
-                    &mut vol,
-                    fp,
-                    &czs,
-                    &mut batch,
-                    &mut readback,
-                    &mut evictions,
-                    &mut stats,
-                );
-            }
+            self.queue_footprint(
+                &mut vol,
+                fp,
+                &czs,
+                &mut batch,
+                &mut readback,
+                &mut evictions,
+                &mut stats,
+            );
             // (Past the frame's candidate blocks, those that need none more.)
-            if stats.out_of_slots {
-                break;
-            }
-            at = end;
+            room = !stats.out_of_slots;
         }
         vol.plan.requests = requests;
         drop(requests_scope);

@@ -240,9 +240,13 @@ pub(crate) struct RegionPool {
     buffer: wgpu::Buffer,
     resident: rustc_hash::FxHashMap<[u32; 2], (u32, u64)>,
     free: Vec<u32>,
-    /// Regions made since the last flush, and whether the table changed.
+    /// The table as the GPU has it after the next flush.
+    table: Vec<[u32; 4]>,
+    /// Regions made since the last flush, the table's entries written since,
+    /// and whether some left it (then all of it is written).
     pending: Vec<(u32, Vec<u32>)>,
-    table_dirty: bool,
+    written: Vec<u32>,
+    evicted: bool,
     /// What makes the missing ones off the frame, those this frame asked for
     /// so far, and those made that found no room yet.
     wanted: Option<crate::region_makers::Wanted>,
@@ -292,8 +296,10 @@ impl RegionPool {
             buffer,
             resident: Default::default(),
             free: (0..capacity as u32).rev().collect(),
+            table: vec![[0; 4]; entries],
             pending: Vec::new(),
-            table_dirty: false,
+            written: Vec::new(),
+            evicted: false,
             wanted,
             asks: Vec::new(),
             roomless: Default::default(),
@@ -341,9 +347,28 @@ impl RegionPool {
                 self.resident.remove(&e.0);
                 self.free.push(e.1);
             }
-            self.table_dirty = true;
+            // What is left finds its entries again.
+            self.evicted = true;
+            self.table.fill([0; 4]);
+            let mut keys: Vec<_> = self.resident.iter().map(|(k, e)| (*k, e.0)).collect();
+            keys.sort_unstable();
+            for (key, slot) in keys {
+                self.enter(key, slot);
+            }
         }
         n.min(self.free.len())
+    }
+
+    /// Region `key` is in `slot`, says the table: its entry.
+    fn enter(&mut self, key: [u32; 2], slot: u32) -> u32 {
+        let mask = self.entries - 1;
+        let first = region_hash(key) as usize;
+        let at = (0..REGION_PROBES)
+            .map(|probe| (first + probe) & mask)
+            .find(|&at| self.table[at][2] == 0)
+            .expect("region table clustered");
+        self.table[at] = [key[0], key[1], slot + 1, 0];
+        at as u32
     }
 
     /// Region `key`'s words `w` into a free slot, kept through `frame`.
@@ -351,7 +376,8 @@ impl RegionPool {
         let slot = self.free.pop().expect("a free region slot");
         self.resident.insert(key, (slot, frame));
         self.pending.push((slot, w));
-        self.table_dirty = true;
+        let entry = self.enter(key, slot);
+        self.written.push(entry);
     }
 
     /// Keep regions `keys` resident through `frame`, making the missing
@@ -387,14 +413,17 @@ impl RegionPool {
         true
     }
 
-    /// Have regions `keys` made off the frame if they are not resident
-    /// (a footprint the frame may reach: its regions come together).
-    pub(crate) fn request(&mut self, keys: &[[u32; 2]]) {
+    /// Whether regions `keys` are all resident; the missing ones are made off
+    /// the frame (all of them, so a footprint's come together).
+    pub(crate) fn request(&mut self, keys: &[[u32; 2]]) -> bool {
+        let mut resident = true;
         for &k in keys {
             if !self.resident.contains_key(&k) {
+                resident = false;
                 self.make(k);
             }
         }
+        resident
     }
 
     /// Whether `planet`'s ground over base cell `cell` answers at once.
@@ -412,8 +441,7 @@ impl RegionPool {
             return true;
         }
         let keys = self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
-        self.request(&keys);
-        self.resident(&keys)
+        self.request(&keys)
     }
 
     /// Have region `key` made off the frame ([`crate::region_makers`]), after
@@ -422,11 +450,6 @@ impl RegionPool {
         if !self.roomless.contains_key(&key) {
             self.asks.push(key);
         }
-    }
-
-    /// Whether regions `keys` are all resident.
-    pub(crate) fn resident(&self, keys: &[[u32; 2]]) -> bool {
-        self.source.is_none() || keys.iter().all(|k| self.resident.contains_key(k))
     }
 
     /// Whether regions `keys` are all resident, kept through `frame` if
@@ -477,7 +500,9 @@ impl RegionPool {
     /// all has been: the threads take the latest first).
     pub(crate) fn send_asks(&mut self) {
         if let Some(wanted) = &self.wanted {
-            wanted.ask(self.asks.drain(..));
+            // (As much room again: a flight asks for as many every frame.)
+            let room = Vec::with_capacity(self.asks.len());
+            wanted.ask(std::mem::replace(&mut self.asks, room));
         }
     }
 
@@ -492,26 +517,17 @@ impl RegionPool {
                 bytemuck::cast_slice(&w),
             );
         }
-        if !self.table_dirty || self.capacity == 0 {
-            return;
-        }
-        let mask = self.entries - 1;
-        let mut table = vec![[0u32; 4]; self.entries];
-        let mut keys: Vec<_> = self.resident.iter().map(|(k, e)| (*k, e.0)).collect();
-        keys.sort_unstable();
-        for (k, slot) in keys {
-            let mut h = region_hash(k) as usize & mask;
-            for probe in 0.. {
-                assert!(probe < REGION_PROBES, "region table clustered");
-                if table[h][2] == 0 {
-                    table[h] = [k[0], k[1], slot + 1, 0];
-                    break;
-                }
-                h = (h + 1) & mask;
+        // Written one by one, or whole when that is less to do.
+        if self.evicted || self.written.len() > self.entries / 64 {
+            queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(&self.table));
+        } else {
+            for &at in &self.written {
+                let entry = bytemuck::bytes_of(&self.table[at as usize]);
+                queue.write_buffer(&self.buffer, 16 * (1 + u64::from(at)), entry);
             }
         }
-        queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(&table));
-        self.table_dirty = false;
+        self.written.clear();
+        self.evicted = false;
     }
 }
 
@@ -1463,10 +1479,18 @@ mod wide_tests {
         appearance.materials[2].transmission = 70.0;
         appearance.materials[3].transmission = f32::NAN;
         let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
-        assert_eq!(rows[0].transmission(), 0.0, "an opaque material stays opaque");
+        assert_eq!(
+            rows[0].transmission(),
+            0.0,
+            "an opaque material stays opaque"
+        );
         assert_eq!(rows[1].transmission(), 2.4);
         assert_eq!(rows[2].transmission(), helio_mats::TRANSMISSION_MAX);
-        assert_eq!(rows[3].transmission(), 0.0, "not a number is no transmission");
+        assert_eq!(
+            rows[3].transmission(),
+            0.0,
+            "not a number is no transmission"
+        );
     }
 
     #[test]
