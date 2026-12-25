@@ -17,6 +17,7 @@ mod drawn;
 mod kernels;
 mod sun_pages;
 mod targets;
+mod tops;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
 pub use sun_pages::SunPageStats;
@@ -425,6 +426,9 @@ struct DrawParams {
     /// over the ceiling), from f64; z: a plane's eye height over its band's
     /// bottom (its world's lowest solid).
     ceiling: [f32; 4],
+    /// How high the drawn cells stand about the eye, ring by ring
+    /// ([`tops`]).
+    tops: [[f32; 4]; tops::TOPS / 4],
     /// The planet's radius and voxel (m); by how many of its cells a ray's
     /// way across a base chunk bends ([`bend`]); a base cell's angle.
     planet: [f32; 4],
@@ -944,6 +948,21 @@ impl EditState {
     }
 }
 
+/// Slots a workgroup of `evict` takes (`chunk_generate.wgsl`).
+const EVICT_GROUP: usize = 64;
+
+/// `buffer`, or a larger one in its place, holds `bytes` a frame writes anew.
+fn make_room(device: &wgpu::Device, buffer: &mut wgpu::Buffer, label: &str, bytes: u64) {
+    if bytes > buffer.size() {
+        *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.next_power_of_two(),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
+}
+
 /// A frame's generation jobs and what they upload.
 #[derive(Default)]
 struct GenBatch {
@@ -1372,7 +1391,8 @@ pub struct ResidencyConfig {
     pub footprints_per_frame: usize,
     /// GPU milliseconds of generation a frame at 60 frames a second
     /// (against the measured cost of tiles and chunks); `ChunkPass` gives a
-    /// slower frame proportionally more, up to twice.
+    /// slower frame proportionally more, up to twice, and a coarse view up to
+    /// twice that (`generation_share`).
     pub generate_ms: Option<f64>,
     /// Milliseconds a frame may take: `ChunkPass` lets generation grow into
     /// what the last measured frame left of them on the GPU and the CPU, by
@@ -1722,6 +1742,11 @@ pub struct ChunkWorld {
     record_at: FxHashMap<u32, usize>,
     records_layout: wgpu::BindGroupLayout,
     records_buffer: wgpu::Buffer,
+    /// The batch's brush references, evicted slots and baked bricks, each
+    /// grown to the most a batch had.
+    refs_buffer: wgpu::Buffer,
+    evictions_buffer: wgpu::Buffer,
+    baked_refs_buffer: wgpu::Buffer,
     /// The free leaf pages (a stack, `leaf_alloc` its count) and each
     /// slot's pages.
     free_pages: wgpu::Buffer,
@@ -2211,9 +2236,32 @@ fn draw_source(form: Form, counting: bool) -> String {
                 ""
             },
         )
+        .replace("FIRST_TOP", &format!("{:?}", tops::FIRST_TOP))
         .replace("FADE_TICKS", &drawn::FADE_TICKS.to_string())
         .replace("PLANE_WORLD", if form.plane { "true" } else { "false" })
         .replace("SCENE_MATERIALS", scene::STUB)
+}
+
+/// Where the time of a draw's stages on the GPU goes: a frame's profile, which
+/// names each beside its pass (`helio_core::PassContext::begin_gpu_scope`), or
+/// nowhere (`()`).
+pub(crate) trait StageScopes {
+    fn begin(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str);
+    fn end(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str);
+}
+
+impl StageScopes for () {
+    fn begin(&mut self, _: &mut helio_core::CommandRecorder<'_>, _: &'static str) {}
+    fn end(&mut self, _: &mut helio_core::CommandRecorder<'_>, _: &'static str) {}
+}
+
+impl StageScopes for helio_core::PassContext<'_> {
+    fn begin(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str) {
+        self.begin_gpu_scope(encoder, stage);
+    }
+    fn end(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, stage: &'static str) {
+        self.end_gpu_scope(encoder, stage);
+    }
 }
 
 /// A world's own pipelines: the chunk table's scatter (`chunk_table.wgsl`),
@@ -2617,6 +2665,9 @@ impl ChunkWorld {
             record_at: FxHashMap::default(),
             records_layout,
             records_buffer: buffer("chunk records", (16 + 256 * RECORD_BYTES) as u64, s),
+            refs_buffer: buffer("chunk brush refs", 4096, s),
+            evictions_buffer: buffer("chunk evictions", 4096, s),
+            baked_refs_buffer: buffer("chunk baked refs", 4096, s),
             free_pages: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk free pages"),
                 contents: bytemuck::cast_slice(
@@ -2950,14 +3001,7 @@ impl ChunkWorld {
         }
     }
 
-    fn gen_group(
-        &self,
-        vol: &volumes::Volume,
-        brush_refs: &wgpu::Buffer,
-        evictions: &wgpu::Buffer,
-        baked_refs: &wgpu::Buffer,
-        baked_cells: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
+    fn gen_group(&self, vol: &volumes::Volume) -> wgpu::BindGroup {
         self.gpu_cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
@@ -2983,7 +3027,7 @@ impl ChunkWorld {
                     entry(5, &self.chunk_jobs),
                     entry(6, &self.column_masks),
                     entry(7, &vol.brushes),
-                    entry(8, brush_refs),
+                    entry(8, &self.refs_buffer),
                     entry(9, &self.chunk_meta),
                     entry(10, &self.mids),
                     entry(11, &self.mid_leaves),
@@ -2995,10 +3039,10 @@ impl ChunkWorld {
                     entry(17, &self.mid_materials),
                     entry(19, &self.job_results),
                     entry(20, &self.free_pages),
-                    entry(21, evictions),
+                    entry(21, &self.evictions_buffer),
                     entry(24, &self.leaf_pages),
-                    entry(22, baked_refs),
-                    entry(23, baked_cells),
+                    entry(22, &self.baked_refs_buffer),
+                    entry(23, &vol.brick_cache.buffer),
                     entry(28, &self.cell_materials),
                     entry(29, &self.detail_pages),
                     entry(30, &self.detail_cells),
@@ -4167,13 +4211,17 @@ impl ChunkWorld {
             let keys = vol.region_keys(fp);
             vol.regions.request(&keys);
         }
-        let mut at = 0;
+        let (mut at, mut looked) = (0, 0);
         while at < requests.len() && !full(&batch) {
             let fp = requests[at].footprint();
             let end = requests[at..]
                 .iter()
                 .position(|k| k.footprint() != fp)
                 .map_or(requests.len(), |n| at + n);
+            looked += 1;
+            if looked > 4 * most {
+                break;
+            }
             let keys = vol.region_keys(fp);
             if !vol.regions.resident(&keys) {
                 at = end;
@@ -4198,7 +4246,8 @@ impl ChunkWorld {
                     &mut stats,
                 );
             }
-            if stats.out_of_slots || vol.blocks.full() {
+            // (Past the frame's candidate blocks, those that need none more.)
+            if stats.out_of_slots {
                 break;
             }
             at = end;
@@ -4228,38 +4277,22 @@ impl ChunkWorld {
         // GPU: blocks of evicted chunks back to their free lists, then the
         // tiles' columns, the chunks' columns and trees.
         let buffers_scope = helio_core::CpuScope::new("VoxelChunks: generate: job buffers");
-        let refs_buffer = self.gpu_cache.buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("chunk brush refs"),
-                contents: bytemuck::cast_slice(if refs.is_empty() { &[0u32][..] } else { &refs }),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
-        let evictions_buffer = self.gpu_cache.buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("chunk evictions"),
-                contents: bytemuck::cast_slice(if evictions.is_empty() {
-                    &[u32::MAX][..]
-                } else {
-                    &evictions
-                }),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
-        let baked_refs_buffer = self.gpu_cache.buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("chunk baked refs"),
-                contents: bytemuck::cast_slice(if baked_refs.is_empty() {
-                    &[u32::MAX][..]
-                } else {
-                    &baked_refs
-                }),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
+        // Kept buffers, so that the generation's bind group is the last
+        // frame's. The eviction's groups are whole: what is past the last
+        // slot names none.
+        let mut evicted = evictions.clone();
+        evicted.resize(evicted.len().next_multiple_of(EVICT_GROUP), u32::MAX);
+        for (buffer, label, words) in [
+            (&mut self.refs_buffer, "chunk brush refs", &refs),
+            (&mut self.evictions_buffer, "chunk evictions", &evicted),
+            (&mut self.baked_refs_buffer, "chunk baked refs", &baked_refs),
+        ] {
+            if !words.is_empty() {
+                make_room(&self.device, buffer, label, words.len() as u64 * 4);
+                self.uploads
+                    .write(encoder, buffer, 0, bytemuck::cast_slice(words));
+            }
+        }
         drop(buffers_scope);
         {
             helio_core::cpu_scope!("VoxelChunks: generate: brick cache upload");
@@ -4268,14 +4301,9 @@ impl ChunkWorld {
         {
             helio_core::cpu_scope!("VoxelChunks: generate: regions flush");
             vol.regions.flush(&self.queue);
+            vol.regions.send_asks();
         }
-        let group = self.gen_group(
-            &vol,
-            &refs_buffer,
-            &evictions_buffer,
-            &baked_refs_buffer,
-            &vol.brick_cache.buffer,
-        );
+        let group = self.gen_group(&vol);
         if !tile_jobs.is_empty() {
             self.uploads.write(
                 encoder,
@@ -4375,9 +4403,9 @@ impl ChunkWorld {
                 timestamp_writes: stamp(Some(0), 8),
             });
             pass.set_bind_group(0, &group, &[]);
-            if !evictions.is_empty() {
+            if !evicted.is_empty() {
                 pass.set_pipeline(&gen.evict);
-                pass.dispatch_workgroups((evictions.len() as u32).div_ceil(64), 1, 1);
+                pass.dispatch_workgroups((evicted.len() / EVICT_GROUP) as u32, 1, 1);
             }
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_nodes);
@@ -4543,6 +4571,21 @@ impl ChunkWorld {
             clock = std::time::Instant::now();
         };
         let now = self.fade_clock;
+        // The nodes over those no longer drawn: a new node that is none of
+        // them is finer than what was drawn there.
+        let mut over_removed = FxHashSet::default();
+        for &r in &removed {
+            let Some(vol) = self.volumes[usize::from(r.volume)].as_ref() else {
+                continue;
+            };
+            let mut k = r;
+            while k.level + 1 < vol.grid.levels() {
+                k = k.parent();
+                if !over_removed.insert(k) {
+                    break;
+                }
+            }
+        }
         // 4. This frame's drawn nodes and the table entries that changed. The ground
         // under drawn nodes whose chunk changed (generated, dug) changes for foliage now
         // and again once a switch's fade ends; under nodes drawn finer than before, once
@@ -4557,17 +4600,6 @@ impl ChunkWorld {
             .and_then(|p| self.volumes[usize::from(p)].as_ref())
         {
             let (grid, transform, volume) = (primary.grid, primary.transform, primary.index);
-            let levels = grid.levels();
-            let mut over_removed = FxHashSet::default();
-            for &r in removed.iter().filter(|k| k.volume == volume) {
-                let mut k = r;
-                while k.level + 1 < levels {
-                    k = k.parent();
-                    if !over_removed.insert(k) {
-                        break;
-                    }
-                }
-            }
             let finer: FxHashSet<NodeKey> = added
                 .iter()
                 .map(|a| a.0)
@@ -4612,19 +4644,6 @@ impl ChunkWorld {
         // again (a still view's cut breathes; the finer pages stand).
         let occluders = std::time::Instant::now();
         if self.sun_occlusion.is_some() {
-            let mut over_removed = FxHashSet::default();
-            for &r in &removed {
-                let Some(vol) = self.volumes[usize::from(r.volume)].as_ref() else {
-                    continue;
-                };
-                let mut k = r;
-                while k.level + 1 < vol.grid.levels() {
-                    k = k.parent();
-                    if !over_removed.insert(k) {
-                        break;
-                    }
-                }
-            }
             let added_keys: FxHashSet<NodeKey> = added.iter().map(|a| a.0).collect();
             let changed = self
                 .changed_nodes
@@ -4711,14 +4730,12 @@ impl ChunkWorld {
         let changes = self.drawn_set.take_changes();
         if !changes.is_empty() {
             let bytes = 16 + std::mem::size_of_val(&changes[..]) as u64;
-            if bytes > self.table_changes.size() {
-                self.table_changes = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("chunk table changes"),
-                    size: bytes.next_power_of_two(),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            }
+            make_room(
+                &self.device,
+                &mut self.table_changes,
+                "chunk table changes",
+                bytes,
+            );
             let head = [(changes.len() / 3) as i32, 0, 0, 0];
             self.uploads
                 .write(encoder, &self.table_changes, 0, bytemuck::cast_slice(&head));
@@ -4798,14 +4815,12 @@ impl ChunkWorld {
         }
         let count = self.records.len();
         let bytes = 16 + (count * RECORD_BYTES) as u64;
-        if bytes > self.records_buffer.size() {
-            self.records_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk records"),
-                size: bytes.next_power_of_two(),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
+        make_room(
+            &self.device,
+            &mut self.records_buffer,
+            "chunk records",
+            bytes,
+        );
         let head = [count as i32, 0, 0, 0];
         self.uploads.write(
             encoder,
@@ -5485,6 +5500,14 @@ impl ChunkWorld {
                     [(eye.length_squared() - c * c) as f32, 0.0, 0.0, 0.0]
                 }
                 None => [0.0; 4],
+            },
+            tops: match vol {
+                Some((vol, _)) if v.ortho.is_none() => {
+                    let tops = self.drawn_set.tops(vol.index, eye);
+                    std::array::from_fn(|n| std::array::from_fn(|c| tops[n * 4 + c]))
+                }
+                // The sun's pages are drawn by rays that fall.
+                _ => [[f32::MAX; 4]; tops::TOPS / 4],
             },
             planet: grid.map_or([0.0; 4], |g| {
                 [
@@ -6907,6 +6930,7 @@ impl ChunkWorld {
             scene_depth,
             0,
             None,
+            &mut (),
         );
     }
 
@@ -7064,6 +7088,7 @@ impl ChunkWorld {
             scene_depth,
             0,
             None,
+            &mut (),
         );
         capture.last_groups = groups;
         self.uploads.flush();
@@ -7105,8 +7130,10 @@ impl ChunkWorld {
         scene_depth: &wgpu::TextureView,
         eye_index: usize,
         timing: Option<(&wgpu::QuerySet, &wgpu::Buffer, u32)>,
+        stages: &mut dyn StageScopes,
     ) {
         let lighting_scope = helio_core::CpuScope::new("VoxelChunks: draw: sky & normals");
+        stages.begin(encoder, "VoxelChunks: shade");
         let (distance, visibility, normal) = (
             cache.view(&targets.distance),
             cache.view(&targets.visibility),
@@ -7176,8 +7203,10 @@ impl ChunkWorld {
                 pass.dispatch_workgroups(x, y, 1);
             }
         }
+        stages.end(encoder, "VoxelChunks: shade");
         drop(lighting_scope);
         helio_core::cpu_scope!("VoxelChunks: draw: denoise");
+        stages.begin(encoder, "VoxelChunks: denoise");
         self.denoise(
             cache,
             targets,
@@ -7188,6 +7217,7 @@ impl ChunkWorld {
             eye_index,
             timing,
         );
+        stages.end(encoder, "VoxelChunks: denoise");
     }
 
     /// [`Self::draw`] for eye `eye_index` (0 the camera's, 1 a stereo
@@ -7207,6 +7237,7 @@ impl ChunkWorld {
         scene_depth: Option<&wgpu::TextureView>,
         eye_index: usize,
         space: Option<u32>,
+        stages: &mut dyn StageScopes,
     ) {
         if !self.drawable {
             return;
@@ -7224,6 +7255,7 @@ impl ChunkWorld {
             scene_depth,
             eye_index,
             space,
+            stages,
         );
         helio_core::cpu_scope!("VoxelChunks: draw: upload flush");
         self.uploads.flush();
@@ -7244,6 +7276,7 @@ impl ChunkWorld {
         scene_depth: Option<&wgpu::TextureView>,
         eye_index: usize,
         space: Option<u32>,
+        stages: &mut dyn StageScopes,
     ) {
         let Some(primary) = self.primary else {
             self.last_groups = None;
@@ -7341,6 +7374,7 @@ impl ChunkWorld {
         drop(setup_scope);
         let trace_scope = helio_core::CpuScope::new("VoxelChunks: draw: trace");
         let mut groups: Vec<(u16, wgpu::BindGroup, [u32; 4])> = Vec::with_capacity(order.len());
+        stages.begin(encoder, "VoxelChunks: trace");
         for (pass, &index) in order.iter().enumerate() {
             let vol = self.volumes[usize::from(index)].as_ref().unwrap();
             let last = prev_of(index);
@@ -7368,6 +7402,7 @@ impl ChunkWorld {
             );
             groups.push((index, group, params.rect));
         }
+        stages.end(encoder, "VoxelChunks: trace");
         drop(trace_scope);
         let ground = {
             helio_core::cpu_scope!("VoxelChunks: draw: cross volumes");
@@ -7400,6 +7435,7 @@ impl ChunkWorld {
             scene_depth,
             eye_index,
             timing,
+            stages,
         );
         if let Some((set, resolve, ring)) = timing {
             // Resolve offsets are 256-byte aligned.
@@ -7583,6 +7619,8 @@ impl ChunkWorld {
             })
             .collect();
         if waiting {
+            // No plan may be asking: nothing else sends these.
+            vol.regions.send_asks();
             return false;
         }
         if places.is_empty() || queries_in_all == 0 {

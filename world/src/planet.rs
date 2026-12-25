@@ -539,13 +539,15 @@ pub struct Planet {
     volumes: Option<VolumeLayer>,
     networks: Arc<TerrainCache<(u8, i32, i32), Arc<Vec<Primitive>>>>,
     volume_columns: Arc<TerrainCache<(u8, i32, i32, u32), Arc<VolumeColumn>>>,
+    /// The air measured last around eyes (`eye.rs`), of the terrain alone.
+    pub(crate) clear: Arc<Mutex<crate::eye::ClearAir>>,
 }
 
 /// One of the world's caches (heights, placements, cave networks, volume
 /// columns): functions of the terrain alone, each entry inserted whole, so
 /// what a thread that panicked holding one left is valid as it is. A query
 /// after it reads the cache, not a poisoned lock.
-fn cached<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn cached<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -658,6 +660,7 @@ impl Clone for Planet {
             volumes: self.volumes.clone(),
             networks: Arc::clone(&self.networks),
             volume_columns: Arc::clone(&self.volume_columns),
+            clear: Arc::clone(&self.clear),
         }
     }
 }
@@ -697,6 +700,7 @@ impl Planet {
             volumes,
             networks: Default::default(),
             volume_columns: Default::default(),
+            clear: Default::default(),
         })
     }
     /// The form of each material's blocks.

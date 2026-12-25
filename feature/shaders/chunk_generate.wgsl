@@ -210,8 +210,8 @@ fn take_pages(n: u32) -> u32 {
 // page is taken meanwhile).
 @compute @workgroup_size(64)
 fn evict(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= arrayLength(&evictions) { return; }
     let slot = evictions[id.x];
+    if slot == NONE { return; }
     let n = chunk_meta[slot].pages;
     if n == 0u { return; }
     let at = u32(atomicAdd(&leaf_alloc[0], i32(n)));
