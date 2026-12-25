@@ -103,7 +103,14 @@ pub(crate) fn material_table(
             base,
             emission,
         );
-        let transmission = clean(m.transmission);
+        // A leaf's transmission is a multiple of its colour, not a share of
+        // the light: keep it up to the row's bound (the frame's surface
+        // bounds the light through by energy).
+        let transmission = if m.transmission.is_finite() {
+            m.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX)
+        } else {
+            0.0
+        };
         if transmission > 0.0 {
             row.foliage(transmission)
         } else {
@@ -1447,6 +1454,19 @@ mod wide_tests {
             let s = super::hardware_wide(&text);
             assert!(s.contains("u64(a) * u64(b)") && !s.contains("mid_carry"));
         }
+    }
+
+    #[test]
+    fn material_table_keeps_a_leafs_transmission_up_to_the_row_bound() {
+        let mut appearance = crate::terrain::TerrainAppearance::default();
+        appearance.materials[1].transmission = 2.4;
+        appearance.materials[2].transmission = 70.0;
+        appearance.materials[3].transmission = f32::NAN;
+        let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
+        assert_eq!(rows[0].transmission(), 0.0, "an opaque material stays opaque");
+        assert_eq!(rows[1].transmission(), 2.4);
+        assert_eq!(rows[2].transmission(), helio_mats::TRANSMISSION_MAX);
+        assert_eq!(rows[3].transmission(), 0.0, "not a number is no transmission");
     }
 
     #[test]

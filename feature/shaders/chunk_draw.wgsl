@@ -1609,7 +1609,7 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
         debug_albedo = level_colour(u32(key_level(chunk_keys[v.x].x)) & 31u);
     }
     if debug_albedo.r >= 0.0 {
-        let share = clamp(material_transmission(slot_material(material)), 0.0, 1.0);
+        let share = material_transmission(slot_material(material));
         surface.albedo = vec4<f32>(debug_albedo, 1.0);
         surface.subsurface_color = select(surface.subsurface_color, debug_albedo * share, (surface.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
     }
