@@ -56,8 +56,13 @@ const ASKED_FRAMES: u64 = 30;
 const KEEP_FRAMES: u64 = 8;
 /// The sun's turn (rad) that starts a new epoch once the last is done
 /// (shadows that much off their direction, as a level of the old clipmap
-/// was let lag), and the turn past which the last is dropped at once.
+/// was let lag), by default: the host's `sun_turn_mrad` sets it. Every
+/// epoch traces its pages again, so a slowly turning sun costs about in
+/// inverse proportion to it.
 pub(super) const TURN: f64 = 0.002;
+/// The most the host may set it to: inside the Sun's disc (4.7 mrad), so an
+/// epoch's pages still answer the sun's rays.
+pub(super) const MAX_TURN: f64 = 0.0045;
 const JUMP: f64 = 0.05;
 /// How far another volume may move past an epoch's before the pages under it
 /// are traced again (finest texels): under one, no page shows it.
@@ -439,6 +444,8 @@ pub(super) struct SunPages {
     pub table: Vec<u32>,
     pub dirty_rows: FxHashSet<usize>,
     next_epoch: u64,
+    /// The sun's turn (rad) that starts a new epoch ([`TURN`]).
+    turn: f64,
     /// The volumes as last placed ([`Self::place`]).
     volumes: Vec<Placed>,
     /// Dynamic minimum clipmap level (VSM resolution LOD bias) keeping the
@@ -467,6 +474,7 @@ impl SunPages {
             table: vec![0; SUN_OCCLUSION_TABLE_WORDS as usize],
             dirty_rows: FxHashSet::default(),
             next_epoch: 0,
+            turn: TURN,
             volumes: Vec::new(),
             lod_bias: 0,
             bias_pressure_frames: 0,
@@ -562,7 +570,7 @@ impl SunPages {
                     self.drop_last();
                     true
                 } else {
-                    (turn > TURN || self.epochs[0].volume != primary) && self.epochs.len() == 1
+                    (turn > self.turn || self.epochs[0].volume != primary) && self.epochs.len() == 1
                 }
             }
         };
@@ -1193,6 +1201,8 @@ pub(super) struct PlanJob {
     pub frame: u64,
     pub eye: DVec3,
     pub sun: DVec3,
+    /// The sun's turn (rad) that starts a new epoch.
+    pub turn: f64,
     pub volumes: Vec<Placed>,
     pub primary: u16,
     pub settled: bool,
@@ -1286,6 +1296,7 @@ impl SunPlanner {
                     pages.invalidate(&job.changes, Stale::Changed);
                     pages.invalidate(&job.refined, Stale::Coarse);
                     let t1 = clock.elapsed().as_secs_f64() * 1e3;
+                    pages.turn = job.turn.clamp(0.0, MAX_TURN);
                     pages.begin(job.frame, job.eye, job.sun, job.primary);
                     let windows = pages.plan(job.frame, job.settled);
                     let planned = Planned {
@@ -1683,6 +1694,7 @@ mod tests {
                 frame,
                 eye,
                 sun,
+                turn: TURN,
                 volumes: vec![
                     ball(0, 1000.0, DVec3::ZERO, frame as f64 * 0.0001),
                     ball(1, 50.0, DVec3::new(frame as f64, 1100.0, 0.0), 0.0),

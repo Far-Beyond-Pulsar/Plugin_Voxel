@@ -115,5 +115,15 @@ pub static VOXELS: Group = Group {
             "Most frames sky occlusion samples accumulate: more are smoother, and slower to \
              follow changes",
         ),
+        number(
+            "sun_turn_mrad",
+            "Sun Shadow Update Angle (mrad)",
+            "Lighting",
+            (1.0, 4.5, 0.25),
+            2.0,
+            "How far the sun may turn before the terrain's sun shadow pages are traced again. \
+             Larger costs less under a moving sun (about half at 4) and lets shadows lag it \
+             by up to that angle",
+        ),
     ],
 };
