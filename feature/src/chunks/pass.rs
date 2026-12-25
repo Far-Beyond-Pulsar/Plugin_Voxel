@@ -1,8 +1,8 @@
-//! Chunk trees in Helio's render graph: residency, primary visibility, sun
-//! and sky light, and the gbuffer, of the volumes the scene publishes
-//! ([`VOXEL_FRAME`]), each placed by its transform, in one world. Lighting is
-//! Helio's deferred lighting, its sun shadowed by walks through the chunk
-//! trees (`directional_visibility`). It answers what each volume's owner
+//! Chunk trees in Helio's render graph: residency, primary visibility, sky
+//! occlusion and the gbuffer, of the volumes the scene publishes
+//! ([`VOXEL_FRAME`]), each placed by its transform, in one world. Direct light
+//! is the frame's direct pass, its occlusion rays answered by the chunk trees
+//! and the sun's occlusion pages ([`super::rays`]). It answers what each volume's owner
 //! asks of the drawn world (picks, a save's chunks) into the owner's inbox.
 
 use super::{
