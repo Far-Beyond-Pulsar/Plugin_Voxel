@@ -3226,6 +3226,10 @@ const PAGE_WALK_TEXELS: f32 = 2.0;
 // sun may be from the current epoch's, which then asks for its pages.
 const PAGE_TURN: f32 = PAGE_TURN_VALUE;
 
+// One pixel's sun ray in so many asks for a page a frame (`ask_ray_pages`;
+// `sun_pages::ASK_SHARE`, put in from Rust like SUN_BANDS).
+const ASK_SHARE: u32 = ASK_SHARE_VALUE;
+
 // Whether the sun's pages can answer `ray` at all: it sees every caster, and
 // every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`), and pages exist.
 fn pages_hold(ray: SceneRay) -> bool {
@@ -3307,7 +3311,7 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32
 // points of the disc spread as they do walked: a far ridge's shadow keeps
 // its penumbra. (A shadow map traced by the light's samples, as Unreal's
 // virtual shadow maps are, with one read a scale.)
-const SUN_BANDS: u32 = 4u;
+const SUN_BANDS: u32 = SUN_BANDS_VALUE;
 const SUN_BAND_LEVEL: u32 = 1u;
 
 // Level and start of stretch `k` (m along the ray; 0: a sun without a disc,
@@ -3419,20 +3423,20 @@ fn far_occlusion(ray: SceneRay, p: vec3<f32>, along: f32, receiver_n: vec3<f32>)
 // up the ray, `width` the footprint `paged_occlusion` reads at; narrower than
 // a texel, `banded_occlusion`), as the pixels' shading does
 // (`sun_occlusion_request`): rays toward the epoch's sun within its disc and its turn
-// (PAGE_TURN), one in four a frame (a page spans many rays; the planner's
+// (PAGE_TURN), one in ASK_SHARE a frame (a page spans many rays; the planner's
 // budget is the pages' own, 48 a frame). Rays from other surfaces (GI's
 // hits, the reference's) ask none: their footprints would churn pages for
 // what no pixel shows (0.19 ms a frame of page traces on voxel_craft).
 fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
     let finest = sun_occlusion_frame.info.x;
     let turn = index ^ params.table.w;
-    if !pages_hold(ray) || (turn & 3u) != 0u { return; }
+    if !pages_hold(ray) || (turn & (ASK_SHARE - 1u)) != 0u { return; }
     if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
     let toward = -sun_occlusion_frame.epochs[0].forward.xyz;
     if dot(ray.dir, toward) <= 0.0 || length(cross(ray.dir, toward)) > sun_disc_sine() + PAGE_TURN { return; }
     if width < finest {
         // A narrow one's stretches (`banded_occlusion`), one a turn.
-        let b = sun_band((turn >> 2u) % SUN_BANDS);
+        let b = sun_band((turn / ASK_SHARE) % SUN_BANDS);
         if b.from_t > 0.0 { sun_occlusion_request(sun_band_point(p, ray.dir, toward, b), b.texel); }
         return;
     }

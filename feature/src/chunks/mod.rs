@@ -2211,6 +2211,8 @@ fn draw_source(form: Form, counting: bool) -> String {
     };
     (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
+        .replace("ASK_SHARE_VALUE", &format!("{}u", sun_pages::ASK_SHARE))
+        .replace("SUN_BANDS_VALUE", &format!("{}u", sun_pages::SUN_BANDS))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
         .replace("WCOUNT(3)", &wcount(3))
@@ -5115,22 +5117,26 @@ impl ChunkWorld {
     }
 
     /// Whether the residency has settled ([`Self::residency_settled`]) and
-    /// the sun's occlusion pages with it: none asked for and missing, none
-    /// whose terrain changed, none traced through a coarser cut still to
-    /// trace again (or the atlas is full, or [`PAGES_SETTLE_FRAMES`] went by
-    /// since the residency settled: what it cannot finish never holds a
-    /// host's wait). Shots and tests that wait for this see converged
-    /// shadows.
+    /// the sun's occlusion pages with it: a whole round of the pixels'
+    /// requests heard since then (`sun_pages::ASK_ROUND`), and none asked
+    /// for left to trace (missing, over changed terrain, or traced through
+    /// a coarser cut; [`SunPageStats::left`]) after the last frame's. Or the
+    /// atlas is full, or [`PAGES_SETTLE_FRAMES`] went by since the residency
+    /// settled: what it cannot finish never holds a host's wait. Shots and
+    /// tests that wait for this see converged shadows.
     pub fn settled(&self) -> bool {
         self.drawable
             && self.residency_settled()
             && self.sun_occlusion.as_ref().is_none_or(|o| {
-                let s = o.pages.stats;
+                // No pages drawn last frame: none to wait for.
+                let Some(from) = o.round_from else {
+                    return true;
+                };
                 // The stats of a plan made for the settled residency (the
                 // planner runs a frame or more behind): an earlier plan's
                 // have not queued the coarse pages a settled cut retraces.
-                (o.pages.stats_current() && s.missing == 0 && s.stale == 0 && s.coarse == 0)
-                    || s.out_of_pages
+                (o.pages.stats_current() && o.pages.stats.left == 0 && o.pages.heard_round(from))
+                    || o.pages.stats.out_of_pages
                     || o.settled_since
                         .is_some_and(|f| o.drawn_frame + 1 >= f + PAGES_SETTLE_FRAMES)
             })
@@ -5182,8 +5188,18 @@ impl ChunkWorld {
                 )
             })
             .collect();
+        let pages = self.sun_occlusion.as_ref().map_or_else(
+            || "none".to_owned(),
+            |o| {
+                format!(
+                    "left {} round heard {}",
+                    o.pages.stats.left,
+                    o.round_from.is_none_or(|f| o.pages.heard_round(f)),
+                )
+            },
+        );
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {} ground {}",
+            "{}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
@@ -6071,6 +6087,11 @@ impl ChunkWorld {
             SunOcclusionRequestHeader, SUN_OCCLUSION_REQUEST_BYTES,
             SUN_OCCLUSION_REQUEST_HEADER_BYTES, SUN_OCCLUSION_TABLE_WORDS,
         };
+        // Until the pages are drawn below, nothing waits for them.
+        let round_from = self
+            .sun_occlusion
+            .as_mut()
+            .and_then(|o| o.round_from.take());
         if !self.drawable {
             return;
         }
@@ -6109,6 +6130,7 @@ impl ChunkWorld {
         let changes = std::mem::take(&mut self.occluder_changes);
         let refined = std::mem::take(&mut self.occluder_refined);
         let settled = self.residency_settled();
+        let rays_ask = settled && self.ray_pipelines_ready();
         let o = self
             .sun_occlusion
             .get_or_insert_with(|| SunOcclusion::new(&self.device, voxel));
@@ -6169,6 +6191,12 @@ impl ChunkWorld {
         ];
         o.drawn_frame = frame;
         o.settled_since = settled.then(|| o.settled_since.unwrap_or(frame));
+        let still_from = match round_from {
+            Some(from) if rays_ask => from,
+            _ if rays_ask => frame,
+            _ => frame + 1,
+        };
+        o.round_from = Some(still_from);
         // This frame's inputs go to the planner's thread for the next frame
         // (at once when it is free, else with the next frames'); the plan it
         // made from earlier frames' is traced if it is done (made while the
@@ -6205,7 +6233,10 @@ impl ChunkWorld {
         // frame, and the self-describing request buffer (copy the previous
         // frame's marks to a readback slot, clear the bitset, and stamp this
         // frame's header so GPU writers validate against the exact epoch and
-        // eye pages).
+        // eye pages). With every slot on its way the marks stay for the next
+        // copy of a still view, so what a frame heard asks for holds what the
+        // still frames before it asked; marks that cannot stay (another epoch
+        // or eye) are lost, and the round starts again.
         let o = self.sun_occlusion.as_mut().unwrap();
         for (from, words) in &rows {
             self.uploads.write(
@@ -6224,7 +6255,8 @@ impl ChunkWorld {
         );
         self.uploads
             .write(encoder, &o.frame, 0, bytemuck::bytes_of(&gpu));
-        if o.requests_stamped {
+        let mut waiting = o.requests_header.is_valid();
+        if waiting {
             if let Some(r) = o
                 .request_slots
                 .iter_mut()
@@ -6238,13 +6270,22 @@ impl ChunkWorld {
                     SUN_OCCLUSION_REQUEST_BYTES,
                 );
                 r.slot.state = CopyState::Copied;
+                waiting = false;
             }
         }
-        encoder.clear_buffer(&o.requests, SUN_OCCLUSION_REQUEST_HEADER_BYTES, None);
         let header = SunOcclusionRequestHeader::for_frame(&gpu, frame);
+        let last = o.requests_header;
+        let same = (last.epoch, last.eye_pages) == (header.epoch, header.eye_pages);
+        let keep = waiting && same && last.frame_num() >= still_from;
+        if !keep {
+            encoder.clear_buffer(&o.requests, SUN_OCCLUSION_REQUEST_HEADER_BYTES, None);
+            if waiting {
+                o.round_from = Some(still_from.max(frame));
+            }
+        }
         self.uploads
             .write(encoder, &o.requests, 0, bytemuck::bytes_of(&header));
-        o.requests_stamped = header.is_valid();
+        o.requests_header = header;
         self.uploads.flush();
         // The render thread's CPU time, by part (the update's occluder
         // boxes; readback; handing over and taking plans; recording;

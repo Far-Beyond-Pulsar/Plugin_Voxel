@@ -39,8 +39,8 @@ pub(super) struct SunOcclusion {
     pub(super) frame: wgpu::Buffer,
     pub(super) requests: wgpu::Buffer,
     pub(super) request_slots: Vec<RequestSlot>,
-    /// Whether `requests`'s header currently carries a live epoch/window.
-    pub(super) requests_stamped: bool,
+    /// `requests`'s header as last stamped (invalid: no live epoch).
+    pub(super) requests_header: helio_light_api::SunOcclusionRequestHeader,
     /// A page of zeros: pages with no terrain under them.
     pub(super) empty: wgpu::Buffer,
     /// The pages' planner, on its own thread a frame ahead.
@@ -49,6 +49,10 @@ pub(super) struct SunOcclusion {
     /// been settled (`ChunkWorld::settled`).
     pub(super) drawn_frame: u64,
     pub(super) settled_since: Option<u64>,
+    /// The first frame of the round of requests a settled view waits for:
+    /// the residency settled and the rays that ask compiled (none: the last
+    /// frame drew no pages).
+    pub(super) round_from: Option<u64>,
 }
 
 impl SunOcclusion {
@@ -130,7 +134,7 @@ impl SunOcclusion {
                     },
                 })
                 .collect(),
-            requests_stamped: false,
+            requests_header: so::SunOcclusionRequestHeader::empty(),
             empty: buffer(
                 "chunk sun occlusion empty page",
                 u64::from(so::SUN_OCCLUSION_PAGE * so::SUN_OCCLUSION_PAGE * 4),
@@ -139,6 +143,7 @@ impl SunOcclusion {
             pages: sun_pages::SunPlanner::spawn(voxel),
             drawn_frame: 0,
             settled_since: None,
+            round_from: None,
         }
     }
 }
