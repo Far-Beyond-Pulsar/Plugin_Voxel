@@ -7726,6 +7726,59 @@ fn pages_answer_rays_within_the_suns_disc_and_walk_another_suns() {
     }
 }
 
+/// A sun that has turned less than starts a new epoch: rays toward the far
+/// side of its disc, further from the epoch's sun than the disc is wide, are
+/// still answered by the pages, as they are under a still sun.
+#[test]
+fn a_turned_suns_disc_is_still_answered_by_the_pages() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.02, false);
+    let before = epoch_sun(&world);
+    let up = eye.normalize();
+    let axis = before.cross(up).normalize();
+    let turned = glam::DQuat::from_axis_angle(axis, 0.0018).mul_vec3(before);
+    world.sun = turned.as_vec3();
+    world.frame(gpu, &planet, &view, None);
+    assert!(
+        epoch_sun(&world).distance(before) < 1e-6,
+        "the turn started a new epoch"
+    );
+    // 0.0199 from the sun, on the side away from the epoch's.
+    let away = (turned - before).normalize();
+    let edge = (turned + away * 0.0199).normalize();
+    let trace = |dir: DVec3| {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| {
+                let mut r = leaving(eye, p, n, dir, 1.0);
+                r.cone = SceneRay::cone(0.25, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                r
+            })
+            .collect();
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, &rays, None, 0).0
+    };
+    let (centre, edge) = (trace(turned), trace(edge));
+    let partly = |h: &[SceneHit]| {
+        h.iter()
+            .filter(|h| h.t < 0.0 && h.through()[0] < 1.0)
+            .count()
+    };
+    let near = centre
+        .iter()
+        .zip(&edge)
+        .filter(|(a, b)| (a.through()[0] - b.through()[0]).abs() <= 0.1)
+        .count();
+    assert!(
+        partly(&edge) > 0,
+        "the pages answered no ray at the disc's edge"
+    );
+    assert!(
+        near * 20 >= ground.len() * 19,
+        "{near} of {} near the centre's answers",
+        ground.len()
+    );
+}
+
 /// Item 4. Rays of the pixels' visibility (`ORIGIN_SURFACE`) mark the pages
 /// they read, one ray in four a frame, at the level their width reads
 /// (`paged_occlusion`: texels at most half the width): metre-wide ones from

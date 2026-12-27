@@ -737,7 +737,8 @@ offers that to its graph (`stream::offer`).
   cells too, as the sun's walks see them).
 - **Occlusion along the sun at the ray's footprint** (`paged_occlusion`).
   A ray along the epoch's sun (within half its width over its length to
-  the pages' near plane), at least a finest texel wide, seeing every caster
+  the pages' near plane, the sun's disc, and how far the sun has turned
+  since the epoch began, `epoch_lag`), at least a finest texel wide, seeing every caster
   and every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`: their common
   space, or mixed), whose page at its origin is resident on a level up to
   the one whose texel is its width (the finest such), walks its first two
