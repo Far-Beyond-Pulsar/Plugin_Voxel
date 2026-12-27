@@ -479,7 +479,9 @@ not evicted before it is gone.
    hidden (`BEHIND_MESH`) rather than discarded: the nearest still wins, and
    the pixel traces nothing.
 2. **Trace** (compute): each pixel's ray walks the drawn cut from where it
-   enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
+   enters its seed's raster box as drawn (`seed_enter`, `walk`): on a small
+   world that box stands cells off its chunk's cube of the grid, and a walk
+   started at the cube would pass ground the box overhangs. `place_at`
    finds the drawn node there: the seed's own chunk, or a neighbour's or
    another level's where margins overlap. Inside a chunk, an integer DDA
    through the 64-tree: an empty child (or 2x2x2 of them, `empty_run`) crossed in one step, a full one a hit
@@ -735,7 +737,8 @@ offers that to its graph (`stream::offer`).
   cells too, as the sun's walks see them).
 - **Occlusion along the sun at the ray's footprint** (`paged_occlusion`).
   A ray along the epoch's sun (within half its width over its length to
-  the pages' near plane), at least a finest texel wide, seeing every caster
+  the pages' near plane, the sun's disc, and how far the sun has turned
+  since the epoch began, `epoch_lag`), at least a finest texel wide, seeing every caster
   and every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`: their common
   space, or mixed), whose page at its origin is resident on a level up to
   the one whose texel is its width (the finest such), walks its first two
