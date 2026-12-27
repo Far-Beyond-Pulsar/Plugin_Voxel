@@ -3279,8 +3279,9 @@ fn epoch_lag(forward: vec3<f32>) -> f32 {
 // Whether epoch `e`'s pages answer `ray` read at camera-relative `p` in
 // level `level`: the page there resident, its epoch's sun the ray's within
 // the sun's disc, the sun's turn since (`epoch_lag`) and `drift` (m) over the
-// ray's length to the page's near plane, for a ray that reaches that plane; for a reader that can walk
-// instead (`walks`), only while the ground it was traced through is the same.
+// ray's length to the page's near plane, for a ray that reaches that plane;
+// for a reader that can walk instead (`walks`), only while the ground it was
+// traced through is the same.
 fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32, walks: bool) -> bool {
     if sun_occlusion_frame.epochs[e].right.w == 0.0 { return false; }
     let forward = sun_occlusion_frame.epochs[e].forward.xyz;
