@@ -438,6 +438,39 @@ fn seed_fragment_inside(in: VOut) -> SeedInside {
     return SeedInside(in.instance | INSIDE_SEED, 1.0);
 }
 
+// Where the ray org + t dir (eye-relative) enters the raster box chunk
+// `slot` is drawn by (`seed_box`), with its top flat over the tilted one:
+// no later than where the raster saw it. A box stands off its chunk's cube
+// of the grid (the affine box strays from it by cells on a small world, more
+// than it grows by), so a walk started from the cube can begin past ground
+// the seeding box overhangs. A ray the raster's snapping put on the box's
+// rim: where it passes it.
+fn seed_enter(slot: u32, org: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let c = chunk_box(slot);
+    let reach = statics[slot].m0.w;
+    let grow = reach + SEED_REACH;
+    let top = chunk_meta[slot].top;
+    // The tilted top at its highest corner.
+    let corner = max(top.xy * -grow, top.xy * (64.0 + grow));
+    let tilted = max(c.box.y, top.z + corner.x + corner.y) + SEED_REACH;
+    let lo = vec3<f32>(-grow, -grow, c.box.x - grow);
+    let hi = vec3<f32>(64.0 + grow, 64.0 + grow, select(tilted, c.box.y + grow, reach > 0.0));
+    // The ray in the box's cells (c.origin + c.m * cells).
+    let r0 = cross(c.m[1], c.m[2]);
+    let r1 = cross(c.m[2], c.m[0]);
+    let r2 = cross(c.m[0], c.m[1]);
+    let det = dot(c.m[0], r0);
+    let to = org - c.origin;
+    let o = vec3<f32>(dot(r0, to), dot(r1, to), dot(r2, to)) / det;
+    let d = vec3<f32>(dot(r0, dir), dot(r1, dir), dot(r2, dir)) / det;
+    let still = d == vec3<f32>(0.0);
+    let a = (lo - o) / select(d, vec3<f32>(1.0), still);
+    let b = (hi - o) / select(d, vec3<f32>(1.0), still);
+    let near = select(min(a, b), vec3<f32>(-NEVER), still);
+    let far = select(max(a, b), vec3<f32>(NEVER), still);
+    return min(max(near.x, max(near.y, near.z)), min(far.x, min(far.y, far.z)));
+}
+
 // A seed from a box drawn from inside (`seed_fragment_inside`). The cull
 // takes every box within twice the near plane's distance of the eye (the
 // near plane may cut its front faces), many more than hold it when the
@@ -1165,13 +1198,9 @@ fn trace_pixel(id: vec3<u32>, ortho: bool) {
     // from inside one): the drawn cut there. A box reaches past its cells,
     // over its neighbours', and both levels of a switch are drawn: what the
     // ray meets first there is the cut's to say.
-    let key = chunk_keys[box];
-    let level = key_level(key.x);
+    let level = key_level(chunk_keys[box].x);
     if !inside {
-        // Its whole cube: a tilted top reaches over the occupied layers.
-        let lo = key.yzw * 64;
-        let grow = (statics[box].m0.w + 2.0 * SEED_REACH) * f32(1u << u32(level));
-        t_prev = max(t_prev, grid_enter(grid_ray(key.x & 7, org, dir), lo << vec3<u32>(u32(level)), (lo + 64) << vec3<u32>(u32(level)), grow));
+        t_prev = max(t_prev, seed_enter(box, org, dir));
     }
     let end = walk(org, dir, t_prev, min(limit, t_end), r, 128u, level, box, true, id.xy);
     if !end.hit {

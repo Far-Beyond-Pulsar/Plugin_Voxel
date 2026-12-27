@@ -479,7 +479,9 @@ not evicted before it is gone.
    hidden (`BEHIND_MESH`) rather than discarded: the nearest still wins, and
    the pixel traces nothing.
 2. **Trace** (compute): each pixel's ray walks the drawn cut from where it
-   enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
+   enters its seed's raster box as drawn (`seed_enter`, `walk`): on a small
+   world that box stands cells off its chunk's cube of the grid, and a walk
+   started at the cube would pass ground the box overhangs. `place_at`
    finds the drawn node there: the seed's own chunk, or a neighbour's or
    another level's where margins overlap. Inside a chunk, an integer DDA
    through the 64-tree: an empty child (or 2x2x2 of them, `empty_run`) crossed in one step, a full one a hit

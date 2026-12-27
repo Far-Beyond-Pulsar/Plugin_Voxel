@@ -885,6 +885,64 @@ fn overhang_view_matches_canonical_cpu_ray_casts() {
 }
 
 /// Finite and infinite planes, from the ground and from above.
+/// Small worlds seen whole from orbit: every ray that meets the ground on the
+/// CPU meets it as drawn. A chunk's raster box stands cells off its cube of
+/// the grid there, and a walk started at the cube passed the ground the
+/// seeding box overhung.
+#[test]
+fn a_small_world_seen_from_orbit_has_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let mut terrain = TerrainLayers::flat().heightfield();
+    terrain.layers = vec![Layer {
+        height_m: 110.0,
+        scale_km: 0.9,
+        octaves: 5,
+        persistence: 0.45,
+        ..Layer::new(LayerKind::Hills)
+    }];
+    for (radius, seed, toward, off) in [
+        (1_100.0, 11, DVec3::new(1.0, 1.0, 0.3), 1_000.0),
+        (1_100.0, 11, DVec3::ONE, 1_700.0),
+        (1_000.0, 12, DVec3::new(-1.0, 0.1, 1.0), 3_000.0),
+    ] {
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: radius,
+            voxel_size_m: 1.0,
+            terrain: terrain.source(seed),
+            ..Default::default()
+        })
+        .unwrap();
+        let up = toward.normalize();
+        let eye = up * (radius + off);
+        let view = View::new(eye, -up.as_vec3(), [640, 360]);
+        let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
+        let view_proj = view.view_proj(&planet);
+        let (mut compared, mut holes) = (0, Vec::new());
+        for y in (0..view.size[1]).step_by(2) {
+            for x in (0..view.size[0]).step_by(2) {
+                let ray = view.pixel_dir(view_proj, x, y);
+                // Not the outline: a coarse cell's hill may let a ray by.
+                if eye.cross(ray).length() > 0.85 * radius {
+                    continue;
+                }
+                let cpu = planet.raycast(eye, ray, off + radius).expect("ground");
+                compared += 1;
+                let drawn = hits[(y * view.size[0] + x) as usize];
+                if !drawn.is_some_and(|h| (h.distance - cpu.distance).abs() < 60.0) {
+                    holes.push((x, y, cpu.cell, cpu.distance, drawn));
+                }
+            }
+        }
+        assert!(compared > 5_000, "{compared} pixels compared");
+        assert!(
+            holes.is_empty(),
+            "{off} m over {up:.2}: {} of {compared} pixels, the first {:?}",
+            holes.len(),
+            &holes[..holes.len().min(8)]
+        );
+    }
+}
+
 #[test]
 fn plane_views_match_canonical_cpu_ray_casts() {
     let Some(gpu) = gpu() else { return };

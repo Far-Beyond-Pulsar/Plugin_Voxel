@@ -173,30 +173,6 @@ fn grid_exit(ray: GridRay, lo: vec3<i32>, hi: vec3<i32>, t: f32) -> GridExit {
     return GridExit(max(far[axis], t), axis, up[axis]);
 }
 
-// When the ray enters cells [lo, hi) of its face grown by `grow` cells on
-// every side (early where it cannot be told: a box it enters from under).
-fn grid_enter(ray: GridRay, lo: vec3<i32>, hi: vec3<i32>, grow: f32) -> f32 {
-    if PLANE_WORLD {
-        let o = vec3<f32>(ray.px, ray.c);
-        let d = vec3<f32>(ray.dx, ray.b);
-        let up = d > vec3<f32>(0.0);
-        let side = (vec3<f32>(select(hi, lo, up) - ray.cell) - ray.frac + select(vec3<f32>(grow), vec3<f32>(-grow), up)) * params.planet.y;
-        let near = select((side - o) / d, vec3<f32>(-NEVER), d == vec3<f32>(0.0));
-        return max(near.x, max(near.y, near.z));
-    }
-    let on = ray.dx * ray.py - ray.px * ray.dy > vec2<f32>(0.0);
-    let side = grid_sincos((vec2<f32>(select(hi.xy, lo.xy, on) - ray.cell.xy) - ray.frac.xy + select(vec2<f32>(grow), vec2<f32>(-grow), on)) * params.planet.w);
-    let f0 = ray.px * side.c - ray.py * side.s;
-    let f1 = ray.dx * side.c - ray.dy * side.s;
-    let ahead = select((f1 < vec2<f32>(0.0)), (f1 > vec2<f32>(0.0)), on);
-    let near = select(vec2<f32>(-NEVER), -f0 / f1, ahead);
-    let y = (f32(ray.cell.z - hi.z) + ray.frac.z - grow) * params.planet.y;
-    let c = ray.c + y * (2.0 * params.up.w - y);
-    let disc = ray.b * ray.b - c;
-    let outer = select(-NEVER, c / max(sqrt(max(disc, 0.0)) - ray.b, 1e-30), c > 0.0 && ray.b < 0.0);
-    return max(outer, max(near.x, near.y));
-}
-
 // Where a ray beside a plane at time t comes in over its edge (t itself when
 // it is only rounded out of it), or NEVER.
 fn plane_enter(ray: GridRay, t: f32) -> GridExit {
