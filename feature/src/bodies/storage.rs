@@ -96,6 +96,8 @@ struct Shape {
     /// Its first row in the level rows.
     first_level: u32,
     hull: Hull,
+    /// Its hull as [`hull_planes`].
+    planes: [f32; PLANE_WORDS],
     /// Its hull's first corner in the hull rows.
     first_corner: u32,
     seen: u64,
@@ -122,11 +124,13 @@ impl Shape {
                 }
             })
             .collect();
+        let hull = body.hull().unwrap_or_default();
         Self {
             body: body.clone(),
             levels,
             first_level: 0,
-            hull: body.hull().unwrap_or_default(),
+            planes: hull_planes(&hull),
+            hull,
             first_corner: 0,
             seen,
             announced: false,
@@ -187,7 +191,43 @@ struct GpuLevel {
     lo: [i32; 3],
     first: u32,
     size: [i32; 3],
-    _pad: u32,
+    planes: u32,
+}
+
+/// The directions of a hull's planes that are not its box's, in the order
+/// `hull_span` of bodies.wgsl takes them: across a cube's edges and corners.
+const DIRECTIONS: [[f32; 3]; 10] = [
+    [1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [1.0, 1.0, 1.0],
+    [1.0, 1.0, -1.0],
+    [1.0, -1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+];
+const PLANE_WORDS: usize = 2 * DIRECTIONS.len();
+/// Planes further than any body reaches: they bound nothing.
+const OPEN: f32 = 1e7;
+
+/// How far `hull` reaches both ways along each of [`DIRECTIONS`] (voxels):
+/// the least and then the most, of the first four directions, the next four
+/// and the last two.
+fn hull_planes(hull: &Hull) -> [f32; PLANE_WORDS] {
+    let mut words = [0.0; PLANE_WORDS];
+    let groups = [(0, 0, 4), (4, 8, 4), (8, 16, 2)];
+    for (first, at, count) in groups {
+        for i in 0..count {
+            let way = Vec3::from_array(DIRECTIONS[first + i]);
+            let along = hull.corners.iter().map(|corner| way.dot(*corner));
+            let [lo, hi] = along.fold([OPEN, -OPEN], |[lo, hi], a| [lo.min(a), hi.max(a)]);
+            words[at + i] = lo;
+            words[at + count + i] = hi;
+        }
+    }
+    words
 }
 
 /// What a shape's bodies are drawn from.
@@ -624,7 +664,20 @@ impl Storage {
         self.version += 1;
     }
 
-    /// Writes every shape's level rows, chunk boxes and hull.
+    /// Puts every shape's hull planes out of reach, so walks run from face to
+    /// face of the box: what a walk the planes bound must agree with.
+    #[cfg(test)]
+    pub fn open_hulls(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for shape in self.shapes.values_mut() {
+            for (first, count) in [(0, 4), (8, 4), (16, 2)] {
+                shape.planes[first..first + count].fill(-OPEN);
+                shape.planes[first + count..first + 2 * count].fill(OPEN);
+            }
+        }
+        self.write_tables(device, queue);
+    }
+
+    /// Writes every shape's level rows, hull planes, chunk boxes and hull.
     fn write_tables(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut rows: Vec<GpuLevel> = Vec::new();
         let mut grid: Vec<u32> = Vec::new();
@@ -639,13 +692,15 @@ impl Storage {
                 let at = shape.hull.corners[corner as usize];
                 at.extend(corners as f32).to_array()
             }));
+            let planes = grid.len() as u32;
+            grid.extend(shape.planes.map(f32::to_bits));
             for level in &shape.levels {
                 let first = grid.len();
                 rows.push(GpuLevel {
                     lo: level.lo.to_array(),
                     first: first as u32,
                     size: level.size.to_array(),
-                    _pad: 0,
+                    planes,
                 });
                 grid.resize(first + level.size.element_product() as usize, NONE);
                 for (key, chunk) in &level.chunks {

@@ -41,7 +41,8 @@ struct BodyLevel {
     lo: vec3<i32>,
     first: u32,
     size: vec3<i32>,
-    _pad: u32,
+    // Where in `body_chunks` its shape's hull planes are (`hull_span`).
+    planes: u32,
 }
 
 // A node of the tree of the bodies' boxes (`bodies::bvh`): the boxes of its
@@ -137,6 +138,51 @@ fn slab(lo: vec3<f32>, hi: vec3<f32>, o: vec3<f32>, inv: vec3<f32>) -> Slab {
 // Along an axis a ray does not move on it never reaches a side.
 fn inverse(d: vec3<f32>) -> vec3<f32> {
     return 1.0 / select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
+}
+
+// The ends of a ray between four pairs of planes, `lo` and `hi` of a
+// direction each, `o` and `d` the ray along those directions.
+fn between(lo: vec4<f32>, hi: vec4<f32>, o: vec4<f32>, d: vec4<f32>) -> vec2<f32> {
+    let inv = 1.0 / select(d, vec4<f32>(1e-30), abs(d) < vec4<f32>(1e-30));
+    let a = (lo - o) * inv;
+    let b = (hi - o) * inv;
+    let near = min(a, b);
+    let far = max(a, b);
+    return vec2<f32>(max(max(near.x, near.y), max(near.z, near.w)), min(min(far.x, far.y), min(far.z, far.w)));
+}
+
+fn plane_words(at: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(vec4<u32>(body_chunks[at], body_chunks[at + 1u], body_chunks[at + 2u], body_chunks[at + 3u]));
+}
+
+// Where a ray (cells of `level`) can meet a shape's voxels: between its hull's
+// planes across the edges and corners of a cube (`storage::hull_planes`, at
+// `at`; the box is the other six). A rock fills half of its box and most of
+// its hull, so this spares the walks of rays that only cross the box's
+// corners, and the steps to and past the hull of those that do not.
+//
+// The planes are of the finest voxels. A coarser cell is solid only with solid
+// voxels in it, so it reaches past them by less than a cell along each axis;
+// half a cell more keeps the walk from starting or ending on a solid one.
+fn hull_span(at: u32, level: u32, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
+    let cell = f32(1u << level);
+    let shrink = 1.0 / cell;
+    // Of an edge's direction, and of a corner's.
+    let edge = 2.0 * (1.0 - shrink) + 0.5;
+    let corner = 3.0 * (1.0 - shrink) + 0.5;
+    let grow_a = vec4<f32>(edge);
+    let grow_b = vec4<f32>(edge, edge, corner, corner);
+    let oa = o.xxxx + vec4<f32>(o.y, -o.y, o.z, -o.z);
+    let da = d.xxxx + vec4<f32>(d.y, -d.y, d.z, -d.z);
+    let ob = vec4<f32>(o.y + o.z, o.y - o.z, o.x + o.y + o.z, o.x + o.y - o.z);
+    let db = vec4<f32>(d.y + d.z, d.y - d.z, d.x + d.y + d.z, d.x + d.y - d.z);
+    let oc = vec2<f32>(o.x - o.y + o.z, -o.x + o.y + o.z);
+    let dc = vec2<f32>(d.x - d.y + d.z, -d.x + d.y + d.z);
+    let a = between(plane_words(at) * shrink - grow_a, plane_words(at + 4u) * shrink + grow_a, oa, da);
+    let b = between(plane_words(at + 8u) * shrink - grow_b, plane_words(at + 12u) * shrink + grow_b, ob, db);
+    let last = plane_words(at + 16u) * shrink;
+    let c = between(last.xyxy - vec4<f32>(corner), last.zwzw + vec4<f32>(corner), oc.xyxy, dc.xyxy);
+    return vec2<f32>(max(a.x, max(b.x, c.x)), min(a.y, min(b.y, c.y)));
 }
 
 struct BodyHit {
@@ -309,7 +355,12 @@ fn body_pixel(in: BodyVertex, start: vec3<f32>, dir: vec3<f32>) -> GBufferDepthO
     let d = unturned(body.turn, dir) * scale;
     let shrink = 1.0 / f32(1u << level);
     let s = slab(body.lo * shrink, body.hi * shrink, o, inverse(d));
-    let h = walk_body(body_levels[body.first_level + level], o, d, max(s.enter, 0.0), s.leave, s.axis);
+    let cells = body_levels[body.first_level + level];
+    let hull = hull_span(cells.planes, level, o, d);
+    let t0 = max(max(s.enter, 0.0), hull.x);
+    let t1 = min(s.leave, hull.y);
+    if t0 > t1 { discard; }
+    let h = walk_body(cells, o, d, t0, t1, s.axis);
     if !h.hit.hit { discard; }
     let position = start + dir * h.hit.t;
     if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, position) { discard; }
@@ -403,7 +454,12 @@ fn trace_body(ray: SceneRay, row: u32, enter: f32, reach: f32) -> Found {
     let first = max(s.enter, select(0.0, 1.5 * cell_m, level > 0u && s.enter < 0.0));
     let end = min(s.leave, reach);
     if first >= end { return found; }
-    let h = walk_body(body_levels[body.first_level + level], o, d, first, end, s.axis);
+    let cells = body_levels[body.first_level + level];
+    let hull = hull_span(cells.planes, level, o, d);
+    let near_t = max(first, hull.x);
+    let far_t = min(end, hull.y);
+    if near_t >= far_t { return found; }
+    let h = walk_body(cells, o, d, near_t, far_t, s.axis);
     if h.hit.hit && h.hit.t < reach {
         found = Found(h.hit.t, h.hit.t <= first && s.enter < 0.0, row, level, h);
     }

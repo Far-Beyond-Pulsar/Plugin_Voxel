@@ -1,6 +1,7 @@
 //! The bodies on the GPU against their cells on the CPU.
 
 use super::*;
+use helio_frame_api::rays::stream::{SceneHit, SceneRay, SceneSurface, StreamHeader, MASK_ALL};
 
 #[test]
 fn a_level_is_the_coarsest_whose_cells_no_pixel_sees() {
@@ -158,6 +159,158 @@ fn cast(frame: &BodiesFrame, origin: DVec3, dir: DVec3) -> Option<(f64, usize)> 
         Some((hit.distance * b.scale, i))
     });
     hits.min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// How many rays [`scattered_rays`] are.
+const COUNT: u32 = 4096;
+
+/// Rays from all about [`rocks`], each towards somewhere among them.
+fn scattered_rays() -> Vec<(DVec3, DVec3)> {
+    let random = |i: u32, k: u32| {
+        let h = (i * 7 + k).wrapping_mul(2654435761);
+        f64::from((h ^ h >> 15).wrapping_mul(2246822519) >> 8) / f64::from(1u32 << 24)
+    };
+    (0..COUNT)
+        .map(|i| {
+            let from = DVec3::new(
+                random(i, 0) * 80.0 - 40.0,
+                random(i, 1) * 60.0 - 30.0,
+                random(i, 2) * -90.0,
+            );
+            let to = DVec3::new(
+                random(i, 3) * 50.0 - 25.0,
+                random(i, 4) * 40.0 - 20.0,
+                random(i, 5) * -50.0 - 25.0,
+            );
+            (from, (to - from).normalize())
+        })
+        .collect()
+}
+
+/// `rays` as a stream's, each as wide as `width` (m) all along.
+fn scene_rays(rays: &[(DVec3, DVec3)], width: f32) -> Vec<SceneRay> {
+    rays.iter()
+        .map(|(o, d)| {
+            SceneRay::new(
+                o.as_vec3().to_array(),
+                500.0,
+                d.as_vec3().to_array(),
+                SceneRay::cone(width, 0.0, MASK_ALL),
+            )
+        })
+        .collect()
+}
+
+/// What the bodies answer `rows`: the nearest hits, the occlusion ones, and
+/// the nearest hits' surfaces.
+fn traced(
+    gpu: &Gpu,
+    bodies: &mut BodyWorld,
+    rows: &[SceneRay],
+) -> (Vec<SceneHit>, Vec<SceneHit>, Vec<SceneSurface>) {
+    let buffer = |bytes: &[u8]| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            })
+    };
+    let header = buffer(bytemuck::bytes_of(&StreamHeader::of(COUNT)));
+    let stream = buffer(bytemuck::cast_slice(rows));
+    let empty = vec![SceneHit::default(); COUNT as usize];
+    let [nearest, occluded] = [(); 2].map(|_| buffer(bytemuck::cast_slice(&empty)));
+    let surfaces = buffer(bytemuck::cast_slice(&vec![
+        SceneSurface::default();
+        COUNT as usize
+    ]));
+    let number = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[5u32, 0, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    for (program, hits) in [
+        (Program::Nearest, &nearest),
+        (Program::SurfaceFull, &nearest),
+        (Program::Occlusion, &occluded),
+    ] {
+        bodies.programs.want(program);
+        bodies.programs.compiled[&program].wait().unwrap();
+        let Some(Pipelines::Rays(pipeline)) = bodies.programs.ready(program) else {
+            panic!("no ray program");
+        };
+        let shades = program == Program::SurfaceFull;
+        let mut buffers = vec![&header, &stream, hits, &number];
+        if shades {
+            buffers.push(&surfaces);
+        }
+        let entries: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bodies.programs.layouts.stream[usize::from(shades)],
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bodies.looks[0].group.as_ref().unwrap(), &[]);
+        pass.set_bind_group(1, &group, &[]);
+        let [x, y, z] = helio_frame_api::rays::stream::groups(COUNT);
+        pass.dispatch_workgroups(x, y, z);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    (
+        read(gpu, &nearest),
+        read(gpu, &occluded),
+        read(gpu, &surfaces),
+    )
+}
+
+/// Walks bounded by the hull's planes meet what walks from face to face of the
+/// box do, at the finest level and at coarser ones, whose cells reach past the
+/// hull.
+#[test]
+fn hull_planes_change_no_hit() {
+    let Some(gpu) = gpu() else { return };
+    let frame = rocks();
+    let camera = camera(Vec3::ZERO);
+    let mut bodies = BodyWorld::new(Programs::new(
+        &gpu.device,
+        helio_core::ViewDescription::PRIMARY,
+    ));
+    world(&gpu, &frame, &camera, 1, &mut bodies);
+    let rays = scattered_rays();
+    // As wide as a ray's footprint: cells of the finest level, and of coarser.
+    let widths = [0.0, 0.6, 1.2, 3.0];
+    let trace =
+        |bodies: &mut BodyWorld| widths.map(|w| traced(&gpu, bodies, &scene_rays(&rays, w)));
+    let bounded = trace(&mut bodies);
+    bodies.storage.open_hulls(&gpu.device, &gpu.queue);
+    let open = trace(&mut bodies);
+    for ((width, bounded), open) in widths.iter().zip(&bounded).zip(&open) {
+        let met = open.0.iter().filter(|h| h.t > 0.0).count();
+        let differ = (0..COUNT as usize)
+            .filter(|&i| {
+                let [a, b] = [bounded.0[i], open.0[i]];
+                (a.t > 0.0) != (b.t > 0.0)
+                    || (a.t - b.t).abs() > 0.01
+                    || (bounded.1[i].t > 0.0) != (open.1[i].t > 0.0)
+            })
+            .count();
+        eprintln!("width {width}: {met} of {COUNT} rays meet a body, {differ} differ");
+        assert!(met > 500, "width {width}: {met}");
+        // A ray along an edge may pass it on the other side.
+        assert!(differ * 500 < met, "width {width}: {differ} of {met}");
+    }
 }
 
 /// A picture of the bodies is their voxels: each pixel's depth where the
@@ -355,7 +508,6 @@ fn programs_outlive_the_bodies() {
 
 #[test]
 fn rays_meet_the_voxels() {
-    use helio_frame_api::rays::stream::{SceneHit, SceneRay, SceneSurface, StreamHeader, MASK_ALL};
     let Some(gpu) = gpu() else { return };
     let frame = rocks();
     let camera = camera(Vec3::ZERO);
@@ -364,100 +516,9 @@ fn rays_meet_the_voxels() {
         helio_core::ViewDescription::PRIMARY,
     ));
     world(&gpu, &frame, &camera, 1, &mut bodies);
-    let random = |i: u32, k: u32| {
-        let h = (i * 7 + k).wrapping_mul(2654435761);
-        f64::from((h ^ h >> 15).wrapping_mul(2246822519) >> 8) / f64::from(1u32 << 24)
-    };
-    const COUNT: u32 = 4096;
-    let rays: Vec<(DVec3, DVec3)> = (0..COUNT)
-        .map(|i| {
-            let from = DVec3::new(
-                random(i, 0) * 80.0 - 40.0,
-                random(i, 1) * 60.0 - 30.0,
-                random(i, 2) * -90.0,
-            );
-            let to = DVec3::new(
-                random(i, 3) * 50.0 - 25.0,
-                random(i, 4) * 40.0 - 20.0,
-                random(i, 5) * -50.0 - 25.0,
-            );
-            (from, (to - from).normalize())
-        })
-        .collect();
-    let rows: Vec<SceneRay> = rays
-        .iter()
-        .map(|(o, d)| {
-            SceneRay::new(
-                o.as_vec3().to_array(),
-                500.0,
-                d.as_vec3().to_array(),
-                SceneRay::cone(0.0, 0.0, MASK_ALL),
-            )
-        })
-        .collect();
-    let buffer = |bytes: &[u8]| {
-        gpu.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            })
-    };
-    let header = buffer(bytemuck::bytes_of(&StreamHeader::of(COUNT)));
-    let stream = buffer(bytemuck::cast_slice(&rows));
-    let empty = vec![SceneHit::default(); COUNT as usize];
-    let [nearest, occluded] = [(); 2].map(|_| buffer(bytemuck::cast_slice(&empty)));
-    let surfaces = buffer(bytemuck::cast_slice(&vec![
-        SceneSurface::default();
-        COUNT as usize
-    ]));
-    let number = gpu
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&[5u32, 0, 0, 0]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    for (program, hits) in [
-        (Program::Nearest, &nearest),
-        (Program::SurfaceFull, &nearest),
-        (Program::Occlusion, &occluded),
-    ] {
-        bodies.programs.want(program);
-        bodies.programs.compiled[&program].wait().unwrap();
-        let Some(Pipelines::Rays(pipeline)) = bodies.programs.ready(program) else {
-            panic!("no ray program");
-        };
-        let shades = program == Program::SurfaceFull;
-        let mut buffers = vec![&header, &stream, hits, &number];
-        if shades {
-            buffers.push(&surfaces);
-        }
-        let entries: Vec<_> = buffers
-            .iter()
-            .enumerate()
-            .map(|(i, b)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect();
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bodies.programs.layouts.stream[usize::from(shades)],
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bodies.looks[0].group.as_ref().unwrap(), &[]);
-        pass.set_bind_group(1, &group, &[]);
-        let [x, y, z] = helio_frame_api::rays::stream::groups(COUNT);
-        pass.dispatch_workgroups(x, y, z);
-    }
-    gpu.queue.submit([encoder.finish()]);
-    let nearest: Vec<SceneHit> = read(&gpu, &nearest);
-    let occluded: Vec<SceneHit> = read(&gpu, &occluded);
-    let surfaces: Vec<SceneSurface> = read(&gpu, &surfaces);
+    let rays = scattered_rays();
+    let rows = scene_rays(&rays, 0.0);
+    let (nearest, occluded, surfaces) = traced(&gpu, &mut bodies, &rows);
     let (mut met, mut inside, mut wrong) = (0, 0, Vec::new());
     for (i, (o, d)) in rays.iter().enumerate() {
         let hit = cast(&frame, *o, *d).map(|(t, _)| t);
@@ -533,4 +594,50 @@ fn a_piece_is_whole_in_the_frame_it_leaves_the_ground() {
     let mut storage = super::Storage::new(&gpu.device);
     sync(&mut storage, &coming, &[], 1);
     assert_ne!(finest(&storage), Some(0));
+}
+
+#[test]
+fn bodies_ask_for_frames_until_their_shapes_are_up_and_then_stop() {
+    let Some(gpu) = gpu() else { return };
+    let mut bodies = BodyWorld::new(Programs::new(
+        &gpu.device,
+        helio_core::ViewDescription::PRIMARY,
+    ));
+    bodies.programs.want(Program::Draw);
+    world(
+        &gpu,
+        &rocks(),
+        &camera(Vec3::new(0.0, 0.0, 20.0)),
+        1,
+        &mut bodies,
+    );
+    for program in bodies.programs.compiled.values() {
+        program.wait().unwrap();
+    }
+    assert!(!bodies.pending(), "everything is up");
+
+    // A shape too large for one frame's time.
+    let large = [Arc::new(VoxelBody::rock(
+        helio_voxel_world::body::rock::RockRecipe {
+            seed: 5,
+            size: 40.0,
+            voxel: 0.1,
+            roughness: 0.6,
+            craters: 0.2,
+            surface: 18,
+            inside: 16,
+            ore: 21,
+            ore_share: 0.0,
+        },
+    ))];
+    large[0].make_trees();
+    bodies.storage.sync(
+        &gpu.device,
+        &gpu.queue,
+        std::iter::empty(),
+        &large,
+        2,
+        false,
+    );
+    assert!(bodies.pending(), "chunks are still to come");
 }

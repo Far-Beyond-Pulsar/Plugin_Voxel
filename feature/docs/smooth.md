@@ -60,7 +60,7 @@ crosses. A miss walks on.
   (`smooth_look`), each projected along the three axes by the normal
   (`draped_look`).
 - **Shadow, occlusion and ray stream hits** meet the same surface. A ray
-  leaving it starts on it (`probe_start`).
+  leaving it starts on it.
 
 ## Rules
 

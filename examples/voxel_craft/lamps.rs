@@ -10,7 +10,7 @@ use crate::common::{
 use crate::player::Player;
 use glam::{DMat3, DVec3, Mat4, Vec3};
 use helio_light_api::{GpuLight, LightType};
-use helio_pass_voxel_planet::Planet;
+use helio_pass_voxel_planet::{Matter, Planet};
 use pulsar_scenedb::{Entity, World as SceneWorld};
 
 /// A lamp's parts from its foot (metres, y up): centre and half extents.
@@ -27,6 +27,9 @@ const RANGE_M: f32 = 14.0;
 const FIRST_M: f64 = 5.0;
 const APART_M: f64 = 5.0;
 const ASIDE_M: f64 = 2.5;
+/// Where a row ends, however many lamps still want a place: further on they
+/// are too small in the picture to measure.
+const LAST_M: f64 = 60.0;
 
 /// The lamps, standing once the player's pose is known.
 pub struct Lamps {
@@ -97,21 +100,31 @@ impl Lamps {
                 half,
             )
         });
-        for i in 0..self.wanted {
+        // The open ground under a point: what stands first below it is the
+        // ground, and no tree's crown or trunk.
+        let open_ground = |above: DVec3| {
+            let hit = planet.raycast(above, -frame.up, 40.0)?;
+            let ground = planet.raycast_of(above, -frame.up, 40.0, Matter::Ground)?;
+            (hit.cell == ground.cell).then(|| above - frame.up * hit.distance)
+        };
+        // Both rows' places, nearest first; a tree's is passed over and the
+        // rows go on past it.
+        let rows = ((LAST_M - FIRST_M) / APART_M) as usize + 1;
+        let places = (0..2 * rows).filter_map(|i| {
             let side = if i % 2 == 0 { -1.0 } else { 1.0 };
             let ahead = FIRST_M + APART_M * (i / 2) as f64;
             let above = player.position
                 + frame.forward * ahead
                 + frame.right * (side * ASIDE_M)
                 + frame.up * 8.0;
-            // Under a tree's crown the lamp would stand on the leaves.
-            let Some(hit) = planet.raycast(above, -frame.up, 40.0) else {
-                continue;
-            };
-            let foot = above - frame.up * hit.distance;
             // x toward the way between the rows.
             let inward = frame.right * -side;
             let axes = DMat3::from_cols(inward, frame.up, inward.cross(frame.up));
+            let aside = DVec3::new(CRATE.0.x as f64, 0.0, CRATE.0.z as f64);
+            open_ground(above + axes * aside)?;
+            Some((open_ground(above)?, axes))
+        });
+        for (foot, axes) in places.take(self.wanted) {
             let place = Mat4::IDENTITY;
             let parts = parts.map(|(mesh, look, centre, half)| {
                 let radius = Vec3::from(half).length();
@@ -125,7 +138,11 @@ impl Lamps {
                 light: spawn_light(scene, bulb(Vec3::ZERO)),
             });
         }
-        log::info!("{} lamps stand on the terrain", self.standing.len());
+        log::info!(
+            "{} of {} lamps stand on the terrain",
+            self.standing.len(),
+            self.wanted
+        );
     }
 }
 

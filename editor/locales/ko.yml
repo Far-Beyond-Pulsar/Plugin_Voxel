@@ -1,3 +1,15 @@
 # voxel plugin, level editor UI - ko
 
 LevelEditor.Undo.Sculpt: "스컬프트"
+
+# Property categories (keyed by the English text)
+"Caves": "동굴"
+"Cliffs": "절벽"
+"Climate": "기후"
+"Editing": "편집"
+"Environment": "환경"
+"Features": "지형 요소"
+"Generation": "생성"
+"Materials": "머티리얼"
+"Terrain": "지형"
+"World": "월드"

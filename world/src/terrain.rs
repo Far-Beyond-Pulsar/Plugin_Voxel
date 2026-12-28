@@ -396,11 +396,12 @@ pub struct MaterialAppearance {
     /// Dry, middle and lush world-space patch colours (sRGB), when the
     /// material varies by patches (turf).
     pub patches: Option<[[f32; 3]; 3]>,
-    /// The share of light on one side of a cell of this material that
-    /// leaves the other, tinted by its colour (foliage lets some through;
-    /// 0: opaque). Such a material is two-sided foliage: the sun from
-    /// behind lights it through itself and the cells past it, and global
-    /// illumination lights the shade under canopies with it.
+    /// The light on one side of a cell of this material that leaves the
+    /// other, a multiple of its colour (foliage lets some through; 0:
+    /// opaque), kept up to `helio_mats::TRANSMISSION_MAX`. Such a material
+    /// is two-sided foliage: the sun from behind lights it through itself
+    /// and the cells past it, and global illumination lights the shade
+    /// under canopies with it.
     pub transmission: f32,
     /// Light the material gives off: its colour times this (scene-linear;
     /// 0: none). It glows, and global illumination lights its

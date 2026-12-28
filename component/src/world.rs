@@ -463,15 +463,42 @@ pub fn shape_edit(
     })
 }
 
+/// Sine of the height the sun has at least where a camera arrives on a planet
+/// ([`frame_view`]).
+const ARRIVAL_SUN: f64 = 0.4;
+
 /// A camera pose framing a voxel world from `eye`: `height` metres above
 /// the ground under the eye (on a finite plane, the nearest point well
 /// inside it), looking along the local horizon in the direction of
-/// `forward`, tilted slightly down. Returns the position and view
-/// direction.
-pub fn frame_view(planet: &Planet, eye: DVec3, forward: DVec3, height: f64) -> (DVec3, DVec3) {
+/// `forward`, tilted slightly down. An eye that comes to a planet from more
+/// than its radius away arrives by day: at the nearest place where `sun` (the
+/// direction towards it) is up. Returns the position and view direction.
+pub fn frame_view(
+    planet: &Planet,
+    eye: DVec3,
+    forward: DVec3,
+    height: f64,
+    sun: Option<DVec3>,
+) -> (DVec3, DVec3) {
     let grid = planet.grid();
     let column = match grid.shape() {
-        Shape::Sphere => eye.try_normalize().unwrap_or(DVec3::Y) * grid.radius(),
+        Shape::Sphere => {
+            let under = eye.try_normalize().unwrap_or(DVec3::Y);
+            let from_afar = eye.length() > 2.0 * grid.radius();
+            let day = sun
+                .filter(|sun| from_afar && under.dot(*sun) < ARRIVAL_SUN)
+                .map(|sun| {
+                    // (Right opposite the sun every way is as short.)
+                    let aside = under.reject_from_normalized(sun);
+                    let aside = if aside.length_squared() > 1e-12 {
+                        aside.normalize()
+                    } else {
+                        sun.any_orthonormal_vector()
+                    };
+                    sun * ARRIVAL_SUN + aside * (1.0 - ARRIVAL_SUN * ARRIVAL_SUN).sqrt()
+                });
+            day.unwrap_or(under) * grid.radius()
+        }
         Shape::Plane => {
             let half = f64::from(grid.cells()) * grid.voxel_size() * 0.4;
             DVec3::new(eye.x.clamp(-half, half), 0.0, eye.z.clamp(-half, half))
@@ -495,12 +522,14 @@ pub fn frame_view_in(
     eye: DVec3,
     forward: DVec3,
     height: f64,
+    sun: Option<DVec3>,
 ) -> (DVec3, DVec3) {
     let (pos, dir) = frame_view(
         planet,
         transform.to_local(eye),
         transform.dir_to_local(forward),
         height,
+        sun.map(|sun| transform.dir_to_local(sun)),
     );
     (transform.to_world(pos), transform.dir_to_world(dir))
 }

@@ -1,3 +1,15 @@
 # voxel plugin, level editor UI - ru
 
 LevelEditor.Undo.Sculpt: "Лепка"
+
+# Property categories (keyed by the English text)
+"Caves": "Пещеры"
+"Cliffs": "Скалы"
+"Climate": "Климат"
+"Editing": "Редактирование"
+"Environment": "Окружение"
+"Features": "Элементы рельефа"
+"Generation": "Генерация"
+"Materials": "Материалы"
+"Terrain": "Ландшафт"
+"World": "Мир"

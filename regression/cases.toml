@@ -241,7 +241,8 @@ frames = "view_4.png"
 name = "voxel_craft_pose0_reference"
 guards = """
 The reference `voxel_craft_pose0_direct` is measured against: voxel_craft's
-first tour pose with the grass and the clouds off, the reference path tracer
+first tour pose with the grass, the clouds and the haze off (the path
+tracer's image has no air in it), the reference path tracer
 at one bounce (`max_depth` 1: the sun's sample and its shadow ray through the
 terrain's tracer, no indirect light), its image (debug view 62) after 6000
 settled frames. Refreshed only when the path tracer, the terrain's tracer or
@@ -251,7 +252,7 @@ package = "helio-voxel-examples"
 reference_only = true
 runs = 1
 timeout_s = 2400
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_SHOT_AT = "7000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_SHOT_AT = "7000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_NO_HAZE = "1", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -271,7 +272,7 @@ package = "helio-voxel-examples"
 reference_only = true
 runs = 1
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "4", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "15", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "4", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_NO_HAZE = "1", VOXEL_CRAFT_DEBUG = "15", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -281,7 +282,7 @@ frames = "shots/shot_00_*.png"
 [[case]]
 name = "voxel_craft_pose0_direct"
 guards = """
-voxel_craft's first pose with the grass and the clouds off, the lighting's
+voxel_craft's first pose with the grass, the clouds and the haze off, the lighting's
 direct light (debug view 22: the sun through the terrain's shadow system),
 16 frames after 5000 settled frames, against the reference path tracer's
 direct light over the whole image, the canopy (leaves) and the ground: r3
@@ -291,7 +292,7 @@ prefilter, far visibility, denoiser) moving against the reference."""
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_NO_HAZE = "1", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "path_traced"
@@ -323,7 +324,7 @@ package = "helio-voxel-examples"
 reference_only = true
 runs = 1
 timeout_s = 2400
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_SHOT_AT = "7000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_LAMPS = "8", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_WAIT = "6000", VOXEL_CRAFT_SHOT_AT = "7000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_NO_HAZE = "1", VOXEL_CRAFT_LAMPS = "8", VOXEL_CRAFT_DEBUG = "62", HELIO_REFERENCE_MAX_DEPTH = "1", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "image"
@@ -335,7 +336,7 @@ name = "voxel_craft_lamps"
 guards = """
 Terrain with meshes and lamps: voxel_craft's first pose with eight street lamps
 and a crate beside each standing on the voxels (`VOXEL_CRAFT_LAMPS=8`), the
-grass and the clouds off, the lighting's direct light (debug view 22) against
+grass, the clouds and the haze off, the lighting's direct light (debug view 22) against
 the reference path tracer's. The other cases have terrain and a sun or meshes
 and lamps. Catches a mesh's shadow missing on terrain or terrain's on a mesh
 (each kind has a tracer of its own), a lamp's light through the ground, the
@@ -344,7 +345,7 @@ sampled lamps and the sun's pixel rays not adding up where both reach, and
 exe = "voxel_craft"
 package = "helio-voxel-examples"
 timeout_s = 1500
-env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_LAMPS = "8", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
+env = { PULSAR_PIPELINE_CACHE = "{cache}/pipelines.bin", VOXEL_CRAFT_SIZE = "1920x1080", VOXEL_CRAFT_SHOTS = "{out}/shots", VOXEL_CRAFT_FROM = "0", VOXEL_CRAFT_POSES = "1", VOXEL_CRAFT_BURST = "16", VOXEL_CRAFT_WAIT = "5000", VOXEL_CRAFT_SHOT_AT = "6000", VOXEL_CRAFT_NO_CLOUDS = "1", VOXEL_CRAFT_NO_FOLIAGE = "1", VOXEL_CRAFT_NO_HAZE = "1", VOXEL_CRAFT_LAMPS = "8", VOXEL_CRAFT_DEBUG = "22", VOXEL_CRAFT_TIMINGS = "240", RUST_LOG = "info" }
 
 [[case.metric]]
 type = "path_traced"

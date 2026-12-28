@@ -1,8 +1,9 @@
 //! What the voxel plugin registers for the editor (the `editor` feature):
 //! its tool modes, the sculpt stroke, the save hook, the generator
-//! follow-up, the terrain's camera framing and the inspector's editors of
-//! its feature and material lists.
+//! follow-up, the terrain's picking and camera framing, and the inspector's
+//! editors of its feature and material lists.
 
+use engine_backend::scene::pick::PickRegistration;
 use ui_level_editor::extend::{
     CameraFraming, Interaction, PropertyFollowUp, SaveHook, StarterContent, ToolModeRegistration,
 };
@@ -80,6 +81,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // ── Viewport ────────────────────────────────────────────────────────────
+
+    // A click on its ground picks a voxel world, from however far.
+    p.add(PickRegistration {
+        origin: p.origin(),
+        name: "voxel.terrain",
+        shape: level_editor::terrain_shape,
+        hit: Some(level_editor::terrain_hit),
+        triangles: None,
+        sub_objects: None,
+    });
 
     // Framing a voxel world over its ground.
     p.add(CameraFraming {

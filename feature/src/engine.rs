@@ -103,7 +103,14 @@ pub(crate) fn material_table(
             base,
             emission,
         );
-        let transmission = clean(m.transmission);
+        // A leaf's transmission is a multiple of its colour, not a share of
+        // the light: keep it up to the row's bound (the frame's surface
+        // bounds the light through by energy).
+        let transmission = if m.transmission.is_finite() {
+            m.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX)
+        } else {
+            0.0
+        };
         if transmission > 0.0 {
             row.foliage(transmission)
         } else {
@@ -233,13 +240,18 @@ pub(crate) struct RegionPool {
     buffer: wgpu::Buffer,
     resident: rustc_hash::FxHashMap<[u32; 2], (u32, u64)>,
     free: Vec<u32>,
-    /// Regions made since the last flush, and whether the table changed.
+    /// The table as the GPU has it after the next flush.
+    table: Vec<[u32; 4]>,
+    /// Regions made since the last flush, the table's entries written since,
+    /// and whether some left it (then all of it is written).
     pending: Vec<(u32, Vec<u32>)>,
-    table_dirty: bool,
-    /// Regions being made off the frame ([`Self::reserve`]), and those made
-    /// and not yet in the pool.
-    making: rustc_hash::FxHashSet<[u32; 2]>,
-    made: std::sync::Arc<crate::region_makers::Made>,
+    written: Vec<u32>,
+    evicted: bool,
+    /// What makes the missing ones off the frame, those this frame asked for
+    /// so far, and those made that found no room yet.
+    wanted: Option<crate::region_makers::Wanted>,
+    asks: Vec<[u32; 2]>,
+    roomless: rustc_hash::FxHashMap<[u32; 2], Vec<u32>>,
 }
 
 impl RegionPool {
@@ -273,6 +285,9 @@ impl RegionPool {
             head.copy_from_slice(bytemuck::cast_slice(&head_words));
         }
         buffer.unmap();
+        let wanted = source
+            .clone()
+            .map(|source| crate::region_makers::Wanted::new(source, words));
         Self {
             source,
             words,
@@ -281,10 +296,13 @@ impl RegionPool {
             buffer,
             resident: Default::default(),
             free: (0..capacity as u32).rev().collect(),
+            table: vec![[0; 4]; entries],
             pending: Vec::new(),
-            table_dirty: false,
-            making: Default::default(),
-            made: Default::default(),
+            written: Vec::new(),
+            evicted: false,
+            wanted,
+            asks: Vec::new(),
+            roomless: Default::default(),
         }
     }
 
@@ -329,9 +347,28 @@ impl RegionPool {
                 self.resident.remove(&e.0);
                 self.free.push(e.1);
             }
-            self.table_dirty = true;
+            // What is left finds its entries again.
+            self.evicted = true;
+            self.table.fill([0; 4]);
+            let mut keys: Vec<_> = self.resident.iter().map(|(k, e)| (*k, e.0)).collect();
+            keys.sort_unstable();
+            for (key, slot) in keys {
+                self.enter(key, slot);
+            }
         }
         n.min(self.free.len())
+    }
+
+    /// Region `key` is in `slot`, says the table: its entry.
+    fn enter(&mut self, key: [u32; 2], slot: u32) -> u32 {
+        let mask = self.entries - 1;
+        let first = region_hash(key) as usize;
+        let at = (0..REGION_PROBES)
+            .map(|probe| (first + probe) & mask)
+            .find(|&at| self.table[at][2] == 0)
+            .expect("region table clustered");
+        self.table[at] = [key[0], key[1], slot + 1, 0];
+        at as u32
     }
 
     /// Region `key`'s words `w` into a free slot, kept through `frame`.
@@ -339,7 +376,8 @@ impl RegionPool {
         let slot = self.free.pop().expect("a free region slot");
         self.resident.insert(key, (slot, frame));
         self.pending.push((slot, w));
-        self.table_dirty = true;
+        let entry = self.enter(key, slot);
+        self.written.push(entry);
     }
 
     /// Keep regions `keys` resident through `frame`, making the missing
@@ -375,14 +413,17 @@ impl RegionPool {
         true
     }
 
-    /// Have regions `keys` made off the frame if they are not resident
-    /// (a footprint the frame may reach: its regions come together).
-    pub(crate) fn request(&mut self, keys: &[[u32; 2]]) {
+    /// Whether regions `keys` are all resident; the missing ones are made off
+    /// the frame (all of them, so a footprint's come together).
+    pub(crate) fn request(&mut self, keys: &[[u32; 2]]) -> bool {
+        let mut resident = true;
         for &k in keys {
             if !self.resident.contains_key(&k) {
+                resident = false;
                 self.make(k);
             }
         }
+        resident
     }
 
     /// Whether `planet`'s ground over base cell `cell` answers at once.
@@ -400,24 +441,15 @@ impl RegionPool {
             return true;
         }
         let keys = self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
-        self.request(&keys);
-        self.resident(&keys)
+        self.request(&keys)
     }
 
-    /// Have region `key` made off the frame ([`crate::region_makers`]),
-    /// unless it is being made.
+    /// Have region `key` made off the frame ([`crate::region_makers`]), after
+    /// those asked for before it.
     fn make(&mut self, key: [u32; 2]) {
-        let Some(source) = &self.source else {
-            return;
-        };
-        if self.making.insert(key) {
-            crate::region_makers::make(source.clone(), key, self.words, &self.made);
+        if !self.roomless.contains_key(&key) {
+            self.asks.push(key);
         }
-    }
-
-    /// Whether regions `keys` are all resident.
-    pub(crate) fn resident(&self, keys: &[[u32; 2]]) -> bool {
-        self.source.is_none() || keys.iter().all(|k| self.resident.contains_key(k))
     }
 
     /// Whether regions `keys` are all resident, kept through `frame` if
@@ -447,20 +479,31 @@ impl RegionPool {
     /// its regions is not reserved, so `reserve` alone would never admit
     /// the first ones.
     pub(crate) fn admit(&mut self, frame: u64) {
-        let mut done = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
-        if done.is_empty() {
+        let Some(wanted) = &self.wanted else {
+            return;
+        };
+        self.roomless.extend(wanted.made());
+        // One made on the frame meanwhile ([`Self::reserve_now`]).
+        self.roomless.retain(|k, _| !self.resident.contains_key(k));
+        if self.roomless.is_empty() {
             return;
         }
-        let fit = self.room(done.len(), frame);
-        let rest = done.split_off(fit);
+        let fit = self.room(self.roomless.len(), frame);
+        let mut done: Vec<_> = self.roomless.drain().collect();
+        self.roomless.extend(done.split_off(fit));
         for (k, w) in done {
-            self.making.remove(&k);
             self.place(k, w, frame);
         }
-        self.made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(rest);
+    }
+
+    /// Hand over what was asked for since the last time (once a frame, when
+    /// all has been: the threads take the latest first).
+    pub(crate) fn send_asks(&mut self) {
+        if let Some(wanted) = &self.wanted {
+            // (As much room again: a flight asks for as many every frame.)
+            let room = Vec::with_capacity(self.asks.len());
+            wanted.ask(std::mem::replace(&mut self.asks, room));
+        }
     }
 
     /// Upload the regions made and the table, if it changed (before the
@@ -474,26 +517,17 @@ impl RegionPool {
                 bytemuck::cast_slice(&w),
             );
         }
-        if !self.table_dirty || self.capacity == 0 {
-            return;
-        }
-        let mask = self.entries - 1;
-        let mut table = vec![[0u32; 4]; self.entries];
-        let mut keys: Vec<_> = self.resident.iter().map(|(k, e)| (*k, e.0)).collect();
-        keys.sort_unstable();
-        for (k, slot) in keys {
-            let mut h = region_hash(k) as usize & mask;
-            for probe in 0.. {
-                assert!(probe < REGION_PROBES, "region table clustered");
-                if table[h][2] == 0 {
-                    table[h] = [k[0], k[1], slot + 1, 0];
-                    break;
-                }
-                h = (h + 1) & mask;
+        // Written one by one, or whole when that is less to do.
+        if self.evicted || self.written.len() > self.entries / 64 {
+            queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(&self.table));
+        } else {
+            for &at in &self.written {
+                let entry = bytemuck::bytes_of(&self.table[at as usize]);
+                queue.write_buffer(&self.buffer, 16 * (1 + u64::from(at)), entry);
             }
         }
-        queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(&table));
-        self.table_dirty = false;
+        self.written.clear();
+        self.evicted = false;
     }
 }
 
@@ -946,6 +980,35 @@ fn generation_grid_column(base: u32, row: u32, origin: vec2<i32>, face: u32, i: 
     s
 }
 
+/// Samples of one place of [`verify_field`].
+const PER_PLACE: u32 = 512;
+
+/// Places [`verify_field`] draws at once, whatever the number of threads. A
+/// place reads some 90 worn tiles and a relief keeps 384: more places at once
+/// push out each other's tiles, which are then made again and again.
+const PLACES_AT_ONCE: u32 = 4;
+
+/// What `sample` gives for each of `0..samples`, in order, drawn in parallel
+/// within [`PLACES_AT_ONCE`] places at a time.
+fn drawn_by_places<I>(
+    samples: u32,
+    sample: impl Fn(u32) -> I + Sync + Send,
+) -> (Vec<[i32; 4]>, Vec<[i32; 2]>)
+where
+    I: IntoIterator<Item = ([i32; 4], [i32; 2])>,
+{
+    use rayon::prelude::*;
+    const AT_ONCE: u32 = PLACES_AT_ONCE * PER_PLACE;
+    (0..samples.div_ceil(AT_ONCE))
+        .flat_map(|n| {
+            let of = n * AT_ONCE..samples.min((n + 1) * AT_ONCE);
+            of.into_par_iter()
+                .flat_map_iter(&sample)
+                .collect::<Vec<_>>()
+        })
+        .unzip()
+}
+
 /// Compare a world's terrain program on the GPU with its CPU field at
 /// `samples` pseudo-random columns (every level, face edges included) and
 /// ground-material inputs, and its volume layer (`docs/volumes.md`) at
@@ -957,7 +1020,6 @@ pub fn verify_field(
     planet: &Planet,
     samples: u32,
 ) -> Result<(), String> {
-    use rayon::prelude::*;
     let grid = *planet.grid();
     let field = planet.field();
     // Each sample draws from a sequence of its own.
@@ -971,11 +1033,10 @@ pub fn verify_field(
         }
     };
     let volumes = planet.volumes();
-    // Samples share places, a few hundred each, one place after another: worn
+    // Samples share places, [`PER_PLACE`] each, one place after another: worn
     // ground comes in tiles, which a place of its own for each sample would
     // all make, and which are kept for a while only. A quarter of the places
     // lie on a face's edge.
-    const PER_PLACE: u32 = 512;
     let whole = grid.cells().max(1) as u64;
     let place = |n: u32| -> (i32, [i32; 2]) {
         let mut next = draws(u64::from(n) << 32);
@@ -1041,8 +1102,7 @@ pub fn verify_field(
         });
         std::iter::once(near).chain(cave)
     };
-    let (columns, volume): (Vec<[i32; 4]>, Vec<[i32; 2]>) =
-        (0..samples).into_par_iter().flat_map_iter(sample).unzip();
+    let (columns, volume) = drawn_by_places(samples, sample);
     verify_cells(device, queue, planet, &columns, &volume)
 }
 
@@ -1425,6 +1485,38 @@ pub(crate) fn volume_constants(planet: &Planet) -> crate::volumes::VolumeConstan
 }
 
 #[cfg(test)]
+mod place_tests {
+    use super::{drawn_by_places, PER_PLACE, PLACES_AT_ONCE};
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    /// No place is begun before all of the [`PLACES_AT_ONCE`] before its group
+    /// are done, on more threads than that, and the order stays the samples'.
+    #[test]
+    fn a_few_places_are_drawn_at_once_in_order() {
+        let at_once = PLACES_AT_ONCE * PER_PLACE;
+        let samples = 5 * at_once + 7;
+        let done = AtomicU32::new(0);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(32)
+            .build()
+            .unwrap();
+        let (columns, volume) = pool.install(|| {
+            drawn_by_places(samples, |s| {
+                assert!(done.load(SeqCst) >= s / at_once * at_once, "sample {s}");
+                done.fetch_add(1, SeqCst);
+                [([s as i32; 4], [s as i32; 2])]
+            })
+        });
+        assert_eq!(columns.len(), samples as usize);
+        assert!(columns
+            .iter()
+            .zip(&volume)
+            .enumerate()
+            .all(|(n, (c, v))| c[0] == n as i32 && v[0] == n as i32));
+    }
+}
+
+#[cfg(test)]
 mod wide_tests {
     #[test]
     fn hardware_wide_replaces_the_region_with_either_line_end() {
@@ -1436,6 +1528,27 @@ mod wide_tests {
             let s = super::hardware_wide(&text);
             assert!(s.contains("u64(a) * u64(b)") && !s.contains("mid_carry"));
         }
+    }
+
+    #[test]
+    fn material_table_keeps_a_leafs_transmission_up_to_the_row_bound() {
+        let mut appearance = crate::terrain::TerrainAppearance::default();
+        appearance.materials[1].transmission = 2.4;
+        appearance.materials[2].transmission = 70.0;
+        appearance.materials[3].transmission = f32::NAN;
+        let rows = super::material_table(&appearance, &[], &super::BlockShapes::default()).rows;
+        assert_eq!(
+            rows[0].transmission(),
+            0.0,
+            "an opaque material stays opaque"
+        );
+        assert_eq!(rows[1].transmission(), 2.4);
+        assert_eq!(rows[2].transmission(), helio_mats::TRANSMISSION_MAX);
+        assert_eq!(
+            rows[3].transmission(),
+            0.0,
+            "not a number is no transmission"
+        );
     }
 
     #[test]

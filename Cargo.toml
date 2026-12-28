@@ -65,6 +65,11 @@ required-features = ["editor"]
 name = "ground_textures"
 required-features = ["editor"]
 
+# A click in the editor's viewport.
+[[test]]
+name = "picking"
+required-features = ["editor"]
+
 [dev-dependencies]
 # The plugin's integration tests (`tests/`) and the harness: the plugin as a
 # game links it, with the kinds a voxel world composes (sky, haze, wind,

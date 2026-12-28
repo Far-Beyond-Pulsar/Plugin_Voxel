@@ -266,9 +266,9 @@ fn default_plane_size() -> f64 {
 ///   `AtmosphereComponent` (the level's sky; its clouds stay as authored)
 ///   and its `GlobalFogComponent` (a ground haze); `Custom` keeps both as
 ///   authored.
-/// - **Appearance**: the renderer's look of its materials.
+/// - **Materials**: its own materials and the looks of the built-in ones.
 /// - **Editing**: whether it can be dug and built, and its edits: an
-///   ordered brush journal saved with the level.
+///   ordered brush journal saved in a file beside the level.
 #[engine_class(category = "Voxel/Terrain", debug, serialize, deserialize)]
 #[category("World", category_color = "#6FA86F")]
 #[category("Generation", category_color = "#D1A73F")]
@@ -342,8 +342,8 @@ pub struct VoxelTerrainComponent {
     pub generator_parameters: String,
     /// What grows on the ground and lies on it, spawn by spawn from the
     /// widest spacing to the narrowest: the engine's flora grown with the
-    /// seed in cells of the voxel size. Part of the ground: edits made
-    /// before a change to them are dropped.
+    /// seed in cells of the voxel size. Part of the ground: a change
+    /// rebuilds the world, its edits stay.
     #[serde(default)]
     #[property(category = "Features")]
     pub features: Vec<VoxelFeatureSpawn>,

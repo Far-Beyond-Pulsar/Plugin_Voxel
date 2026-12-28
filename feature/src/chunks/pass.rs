@@ -1,8 +1,8 @@
-//! Chunk trees in Helio's render graph: residency, primary visibility, sun
-//! and sky light, and the gbuffer, of the volumes the scene publishes
-//! ([`VOXEL_FRAME`]), each placed by its transform, in one world. Lighting is
-//! Helio's deferred lighting, its sun shadowed by walks through the chunk
-//! trees (`directional_visibility`). It answers what each volume's owner
+//! Chunk trees in Helio's render graph: residency, primary visibility, sky
+//! occlusion and the gbuffer, of the volumes the scene publishes
+//! ([`VOXEL_FRAME`]), each placed by its transform, in one world. Direct light
+//! is the frame's direct pass, its occlusion rays answered by the chunk trees
+//! and the sun's occlusion pages ([`super::rays`]). It answers what each volume's owner
 //! asks of the drawn world (picks, a save's chunks) into the owner's inbox.
 
 use super::{
@@ -145,6 +145,27 @@ pub struct ChunkPass {
     /// Where the cut each draw leaves for ray streams goes, for the
     /// terrain's tracer passes of the graph (`chunks::rays`).
     rays: Arc<super::rays::RayLink>,
+    /// The graph's sun pages ([`ChunkPass::set_sun_pages`]).
+    sun_pages: helio_light_api::SunPagesSlot,
+}
+
+/// What of `generate_ms` a frame may take, for `frame_ms` (what it should
+/// last), `interval` (seconds since the last one) and the share of the ground
+/// in view still coarser than wanted.
+///
+/// Generation keeps its pace per second at any frame rate: `generate_ms` is a
+/// 60th of a second's share, scaled to the frame (a 165 Hz frame generates
+/// 0.36 of it, so a fast display does not spend half its frame generating).
+/// A frame is as long as it lasts, not as it should: at 35 frames a second on
+/// that display it is 1.7 of it. Up to twice, and up to twice that where all
+/// of the ground in view is coarse: big blocks are gone sooner for some
+/// frames a little longer.
+pub fn generation_share(frame_ms: Option<f64>, interval: Option<f64>, coarse: f64) -> f64 {
+    let seconds = match (frame_ms.map(|ms| ms / 1000.0), interval) {
+        (Some(paced), Some(measured)) => Some(paced.max(measured)),
+        (paced, measured) => paced.or(measured),
+    };
+    seconds.map_or(1.0, |s| (s * 60.0).clamp(0.25, 2.0)) * (1.0 + coarse)
 }
 
 impl ChunkPass {
@@ -190,6 +211,7 @@ impl ChunkPass {
             planet_ground,
             foliage_ground,
             rays: Arc::default(),
+            sun_pages: Default::default(),
             decls,
             io,
         }
@@ -199,6 +221,15 @@ impl ChunkPass {
     /// is published there for the terrain's tracer passes.
     pub fn set_ray_link(&mut self, link: Arc<super::rays::RayLink>) {
         self.rays = link;
+    }
+
+    /// The graph's sun pages: the world traces the terrain into them, beside
+    /// whatever else fills pages in the graph.
+    pub fn set_sun_pages(&mut self, slot: helio_light_api::SunPagesSlot) {
+        self.sun_pages = slot;
+        if let Some(world) = &mut self.world {
+            world.share_sun_pages(&self.sun_pages);
+        }
     }
 
     /// The terrain as the ground foliage grows on: give it to a foliage placement pass
@@ -361,6 +392,7 @@ impl RenderPass for ChunkPass {
             self.world = previous.world.take();
             if let Some(world) = &mut self.world {
                 world.set_debug_mode(self.debug_mode);
+                world.share_sun_pages(&self.sun_pages);
             }
             self.held = std::mem::take(&mut previous.held);
             self.shown = previous.shown.take();
@@ -485,6 +517,7 @@ impl ChunkPass {
             let mut world = ChunkWorld::with_capacity(device, queue, capacity);
             world.set_plain_colour(false);
             world.set_debug_mode(debug_mode);
+            world.share_sun_pages(&self.sun_pages);
             world
         });
         let mut held = Vec::with_capacity(frame.volumes.len());
@@ -636,15 +669,8 @@ impl ChunkPass {
         config.frame_ms = config
             .frame_ms
             .or_else(|| ctx.frame_budget_ms().map(f64::from));
-        // Generation keeps its pace per second at any frame rate:
-        // `generate_ms` is a 60th of a second's share, scaled to the frame
-        // (a 165 Hz frame generates 0.36 of it, so a fast display does not
-        // spend half its frame generating). With no pace known, the measured
-        // interval sizes it, a slow frame generating for longer, up to twice.
-        let frame_seconds = config.frame_ms.map(|ms| ms / 1000.0).or(interval);
-        config.generate_ms = config
-            .generate_ms
-            .map(|ms| ms * frame_seconds.map_or(1.0, |s| (s * 60.0).clamp(0.25, 2.0)));
+        let share = generation_share(config.frame_ms, interval, self.stats.coarse_share);
+        config.generate_ms = config.generate_ms.map(|ms| ms * share);
         // It grows into what the last measured frame left of `frame_ms` on
         // the GPU and the CPU (its own generation counted in), by half a
         // millisecond a frame at most (measurements lag), up to three times
@@ -1341,5 +1367,25 @@ mod stereo_tests {
             let jittered = Mat4::from_translation(jitter.extend(0.0)) * proj;
             assert_eq!(frustum_cos_half(jittered, jitter), still);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generation_share;
+
+    #[test]
+    fn a_slow_frame_on_a_fast_display_generates_for_as_long_as_it_lasts() {
+        let (fast, slow) = (Some(1000.0 / 165.0), Some(1.0 / 35.0));
+        // On pace: the display's frame.
+        assert!((generation_share(fast, Some(1.0 / 165.0), 0.0) - 60.0 / 165.0).abs() < 1e-9);
+        // Behind it: the frame's own length, as with no pace known.
+        let behind = generation_share(fast, slow, 0.0);
+        assert!((behind - 60.0 / 35.0).abs() < 1e-9);
+        assert_eq!(behind, generation_share(None, slow, 0.0));
+        // Back from a pause, twice at most; on coarse ground, twice that.
+        assert_eq!(generation_share(fast, Some(5.0), 0.0), 2.0);
+        assert_eq!(generation_share(fast, Some(5.0), 1.0), 4.0);
+        assert_eq!(generation_share(None, None, 0.0), 1.0);
     }
 }

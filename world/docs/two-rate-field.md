@@ -2,7 +2,7 @@
 
 Generation throughput for fast descents: no visible refinement needs
 footprints generated within a few frames of being wanted
-([`chunk-octree.md`](chunk-octree.md)).
+([`chunk-octree.md`](../../feature/docs/chunk-octree.md)).
 
 ## Why
 

@@ -82,6 +82,8 @@ pub fn tracer() -> Tracer {
         supported: Arc::new(draws_terrain),
         trace: add(false),
         surface: add(true),
+        // Its walls stop every nearest-hit ray that meets them.
+        way: helio_frame_api::rays::stream::no_way(),
     }
 }
 
@@ -91,7 +93,6 @@ impl Feature for VoxelFeature {
     }
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
-        registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mats::MATERIALS);
         registrar.ray_tracer(tracer());
         registrar.ray_tracer(crate::bodies::tracer());
@@ -113,6 +114,12 @@ impl Feature for VoxelFeature {
                     let mut pass = ChunkPass::new(settings.residency)
                         .with_capacity(settings.capacity)
                         .with_lighting(settings.lighting);
+                    pass.set_sun_pages(
+                        build
+                            .env
+                            .shared(helio_light_api::SunPagesSlot::default)
+                            .clone(),
+                    );
                     // The volumes the scene holds as this graph starts to build:
                     // their pipelines compile alongside the rest of the build
                     // (a first build only: a rebuild's pass inherits the

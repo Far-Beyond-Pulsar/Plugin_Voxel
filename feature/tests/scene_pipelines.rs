@@ -5,7 +5,7 @@
 //! (`cargo test --release -p helio-pass-voxel-planet --test scene_pipelines --
 //! --ignored --nocapture`). It builds the world as an engine does and waits for
 //! every pipeline (`ChunkWorld::of_planet`), so it is the bundle compile of the
-//! load-in without the rest of the editor (`.agents/VOXEL.md`, "Measure it again").
+//! load-in without the rest of the editor (`README.md`, "In the editor").
 
 mod common;
 

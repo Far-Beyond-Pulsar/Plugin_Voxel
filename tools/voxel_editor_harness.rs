@@ -659,8 +659,9 @@ fn main() {
             println!("HARNESS scene wind: {}", short(format!("{c:?}")));
         }
         let foliage = world
-            .query::<&foliage_component::FoliageComponent>()
-            .count();
+            .query::<&foliage_component::FoliageVolume>()
+            .map(|(_, volume)| volume.plants.len())
+            .sum::<usize>();
         if foliage > 0 {
             println!("HARNESS scene foliage: {foliage} types");
         }

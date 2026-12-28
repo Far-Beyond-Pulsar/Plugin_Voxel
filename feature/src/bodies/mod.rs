@@ -233,6 +233,14 @@ struct BodyWorld {
     bound: Option<(u64, wgpu::Buffer)>,
 }
 
+impl BodyWorld {
+    /// Whether chunks are still to come up (a frame has time for a few) or a
+    /// program is being compiled: both move only while frames are drawn.
+    fn pending(&self) -> bool {
+        !self.storage.settled() || self.programs.compiled.values().any(|p| p.is_pending())
+    }
+}
+
 /// A graph's bodies, made when the first come (none: nothing to draw or
 /// trace).
 #[derive(Clone, Default)]
@@ -274,6 +282,11 @@ impl SharedBodies {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the bodies need further frames though nothing changes.
+    fn pending(&self) -> bool {
+        self.lock().world.as_ref().is_some_and(BodyWorld::pending)
     }
 
     /// Bodies drawn, chunks held and their bytes, whether every shape is up,

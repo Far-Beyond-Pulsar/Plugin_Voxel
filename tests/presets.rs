@@ -15,7 +15,7 @@ use sky_plugin as _;
 use water_plugin as _;
 
 use engine_backend::scene::{Name, SceneWorldExt, SpawnObject, TransformValue};
-use foliage_component::FoliageComponent;
+use foliage_component::FoliageVolume;
 use lights_component::LightComponent;
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::World;
@@ -91,7 +91,7 @@ fn a_second_world_takes_over_the_first() {
     assert!(moon.added.is_empty(), "{moon:?}");
     // The meadow went with Earth.
     assert_eq!(world.children_of(None).len(), objects - 1);
-    assert_eq!(world.query::<&FoliageComponent>().count(), 0);
+    assert_eq!(world.query::<&FoliageVolume>().count(), 0);
     assert_eq!(sky_component::atmospheres(&world).len(), 1);
     assert_eq!(foliage_component::winds(&world).len(), 0);
     assert_eq!(lights_component::directional_lights(&world).len(), 1);
@@ -227,7 +227,7 @@ fn a_planet_brings_what_the_level_lacks() {
     add_voxel_world(&mut world, VoxelWorldPreset::Moon).unwrap();
     let earth = add_planet(&mut world, VoxelWorldPreset::Earth).unwrap();
     assert_eq!(earth.added.len(), 2, "the planet and its meadow");
-    assert!(world.query::<&FoliageComponent>().count() > 0);
+    assert!(world.query::<&FoliageVolume>().count() > 0);
     let more = add_planet(&mut world, VoxelWorldPreset::Earth).unwrap();
     assert_eq!(more.added.len(), 1);
 }

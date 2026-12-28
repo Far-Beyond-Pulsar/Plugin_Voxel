@@ -10,6 +10,8 @@ helio-light-api = { workspace = true }
 helio-pass-tsr = { workspace = true }
 helio-voxel-world = { workspace = true }
 glam = { version = "0.33", features = ["bytemuck"] }
+# Diagnostics: the host's logger, so no thread here waits on the output.
+log = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

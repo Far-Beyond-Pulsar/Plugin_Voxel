@@ -6,16 +6,17 @@ use voxel_plugin as _;
 // The kinds a voxel world composes register through their roots.
 use foliage_plugin as _;
 
-use foliage_component::FoliageComponent;
+use foliage_component::PlantType;
 
 #[test]
 fn the_engine_meadow_is_authored_foliage() {
     let meadow = helio_pass_voxel_planet::meadow::meadow().with_tall_stands();
     for row in &meadow.types {
         let row = helio_pass_foliage_place::GpuFoliageType::from(*row);
-        let component = FoliageComponent::from_type(&row);
-        let derived: helio_pass_foliage_place::GpuFoliageType = component.type_row().into();
-        // The component's rows carry no impostor (the meadow's is unused).
+        let plant = PlantType::from_type(&row);
+        let derived: helio_pass_foliage_place::GpuFoliageType =
+            plant.type_row().expect("a procedural kind").into();
+        // The plant type's rows carry no impostor (the meadow's is unused).
         let derived = helio_pass_foliage_place::GpuFoliageType {
             mesh_or_impostor_id: row.mesh_or_impostor_id,
             ..derived

@@ -16,6 +16,12 @@
 // The level editor UI's text (`locales/`).
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// Registers this crate's `locales` as the plugin's translations of its
+/// static text (the root's `build`).
+pub fn register_translations(p: &mut pulsar_plugins::PluginBuilder) {
+    pulsar_plugins::translations!(p);
+}
+
 pub mod level_editor;
 
 // The unit tests attach terrains to worlds, which takes a registered class.
