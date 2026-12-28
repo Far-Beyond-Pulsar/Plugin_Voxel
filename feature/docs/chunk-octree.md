@@ -73,8 +73,19 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   `ground_probe_cross`). Single-volume worlds run and build none of them.
 - **The sun's pages belong to one volume**, the one the eye was nearest when
   their epoch began (`sun_pages::EpochGrid`): a planet that moves or spins
-  carries them, and its spin is to them a turning sun. Every volume is traced
-  into them, so one that moves over it is traced again where it was and is.
+  carries them, and its spin is to them a turning sun. An epoch starts when
+  the sun is `sun_turn_mrad` from the last one's; once the sun has moved
+  steadily one way (`SunMotion`), the new epoch is traced for a sun 0.9 of
+  that ahead, so it lasts 1.9 turns for the same most error (`LEAD`). Trace
+  views are blocks of 8x8 pages centred on the anchor (`view_block`): the eye
+  starts there, and blocks with an edge through it gave each level's pages
+  round the eye four views.
+  With `sun_moving_coarseness` above 0 (the default is 0), the pixels' rays
+  read and ask for the pages that many levels coarser while the sun moves
+  (`page_width`), and finer again once it has stood for 120 frames; a view is
+  not settled before then.
+  Every volume is traced into them, so one that moves over it is traced again
+  where it was and is.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see
@@ -479,7 +490,9 @@ not evicted before it is gone.
    hidden (`BEHIND_MESH`) rather than discarded: the nearest still wins, and
    the pixel traces nothing.
 2. **Trace** (compute): each pixel's ray walks the drawn cut from where it
-   enters its seed's box, margin included (`grid_enter`, `walk`). `place_at`
+   enters its seed's raster box as drawn (`seed_enter`, `walk`): on a small
+   world that box stands cells off its chunk's cube of the grid, and a walk
+   started at the cube would pass ground the box overhangs. `place_at`
    finds the drawn node there: the seed's own chunk, or a neighbour's or
    another level's where margins overlap. Inside a chunk, an integer DDA
    through the 64-tree: an empty child (or 2x2x2 of them, `empty_run`) crossed in one step, a full one a hit
@@ -514,9 +527,13 @@ not evicted before it is gone.
    (`RayClass::Occlusion`), which the terrain answers as one tracer among
    the others ([Ray streams](#ray-streams)): the sun's rays from the sun's
    occlusion pages where they are resident, else by a walk; a local light's
-   by a walk. The pages (`sun_pages.rs`) are traced before the draw
+   by a walk. The pages (planned by the lights' `helio_light_api::sun_pages`) are traced before the draw
    (`draw_sun_occlusion`), at most 48 a frame, and asked for by the frame's
-   own pixels.
+   own pixels. The pages are shared with whatever else fills them in the
+   graph: the terrain runs the frame's steps (readback, plan, upload) once,
+   traces only the pages of its own layer, from the near plane it is given,
+   and takes its shadows with it when its world goes
+   (`helio_light_api::SunPageManager`).
 4. **Shading normals** (`shade_normals`): the normal each hit is lit with
    (`hit_face`; zero where a mesh stands in front of it) and its sky sample.
 5. **Sky visibility** (`sky_sample`): four cosine-weighted rays (setting
@@ -735,7 +752,8 @@ offers that to its graph (`stream::offer`).
   cells too, as the sun's walks see them).
 - **Occlusion along the sun at the ray's footprint** (`paged_occlusion`).
   A ray along the epoch's sun (within half its width over its length to
-  the pages' near plane), at least a finest texel wide, seeing every caster
+  the pages' near plane, the sun's disc, and how far the sun is from the
+  epoch's, `epoch_lag`, while also within the disc of the sun now), at least a finest texel wide, seeing every caster
   and every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`: their common
   space, or mixed), whose page at its origin is resident on a level up to
   the one whose texel is its width (the finest such), walks its first two

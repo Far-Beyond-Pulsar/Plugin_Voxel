@@ -114,6 +114,12 @@ impl Feature for VoxelFeature {
                     let mut pass = ChunkPass::new(settings.residency)
                         .with_capacity(settings.capacity)
                         .with_lighting(settings.lighting);
+                    pass.set_sun_pages(
+                        build
+                            .env
+                            .shared(helio_light_api::SunPagesSlot::default)
+                            .clone(),
+                    );
                     // The volumes the scene holds as this graph starts to build:
                     // their pipelines compile alongside the rest of the build
                     // (a first build only: a rebuild's pass inherits the

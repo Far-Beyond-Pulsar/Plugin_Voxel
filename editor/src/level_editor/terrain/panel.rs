@@ -167,6 +167,8 @@ pub struct TerrainPanel {
     last_signature: Signature,
     /// Whether the terrains show ground textures the project lacks.
     lacks_textures: bool,
+    /// The running look for them; a newer one replaces it.
+    textures_check: Option<Task<()>>,
     pump_started: bool,
     collapsed: HashSet<&'static str>,
 }
@@ -174,14 +176,33 @@ pub struct TerrainPanel {
 impl TerrainPanel {
     pub fn new(state: SharedState, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let last_signature = Signature::of(&state);
-        Self {
+        let mut panel = Self {
             state,
             focus_handle: cx.focus_handle(),
-            lacks_textures: ground_textures::any_missing(&last_signature.textures),
+            lacks_textures: false,
+            textures_check: None,
             last_signature,
             pump_started: false,
             collapsed: HashSet::new(),
-        }
+        };
+        panel.check_textures(cx);
+        panel
+    }
+
+    /// Look, off the UI thread, whether the project lacks a texture the
+    /// terrains show.
+    fn check_textures(&mut self, cx: &mut Context<Self>) {
+        let textures = self.last_signature.textures.clone();
+        let missing = cx
+            .background_executor()
+            .spawn(async move { ground_textures::any_missing(&textures) });
+        self.textures_check = Some(cx.spawn(async move |this, cx| {
+            let missing = missing.await;
+            let _ = this.update(cx, |this, cx| {
+                this.lacks_textures = missing;
+                cx.notify();
+            });
+        }));
     }
 
     fn start_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,7 +213,7 @@ impl TerrainPanel {
         ui_level_editor::extend::spawn_frame_pump(&cx.entity(), window, |this, _window, cx| {
             let signature = Signature::of(&this.state);
             if signature != this.last_signature {
-                this.take(signature);
+                this.take(signature, cx);
                 cx.notify();
             }
         });
@@ -200,12 +221,13 @@ impl TerrainPanel {
 
     /// Draw `signature` from here on. The project's files are looked at only
     /// when what the terrains show, or the state of adding it, changed.
-    fn take(&mut self, signature: Signature) {
+    fn take(&mut self, signature: Signature, cx: &mut Context<Self>) {
         let last = &self.last_signature;
-        if signature.textures != last.textures || signature.adding != last.adding {
-            self.lacks_textures = ground_textures::any_missing(&signature.textures);
-        }
+        let changed = signature.textures != last.textures || signature.adding != last.adding;
         self.last_signature = signature;
+        if changed {
+            self.check_textures(cx);
+        }
     }
 
     /// The offer to add the ground textures to the project, and how far that
@@ -292,7 +314,7 @@ impl Render for TerrainPanel {
         let _t = gpui::render_stats::scope("terrain panel: render");
 
         self.start_pump(window, cx);
-        self.take(Signature::of(&self.state));
+        self.take(Signature::of(&self.state), cx);
         let signature = self.last_signature.clone();
         let theme = cx.theme().clone();
 

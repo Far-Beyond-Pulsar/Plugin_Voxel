@@ -1491,7 +1491,7 @@ impl Worker {
     /// `ChunkWorld::restart_planner`).
     fn stop(&mut self) {
         if !self.stopped {
-            eprintln!("VOXEL error: the residency planner's thread ended");
+            log::error!("VOXEL error: the residency planner's thread ended");
         }
         self.stopped = true;
         self.busy = true;

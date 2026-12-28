@@ -1,5 +1,6 @@
-use super::{sun_pages, CopySlot, CopyState, DrawParams, CHUNKS_START, CULL_BYTES, MAX_VOLUMES};
+use super::{sun_pages, DrawParams, CHUNKS_START, CULL_BYTES, MAX_VOLUMES};
 use glam::{DVec3, Mat4, Vec2, Vec3};
+use helio_light_api::{SunPages, SunPagesSlot};
 
 /// A sun occlusion trace view's side in texels (`sun_pages::VIEW_PAGES`
 /// pages).
@@ -12,18 +13,12 @@ pub(super) const OCCLUSION_PARAMS_STRIDE: u64 =
 pub(super) const SEED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// A frame's self-describing page request buffer on its way back.
-pub(super) struct RequestSlot {
-    pub(super) slot: CopySlot,
-}
-
 /// The sun's occlusion by the terrain (`ChunkWorld::draw_sun_occlusion`,
-/// `helio_light_api::sun_occlusion`): the trace views' own buffers
+/// `helio_light_api::sun_occlusion`): what fills the pages given by their
+/// pages' manager (`helio_light_api::SunPages`, the graph's: the atlas, the
+/// tables, the requests and the planner): the trace views' own buffers
 /// (their volumes' parameters a pass each in a ring, copied in order into
-/// each volume's sun view; the ring's room in passes) and targets,
-/// the atlas of physical pages, the page tables and near planes, the frame,
-/// the pages occlusion rays ask for and their copies back, and the pages
-/// planned on the CPU.
+/// each volume's sun view; the ring's room in passes) and targets.
 pub(super) struct SunOcclusion {
     pub(super) params_ring: wgpu::Buffer,
     pub(super) ring_passes: u64,
@@ -33,18 +28,10 @@ pub(super) struct SunOcclusion {
     pub(super) seed_args: wgpu::Buffer,
     pub(super) counters: wgpu::Buffer,
     pub(super) targets: OrthoTargets,
-    pub(super) atlas: wgpu::Texture,
-    pub(super) atlas_view: wgpu::TextureView,
-    pub(super) pages_buffer: wgpu::Buffer,
-    pub(super) frame: wgpu::Buffer,
-    pub(super) requests: wgpu::Buffer,
-    pub(super) request_slots: Vec<RequestSlot>,
-    /// Whether `requests`'s header currently carries a live epoch/window.
-    pub(super) requests_stamped: bool,
     /// A page of zeros: pages with no terrain under them.
     pub(super) empty: wgpu::Buffer,
-    /// The pages' planner, on its own thread a frame ahead.
-    pub(super) pages: sun_pages::SunPlanner,
+    /// The pages: which to trace, where each sits, what readers see.
+    pub(super) pages: SunPages,
     /// The last frame drawn, and the frame since which the residency has
     /// been settled (`ChunkWorld::settled`).
     pub(super) drawn_frame: u64,
@@ -52,7 +39,7 @@ pub(super) struct SunOcclusion {
 }
 
 impl SunOcclusion {
-    pub(super) fn new(device: &wgpu::Device, voxel: f64) -> Self {
+    pub(super) fn new(device: &wgpu::Device, voxel: f64, slot: &SunPagesSlot) -> Self {
         use helio_light_api as so;
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -64,23 +51,6 @@ impl SunOcclusion {
         };
         let s = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let max_chunks = (device.limits().max_storage_buffer_binding_size / 4).min(1 << 20) as u64;
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("chunk sun occlusion atlas"),
-            size: wgpu::Extent3d {
-                width: so::SUN_OCCLUSION_ATLAS_SIDE,
-                height: so::SUN_OCCLUSION_ATLAS_SIDE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: so::SUN_OCCLUSION_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
         Self {
             params_ring: params_ring(device, sun_pages::MAX_VIEWS as u64),
             ring_passes: sun_pages::MAX_VIEWS as u64,
@@ -90,53 +60,12 @@ impl SunOcclusion {
             seed_args: buffer("chunk sun seed draws", 32, s | wgpu::BufferUsages::INDIRECT),
             counters: buffer("chunk sun counters", 1024, s),
             targets: OrthoTargets::new(device, [OCCLUSION_VIEW; 2]),
-            atlas_view: view(&atlas),
-            atlas,
-            pages_buffer: buffer(
-                "chunk sun occlusion pages",
-                so::SUN_OCCLUSION_PAGES_BYTES,
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            ),
-            frame: buffer(
-                "chunk sun occlusion frame",
-                so::SUN_OCCLUSION_FRAME_BYTES,
-                wgpu::BufferUsages::UNIFORM
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            ),
-            requests: {
-                use wgpu::util::DeviceExt;
-                let mut init = vec![0u8; so::SUN_OCCLUSION_REQUEST_BYTES as usize];
-                let header = so::SunOcclusionRequestHeader::empty();
-                let hdr_len = so::SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize;
-                init[..hdr_len].copy_from_slice(bytemuck::bytes_of(&header));
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("chunk sun occlusion requests"),
-                    contents: &init,
-                    usage: s | wgpu::BufferUsages::COPY_SRC,
-                })
-            },
-            request_slots: (0..3)
-                .map(|_| RequestSlot {
-                    slot: CopySlot {
-                        buffer: buffer(
-                            "chunk sun occlusion requests read",
-                            so::SUN_OCCLUSION_REQUEST_BYTES,
-                            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                        ),
-                        state: CopyState::Free,
-                    },
-                })
-                .collect(),
-            requests_stamped: false,
             empty: buffer(
                 "chunk sun occlusion empty page",
                 u64::from(so::SUN_OCCLUSION_PAGE * so::SUN_OCCLUSION_PAGE * 4),
                 wgpu::BufferUsages::COPY_SRC,
             ),
-            pages: sun_pages::SunPlanner::spawn(voxel),
+            pages: slot.for_terrain(device, voxel),
             drawn_frame: 0,
             settled_since: None,
         }

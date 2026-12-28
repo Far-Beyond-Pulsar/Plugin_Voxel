@@ -145,6 +145,8 @@ pub struct ChunkPass {
     /// Where the cut each draw leaves for ray streams goes, for the
     /// terrain's tracer passes of the graph (`chunks::rays`).
     rays: Arc<super::rays::RayLink>,
+    /// The graph's sun pages ([`ChunkPass::set_sun_pages`]).
+    sun_pages: helio_light_api::SunPagesSlot,
 }
 
 /// What of `generate_ms` a frame may take, for `frame_ms` (what it should
@@ -209,6 +211,7 @@ impl ChunkPass {
             planet_ground,
             foliage_ground,
             rays: Arc::default(),
+            sun_pages: Default::default(),
             decls,
             io,
         }
@@ -218,6 +221,15 @@ impl ChunkPass {
     /// is published there for the terrain's tracer passes.
     pub fn set_ray_link(&mut self, link: Arc<super::rays::RayLink>) {
         self.rays = link;
+    }
+
+    /// The graph's sun pages: the world traces the terrain into them, beside
+    /// whatever else fills pages in the graph.
+    pub fn set_sun_pages(&mut self, slot: helio_light_api::SunPagesSlot) {
+        self.sun_pages = slot;
+        if let Some(world) = &mut self.world {
+            world.share_sun_pages(&self.sun_pages);
+        }
     }
 
     /// The terrain as the ground foliage grows on: give it to a foliage placement pass
@@ -380,6 +392,7 @@ impl RenderPass for ChunkPass {
             self.world = previous.world.take();
             if let Some(world) = &mut self.world {
                 world.set_debug_mode(self.debug_mode);
+                world.share_sun_pages(&self.sun_pages);
             }
             self.held = std::mem::take(&mut previous.held);
             self.shown = previous.shown.take();
@@ -504,6 +517,7 @@ impl ChunkPass {
             let mut world = ChunkWorld::with_capacity(device, queue, capacity);
             world.set_plain_colour(false);
             world.set_debug_mode(debug_mode);
+            world.share_sun_pages(&self.sun_pages);
             world
         });
         let mut held = Vec::with_capacity(frame.volumes.len());

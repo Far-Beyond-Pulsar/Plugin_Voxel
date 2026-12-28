@@ -980,6 +980,35 @@ fn generation_grid_column(base: u32, row: u32, origin: vec2<i32>, face: u32, i: 
     s
 }
 
+/// Samples of one place of [`verify_field`].
+const PER_PLACE: u32 = 512;
+
+/// Places [`verify_field`] draws at once, whatever the number of threads. A
+/// place reads some 90 worn tiles and a relief keeps 384: more places at once
+/// push out each other's tiles, which are then made again and again.
+const PLACES_AT_ONCE: u32 = 4;
+
+/// What `sample` gives for each of `0..samples`, in order, drawn in parallel
+/// within [`PLACES_AT_ONCE`] places at a time.
+fn drawn_by_places<I>(
+    samples: u32,
+    sample: impl Fn(u32) -> I + Sync + Send,
+) -> (Vec<[i32; 4]>, Vec<[i32; 2]>)
+where
+    I: IntoIterator<Item = ([i32; 4], [i32; 2])>,
+{
+    use rayon::prelude::*;
+    const AT_ONCE: u32 = PLACES_AT_ONCE * PER_PLACE;
+    (0..samples.div_ceil(AT_ONCE))
+        .flat_map(|n| {
+            let of = n * AT_ONCE..samples.min((n + 1) * AT_ONCE);
+            of.into_par_iter()
+                .flat_map_iter(&sample)
+                .collect::<Vec<_>>()
+        })
+        .unzip()
+}
+
 /// Compare a world's terrain program on the GPU with its CPU field at
 /// `samples` pseudo-random columns (every level, face edges included) and
 /// ground-material inputs, and its volume layer (`docs/volumes.md`) at
@@ -991,7 +1020,6 @@ pub fn verify_field(
     planet: &Planet,
     samples: u32,
 ) -> Result<(), String> {
-    use rayon::prelude::*;
     let grid = *planet.grid();
     let field = planet.field();
     // Each sample draws from a sequence of its own.
@@ -1005,11 +1033,10 @@ pub fn verify_field(
         }
     };
     let volumes = planet.volumes();
-    // Samples share places, a few hundred each, one place after another: worn
+    // Samples share places, [`PER_PLACE`] each, one place after another: worn
     // ground comes in tiles, which a place of its own for each sample would
     // all make, and which are kept for a while only. A quarter of the places
     // lie on a face's edge.
-    const PER_PLACE: u32 = 512;
     let whole = grid.cells().max(1) as u64;
     let place = |n: u32| -> (i32, [i32; 2]) {
         let mut next = draws(u64::from(n) << 32);
@@ -1075,8 +1102,7 @@ pub fn verify_field(
         });
         std::iter::once(near).chain(cave)
     };
-    let (columns, volume): (Vec<[i32; 4]>, Vec<[i32; 2]>) =
-        (0..samples).into_par_iter().flat_map_iter(sample).unzip();
+    let (columns, volume) = drawn_by_places(samples, sample);
     verify_cells(device, queue, planet, &columns, &volume)
 }
 
@@ -1456,6 +1482,38 @@ fn verify_cell(
 /// A planet's volume constants (`volumes` uniform; zero without volumes).
 pub(crate) fn volume_constants(planet: &Planet) -> crate::volumes::VolumeConstants {
     planet.volumes().map(|v| v.constants()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{drawn_by_places, PER_PLACE, PLACES_AT_ONCE};
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    /// No place is begun before all of the [`PLACES_AT_ONCE`] before its group
+    /// are done, on more threads than that, and the order stays the samples'.
+    #[test]
+    fn a_few_places_are_drawn_at_once_in_order() {
+        let at_once = PLACES_AT_ONCE * PER_PLACE;
+        let samples = 5 * at_once + 7;
+        let done = AtomicU32::new(0);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(32)
+            .build()
+            .unwrap();
+        let (columns, volume) = pool.install(|| {
+            drawn_by_places(samples, |s| {
+                assert!(done.load(SeqCst) >= s / at_once * at_once, "sample {s}");
+                done.fetch_add(1, SeqCst);
+                [([s as i32; 4], [s as i32; 2])]
+            })
+        });
+        assert_eq!(columns.len(), samples as usize);
+        assert!(columns
+            .iter()
+            .zip(&volume)
+            .enumerate()
+            .all(|(n, (c, v))| c[0] == n as i32 && v[0] == n as i32));
+    }
 }
 
 #[cfg(test)]

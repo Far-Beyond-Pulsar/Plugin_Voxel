@@ -420,6 +420,9 @@ fn correlation(a: &[f64], b: &[f64]) -> f64 {
 /// The clouds' shadow lies on the ground along the sun: seen from below
 /// the clouds looking down the sun's direction, the ground darkens where,
 /// seen from that ground looking up towards the sun, clouds cover the sky.
+/// The ground is compared under the same clouds with and without their
+/// shading of the sun: they also light it (they are part of the sky's
+/// light), which against a clear sky would hide as much of the shadow.
 /// Each ground pixel's point is followed along the sun to the clouds'
 /// middle and found in the up view; followed straight up instead, it finds
 /// clouds that do not shade it. The up view is lit by another sun, off
@@ -490,10 +493,14 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
         }
     };
     let side_sun = Vec3::new(-0.5, 0.6, -0.3).normalize();
+    let cloudy = helio_pass_sky::AtmosphereRow::earth().with_clouds(clouds);
+    let mut unshaded = cloudy;
+    unshaded.clouds_unshaded_sun = 1;
     let mut images = Vec::new();
     for air in [
         AtmosphereComponent::from(helio_pass_sky::AtmosphereRow::earth()),
-        AtmosphereComponent::from(helio_pass_sky::AtmosphereRow::earth().with_clouds(clouds)),
+        AtmosphereComponent::from(unshaded),
+        AtmosphereComponent::from(cloudy),
     ] {
         view.set_sky(sun, air);
         settle_ground(&mut view, &down);
@@ -503,9 +510,9 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
         let sky = view.settle(&up, 16);
         images.push((ground, sky));
     }
-    let [(clear_ground, clear_sky), (cloudy_ground, cloudy_sky)] =
-        [images.remove(0), images.remove(0)];
-    view.capture("shadow_ground_clear", &clear_ground);
+    let [(_, clear_sky), (unshaded_ground, _), (cloudy_ground, cloudy_sky)] =
+        [images.remove(0), images.remove(0), images.remove(0)];
+    view.capture("shadow_ground_unshaded", &unshaded_ground);
     view.capture("shadow_ground_cloudy", &cloudy_ground);
     view.capture("shadow_sky_clear", &clear_sky);
     view.capture("shadow_sky_cloudy", &cloudy_sky);
@@ -544,7 +551,7 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
                 continue;
             };
             let g = y * n + x;
-            darkening.push(luminance(clear_ground[g]) - luminance(cloudy_ground[g]));
+            darkening.push(luminance(unshaded_ground[g]) - luminance(cloudy_ground[g]));
             cover.push(cover_at(s));
             cover_above.push(cover_at(a));
         }

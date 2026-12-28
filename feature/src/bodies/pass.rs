@@ -69,6 +69,10 @@ impl RenderPass for BodiesPass {
         "VoxelBodies"
     }
 
+    fn needs_frame(&self) -> bool {
+        self.shared.pending()
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }

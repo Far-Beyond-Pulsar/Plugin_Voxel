@@ -11,10 +11,14 @@
 //! made, and jobs spawned on rayon's pool wait until its workers are done
 //! with what they do, so a long bake anywhere in the program would hold up
 //! every terrain. The other way around, a frame's own parallel work does not
-//! wait behind a queue of regions, and the threads stand back for it
-//! ([`helio_tasks::let_others_go_first`]).
+//! wait behind a queue of regions, and most of the threads stand back for it
+//! ([`helio_tasks::let_others_go_first`]). Not all: the view waits for these
+//! regions, and on a processor that is full with other work a thread that
+//! stands back gets almost no turn. A share of them ([`steady`]) keeps the
+//! usual priority, and takes over what one that stands back has held for
+//! [`LATE`] frames.
 use crate::terrain::Regions;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 
@@ -22,6 +26,11 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError}
 /// one asks every frame, and a frame that asks for less (its plan is being
 /// made) does not cost the regions of the one before.
 const KEEP: u64 = 30;
+
+/// Frames after which a region still being made by a thread that stands back
+/// is made again by one that does not: making one takes far less, unless its
+/// thread gets no turn.
+const LATE: u64 = 8;
 
 /// Regions made: their keys and words.
 pub(crate) type Made = Vec<([u32; 2], Vec<u32>)>;
@@ -43,8 +52,16 @@ struct Queue {
     asks: VecDeque<Ask>,
     /// Begun: the frame it was.
     begun: FxHashMap<[u32; 2], u64>,
-    making: FxHashSet<[u32; 2]>,
+    making: FxHashMap<[u32; 2], Holder>,
     made: Made,
+}
+
+/// Who makes a region.
+#[derive(Clone, Copy)]
+struct Holder {
+    /// The frame it was begun in.
+    since: u64,
+    stands_back: bool,
 }
 
 /// One frame's.
@@ -62,7 +79,7 @@ impl Queue {
             frame: 0,
             asks: VecDeque::new(),
             begun: FxHashMap::default(),
-            making: FxHashSet::default(),
+            making: FxHashMap::default(),
             made: Vec::new(),
         }
     }
@@ -80,15 +97,24 @@ impl Queue {
         self.asks.drain(..old).collect::<Vec<_>>()
     }
 
-    fn next(&mut self) -> Option<[u32; 2]> {
+    /// The next region for a thread that `stands_back` or does not.
+    fn next(&mut self, stands_back: bool) -> Option<[u32; 2]> {
+        let frame = self.frame;
         while let Some(ask) = self.asks.back_mut() {
             // (One begun since that frame, for a later one or for its own.)
-            let key = ask.keys.find(|k| {
-                self.begun.get(k).is_none_or(|&b| b < ask.frame) && !self.making.contains(k)
+            let key = ask.keys.find(|k| match self.making.get(k) {
+                None => self.begun.get(k).is_none_or(|&b| b < ask.frame),
+                Some(by) => !stands_back && by.stands_back && by.since + LATE <= frame,
             });
             if let Some(key) = key {
-                self.begun.insert(key, self.frame);
-                self.making.insert(key);
+                self.begun.insert(key, frame);
+                self.making.insert(
+                    key,
+                    Holder {
+                        since: frame,
+                        stands_back,
+                    },
+                );
                 return Some(key);
             }
             self.asks.pop_back();
@@ -117,12 +143,12 @@ impl Queues {
         self.all.iter_mut().find(|q| q.id == id)
     }
 
-    fn next(&mut self) -> Option<Job> {
+    fn next(&mut self, stands_back: bool) -> Option<Job> {
         let pools = self.all.len();
         for _ in 0..pools {
             self.turn = (self.turn + 1) % pools;
             let queue = &mut self.all[self.turn];
-            if let Some(key) = queue.next() {
+            if let Some(key) = queue.next(stands_back) {
                 return Some(Job {
                     queue: queue.id,
                     source: queue.source.clone(),
@@ -162,10 +188,10 @@ impl Makers {
         }
     }
 
-    fn job(&self) -> Job {
+    fn job(&self, stands_back: bool) -> Job {
         let mut queues = self.queues();
         loop {
-            if let Some(job) = queues.next() {
+            if let Some(job) = queues.next(stands_back) {
                 return job;
             }
             queues = self
@@ -233,8 +259,15 @@ fn makers() -> usize {
     helio_tasks::parallelism().div_ceil(2)
 }
 
+/// How many of `makers` keep the usual priority: a quarter, one at least.
+fn steady(makers: usize) -> usize {
+    (makers / 4).max(1)
+}
+
 fn spawn() {
-    for n in 0..makers() {
+    let makers = makers();
+    for n in 0..makers {
+        let stands_back = n >= steady(makers);
         helio_tasks::spawn_service(
             helio_tasks::ServiceSpec::new(
                 format!("Voxel terrain regions {n}"),
@@ -243,10 +276,12 @@ fn spawn() {
             .owner("voxel")
             .role(helio_tasks::Role::Compute)
             .pool("voxel-regions"),
-            |ctx| {
-                helio_tasks::let_others_go_first();
+            move |ctx| {
+                if stands_back {
+                    helio_tasks::let_others_go_first();
+                }
                 loop {
-                    let job = ctx.wait(|| MAKERS.job());
+                    let job = ctx.wait(|| MAKERS.job(stands_back));
                     let mut words = vec![0u32; job.words];
                     let source = &job.source.0;
                     source.region(job.key, &mut words[..source.words()]);
@@ -361,10 +396,10 @@ mod tests {
     fn the_latest_frame_goes_first_and_places_left_are_dropped() {
         let mut queue = queue(1);
         queue.ask(keys(0..4));
-        assert_eq!(queue.next(), Some([0, 0]));
+        assert_eq!(queue.next(true), Some([0, 0]));
         // 0 is being made: not again.
         queue.ask(vec![[9, 0], [8, 0], [9, 0], [0, 0], [2, 0]]);
-        let order: Vec<_> = std::iter::from_fn(|| queue.next()).collect();
+        let order: Vec<_> = std::iter::from_fn(|| queue.next(true)).collect();
         assert_eq!(order, [[9, 0], [8, 0], [2, 0], [1, 0], [3, 0]]);
 
         queue.ask(keys(20..24));
@@ -373,17 +408,47 @@ mod tests {
         }
         // The first of these asks is let go with this one.
         queue.ask(keys(20..21));
-        assert_eq!(queue.next(), Some([20, 0]));
-        assert_eq!(queue.next(), None);
+        assert_eq!(queue.next(true), Some([20, 0]));
+        assert_eq!(queue.next(true), None);
         // Made, lost and asked for again: made again.
         queue.making.clear();
         queue.ask(keys(20..21));
-        assert_eq!(queue.next(), Some([20, 0]));
-        assert_eq!(queue.next(), None);
+        assert_eq!(queue.next(true), Some([20, 0]));
+        assert_eq!(queue.next(true), None);
         for _ in 0..KEEP {
             queue.ask(Vec::new());
         }
         assert!(queue.asks.is_empty() && queue.begun.is_empty());
+    }
+
+    /// On a full processor a thread that stands back may hold a region for
+    /// seconds: one that does not makes it again, so the view is not held up.
+    #[test]
+    fn a_region_held_by_a_thread_without_a_turn_is_made_by_another() {
+        let mut queue = queue(1);
+        queue.ask(keys(0..1));
+        assert_eq!(queue.next(true), Some([0, 0]));
+        for _ in 1..LATE {
+            queue.ask(keys(0..1));
+            assert_eq!(queue.next(false), None);
+        }
+        queue.ask(keys(0..1));
+        assert_eq!(queue.next(true), None, "not for one that stands back");
+        queue.ask(keys(0..1));
+        assert_eq!(queue.next(false), Some([0, 0]));
+        // Held by one that gets its turns now: by nobody else.
+        for _ in 0..2 * LATE {
+            queue.ask(keys(0..1));
+        }
+        assert_eq!(queue.next(false), None);
+    }
+
+    /// Some thread always keeps the usual priority.
+    #[test]
+    fn a_share_of_the_threads_does_not_stand_back() {
+        for makers in 1..=128 {
+            assert!((1..=makers).contains(&steady(makers)));
+        }
     }
 
     /// Several worlds share the threads: none waits for another's queue.
@@ -393,7 +458,7 @@ mod tests {
         queues.all.extend([queue(1), queue(2), queue(3)]);
         queues.all[0].ask(keys(0..100));
         queues.all[2].ask(keys(0..2));
-        let turns: Vec<u64> = std::iter::from_fn(|| queues.next())
+        let turns: Vec<u64> = std::iter::from_fn(|| queues.next(true))
             .take(6)
             .map(|job| job.queue)
             .collect();

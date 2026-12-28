@@ -121,9 +121,20 @@ pub static VOXELS: Group = Group {
             "Lighting",
             (1.0, 4.5, 0.25),
             2.0,
-            "How far the sun may turn before the terrain's sun shadow pages are traced again. \
-             Larger costs less under a moving sun (about half at 4) and lets shadows lag it \
-             by up to that angle",
+            "How far the sun may turn from the one the terrain's sun shadow pages were traced \
+             for before they are traced again. Larger costs less under a moving sun (about half \
+             at twice the angle) and lets shadows be off by up to that angle",
+        ),
+        number(
+            "sun_moving_coarseness",
+            "Moving Sun Shadow Coarseness (levels)",
+            "Lighting",
+            (0.0, 2.0, 1.0),
+            0.0,
+            "While the sun moves, the terrain's sun shadow pages are read this many levels \
+             coarser: each level has a quarter of the pages to trace again, and shadow edges \
+             are softer by a factor of two until the sun rests. 0 keeps them as sharp as \
+             under a still sun",
         ),
     ],
 };

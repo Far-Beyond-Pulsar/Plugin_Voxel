@@ -11,6 +11,11 @@
 //! * `meadow` — the terrain's foliage types.
 //! * [`VoxelFeature`] — the node that adds the chunk pass to preset graphs
 //!   (with [`VoxelSettings`]); hosts publish their volumes (`engine::VOXEL_FRAME`).
+
+// The render and planner threads must never wait on whoever reads the process's
+// output: diagnostics go to the host's logger (`log`), not to stderr.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 pub mod bodies;
 pub mod chunks;
 pub mod engine;
