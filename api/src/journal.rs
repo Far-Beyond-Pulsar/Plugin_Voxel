@@ -278,9 +278,10 @@ impl VoxelEditJournal {
     }
     /// `edit` comes after all others: note the name it uses first.
     fn name(&mut self, key: EditKey, edit: &VoxelBrushEdit) {
-        if let Some(name) = edit.block_name()
-            && !self.names.iter().any(|(_, known)| *known == name)
-        {
+        let Some(name) = edit.block_name() else {
+            return;
+        };
+        if !self.names.iter().any(|(_, known)| *known == name) {
             Arc::make_mut(&mut self.names).push((key, name));
         }
     }
