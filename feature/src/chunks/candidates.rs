@@ -146,6 +146,12 @@ impl CandidateBlocks {
         true
     }
 
+    /// None is kept: the ground they stand on moved.
+    pub(crate) fn forget(&mut self) {
+        self.pool = SlotPool::new(BLOCK_POOL);
+        self.jobs.clear();
+    }
+
     /// Whether the frame evaluates no more blocks.
     pub(crate) fn full(&self) -> bool {
         self.jobs.len() >= BLOCK_JOBS

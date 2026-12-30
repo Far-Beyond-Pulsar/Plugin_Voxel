@@ -42,6 +42,7 @@ pub use crate::frame::{BodiesFrame, BodyInstance, BodyLook};
 pub(crate) use pass::node;
 pub use pass::{tracer, BodiesPass, BodyRayPass};
 
+use crate::chunks::residency::SMOOTH_PIXELS;
 use crate::chunks::scene;
 use crate::shape::BlockShapes;
 use storage::{Drawn, Storage, Table};
@@ -58,8 +59,10 @@ pub const MAX_BODIES: usize = 1 << 20;
 const NEAR: f32 = 0.5;
 
 /// The draw source of the bodies: their own over the chunk's tree and look,
-/// `early` the depth test before the walk (`SHADER_EARLY_DEPTH_TEST`).
-pub(crate) fn draw_source(early: bool) -> String {
+/// `early` the depth test before the walk (`SHADER_EARLY_DEPTH_TEST`), and
+/// `smooth` for frames with bodies of a smooth surface, where each body says
+/// which it is: a frame of blocks alone does not pay for the question.
+pub(crate) fn draw_source(early: bool, smooth: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded).into_owned()
     };
@@ -71,8 +74,9 @@ pub(crate) fn draw_source(early: bool) -> String {
     );
     let text = [
         format!(
-            "const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = false;\nconst SHAPES: bool = false;\n",
-            crate::grid::DOMAIN_UNIT
+            "const DOMAIN_UNIT: f32 = {};\n{} SMOOTH: bool = false;\nconst SHAPES: bool = false;\n",
+            crate::grid::DOMAIN_UNIT,
+            if smooth { "var<private>" } else { "const" },
         ),
         helio_core::shader::hot::source_text(
             helio_voxel_world::wgsl::DIR,
@@ -108,6 +112,14 @@ pub(crate) fn draw_source(early: bool) -> String {
         .replace("WCOUNT(1)", "")
         .replace("SCENE_MATERIALS", scene::STUB)
         .replace(
+            "OF_BODY(body)",
+            if smooth {
+                "SMOOTH = (body.levels & BODY_SMOOTH) != 0u;"
+            } else {
+                ""
+            },
+        )
+        .replace(
             "BODY_EARLY",
             if early {
                 "@early_depth_test(less_equal)"
@@ -116,6 +128,9 @@ pub(crate) fn draw_source(early: bool) -> String {
             },
         )
 }
+
+/// `BODY_SMOOTH` of bodies.wgsl.
+const SMOOTH_BODY: u32 = 1 << 31;
 
 /// `Body` of bodies.wgsl.
 #[repr(C)]
@@ -210,10 +225,14 @@ struct Programs {
     view: helio_core::ViewDescription,
     layouts: Arc<Layouts>,
     /// The programs' modules, each made by the first that compiles: without the
-    /// scene materials' textures, and with them.
-    modules: [Arc<std::sync::OnceLock<wgpu::ShaderModule>>; 2],
+    /// scene materials' textures, and with them; for blocks alone, and for
+    /// smooth bodies too.
+    modules: [[Arc<std::sync::OnceLock<wgpu::ShaderModule>>; 2]; 2],
     scene: Option<scene::SceneState>,
-    compiled: FxHashMap<Program, Arc<Compiling<Pipelines>>>,
+    /// By program, and whether for smooth bodies too.
+    compiled: FxHashMap<(Program, bool), Arc<Compiling<Pipelines>>>,
+    /// The frame has smooth bodies.
+    smooth: bool,
 }
 
 /// The bodies of a graph's frame on the GPU: written by the G-buffer pass,
@@ -407,7 +426,13 @@ impl BodyWorld {
                     + body.rotation.as_quat() * ((lo + hi) * 0.5 * side);
                 let distance = (at.distance(eye) - (hi - lo).length() * 0.5 * side).max(0.0);
                 let width = pixel * if ortho { 1.0 } else { distance };
-                let level = level_for(side, width, drawn.levels, 0);
+                // A smooth surface is as fine with cells twice as wide.
+                let cell = if shape.is_smooth() {
+                    side / SMOOTH_PIXELS as f32
+                } else {
+                    side
+                };
+                let level = level_for(cell, width, drawn.levels, 0);
                 Some((drawn, [lo, hi], level, distance))
             };
             // The cells it is to show; while they are not up as fine as it
@@ -452,7 +477,7 @@ impl BodyWorld {
                 level,
                 hi: hi.to_array(),
                 first_level: drawn.first_level,
-                levels: drawn.levels,
+                levels: drawn.levels | if shape.is_smooth() { SMOOTH_BODY } else { 0 },
                 look: body.look,
                 space: body.space,
                 hull: drawn.first_corner,
@@ -661,32 +686,34 @@ impl Programs {
             modules: Default::default(),
             scene: scene::SceneState::new(device),
             compiled: FxHashMap::default(),
+            smooth: false,
         }
     }
 
-    /// Starts compiling `program` if nothing has.
+    /// Starts compiling `program` for the frame's bodies if nothing has.
     fn want(&mut self, program: Program) {
-        if self.compiled.contains_key(&program) {
+        let smooth = self.smooth;
+        if self.compiled.contains_key(&(program, smooth)) {
             return;
         }
         // Only what shows the scene's textures names their groups.
         let scene = self.scene.as_ref().filter(|_| program.textured());
-        let module = self.modules[usize::from(scene.is_some())].clone();
+        let module = self.modules[usize::from(smooth)][usize::from(scene.is_some())].clone();
         let layouts = self.layouts.clone();
         let scene = scene.map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
         let view = self.view;
         let label = format!("voxel bodies {program:?}");
         // All that a program's pipelines are built from (`Compiling::shared`).
         let tables = scene.as_ref().map(|(_, _, capacity)| *capacity);
-        let key = (program, tables, format!("{view:?}"));
+        let key = (program, smooth, tables, format!("{view:?}"));
         self.compiled.insert(
-            program,
+            (program, smooth),
             Compiling::shared(&self.device, key, label, move |device| {
                 let module = module.get_or_init(|| {
                     let early = device
                         .features()
                         .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
-                    let mut source = draw_source(early);
+                    let mut source = draw_source(early, smooth);
                     if let Some((_, _, capacity)) = &scene {
                         source = scene::scene_source(&source, *capacity);
                     }
@@ -697,8 +724,11 @@ impl Programs {
         );
     }
 
+    /// `program` for the frame's bodies. Until the one that knows smooth bodies
+    /// is there, one that was there shows them as blocks.
     fn ready(&self, program: Program) -> Option<&Pipelines> {
-        self.compiled.get(&program)?.ready()
+        let of = |smooth| self.compiled.get(&(program, smooth))?.ready();
+        of(self.smooth).or_else(|| of(false))
     }
 }
 

@@ -14,12 +14,13 @@
 //! A stack's [`Climate`] and its `Rivers` layers bake the world's planet
 //! maps ([`crate::planet_maps`]): drainage, rivers and lakes carved into
 //! the terrain, temperature and moisture the materials and features read.
+use crate::dunes;
 use crate::grid::{Grid, DOMAIN_UNIT};
 use crate::landform::{
     noise_quantile, LandformConstants, LandformField, Octave, PackedRule, StackLayer, BASIN,
-    CONTINENT, CRATER, CRATER_RADIUS_Q19, EROSION, GRAD_SHIFT, HILLS, LAYERS, OCTAVES, REGION,
-    RIDGE, ROUGHNESS, RULES, STYLE_EARTHLIKE, STYLE_LAYERED, STYLE_LUNAR, STYLE_RULES, WARP,
-    WARP_OCTAVES,
+    CONTINENT, CRATER, CRATER_RADIUS_Q19, DUNE, EROSION, GRAD_SHIFT, HILLS, LAYERS, OCTAVES,
+    REGION, RIDGE, ROUGHNESS, RULES, STYLE_EARTHLIKE, STYLE_LAYERED, STYLE_LUNAR, STYLE_RULES,
+    WARP, WARP_OCTAVES,
 };
 use crate::noise::{FINE_ONE, ONE};
 use crate::terrain::{
@@ -75,7 +76,19 @@ pub enum LayerKind {
     /// from `region_km` x `region_km` of wet land drained; channels are
     /// `ratio` times as wide as Earth's and at most `base_m` deep.
     Rivers,
+    /// Dunes the wind has heaped of loose sand or snow ([`crate::dunes`]),
+    /// in regions of `region_km` covering `coverage` where the ground before
+    /// it is not steep: `height_m` tall and `scale_km` apart, with smaller
+    /// ones an eighth as long riding on them (`octaves` sizes, each
+    /// `persistence` times the height of the last). Their slip faces are as
+    /// steep as `ratio` (rise over run); the wind blows towards `ratio2` of a
+    /// turn from east by north; none form where the ground's moisture is
+    /// above `ratio3` (1: anywhere). At most one.
+    Dunes,
 }
+
+/// How much shorter each smaller size of dunes is, as a shift.
+const DUNE_SIZES: u32 = 3;
 
 /// Tallest cliff step (m): terraces are evaluated in 32-bit integers.
 pub const CLIFF_STEP_MAX_M: f64 = 1_000.0;
@@ -220,6 +233,18 @@ impl Layer {
                 ratio: 1.0,
                 ..base
             },
+            Dunes => Self {
+                height_m: 12.0,
+                scale_km: 0.1,
+                octaves: 2,
+                persistence: 0.04,
+                coverage: 0.6,
+                region_km: 30.0,
+                ratio: 0.6,
+                ratio2: 0.05,
+                ratio3: 1.0,
+                ..base
+            },
         }
     }
 }
@@ -266,7 +291,9 @@ pub struct MaterialRule {
     pub min_temperature_c: f64,
     pub max_temperature_c: f64,
     /// Where river beds (the channels of a `Rivers` layer) count.
-    pub river_bed: RiverBed,
+    pub river_bed: Presence,
+    /// Where the sand of a `Dunes` layer counts.
+    pub dunes: Presence,
     /// Erosion, -1 (gully floors) to 1 (the ribs between gullies).
     pub min_erosion: f64,
     pub max_erosion: f64,
@@ -294,7 +321,8 @@ impl Default for MaterialRule {
             max_moisture: 1.0,
             min_temperature_c: -1.0e3,
             max_temperature_c: 1.0e3,
-            river_bed: RiverBed::Any,
+            river_bed: Presence::Any,
+            dunes: Presence::Any,
             min_erosion: -1.0,
             max_erosion: 1.0,
             patch_km: 0.0,
@@ -405,26 +433,32 @@ impl MaterialRule {
             climate: [
                 degrees(self.min_temperature_c),
                 degrees(self.max_temperature_c),
-                match self.river_bed {
-                    RiverBed::Any => 0,
-                    RiverBed::Only => 1,
-                    RiverBed::Never => 2,
-                },
-                0,
+                self.river_bed.pack(),
+                self.dunes.pack(),
             ],
         }
     }
 }
 
-/// Where a [`MaterialRule`] holds on river beds.
+/// Where a [`MaterialRule`] holds: on river beds, on dunes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RiverBed {
+pub enum Presence {
     #[default]
     Any,
-    /// Only in rivers' channels.
+    /// Only there.
     Only,
-    /// Never in them.
+    /// Never there.
     Never,
+}
+
+impl Presence {
+    fn pack(self) -> i32 {
+        match self {
+            Self::Any => 0,
+            Self::Only => 1,
+            Self::Never => 2,
+        }
+    }
 }
 
 /// A world's climate: temperature from latitude and height, moisture from
@@ -601,6 +635,14 @@ impl TerrainLayers {
                     mask: LayerMask::AboveDeepSea,
                     ..Layer::new(Roughness)
                 },
+                // The sand seas of its deserts.
+                Layer {
+                    mask: LayerMask::Land,
+                    coverage: 0.7,
+                    region_km: 60.0,
+                    ratio3: 0.17,
+                    ..Layer::new(Dunes)
+                },
             ],
             volumes: Volumes::default(),
             materials: MaterialStyle::Earthlike,
@@ -634,7 +676,7 @@ impl TerrainLayers {
         let mut earth = Self::earth();
         earth
             .layers
-            .retain(|l| l.kind != Continents && l.kind != Rivers);
+            .retain(|l| ![Continents, Rivers, Dunes].contains(&l.kind));
         // The desert's hills stay gentle under its dunes, and no rivers have
         // cut its larger gullies.
         for l in &mut earth.layers {
@@ -646,6 +688,7 @@ impl TerrainLayers {
             l.mask = LayerMask::Everywhere;
         }
         earth.layers.insert(1, Layer::new(Plateau));
+        earth.layers.push(Layer::new(Dunes));
         let rule = |material: &str, f: &dyn Fn(&mut MaterialRule)| {
             let mut r = MaterialRule::new(material);
             f(&mut r);
@@ -654,6 +697,10 @@ impl TerrainLayers {
         Self {
             materials: MaterialStyle::Rules,
             rules: vec![
+                rule("Sand", &|r| {
+                    r.dunes = Presence::Only;
+                    r.max_depth_m = 4.0;
+                }),
                 rule("Gravel", &|r| {
                     r.max_depth_m = 0.3;
                     r.max_erosion = -0.4;
@@ -808,7 +855,7 @@ impl TerrainLayers {
             materials: MaterialStyle::Rules,
             rules: vec![
                 MaterialRule {
-                    river_bed: RiverBed::Only,
+                    river_bed: Presence::Only,
                     max_depth_m: 0.6,
                     ..rule("Lava")
                 },
@@ -869,6 +916,12 @@ impl TerrainLayers {
                     ratio: 0.022,
                     ..Layer::new(Roughness)
                 },
+                // Snow drifts.
+                Layer {
+                    height_m: 5.0,
+                    scale_km: 0.05,
+                    ..Layer::new(Dunes)
+                },
             ],
             volumes: Volumes {
                 caves: Caves {
@@ -882,6 +935,11 @@ impl TerrainLayers {
             },
             materials: MaterialStyle::Rules,
             rules: vec![
+                MaterialRule {
+                    dunes: Presence::Only,
+                    max_depth_m: 3.0,
+                    ..rule("Snow")
+                },
                 MaterialRule {
                     min_height_m: 650.0,
                     min_slope: 0.9,
@@ -982,7 +1040,7 @@ impl TerrainLayers {
             materials: MaterialStyle::Rules,
             rules: vec![
                 MaterialRule {
-                    river_bed: RiverBed::Only,
+                    river_bed: Presence::Only,
                     max_depth_m: 0.5,
                     ..rule("Gravel")
                 },
@@ -1117,8 +1175,13 @@ impl TerrainLayers {
     /// The stack's errors, before it is compiled.
     pub fn validate(&self) -> Result<(), String> {
         let enabled: Vec<&Layer> = self.layers.iter().filter(|l| l.enabled).collect();
-        if enabled.len() > LAYERS {
-            return Err(format!("a terrain has at most {LAYERS} enabled layers"));
+        // The ground a Rivers layer wears is a stack of its own
+        // ([`Self::ground`]).
+        let worn = self.rivers_at().unwrap_or(0);
+        if worn.max(enabled.len() - worn) > LAYERS {
+            return Err(format!(
+                "a terrain has at most {LAYERS} enabled layers, and {LAYERS} more before its rivers"
+            ));
         }
         for (index, l) in enabled.iter().enumerate() {
             let values = [
@@ -1167,7 +1230,12 @@ impl TerrainLayers {
                 "a Rivers layer is not masked: rivers wear the land and end at the sea".into(),
             );
         }
-        for kind in [LayerKind::Warp, LayerKind::Continents, LayerKind::Rivers] {
+        for kind in [
+            LayerKind::Warp,
+            LayerKind::Continents,
+            LayerKind::Rivers,
+            LayerKind::Dunes,
+        ] {
             if enabled.iter().filter(|l| l.kind == kind).count() > 1 {
                 return Err(format!("a terrain has at most one {kind:?} layer"));
             }
@@ -1230,6 +1298,17 @@ impl TerrainLayers {
         let mut next_seed = || {
             state = state.wrapping_add(0x6D2B_79F5);
             state
+        };
+        // A region mask: two fine octaves; the bias keeps `coverage`.
+        let regions = |coverage: f64, km: f64, seed: &mut dyn FnMut() -> u32| {
+            let bias = noise_quantile(1.0 - coverage.clamp(0.0, 1.0)) * f64::from(ONE) * 1.2;
+            let octaves = [0u32, 1].map(|o| Octave {
+                shift: shift(km * 1_000.0 / f64::from(1u32 << o)),
+                amplitude: ONE >> o,
+                seed: seed(),
+                kind: REGION,
+            });
+            (bias.round() as i32, octaves)
         };
         let mut warp = [Octave::default(); WARP_OCTAVES];
         for (index, w) in warp.iter_mut().enumerate() {
@@ -1295,19 +1374,12 @@ impl TerrainLayers {
                 }
                 LayerKind::Mountains => {
                     layer.kind = StackLayer::MOUNTAINS;
-                    // Region mask: two fine octaves; the bias keeps `coverage`.
-                    layer.a =
-                        (noise_quantile(1.0 - l.coverage.clamp(0.0, 1.0)) * f64::from(ONE) * 1.2)
-                            .round() as i32;
-                    let region = l.region_km * 1_000.0;
-                    for o in 0..2 {
-                        octaves.push(Octave {
-                            shift: shift(region / f64::from(1u32 << o)),
-                            amplitude: ONE >> o,
-                            seed: next_seed(),
-                            kind: tag | REGION,
-                        });
-                    }
+                    let (bias, region) = regions(l.coverage, l.region_km, &mut next_seed);
+                    layer.a = bias;
+                    octaves.extend(region.map(|o| Octave {
+                        kind: tag | REGION,
+                        ..o
+                    }));
                     let mut amplitude = l.height_m;
                     for o in 0..l.octaves.min(12) {
                         octaves.push(Octave {
@@ -1428,6 +1500,39 @@ impl TerrainLayers {
                         kind: tag | BASIN,
                     });
                 }
+                LayerKind::Dunes => {
+                    let heading = (l.ratio2.rem_euclid(1.0) * 65_536.0) as u32 & 0xffff;
+                    layer.kind = StackLayer::DUNES | (heading << 16);
+                    let (bias, region) = regions(l.coverage, l.region_km, &mut next_seed);
+                    layer.a = bias;
+                    layer.b = (l.ratio3.clamp(0.0, 1.0) * f64::from(ONE)).round() as i32;
+                    octaves.extend(region.map(|o| Octave {
+                        // The sand lies before its dunes are drawn.
+                        shift: o.shift.max(shift(metres) + 2),
+                        kind: tag | REGION,
+                        ..o
+                    }));
+                    let mut height = l.height_m.abs();
+                    let mut steep = l.ratio.max(0.05);
+                    let mut wave = metres;
+                    for _ in 0..l.octaves.min(4) {
+                        let lattice = shift(wave * f64::from(dunes::WAVES));
+                        let length =
+                            DOMAIN_UNIT * f64::from(1u32 << lattice) / f64::from(dunes::WAVES);
+                        // A slip face takes at most half a wave.
+                        let slip = (height / (steep * length)).clamp(0.03, 0.5);
+                        octaves.push(Octave {
+                            shift: lattice,
+                            amplitude: units(height),
+                            seed: (next_seed() & !0xffff) | (slip * 65_535.0) as u32,
+                            kind: tag | DUNE,
+                        });
+                        height *= l.persistence;
+                        // Sand on the move rounds the small ones.
+                        steep *= 0.6;
+                        wave /= f64::from(1u32 << DUNE_SIZES);
+                    }
+                }
                 LayerKind::Rivers => {
                     // Its bounds come with the maps (`LandformField::new`).
                     layer.kind = StackLayer::RIVERS;
@@ -1477,7 +1582,7 @@ impl TerrainLayers {
             // continents, be they of this stack or, with rivers, of the
             // relief under it.
             levels: [
-                0,
+                dunes::pack_pole(self.climate.pole),
                 continents,
                 0,
                 if self.climate.ocean
@@ -1504,11 +1609,14 @@ impl TerrainLayers {
                 id(&self.rock),
                 octaves
                     .iter()
-                    .filter(|o| o.class() == EROSION)
+                    .filter(|o| [EROSION, DUNE].contains(&o.class()))
                     .map(|o| o.shift as i32)
                     .max()
                     .unwrap_or(-1),
-                0,
+                dunes::carry(0, {
+                    let waves = octaves.iter().filter(|o| o.class() == DUNE);
+                    waves.map(|o| o.shift).max().unwrap_or(0)
+                }),
             ],
             maps: crate::planet_maps::climate_header(&self.climate.spec()),
             layers,
@@ -1696,6 +1804,112 @@ mod tests {
                 crate::landform::lunar_appearance()
             );
         }
+    }
+
+    /// Dunes stand where the desert's ground is gentle, are covered in sand,
+    /// and keep the ground's bounds; a level too coarse for their waves knows
+    /// where their sand lies.
+    #[test]
+    fn dunes_stand_on_gentle_ground_within_its_bounds() {
+        let stack = TerrainLayers::desert();
+        let mut bare = stack.clone();
+        // Without the layer itself the others would get other seeds.
+        for l in &mut bare.layers {
+            if l.kind == LayerKind::Dunes {
+                l.height_m = 0.0;
+            }
+        }
+        for shape in [Shape::Sphere, Shape::Plane] {
+            let of = |stack: &TerrainLayers| {
+                Planet::new(PlanetRecipe {
+                    shape,
+                    plane_size_m: 60_000.0,
+                    terrain: stack.source(7),
+                    ..Default::default()
+                })
+                .unwrap()
+            };
+            let (dunes, bare) = (of(&stack), of(&bare));
+            check_field(&dunes, 3_000).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
+            let g = dunes.grid();
+            let mut spots = crate::terrain::Spots::new(g, 40, 20_000, 7_919);
+            let (mut sandy, mut tall, mut far, mut n) = (0, 0, 0, 0);
+            for _ in 0..20_000 {
+                let (face, i, j) = spots.column();
+                let at = |p: &Planet, level: u32| {
+                    let c = crate::terrain::Column {
+                        face,
+                        i: i >> level,
+                        j: j >> level,
+                        level,
+                    };
+                    let h = p.field().height(c);
+                    (h, p.field().surface(c, h) == crate::landform::DUNE_SAND)
+                };
+                let ((h, sand), (ground, _)) = (at(&dunes, 0), at(&bare, 0));
+                n += 1;
+                sandy += usize::from(sand);
+                tall += usize::from(h - ground > 3_000);
+                far += usize::from(at(&dunes, 10).1);
+                assert!(
+                    (-7_000..12_000).contains(&(h - ground)),
+                    "{} mm",
+                    h - ground
+                );
+            }
+            eprintln!("{shape:?}: of {n}, {sandy} sandy, {tall} over 3 m, {far} sandy from afar");
+            assert!(sandy * 4 > n && sandy * 10 < n * 9);
+            assert!(tall * 40 > n);
+            assert!(far * 5 > sandy * 4 && far * 4 < sandy * 5);
+        }
+    }
+
+    /// The wind moves dunes and nothing else: the ground caves are dug by
+    /// stays, none has its entrance under dunes, and where no dunes may lie
+    /// no height changes.
+    #[test]
+    fn the_wind_moves_dunes_and_leaves_caves_and_bare_ground() {
+        let still = Planet::new(PlanetRecipe {
+            terrain: TerrainLayers::desert().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut moved = still.clone();
+        moved.set_dunes_moved(37.0);
+        assert!(moved.drift() > 0 && moved.recipe_fingerprint() == still.recipe_fingerprint());
+        let g = still.grid();
+        let mut spots = crate::terrain::Spots::new(g, 40, 20_000, 7_919);
+        let (mut higher, mut bare) = (0, 0);
+        for _ in 0..20_000 {
+            let (face, i, j) = spots.column();
+            let c = crate::terrain::Column {
+                face,
+                i,
+                j,
+                level: 0,
+            };
+            let [a, b] = [&still, &moved].map(|p| p.field().height(c));
+            let may = moved.field().has_dunes(g.domain_point(face, i, j, 0));
+            assert!(may || a == b, "bare ground moved from {a} to {b}");
+            higher += usize::from((a - b).abs() > 500);
+            bare += usize::from(!may);
+            let deep = crate::terrain::Column {
+                i: i >> 7,
+                j: j >> 7,
+                level: 7,
+                ..c
+            };
+            let [a, b] = [&still, &moved].map(|p| p.field().still(deep));
+            assert_eq!(a, b);
+            if a.1 == crate::landform::DUNE_SAND {
+                assert_eq!(moved.field().cave_gate(a.1, a.0), 0);
+            }
+        }
+        eprintln!("{higher} of 20000 moved, {bare} bare");
+        assert!(higher > 1_000 && bare > 2_000);
+        let wave = moved.dunes().wave();
+        moved.set_dunes_moved(wave * 3.0);
+        assert_eq!(moved.drift(), 0, "after whole waves all lie as before");
     }
 
     /// Cliffs step the terrain into terraces: inside their regions most

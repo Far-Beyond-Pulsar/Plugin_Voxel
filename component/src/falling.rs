@@ -22,7 +22,7 @@ use helio_voxel_world::edits::BrushOp;
 use helio_voxel_world::fall::{Loose, MAX_LOOSE};
 #[cfg(feature = "gpu")]
 use helio_voxel_world::frame::BodiesFrame;
-use helio_voxel_world::{Brush, Planet, VolumeTransform};
+use helio_voxel_world::{Brush, Planet, Surface, VolumeTransform};
 use pulsar_gravity::Gravity;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, LooseSource, PlacedLoose};
@@ -72,6 +72,9 @@ struct Rules {
     most: usize,
     /// Seconds; 0: for ever.
     lifetime: f64,
+    /// The ground's, and so what falls off it.
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
+    surface: Surface,
 }
 
 impl Rules {
@@ -81,6 +84,7 @@ impl Rules {
             largest: u64::from(terrain.largest_piece).clamp(1, MAX_LOOSE),
             most: terrain.most_pieces as usize,
             lifetime: f64::from(terrain.piece_lifetime.max(0.0)),
+            surface: terrain.surface.into(),
         }
     }
 }
@@ -332,7 +336,7 @@ impl State {
                 Some(FallenPiece {
                     edit: edits.find(piece.of)? as u32,
                     cuts: piece.cuts.clone(),
-                    part: shape.cells().cells.first()?.to_array(),
+                    part: shape.body.any_voxel()?.to_array(),
                     position: at.position.to_array(),
                     rotation: at.rotation.to_array(),
                     rests: piece.rests,
@@ -678,7 +682,9 @@ impl Fallen {
         // Any dig of a game may drop one: what draws them is ready before it
         // begins. Those found are out of the ground as soon as the world
         // without them is there.
-        frame.expects |= state.rules.on;
+        if state.rules.on {
+            frame.expect(state.rules.surface);
+        }
         let found = state.found.iter().flat_map(|(_, found)| &found.pieces);
         frame
             .coming

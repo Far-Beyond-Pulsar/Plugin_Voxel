@@ -660,6 +660,7 @@ fn tile_caves_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
                 let site = volume_site(job.face, owner.x, owner.y, li % 6u);
                 if site.used {
                     let reference = u32(volumes.head.z);
+                    terrain_still = true;
                     let c = generation_halo_column(t, job.face, site.x >> reference, site.y >> reference, reference, reference >= 1u, wg.x * 64u + li);
                     g = vec2<i32>(c.x, terrain_cave_gate(u32(c.y) & 0xffu, c.x));
                 }

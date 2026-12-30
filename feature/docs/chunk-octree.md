@@ -541,9 +541,14 @@ not evicted before it is gone.
    where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
-   show): a shown chunk; Solid, a hit where the ray enters; Empty, or outside an ancestor's content box,
-   air grown to the largest slab of the coarsest ancestor whose content the
-   point is outside of, so open air and dug halls cross in a few steps.
+   show): a shown chunk; Solid, a hit where the ray enters; Empty, or
+   outside an ancestor's content box, air grown to the largest slab of the
+   coarsest ancestor whose content the point is outside of, so open air and
+   dug halls cross in a few steps (`open_air`: an ancestor's content holds
+   its descendants', so that ancestor is found by halving the levels, 4 or 5
+   lookups on an Earth however high the ray is). To the walk, a chunk over or
+   under its occupied layers is air too: a ray over the ground crosses it with
+   the air above, not chunk by chunk.
    Under the ground (a drawn chunk over the eye's column reaches above
    it: a cave, a dig, an overhang) the first round walks from the eye
    itself (`DrawParams::cut.z`): in a large chamber the chunks around the

@@ -82,6 +82,7 @@ fog_plugin = { workspace = true }
 foliage_plugin = { workspace = true }
 gi_plugin = { workspace = true }
 lights_plugin = { workspace = true }
+loose_ground_plugin = { workspace = true }
 materials_plugin = { workspace = true }
 physics_plugin = { workspace = true }
 post_plugin = { workspace = true }
@@ -104,6 +105,7 @@ helio-feature-api = { workspace = true }
 helio-presets = { workspace = true }
 helio-voxel-data = { workspace = true }
 pulsar_scenedb = { workspace = true }
+pulsar_treads = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_reflection = { workspace = true, features = ["prims-gpui"] }
 serde_json = { workspace = true }

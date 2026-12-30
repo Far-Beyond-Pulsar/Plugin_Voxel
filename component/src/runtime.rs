@@ -67,6 +67,9 @@ pub struct WorldTarget {
     /// The shapes of its blocks: nothing of the ground follows from them, so
     /// a world takes others as it takes edits.
     pub shapes: BlockShapes,
+    /// How far the wind moved its dunes (m), in whole cells: its world takes
+    /// this as it takes edits.
+    pub dunes_moved: f64,
     pub edits: VoxelEditJournal,
 }
 
@@ -692,7 +695,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
             planet.apply_all(&brushes)?;
             // What new edits change is counted; edits that others' came
             // before were counted when they were new.
-            let new = undone == 0;
+            let new = undone == 0 && !brushes.is_empty();
             (
                 planet,
                 "changed",
@@ -706,6 +709,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
         ),
     };
     planet.set_shapes(target.shapes.clone());
+    planet.set_dunes_moved(target.dunes_moved);
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     if ms >= 20.0 {
         tracing::warn!("VOXEL_WORLD {how} in {ms:.1} ms ({} edits)", edits.len());
@@ -734,6 +738,13 @@ impl VoxelTerrainRuntime {
     }
 }
 
+/// `metres` in whole cells of `cell` metres: a world that shows no less is
+/// not built again for less.
+fn whole_cells(metres: f64, cell: f64) -> f64 {
+    let whole = (metres / cell).floor() * cell;
+    if whole.is_finite() { whole } else { 0.0 }
+}
+
 /// The world a terrain instance describes, or why it has none.
 pub fn entity_target(
     world: &World,
@@ -746,9 +757,10 @@ pub fn entity_target(
     let mut edits = component.edits.clone();
     edits.on_grid(grid_fingerprint(&source.recipe.grid()?));
     Ok(WorldTarget {
-        source,
         shapes: block_shapes(&component.block_shapes),
+        dunes_moved: whole_cells(component.dunes_moved, source.recipe.voxel_size_m),
         edits,
+        source,
     })
 }
 
@@ -1062,6 +1074,7 @@ pub fn wait_for_voxel_worlds(world: &mut World, timeout: Duration) -> bool {
 mod tests {
     use super::*;
     use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+    use helio_voxel_world::layers::TerrainLayers;
     use helio_voxel_world::{PlanetRecipe, TerrainSource};
 
     fn target(seed: u64) -> WorldTarget {
@@ -1077,6 +1090,7 @@ mod tests {
                 features: Default::default(),
             },
             shapes: BlockShapes::default(),
+            dunes_moved: 0.0,
             edits: VoxelEditJournal::default(),
         }
     }
@@ -1089,6 +1103,38 @@ mod tests {
             assert!(Instant::now() < deadline, "the build never landed");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Dunes that moved are the same world, changed; less than a cell is no
+    /// change.
+    #[test]
+    fn moved_dunes_change_the_world_and_keep_its_edits() {
+        let mut target = target(3);
+        target.source.recipe.terrain = TerrainLayers::desert().source(3);
+        target.edits.extend(
+            crate::author(),
+            vec![VoxelBrushEdit {
+                center: [0.0, 6_371_000.0, 0.0],
+                radius: 1.0,
+                shape: VoxelBrushShape::Sphere,
+                op: VoxelBrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            }],
+        );
+        let (still, _) = build(&target, None).unwrap();
+        target.dunes_moved = whole_cells(12.34, 0.1);
+        assert_eq!(target.dunes_moved, whole_cells(12.31, 0.1));
+        let started = Instant::now();
+        let (moved, counted) = build(&target, Some(&still)).unwrap();
+        eprintln!("moved in {:?}", started.elapsed());
+        assert!(counted.is_none(), "no edit is counted again");
+        assert!(moved.planet.drift() > 0 && still.planet.drift() == 0);
+        assert_eq!(moved.planet.edits().len(), 1);
+        assert_eq!(
+            moved.planet.recipe_fingerprint(),
+            still.planet.recipe_fingerprint()
+        );
     }
 
     /// A build that panics is a world that did not build: the terrain says

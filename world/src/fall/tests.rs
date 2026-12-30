@@ -2,7 +2,7 @@ use super::*;
 use crate::feature_recipe::FeatureRecipe;
 use crate::grid::Shape as World;
 use crate::layers::TerrainLayers;
-use crate::{BrushOp, BrushShape, Matter, PlanetRecipe};
+use crate::{BrushOp, BrushShape, Matter, PlanetRecipe, Surface};
 
 /// Flat ground of one-metre cells, solid under y = 0.
 fn flat() -> Planet {
@@ -129,7 +129,9 @@ fn a_tree_falls_when_its_trunk_is_cut() {
     .unwrap();
     let grid = *planet.grid();
     let mut felled = 0;
-    for t in 0..512 {
+    // Where trees stood last; elsewhere only if the preset's woods have moved.
+    let known = [19, 121, 155];
+    for t in known.into_iter().chain(0..512) {
         let a = f64::from(t) * 0.37;
         let way = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
         let foot = planet.surface_point_of(way * planet.outer_radius(), 0.0, Matter::Ground);
@@ -316,5 +318,86 @@ fn a_long_history_with_falls_is_the_same_baked_at_once() {
     assert_eq!(once.edits().hash(), planet.edits().hash());
     for level in 0..3 {
         assert_eq!(cells(&once, level), cells(&planet, level), "level {level}");
+    }
+}
+
+/// A piece of smooth ground falls as it was seen: rays meet the body where
+/// they met the ground, on flat land and on a planet, whose cells the body's
+/// are only nearly.
+#[test]
+fn a_smooth_piece_keeps_the_grounds_surface() {
+    let plane = PlanetRecipe {
+        shape: World::InfinitePlane,
+        voxel_size_m: 0.5,
+        surface: Surface::Smooth,
+        terrain: TerrainLayers::flat_at(0.0).source(3),
+        ..Default::default()
+    };
+    let round = PlanetRecipe {
+        voxel_size_m: 0.5,
+        surface: Surface::Smooth,
+        terrain: TerrainLayers::flat_at(0.0).source(3),
+        ..Default::default()
+    };
+    for (name, recipe, over) in [
+        ("plane", plane, DVec3::new(40.3, 500.0, -17.1)),
+        (
+            "planet",
+            round,
+            DVec3::new(0.3, 0.8, 0.52).normalize() * 7.0e6,
+        ),
+    ] {
+        let mut planet = Planet::new(recipe).unwrap();
+        let ground = planet.surface_point_of(over, 0.0, Matter::Ground);
+        let up = planet.grid().up(ground);
+        let side = up.any_orthonormal_vector();
+        // A lump over the ground, of two balls and with a bite.
+        let ball = |at: DVec3, radius: f64, op: BrushOp| Brush {
+            center: at.to_array(),
+            radius,
+            shape: BrushShape::Sphere,
+            op,
+            material: if op == BrushOp::Add { 5 } else { 0 },
+            height: 0.0,
+        };
+        let middle = ground + up * 14.0;
+        for brush in [
+            ball(middle, 4.0, BrushOp::Add),
+            ball(middle + side * 3.5, 3.0, BrushOp::Add),
+            ball(middle - side * 4.0, 2.0, BrushOp::Remove),
+        ] {
+            planet.apply(brush).unwrap();
+        }
+        let (cell, _) = planet.grid().locate(middle);
+        let piece = planet.loose_at(cell, MAX_LOOSE).expect(name);
+        let (body, place) = planet.loose_body(&piece);
+        assert!(body.is_smooth());
+        let (mut met, mut worst, mut all) = (0, 0.0f64, 0.0);
+        for n in 0..400 {
+            let f = |k: i32| {
+                f64::from(crate::noise::hash3(n, k, 1, 7)) / f64::from(u32::MAX) * 2.0 - 1.0
+            };
+            // From the sides and over it: under it is the ground.
+            let from = DVec3::new(f(0), f(1), f(2)).normalize_or(DVec3::X) * 12.0;
+            let from = middle + from + up * (2.0 * from.dot(up).min(0.0).abs());
+            let to = middle + DVec3::new(f(3), f(4), f(5)) * 3.0;
+            let way = (to - from).normalize();
+            let seen = planet.raycast(from, way, 12.0);
+            let to_body = |p: DVec3| place.to_local(p);
+            let dir = (to_body(from + way) - to_body(from)).normalize();
+            let felt = body.raycast(to_body(from), dir, 12.0);
+            if let (Some(seen), Some(felt)) = (seen, felt) {
+                let off = (seen.distance - felt.distance).abs() * felt.normal.dot(-dir);
+                (worst, all) = (worst.max(off), all + off);
+                assert_eq!(felt.material, 5, "{name}");
+                met += 1;
+            }
+        }
+        assert!(met > 200, "{name}: {met}");
+        // A blend straight across a cell is off a ball of radius r by up to
+        // cell^2 / 8 r: 16 mm on the bite. Where the balls meet at an edge,
+        // the planet's cells and the body's round it each their way.
+        let mean = all / f64::from(met);
+        assert!(mean < 0.016 && worst < 0.08, "{name}: {mean} m, {worst} m");
     }
 }

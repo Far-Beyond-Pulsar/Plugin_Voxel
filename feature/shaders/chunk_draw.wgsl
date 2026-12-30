@@ -223,13 +223,12 @@ fn key_hash(k: vec4<i32>) -> u32 {
 // The entry of key `k`, or NONE.
 fn find_entry(k: vec4<i32>) -> u32 {
     var i = key_hash(k) & params.table.x;
-    for (var probe = 0u; probe < 64u; probe++) {
-        let e = chunk_table[i * 2u];
-        if e.x == -1 { return NONE; }
-        if all(e == k) { return i; }
+    var e = chunk_table[i * 2u];
+    for (var probe = 1u; probe < 64u && e.x != -1 && any(e != k); probe++) {
         i = (i + 1u) & params.table.x;
+        e = chunk_table[i * 2u];
     }
-    return NONE;
+    return select(NONE, i, all(e == k));
 }
 
 // ---- 0. Cull ----
@@ -555,52 +554,6 @@ fn in_ground(slot: u32, o: vec3<f32>) -> bool {
     return !SMOOTH || smooth_depth(slot, c, o) >= 0.0;
 }
 
-// The outward normal (unnormalised, the volume's frame) for ground whose
-// distance grows by `g` along each cell axis (axes `f`): a covector, by
-// their inverse transposed. Zero where there is none.
-fn smooth_outward(g: vec3<f32>, f: CellAxes) -> vec3<f32> {
-    let n = -(g.x * f.i0 + g.y * f.i1 + g.z * f.i2);
-    let l = dot(n, n);
-    if !(l > 1e-12) { return vec3<f32>(0.0); }
-    return n * inverseSqrt(l);
-}
-
-// The ground's normal at point `o` in cell `c` of chunk `slot` (axes `f`):
-// of the surface itself (the blend's gradient, which turns at the cells'
-// sides), or `wide` as the difference of its distances half a cell to each
-// side, which does not. Of each axis' two points one is in the cell, the
-// other in the one beside it, else (no stored leaf there: the surface does
-// not reach it) read off the cell's own blend carried on. Zero where the
-// cell stores no surface.
-fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellAxes, wide: bool) -> vec3<f32> {
-    let index = stored_leaf(slot, c);
-    if index == NONE { return vec3<f32>(0.0); }
-    let own = smooth_cell(index, c);
-    let p = clamp(o - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0));
-    if !wide { return smooth_outward(smooth_gradient(own, p), f); }
-    var g = vec3<f32>(0.0);
-    for (var axis = 0u; axis < 3u; axis++) {
-        let side = select(-1.0, 1.0, p[axis] >= 0.5);
-        var near = p;
-        near[axis] -= 0.5 * side;
-        var far = p;
-        far[axis] += 0.5 * side;
-        var beside = c;
-        beside[axis] += i32(side);
-        var value = smooth_blend(own, far);
-        let owner = cell_owner(slot, key, beside);
-        if owner.x >= 0 {
-            let there = stored_leaf(u32(owner.x), owner.yzw);
-            if there != NONE {
-                far[axis] -= side;
-                value = smooth_blend(smooth_cell(there, owner.yzw), far);
-            }
-        }
-        g[axis] = side * (value - smooth_blend(own, near));
-    }
-    return smooth_outward(g, f);
-}
-
 // A hit cell's material from its leaf's (or mid's) two (`pair`: what a
 // walk's hit carries): the surface's with air above it, the subsurface's
 // under other cells. A ray entering by the top face (`from_above`) came
@@ -711,13 +664,18 @@ fn fade_dither(p: vec2<u32>) -> i32 {
 
 // What a ray meets at a cell: a drawn chunk (`slot`), or air to cross
 // (LOST: off the drawn cut; ROCK: a Solid node of material `rock`, a hit
-// where the ray enters), base cells [lo, hi) of its face, found at `level`.
+// where the ray enters), base cells [lo, hi) of its face, of `level`; `near`:
+// the level the cut is at there, where the search for the next place starts
+// (air grows far past it); `over`: the table entry of the node over it, where
+// the search came through it.
 struct Place {
     slot: u32,
     level: i32,
     lo: vec3<i32>,
     hi: vec3<i32>,
     rock: u32,
+    near: i32,
+    over: u32,
 }
 
 const LOST: i32 = 99;
@@ -747,7 +705,7 @@ fn unpack_corner(p: i32) -> vec3<i32> {
 // by reason in counting builds, `TraceCounts::lost_sites`).
 fn lost_at(site: u32) -> Place {
     LOST_SITE
-    return Place(NONE, LOST, vec3<i32>(0), vec3<i32>(0), 0u);
+    return Place(NONE, LOST, vec3<i32>(0), vec3<i32>(0), 0u, 0, NONE);
 }
 
 // The key of the node of `level` over base cell `cell` of `face`.
@@ -759,7 +717,42 @@ fn node_over(face: i32, level: i32, cell: vec3<i32>) -> vec4<i32> {
 fn chunk_place(slot: i32, level: i32, cell: vec3<i32>) -> Place {
     let span = vec3<u32>(u32(level) + 6u);
     let lo = (cell >> span) << span;
-    return Place(bitcast<u32>(slot), level, lo, lo + vec3<i32>(1 << span.x), 0u);
+    return Place(bitcast<u32>(slot), level, lo, lo + vec3<i32>(1 << span.x), 0u, level, NONE);
+}
+
+// The part of ancestor `level`'s box over `cell` its content box (`v`, its
+// table value) leaves empty on the side `cell` is of it, base cells [lo, hi);
+// nothing (lo = hi) where `cell` is in its content.
+struct Slab {
+    lo: vec3<i32>,
+    hi: vec3<i32>,
+}
+
+fn empty_slab(v: vec4<i32>, level: i32, cell: vec3<i32>) -> Slab {
+    let span = vec3<u32>(u32(level));
+    let clo = unpack_corner(v.z >> 8u);
+    let chi = unpack_corner(v.w);
+    let p = (cell >> span) & vec3<i32>(63);
+    var lo = vec3<i32>(0);
+    var hi = vec3<i32>(64);
+    if any(clo >= chi) {
+    } else if p.z >= chi.z {
+        lo.z = chi.z;
+    } else if p.z < clo.z {
+        hi.z = clo.z;
+    } else if p.x >= chi.x {
+        lo.x = chi.x;
+    } else if p.x < clo.x {
+        hi.x = clo.x;
+    } else if p.y >= chi.y {
+        lo.y = chi.y;
+    } else if p.y < clo.y {
+        hi.y = clo.y;
+    } else {
+        hi = lo;
+    }
+    let node = (cell >> (span + 6u)) << vec3<u32>(6u);
+    return Slab((node + lo) << span, (node + hi) << span);
 }
 
 // The place at base cell `cell` of `face`, for a pixel of dither `r`,
@@ -768,10 +761,8 @@ fn chunk_place(slot: i32, level: i32, cell: vec3<i32>) -> Place {
 // entry of the cut, then finer through ancestors and the coarse side of
 // switches this pixel does not show, coarser over their fine side), then
 // its chunk, rock, or air. A refined node without an entry for the child
-// there is air (an Empty node). Air grows to the largest slab of each
-// ancestor's box its content box leaves empty, up to the coarsest ancestor
-// whose content the cell is outside of.
-fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
+// there is air (an Empty node): its box, not grown (`open_air`).
+fn node_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
     let top = i32(params.cut.x);
     var level = start;
     var e = find_entry(node_over(face, level, cell));
@@ -787,6 +778,8 @@ fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
         e = find_entry(node_over(face, level, cell));
     }
     var empty = e == NONE;
+    // Climbed to: no node of the level under it is over this cell.
+    var bare = level > start;
     // An ancestor found climbing: a coarser node fading in over it may show
     // here (its finer side has no node over this point), when one over it
     // is drawn (else the search would climb every ancestor to the top for
@@ -800,12 +793,14 @@ fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
             if choice(state, r) == 1 {
                 level = over;
                 e = pe;
+                bare = false;
             }
             break;
         }
     }
     // Up past ancestors (over the hidden fine side of a switch), down
     // through them.
+    var over_air = NONE;
     var way = 0;
     for (var n = 0u; n < 32u && !empty; n++) {
         let state = chunk_table[e * 2u + 1u].y;
@@ -816,11 +811,16 @@ fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
             // Finer: a missing child is air.
             if level <= 0 || way > 0 { return lost_at(0u); }
             way = -1;
+            over_air = e;
         } else {
             if level >= top || way < 0 { return lost_at(1u); }
             way = 1;
         }
         level += way;
+        if way < 0 && bare {
+            empty = true;
+            break;
+        }
         e = find_entry(node_over(face, level, cell));
         if e == NONE {
             if way > 0 { return lost_at(2u); }
@@ -829,44 +829,49 @@ fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
     }
     if !empty {
         let v = chunk_table[e * 2u + 1u];
-        if entry_kind(v) == KIND_SOLID { return Place(NONE, ROCK, vec3<i32>(0), vec3<i32>(0), u32(v.w >> 24u) & 0xffu); }
+        if entry_kind(v) == KIND_SOLID { return Place(NONE, ROCK, vec3<i32>(0), vec3<i32>(0), u32(v.w >> 24u) & 0xffu, level, NONE); }
         if v.x >= 0 { return chunk_place(v.x, level, cell); }
+        over_air = NONE;
     }
-    // Air: the node's box, grown through its ancestors' empty slabs.
     var air = chunk_place(-1, level, cell);
-    while air.level < top {
-        let over = air.level + 1;
-        let node = node_over(face, over, cell);
-        let pe = find_entry(node);
-        if pe == NONE { break; }
-        let pv = chunk_table[pe * 2u + 1u];
-        let clo = unpack_corner(pv.z >> 8u);
-        let chi = unpack_corner(pv.w);
-        let p = (cell >> vec3<u32>(u32(over))) & vec3<i32>(63);
-        var slab_lo = vec3<i32>(0);
-        var slab_hi = vec3<i32>(64);
-        if any(clo >= chi) {
-        } else if p.z >= chi.z {
-            slab_lo.z = chi.z;
-        } else if p.z < clo.z {
-            slab_hi.z = clo.z;
-        } else if p.x >= chi.x {
-            slab_lo.x = chi.x;
-        } else if p.x < clo.x {
-            slab_hi.x = clo.x;
-        } else if p.y >= chi.y {
-            slab_lo.y = chi.y;
-        } else if p.y < clo.y {
-            slab_hi.y = clo.y;
-        } else {
-            // Inside its content: this level's box is the air.
-            break;
-        }
-        air.level = over;
-        air.lo = (node.yzw * 64 + slab_lo) << vec3<u32>(u32(over));
-        air.hi = (node.yzw * 64 + slab_hi) << vec3<u32>(u32(over));
-    }
+    air.over = over_air;
     return air;
+}
+
+// `air` (a box about base cell `cell` of `face` that nothing drawn is in)
+// grown to the largest slab of an ancestor's box its content box leaves
+// empty, of the coarsest ancestor whose content the cell is outside of. An
+// ancestor's content holds its descendants', so the ancestors the cell is
+// outside of are all those up to that one: after the first it is found by
+// halving the levels over the air.
+fn open_air(air: Place, face: i32, cell: vec3<i32>) -> Place {
+    var out = air;
+    // The finest level known to have the cell in its content.
+    var inside = i32(params.cut.x) + 1;
+    var at = air.level + 1;
+    var e = air.over;
+    while at < inside {
+        if e == NONE { e = find_entry(node_over(face, at, cell)); }
+        var slab = Slab(vec3<i32>(0), vec3<i32>(0));
+        if e != NONE { slab = empty_slab(chunk_table[e * 2u + 1u], at, cell); }
+        if slab.lo.x < slab.hi.x {
+            out.level = at;
+            out.lo = slab.lo;
+            out.hi = slab.hi;
+        } else {
+            inside = at;
+        }
+        e = NONE;
+        at = (out.level + inside + 1) >> 1u;
+    }
+    return out;
+}
+
+// `node_at`, air grown (`open_air`).
+fn place_at(face: i32, start: i32, cell: vec3<i32>, r: i32) -> Place {
+    let place = node_at(face, start, cell, r);
+    if place.slot != NONE || place.level == LOST || place.level == ROCK { return place; }
+    return open_air(place, face, cell);
 }
 
 // Where a walk ended: a hit (chunk, cell, the face it entered by and its
@@ -979,7 +984,7 @@ fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes:
             last = pack_place(vec3<i32>(0), side.axis, side.up);
         }
         WCOUNT(3)
-        let box = place_at(spot.face, level, spot.cell, r);
+        var box = node_at(spot.face, level, spot.cell, r);
         if box.level == LOST {
             WCOUNT(10)
             LOST_PIXEL
@@ -991,6 +996,21 @@ fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes:
             return WalkEnd(true, t, slot, vec3<i32>(vec3<u32>(last, last >> 6u, last >> 12u) & vec3<u32>(63u)), (last >> 18u) & 3u, (last >> 20u) & 1u, ROCK_PAIR | box.rock);
         }
         TRACE_PIXEL
+        level = box.near;
+        if box.slot != NONE {
+            slot = box.slot;
+            // Over or under a chunk's occupied layers is air as beside it is:
+            // crossed with the air about the chunk, not chunk by chunk.
+            let occupied = statics[slot].box;
+            let layers = vec2<i32>(vec2<f32>(floor(occupied.x), ceil(occupied.y))) << vec2<u32>(u32(level));
+            let z = spot.cell.z - box.lo.z;
+            if z < layers.x || z >= layers.y {
+                last = pack_place((spot.cell - box.lo) >> vec3<u32>(u32(level)), 2u, false);
+                box.slot = NONE;
+                if z < layers.x { box.hi.z = box.lo.z + layers.x; } else { box.lo.z += layers.y; }
+            }
+        }
+        if box.slot == NONE { box = open_air(box, spot.face, spot.cell); }
         let ray = grid_ray(spot.face, org, dir);
         // A coarse tile can reach past its face's edge: its columns there
         // are empty, and what lies across the edge is the next face's.
@@ -998,8 +1018,6 @@ fn walk(org: vec3<f32>, dir: vec3<f32>, t_start: f32, t_end: f32, r: i32, boxes:
         let out = grid_exit(ray, box.lo, hi, t);
         var at = spot.at;
         if box.slot != NONE {
-            slot = box.slot;
-            level = box.level;
             let base = vec3<f32>(ray.cell - box.lo);
             let scale = 1.0 / f32(1u << u32(level));
             let z = statics[slot].box.xy;
@@ -1426,26 +1444,6 @@ fn voxel_in_cell(cell: vec3<i32>, o: vec3<f32>) -> vec3<f32> {
     return clamp(o - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Material `m` on smooth ground of normal `shading`: its textures laid
-// along each cell axis the ground faces, blended by how much it does.
-fn draped_look(m: u32, at: LookPoint, np: NoiseParams, shading: vec3<f32>, c: CellAxes) -> Look {
-    let along = vec3<f32>(dot(normalize(c.m0), shading), dot(normalize(c.m1), shading), dot(normalize(c.m2), shading));
-    // Nothing of an axis past 60 degrees from it, where its textures stretch
-    // to twice their length.
-    var share = max(abs(along) - 0.5, vec3<f32>(0.0));
-    share *= share;
-    let first = smooth_axis(along).x;
-    var look = material_look(m, first, u32(along[first] > 0.0), at, np, shading, c);
-    if !look.textured { return look; }
-    var sum = share[first];
-    for (var axis = 0u; axis < 3u; axis++) {
-        if axis == first || share[axis] <= 0.02 * share[first] { continue; }
-        sum += share[axis];
-        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, np, shading, c), share[axis] / sum);
-    }
-    return look;
-}
-
 // The frame's surface (`//!use frame_surface`) of face `axis` (`sign` 1 its
 // positive side) of hit cell `cell` of chunk `slot`, of `material` (the
 // material shown there), at eye-relative `position` (volume frame) seen
@@ -1467,7 +1465,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let smooth_ground = 1.0 - under_refined(key, projected);
     let voxel_px = params.planet.y / max(pixel_m, 1e-6);
     let detail = surface_detail(slot, key, cell, axis, sign, local, pixel_m, projected, smooth_ground);
-    var base_mat = material_slot(material);
+    let base_mat = material_slot(material);
     // A footprint along the face over its width (the view's slant).
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
     let at = LookPoint(cell, u32(key_level(key.x)) & 31u, key.yzw * 64 + cell, voxel_in_cell(cell, local), local, position,
@@ -1475,20 +1473,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let np = voxel_noise_params(at, c);
     var look: Look;
     if SMOOTH {
-        var other = base_mat;
-        var share = 0.0;
-        let index = stored_leaf(slot, cell);
-        if index != NONE {
-            let mixed = smooth_look(index, cell, clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0)));
-            base_mat = material_slot(mixed.material);
-            other = material_slot(mixed.other);
-            share = mixed.share;
-        }
-        look = draped_look(base_mat, at, np, shading, c);
-        if share > 0.01 && other != base_mat {
-            let over = draped_look(other, at, np, shading, c);
-            look = look_mix(look, over, height_share(look.height, over.height, share));
-        }
+        look = smooth_ground_look(slot, base_mat, at, np, shading, c);
     } else {
         look = material_look(base_mat, axis, sign, at, np, shading, c);
     }

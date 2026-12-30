@@ -153,7 +153,7 @@ pub enum VoxelWorldShape {
     InfinitePlane,
 }
 
-/// What a voxel world's ground looks and collides like.
+/// What the ground of a voxel world, or its rocks, look and collide like.
 #[derive(
     Clone,
     Copy,
@@ -171,6 +171,15 @@ pub enum VoxelSurface {
     Blocks,
     /// Smooth ground: each voxel corner keeps its distance to the surface.
     Smooth,
+}
+
+impl From<VoxelSurface> for helio_voxel_world::Surface {
+    fn from(surface: VoxelSurface) -> Self {
+        match surface {
+            VoxelSurface::Blocks => Self::Blocks,
+            VoxelSurface::Smooth => Self::Smooth,
+        }
+    }
 }
 
 /// The air of a voxel world (`VoxelTerrainComponent::air`): the sky the
@@ -239,6 +248,9 @@ fn default_air_tint() -> [f32; 3] {
 fn yes() -> bool {
     true
 }
+fn default_dune_speed() -> f32 {
+    2.0
+}
 fn default_largest_piece() -> u32 {
     1 << 18
 }
@@ -276,6 +288,7 @@ fn default_plane_size() -> f64 {
 #[category("Environment", category_color = "#6F9FD1")]
 #[category("Materials", category_color = "#B07FD1")]
 #[category("Editing", category_color = "#D18F6F")]
+#[category("Dunes", category_color = "#C79A5B")]
 #[category("Falling", category_color = "#C79A5B")]
 pub struct VoxelTerrainComponent {
     /// Runtime-only events committed by world methods and drained after the
@@ -435,6 +448,23 @@ pub struct VoxelTerrainComponent {
     #[property(min = 0.0, max = 1.5, step = 0.05, category = "Materials")]
     pub step_softness: f32,
 
+    /// How far a storm (wind of 20 m/s) moves the dunes of its Dunes layer in
+    /// a minute, in metres, where somebody is among them; less wind moves them
+    /// far less, one against them back, and wet sand stays. 0: they lie still.
+    #[serde(default = "default_dune_speed")]
+    #[property(
+        min = 0.0,
+        max = 60.0,
+        step = 0.1,
+        category = "Dunes",
+        label = "Dune speed (m/min)"
+    )]
+    pub dune_speed: f32,
+    /// How far downwind the dunes came from where they first lay, in metres.
+    #[serde(default)]
+    #[property(category = "Dunes", label = "Dunes moved (m)")]
+    pub dunes_moved: f64,
+
     /// Whether it can be dug and built (the sculpt tool, block methods).
     #[property(category = "Editing")]
     pub editable: bool,
@@ -513,6 +543,8 @@ impl Default for VoxelTerrainComponent {
             falling: true,
             largest_piece: default_largest_piece(),
             most_pieces: default_most_pieces(),
+            dune_speed: default_dune_speed(),
+            dunes_moved: 0.0,
             piece_lifetime: 0.0,
             fallen: Vec::new(),
             source_revision: 0,
@@ -594,6 +626,8 @@ impl Clone for VoxelTerrainComponent {
             voxel_contrast: self.voxel_contrast,
             edge_darkening: self.edge_darkening,
             step_softness: self.step_softness,
+            dune_speed: self.dune_speed,
+            dunes_moved: self.dunes_moved,
             editable: self.editable,
             falling: self.falling,
             largest_piece: self.largest_piece,
@@ -653,6 +687,13 @@ pub enum VoxelLayerKind {
     /// shows from Region size squared of wet land drained; channels are
     /// Ratio times as wide as Earth's and at most Base deep.
     Rivers,
+    /// Dunes of loose sand or snow, Height tall and Scale apart, on the
+    /// gentle ground of regions of Region size covering Coverage. Smaller
+    /// ones, an eighth as long and Persistence times as tall, ride on them
+    /// (Octaves sizes). Slip faces are as steep as Ratio, the wind blows
+    /// towards Ratio 2 of a turn from east by north, and none form where the
+    /// climate's moisture is above Ratio 3.
+    Dunes,
 }
 
 /// Where a terrain layer applies.
@@ -701,8 +742,8 @@ pub enum VoxelMaterialStyle {
     Rules,
 }
 
-/// Where a material rule holds on river beds
-/// (`helio_voxel_world::layers::RiverBed`).
+/// Where a material rule holds: on river beds, on dunes
+/// (`helio_voxel_world::layers::Presence`).
 #[derive(
     Clone,
     Copy,
@@ -714,12 +755,12 @@ pub enum VoxelMaterialStyle {
     serde::Deserialize,
     pulsar_reflection::Reflectable,
 )]
-pub enum VoxelRiverBed {
+pub enum VoxelPresence {
     #[default]
     Any,
-    /// Only in rivers' channels.
+    /// Only there.
     Only,
-    /// Never in them.
+    /// Never there.
     Never,
 }
 
@@ -757,7 +798,10 @@ pub struct VoxelMaterialRule {
     pub max_temperature_c: f64,
     /// Where river beds count.
     #[property(label = "River beds")]
-    pub river_bed: VoxelRiverBed,
+    pub river_bed: VoxelPresence,
+    /// Where the sand of a Dunes layer counts.
+    #[property(label = "Dunes")]
+    pub dunes: VoxelPresence,
     /// Erosion, -1 (gully floors) to 1 (the ribs between gullies).
     #[property(min = -1.0, max = 1.0, step = 0.05)]
     pub min_erosion: f64,
@@ -792,7 +836,8 @@ impl Default for VoxelMaterialRule {
             max_moisture: 1.0,
             min_temperature_c: -1.0e3,
             max_temperature_c: 1.0e3,
-            river_bed: VoxelRiverBed::Any,
+            river_bed: VoxelPresence::Any,
+            dunes: VoxelPresence::Any,
             min_erosion: -1.0,
             max_erosion: 1.0,
             patch_km: 0.0,
@@ -1410,7 +1455,7 @@ impl VoxelVolumes {
 #[engine_class(no_register, clone, debug, serialize, deserialize)]
 #[serde(default)]
 pub struct VoxelTerrainStack {
-    /// Applied in order; at most eight enabled.
+    /// Applied in order; at most eight enabled, and eight more before its rivers.
     #[property]
     pub layers: Vec<VoxelTerrainLayer>,
     /// Caves and cliff shapes (docs/volumes.md).

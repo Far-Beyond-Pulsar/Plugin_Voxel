@@ -11,6 +11,7 @@
 //! and GPU agree to the bit. Additive octaves finer than a column footprint
 //! are omitted: coarse levels are band-limited point samples of the same
 //! field rather than an independent smooth replacement.
+use crate::dunes;
 use crate::grid::Grid;
 use crate::noise::{
     fade, hash3, lerp, mul16, mul_fine, mul_shr, mul_shr_signed, noise, noise_fine,
@@ -75,6 +76,9 @@ pub const EROSION: u32 = 8;
 pub const CRATER: u32 = 9;
 /// Basin mask (fine noise, unwarped).
 pub const BASIN: u32 = 10;
+/// One size of dunes ([`dunes::octave`]); its slip face's share of a wave
+/// (Q16) is the seed's low 16 bits.
+pub const DUNE: u32 = 11;
 
 /// One octave: lattice shift, amplitude (height units; Q16 weight for the
 /// masks) and seed, and `kind | layer << 8`.
@@ -110,6 +114,7 @@ impl Octave {
 /// | plateau | height (height units, whole layers) | |
 /// | cliffs (riser share in 1/1024 in kind bits 16..) | step (height units, whole layers) | mask threshold (Q24) |
 /// | rivers | | |
+/// | dunes (wind's heading in Q16 turns in kind bits 16..) | region mask bias (Q16) | moisture its dunes stop at (Q16) |
 ///
 /// A Rivers layer comes first: the ground it wears (`relief::Relief`) stands
 /// for the layers before it, which only the planet maps' bake evaluates.
@@ -135,6 +140,7 @@ impl StackLayer {
     pub const PLATEAU: u32 = 9;
     pub const CLIFFS: u32 = 10;
     pub const RIVERS: u32 = 11;
+    pub const DUNES: u32 = 12;
 
     /// The kind without its parameter bits.
     pub fn base_kind(&self) -> u32 {
@@ -179,7 +185,7 @@ pub struct PackedRule {
     /// none) and parity.
     pub surface_bands: [i32; 4],
     /// temperature range (1/128 °C at the cell), river beds (0 any, 1 only
-    /// on them, 2 never), pad.
+    /// on them, 2 never), dunes (the same).
     pub climate: [i32; 4],
 }
 
@@ -190,7 +196,8 @@ pub struct LandformConstants {
     /// octave count (warp slots included), layer thickness (mm), soil
     /// depth (cells), seed.
     pub header: [i32; 4],
-    /// pad, continents layer + 1 (0: none, all land), pad, low-basin height
+    /// the planet's pole ([`dunes::pack_pole`]), continents layer + 1 (0:
+    /// none, all land), pad, low-basin height
     /// (mm).
     pub levels: [i32; 4],
     /// ridge display layer + 1 (0: none), steep slope (cells/cell), ridge
@@ -201,9 +208,10 @@ pub struct LandformConstants {
     /// layer count, sum of the erosion amplitudes (height units), domain
     /// radius (0 on planes), warp octaves (0 or 6).
     pub stack: [i32; 4],
-    /// Rules style: rule count, fallback material; the coarsest erosion
-    /// octave's shift (-1: none: erosion is resolved up to its level less
-    /// `RESOLVED_SHIFT`), pad.
+    /// Rules style: rule count, fallback material; the coarsest erosion or
+    /// dune octave's shift (-1: none: the slopes that steer them are kept up
+    /// to its level less `RESOLVED_SHIFT`), how far the wind has carried the
+    /// dunes (Q16 waves of the largest).
     pub materials: [i32; 4],
     /// The planet maps' header (`planet_maps::MAP_HEADER`): climate and
     /// river lookups, uniform climate without maps.
@@ -326,7 +334,9 @@ impl LandformConstants {
                     CONTINENT => lipschitz += continent * G * per,
                     REGION => lipschitz += 3.0 * magnitude[o.layer()] * G * per,
                     BASIN => unwarped += 4.0 * effect[o.layer()] * G * per,
-                    _ if !resolved(o, effective) => dropped += relief,
+                    _ if !resolved(o, effective) || (o.class() == DUNE && !waves(o, effective)) => {
+                        dropped += relief
+                    }
                     RIDGE => lipschitz += 2.0 * a * G * per,
                     HILLS => lipschitz += a * G * per,
                     // Gullies: the phase turns 2 pi STRIPES per lattice
@@ -334,6 +344,13 @@ impl LandformConstants {
                     EROSION => unwarped += a * 19.0 * per,
                     // Bowl slope 2 (depth + rim) per radius, radius >= 0.165 cells.
                     CRATER => unwarped += relief * 13.0 * per,
+                    // A slip face falls the dune's height in its share of a
+                    // wave; where crests end or bend it is up to three times
+                    // as steep.
+                    DUNE => {
+                        unwarped += 3.0 * a * f64::from(dunes::WAVES) * per * 65_536.0
+                            / f64::from((o.seed & 0xffff).max(1))
+                    }
                     _ => unwarped += a * G * per,
                 }
             }
@@ -406,7 +423,24 @@ pub const RESOLVED_SHIFT: u32 = 5;
 /// (`level` counts reference cells); masks are always evaluated.
 #[inline]
 fn resolved(o: &Octave, level: u32) -> bool {
-    matches!(o.class(), CONTINENT | REGION | BASIN) || o.shift >= level + RESOLVED_SHIFT
+    matches!(o.class(), CONTINENT | REGION | BASIN | DUNE) || o.shift >= level + RESOLVED_SHIFT
+}
+
+/// Whether `level` shows the waves of dune octave `o`: coarser levels run it
+/// for where its sand lies.
+#[inline]
+fn waves(o: &Octave, level: u32) -> bool {
+    o.shift >= level + dunes::RESOLVED_SHIFT
+}
+
+/// Whether what `o` adds to is ground that erosion steers by: only then does
+/// anything read its gradient.
+#[inline]
+fn steers(k: &LandformConstants, o: &Octave) -> bool {
+    matches!(
+        k.layers[o.layer()].kind,
+        StackLayer::CONTINENTS | StackLayer::MOUNTAINS
+    )
 }
 
 /// Largest relief (height units) of the octaves `level` omits: what finer
@@ -415,7 +449,7 @@ fn resolved(o: &Octave, level: u32) -> bool {
 pub fn unresolved_relief(k: &LandformConstants, level: u32) -> f64 {
     k.table()
         .iter()
-        .filter(|o| !resolved(o, level))
+        .filter(|o| !resolved(o, level) || (o.class() == DUNE && !waves(o, level)))
         .map(|o| {
             let a = f64::from(o.amplitude).abs();
             match o.class() {
@@ -470,6 +504,42 @@ fn soft_inside(x: i32, lo: i32, hi: i32) -> i32 {
         .min(((hi - x) * 8).clamp(0, FINE_ONE))
 }
 
+/// Across the slope of `g` at the vertical `up` (Q30, zero on level ground),
+/// and the slope in `g`'s units.
+#[inline]
+fn level_slope(g: IVec3, up: IVec3) -> (IVec3, i32) {
+    // Horizontal: t = up x g, |t| the horizontal slope.
+    let t = IVec3::new(
+        mul_shr_signed(up.y, g.z, 30) - mul_shr_signed(up.z, g.y, 30),
+        mul_shr_signed(up.z, g.x, 30) - mul_shr_signed(up.x, g.z, 30),
+        mul_shr_signed(up.x, g.y, 30) - mul_shr_signed(up.y, g.x, 30),
+    );
+    let tn = unit_q30(t);
+    let slope = mul_shr_signed(t.x, tn.x, 30)
+        + mul_shr_signed(t.y, tn.y, 30)
+        + mul_shr_signed(t.z, tn.z, 30);
+    (tn, slope)
+}
+
+/// How far `v` lies into its cell of a lattice of `2^s` units (Q16).
+#[inline]
+pub(crate) fn lattice_q16(v: i32, s: u32) -> i32 {
+    let f = v & ((1i32 << s) - 1);
+    if s >= 16 {
+        f >> (s - 16)
+    } else {
+        f << (16 - s)
+    }
+}
+
+/// The values of a cell's eight corners at the weights `w` (Q16).
+#[inline]
+pub(crate) fn trilerp(v: [i32; 8], w: [i32; 3]) -> i32 {
+    let y0 = lerp(lerp(v[0], v[1], w[0]), lerp(v[2], v[3], w[0]), w[1]);
+    let y1 = lerp(lerp(v[4], v[5], w[0]), lerp(v[6], v[7], w[0]), w[1]);
+    lerp(y0, y1, w[2])
+}
+
 /// One erosion octave at `p`: gully stripes along the downhill direction of
 /// `g` (height units per span w.r.t. `p`), blended over the octave's 3D
 /// lattice with a random phase per corner, and their gradient (which steers
@@ -481,31 +551,16 @@ fn soft_inside(x: i32, lo: i32, hi: i32) -> i32 {
 /// centimetres between neighbouring columns.
 /// `saturation` is the slope (height units per span) of full depth.
 fn erosion_octave(saturation: i32, o: &Octave, p: IVec3, g: IVec3, up: IVec3) -> (i32, IVec3) {
-    // Across the slope, horizontal: t = up x g, |t| the horizontal slope.
-    let t = IVec3::new(
-        mul_shr_signed(up.y, g.z, 30) - mul_shr_signed(up.z, g.y, 30),
-        mul_shr_signed(up.z, g.x, 30) - mul_shr_signed(up.x, g.z, 30),
-        mul_shr_signed(up.x, g.y, 30) - mul_shr_signed(up.y, g.x, 30),
-    );
-    let tn = unit_q30(t);
+    let (tn, slope) = level_slope(g, up);
     if tn == IVec3::ZERO {
         return (0, IVec3::ZERO);
     }
-    let slope = (mul_shr_signed(t.x, tn.x, 30)
-        + mul_shr_signed(t.y, tn.y, 30)
-        + mul_shr_signed(t.z, tn.z, 30)) as u32;
+    let slope = slope as u32;
     let saturation = saturation.max(1) as u32;
     let strength = (((slope.min(saturation) >> 5) << 16) / (saturation >> 5).max(1)) as i32;
     let s = o.shift;
     let c = IVec3::new(p.x >> s, p.y >> s, p.z >> s);
-    let mask = (1i32 << s) - 1;
-    let f = [p.x, p.y, p.z].map(|v| {
-        if s >= 16 {
-            (v & mask) >> (s - 16)
-        } else {
-            (v & mask) << (16 - s)
-        }
-    });
+    let f = [p.x, p.y, p.z].map(|v| lattice_q16(v, s));
     let w = f.map(fade);
     // Offset along tn, in Q16 lattice spacings: from the cell's first corner,
     // less one step of tn (Q16) for each axis a corner is past it.
@@ -530,16 +585,11 @@ fn erosion_octave(saturation: i32, o: &Octave, p: IVec3, g: IVec3, up: IVec3) ->
         cos[index] = mul16(sin_turns((phase >> 1) + 16_384).abs(), 102_944) - ONE;
         sin[index] = sin_turns(phase);
     }
-    let tri = |v: [i32; 8]| {
-        let y0 = lerp(lerp(v[0], v[1], w[0]), lerp(v[2], v[3], w[0]), w[1]);
-        let y1 = lerp(lerp(v[4], v[5], w[0]), lerp(v[6], v[7], w[0]), w[1]);
-        lerp(y0, y1, w[2])
-    };
-    let value = scale(mul16(tri(cos), strength), o.amplitude);
+    let value = scale(mul16(trilerp(cos, w), strength), o.amplitude);
     // The steering derivative is the smooth cos(phase) one, so finer octaves
     // see no direction flip at valley floors: -A s sin(phase) 2 pi STRIPES /
     // lattice along tn (2 pi STRIPES = 3217 / 256).
-    let m = scale(mul16(tri(sin), strength), o.amplitude);
+    let m = scale(mul16(trilerp(sin, w), strength), o.amplitude);
     let magnitude = per_span(-((m * 3_217) >> 8), s);
     (
         value,
@@ -801,7 +851,8 @@ pub fn height(k: &LandformConstants, maps: Option<MapView>, p: IVec3, level: u32
 /// Surface word of a column (`terrain_column_nodes(..).y`), by material style.
 /// Earthlike and rules: the erosion term as a signed byte of the erosion
 /// amplitude sum (negative: gully floors, positive: the ribs between
-/// them), [`RIVER_BED`] in a river's channel, [`ALLUVIUM`] on the planet
+/// them), [`RIVER_BED`] in a river's channel, [`DUNE_SAND`] where dunes
+/// cover the ground, [`ALLUVIUM`] on the planet
 /// maps' sediment. Lunar: the freshest ejecta
 /// (bits 0..6) and the basin flag (bit 7).
 pub fn surface(k: &LandformConstants, maps: Option<MapView>, p: IVec3, level: u32) -> u32 {
@@ -815,6 +866,9 @@ pub const RIVER_BED: u32 = 0x80;
 /// erosion at least [`ALLUVIUM_DEPTH`]).
 pub const ALLUVIUM: u32 = 0x81;
 pub const ALLUVIUM_DEPTH: i32 = 1_000;
+/// The surface word of a column under a dune's sand (at least
+/// [`dunes::COVERED`]); erosion bytes stop at 126.
+pub const DUNE_SAND: u32 = 0x7f;
 
 /// Two-rate evaluation (`docs/two-rate-field.md`): octaves at least this
 /// many shifts above a column's level (wavelengths of 256 node spacings
@@ -832,10 +886,10 @@ pub const MACRO_RIDGES: usize = 10;
 
 /// Whether `o` (resolved at `level`) is a macro octave. Erosion and craters
 /// never are: gully floors and crater rims are kinks interpolation would
-/// blunt. Ridges are, by their noise (their crests are made per column).
+/// blunt, as are the crests of dunes. Ridges are, by their noise (their crests are made per column).
 #[inline]
 fn macro_class(o: &Octave, level: u32) -> bool {
-    o.shift >= level + MACRO_GAP && !matches!(o.class(), EROSION | CRATER)
+    o.shift >= level + MACRO_GAP && !matches!(o.class(), EROSION | CRATER | DUNE)
 }
 
 /// What a node carries: the macro octaves' sums per layer (smooth), each
@@ -1069,7 +1123,7 @@ fn macro_node(k: &LandformConstants, node: IVec3, level: u32, erosion: bool) -> 
         let l = o.layer();
         match o.class() {
             CONTINENT | REGION => {
-                let (n, d) = if erosion {
+                let (n, d) = if erosion && steers(k, o) {
                     noise_fine_grad(q, o.shift, o.seed)
                 } else {
                     (noise_fine(q, o.shift, o.seed), IVec3::ZERO)
@@ -1245,13 +1299,32 @@ pub(crate) struct SingleRate {
 
 impl SingleRate {
     pub(crate) fn new(k: &LandformConstants, level: u32) -> Self {
-        Self {
-            ops: level_ops(k, level, false),
-            level,
+        let mut ops = level_ops(k, level, false);
+        let octave = |op: &u16| &k.octaves[usize::from(op & OP_INDEX)];
+        // Sand changes a height by its waves and by the fine shapes that it
+        // covers. A level that shows neither need not know where it lies.
+        let shows = |o: &Octave| match o.class() {
+            DUNE => waves(o, level),
+            CONTINENT | REGION | RIDGE | HILLS | CRATER | BASIN => false,
+            _ => true,
+        };
+        if !ops.iter().any(|op| shows(octave(op))) {
+            ops.retain(|op| k.layers[octave(op).layer()].base_kind() != StackLayer::DUNES);
         }
+        Self { ops, level }
     }
     pub(crate) fn height(&self, k: &LandformConstants, p: IVec3) -> i32 {
         parts(k, None, p, self.level, None, self.ops.iter().copied()).0
+    }
+}
+
+/// The vertical at `p` (Q30), and whether it is a plane's.
+#[inline]
+fn vertical(k: &LandformConstants, p: IVec3) -> (IVec3, bool) {
+    if k.shape[3] != 0 {
+        (IVec3::new(0, Q30 as i32, 0), true)
+    } else {
+        (unit_q30(p), false)
     }
 }
 
@@ -1300,11 +1373,7 @@ fn parts(
         };
         IVec3::new(column(0), column(1), column(2))
     };
-    let up = if k.shape[3] != 0 {
-        IVec3::new(0, Q30 as i32, 0)
-    } else {
-        unit_q30(p)
-    };
+    let (up, plane) = vertical(k, p);
     // The macro octaves' sums come first; their ridges join the chains in
     // table order below.
     let mut s = Accumulators {
@@ -1331,6 +1400,12 @@ fn parts(
     // Steering reads only continents and mountains (`OP_STEER` ops change
     // them): the erosion octaves between share one.
     let mut steer = None;
+    // How much sand lies about ([`dune_supply`]), the wind, and the sand of
+    // the dunes so far: its depth (mm), and how much of it smaller dunes may
+    // ride on (Q16).
+    let mut dune = None;
+    let mut sand = 0i32;
+    let mut ridden = ONE;
     for op in ops {
         if op & OP_DISPLAY_ONLY != 0 {
             continue;
@@ -1343,7 +1418,7 @@ fn parts(
         if o.class() == RIDGE
             && op & OP_REGION_DONE != 0
             && k.layers[l].kind == StackLayer::MOUNTAINS
-            && (s.region[l].wrapping_sub(k.layers[l].a << 8)).wrapping_mul(3) <= 0
+            && region_weight(s.region[l], k.layers[l].a) == 0
         {
             continue;
         }
@@ -1354,7 +1429,7 @@ fn parts(
         }
         match o.class() {
             CONTINENT | REGION => {
-                let (n, d) = if erosion {
+                let (n, d) = if erosion && steers(k, o) {
                     noise_fine_grad(q, o.shift, o.seed)
                 } else {
                     (noise_fine(q, o.shift, o.seed), IVec3::ZERO)
@@ -1385,6 +1460,15 @@ fn parts(
                 let g =
                     *steer.get_or_insert_with(|| unwarp(steering(k, &s)) + worn_slope) + deroded;
                 let (e, de) = erosion_octave(k.layers[l].a, o, p, g, up);
+                let bare = dunes::bare(sand);
+                let (e, de) = (
+                    mul_shr_signed(e, bare, 16),
+                    IVec3::new(
+                        mul_shr_signed(de.x, bare, 16),
+                        mul_shr_signed(de.y, bare, 16),
+                        mul_shr_signed(de.z, bare, 16),
+                    ),
+                );
                 s.value[l] = s.value[l].wrapping_add(e);
                 eroded = eroded.wrapping_add(e);
                 deroded += de;
@@ -1394,9 +1478,54 @@ fn parts(
                 s.value[l] = s.value[l].wrapping_add(h);
                 ejecta = ejecta.max(e);
             }
+            DUNE => {
+                let layer = &k.layers[l];
+                let (supply, wind) = *dune.get_or_insert_with(|| {
+                    let mut supply = region_weight(s.region[l], layer.a) >> 8;
+                    if supply > 0 && erosion {
+                        let g = *steer.get_or_insert_with(|| unwarp(steering(k, &s)) + worn_slope);
+                        supply = mul16(supply, dunes::on_slope(level_slope(g, up).1));
+                    }
+                    if supply > 0 && layer.b < ONE {
+                        let wet = maps.map_or(k.maps[2][2], |m| planet_maps::climate(m, p, 0).1);
+                        supply = mul16(supply, dunes::on_moisture(wet, layer.b));
+                    }
+                    // Most columns have no sand, and need no wind.
+                    if supply == 0 {
+                        return (0, (IVec3::ZERO, IVec3::ZERO));
+                    }
+                    let heading = (layer.kind >> 16) as i32;
+                    (supply, dunes::wind(plane, k.levels[0], heading, up))
+                });
+                if supply == 0 {
+                    continue;
+                }
+                let mean = mul16(supply, dunes::MEAN);
+                // A level that shows no waves is sand where most of it is.
+                let carry = k.materials[3];
+                let shown = carry >= 0 && waves(o, level) && wind.0 != IVec3::ZERO;
+                let high = if shown {
+                    dunes::octave(
+                        o.shift,
+                        o.seed,
+                        p,
+                        wind,
+                        supply,
+                        dunes::carried(carry, o.shift, level),
+                    )
+                } else {
+                    mean
+                };
+                if shown || supply >= ONE / 5 * 2 {
+                    sand += scale(mul16(high, ridden), o.amplitude);
+                }
+                s.value[l] += scale(mul16(high - mean, ridden), o.amplitude);
+                ridden = (high * 4).min(ONE);
+            }
             BASIN => s.value[l] = s.value[l].wrapping_add(noise_fine(p, o.shift, o.seed)),
             _ => {
-                s.value[l] = s.value[l].wrapping_add(scale(noise(p, o.shift, o.seed), o.amplitude))
+                let n = mul16(noise(p, o.shift, o.seed), dunes::bare(sand));
+                s.value[l] = s.value[l].wrapping_add(scale(n, o.amplitude))
             }
         }
     }
@@ -1442,6 +1571,12 @@ fn parts(
             StackLayer::PLATEAU => layer.a,
             StackLayer::ROUGHNESS | StackLayer::EROSION => mul_shr_signed(s.value[l], calm, 16),
             StackLayer::HILLS | StackLayer::CRATERS => s.value[l],
+            _ if layer.base_kind() == StackLayer::DUNES => {
+                sand = masked(layer.mask, mul_shr_signed(sand, calm, 16), land, wet);
+                let x = mul_shr_signed(s.value[l], calm, 16);
+                h = h.wrapping_add(masked(layer.mask, x, land, wet));
+                continue;
+            }
             _ if layer.base_kind() == StackLayer::CLIFFS => {
                 // Escarpments: inside their regions, terraces of what lies
                 // below them in the stack.
@@ -1463,6 +1598,7 @@ fn parts(
     }
     let surface = match k.style[0] {
         STYLE_EARTHLIKE | STYLE_RULES if river_bed => RIVER_BED,
+        STYLE_EARTHLIKE | STYLE_RULES if sand >= dunes::COVERED => DUNE_SAND,
         STYLE_EARTHLIKE | STYLE_RULES if alluvium => ALLUVIUM,
         STYLE_EARTHLIKE | STYLE_RULES => {
             ((eroded * 126 / k.stack[1].max(1)).clamp(-126, 126) as u32) & 0xff
@@ -1567,6 +1703,7 @@ fn earthlike_material(
         };
     }
     let alluvium = surface == ALLUVIUM;
+    let dune = surface == DUNE_SAND;
     // Cells mingle over a hundred metres where one cover gives way to
     // another.
     let mingle = ((h >> 8 & 0xff) as i32 - 128) * (FINE_ONE / 8_192);
@@ -1594,11 +1731,14 @@ fn earthlike_material(
     if top_height > snowline && depth < dirt && slope + outcrop / 8192 < 6 {
         return SNOW;
     }
+    if dune && depth < dirt * 4 {
+        return SAND;
+    }
     // Rock shows through the soil in the outcrop patches, which grow up the
     // alpine band below the snowline and with the slope (sooner where little
     // grows), and on the ribs between gullies; sediment fills their floors
     // and the valleys'.
-    let gully = if alluvium {
+    let gully = if alluvium || dune {
         0
     } else {
         i32::from(surface as u8 as i8)
@@ -1724,8 +1864,9 @@ fn rules_material(
     layer: i32,
 ) -> u32 {
     let river = surface == RIVER_BED;
-    // Sediment is no gully.
-    let erosion = if surface == ALLUVIUM {
+    let dune = surface == DUNE_SAND;
+    // Sediment is no gully, and neither is a dune.
+    let erosion = if surface == ALLUVIUM || dune {
         0
     } else {
         i32::from(surface as u8 as i8).max(-126)
@@ -1744,6 +1885,8 @@ fn rules_material(
             || !within(temperature, r.climate[0], r.climate[1])
             || (r.climate[2] == 1 && !river)
             || (r.climate[2] == 2 && river)
+            || (r.climate[3] == 1 && !dune)
+            || (r.climate[3] == 2 && dune)
         {
             continue;
         }
@@ -1832,6 +1975,7 @@ pub fn lunar_appearance() -> TerrainAppearance {
 }
 
 /// A compiled terrain stack on one grid, with its planet maps.
+#[derive(Clone)]
 pub struct LandformField {
     grid: Grid,
     constants: LandformConstants,
@@ -1901,6 +2045,12 @@ impl LandformField {
             relief,
         }
     }
+    /// The dunes' layer and their octaves, largest first.
+    fn dunes(&self) -> Option<(usize, &Octave)> {
+        let table = self.constants.table();
+        let largest = table.iter().filter(|o| o.class() == DUNE);
+        largest.max_by_key(|o| o.shift).map(|o| (o.layer(), o))
+    }
     pub fn constants(&self) -> &LandformConstants {
         &self.constants
     }
@@ -1932,6 +2082,15 @@ impl TerrainField for LandformField {
             column,
         )
         .0
+    }
+    fn on_map(&self, column: Column) -> (i32, u32) {
+        let mut header = self.constants.maps;
+        header[0][2] += crate::relief::MAP_FINER;
+        let maps = MapView {
+            header: &header,
+            ..self.map_view()
+        };
+        column_parts(&self.constants, Some(maps), &self.plan, &self.grid, column)
     }
     fn is_made(&self, column: Column) -> bool {
         self.relief.as_ref().is_none_or(|relief| {
@@ -1975,6 +2134,64 @@ impl TerrainField for LandformField {
         )
         .1
     }
+    fn still(&self, column: Column) -> (i32, u32) {
+        let mut still = self.constants;
+        still.materials[3] = dunes::LEVEL_SAND;
+        let maps = Some(self.map_view());
+        column_parts(&still, maps, &self.plan, &self.grid, column)
+    }
+    fn cave_gate(&self, surface: u32, _height: i32) -> i32 {
+        if surface == DUNE_SAND {
+            0
+        } else {
+            256
+        }
+    }
+    fn carry(&self) -> i32 {
+        self.constants.materials[3]
+    }
+    fn carry_at(&self) -> Option<u64> {
+        let word = std::mem::offset_of!(LandformConstants, materials) + 3 * size_of::<i32>();
+        self.dunes().map(|_| word as u64)
+    }
+    fn dune_wave(&self) -> f64 {
+        self.dunes().map_or(0.0, |(_, o)| {
+            crate::grid::DOMAIN_UNIT * f64::from(1u32 << o.shift) / f64::from(dunes::WAVES)
+        })
+    }
+    fn dune_wind(&self, p: IVec3) -> glam::DVec3 {
+        let Some((l, _)) = self.dunes() else {
+            return glam::DVec3::ZERO;
+        };
+        let k = &self.constants;
+        let heading = (k.layers[l].kind >> 16) as i32;
+        let (up, plane) = vertical(k, p);
+        let (wind, _) = dunes::wind(plane, k.levels[0], heading, up);
+        wind.as_dvec3() / f64::from(Q30)
+    }
+    fn has_dunes(&self, p: IVec3) -> bool {
+        let Some((l, _)) = self.dunes() else {
+            return false;
+        };
+        let k = &self.constants;
+        let mut q = p;
+        for o in warps(k) {
+            let axis = ((o.kind - WARP) as usize).min(2);
+            q[axis] = q[axis].wrapping_add(warp_octave(o, p, false).0);
+        }
+        let regions = k.table().iter();
+        let regions = regions.filter(|o| o.class() == REGION && o.layer() == l);
+        let region = regions.fold(0i32, |sum, o| {
+            sum.wrapping_add(mul_fine(noise_fine(q, o.shift, o.seed), o.amplitude << 8))
+        });
+        region_weight(region, k.layers[l].a) > 0
+    }
+    fn carried(&self, drift: u32) -> Option<Arc<dyn TerrainField>> {
+        let (_, largest) = self.dunes()?;
+        let mut field = self.clone();
+        field.constants.materials[3] = dunes::carry(drift, largest.shift);
+        Some(Arc::new(field))
+    }
     fn climate(&self, p: IVec3, height: i32) -> (i32, i32) {
         planet_maps::climate(self.map_view(), p, height)
     }
@@ -2012,6 +2229,7 @@ impl TerrainField for LandformField {
             key: Cow::Borrowed(DISPLAY_PROGRAM),
             wgsl: Cow::Borrowed(concat!(
                 include_str!("../shaders/landform.wgsl"),
+                include_str!("../shaders/dunes.wgsl"),
                 include_str!("../shaders/planet_maps.wgsl"),
                 include_str!("../shaders/relief.wgsl")
             )),

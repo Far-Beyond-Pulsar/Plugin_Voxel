@@ -79,6 +79,8 @@ fn the_inspector_shows_the_whole_world_description() {
             "voxel_contrast",
             "edge_darkening",
             "step_softness",
+            "dune_speed",
+            "dunes_moved",
             "editable",
             "falling",
             "largest_piece",

@@ -39,6 +39,7 @@ pub mod asteroids;
 pub mod bodies;
 pub mod component;
 mod component_runtime;
+pub mod dunes;
 pub mod edit_files;
 pub mod falling;
 pub mod features;

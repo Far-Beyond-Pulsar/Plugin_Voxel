@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::f64::consts::TAU;
 
 use glam::{DQuat, DVec3, IVec3};
+use helio_voxel_world::Surface;
 use helio_voxel_world::body::rock::RockRecipe;
 
 use super::AsteroidForm;
@@ -31,6 +32,8 @@ pub struct Layout {
     /// The smallest and the largest rock, metres across.
     pub sizes: [f64; 2],
     pub voxel: f64,
+    /// Whether the rocks are blocks or smooth.
+    pub voxels: Surface,
     pub seed: u64,
     pub shapes: u32,
     pub roughness: f64,
@@ -148,6 +151,7 @@ impl Layout {
                     inside: self.inside,
                     ore: self.ore,
                     ore_share: self.ore_share,
+                    voxels: self.voxels,
                 }
             })
             .collect()
@@ -222,6 +226,7 @@ mod tests {
             count: 800,
             sizes: [6.0, 60.0],
             voxel: 0.5,
+            voxels: Surface::Blocks,
             seed: 7,
             shapes: 12,
             roughness: 0.6,

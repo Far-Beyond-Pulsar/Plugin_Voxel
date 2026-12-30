@@ -1212,6 +1212,13 @@ struct Window {
     a1: Vec<f32>,
 }
 
+/// How many levels finer than a column's own tiles those are that a map of the
+/// land reads ([`crate::terrain::TerrainField::on_map`]): about four texels to
+/// each of its points. A tile then serves a thousand points of a map, however
+/// far apart they are, and from points of 400 m on down it is the finest one,
+/// the ground as it is close by.
+pub const MAP_FINER: i32 = 4;
+
 /// What the lookups read of the header (`TerrainConstants::maps`).
 #[derive(Clone, Copy)]
 struct Reads<'a> {

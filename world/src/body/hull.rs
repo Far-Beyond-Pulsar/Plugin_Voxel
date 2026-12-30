@@ -25,7 +25,11 @@ fn reach_of(lo: IVec3, size: i32, way: IVec3) -> i32 {
 }
 
 impl Reach {
-    pub fn of(level: &Level) -> Self {
+    /// Of a level's solid cells; of a smooth one's, `smooth`, the surface may
+    /// be up to a cell further than each sample.
+    pub fn of(level: &Level, smooth: bool) -> Self {
+        let past = i32::from(smooth);
+        let reach_of = |lo: IVec3, size: i32, way: IVec3| reach_of(lo - past, size + past, way);
         let ways: Vec<IVec3> = ways().collect();
         let mut reach = [i32::MIN; WAYS];
         // Along which ways a cube could reach further than anything so far.
@@ -64,6 +68,7 @@ impl Reach {
                 let open = further(&reach, open, lo, BLOCK);
                 let cells = match block {
                     _ if open == 0 => continue,
+                    Block::Cells(cells) if cells.solid == [0; 8] => continue,
                     Block::Cells(cells) => cells,
                     _ => {
                         take(&mut reach, open, lo, BLOCK);

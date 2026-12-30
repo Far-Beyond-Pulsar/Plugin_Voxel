@@ -133,7 +133,7 @@ evaluated at nodes every 16 columns of its level and blended exactly
   native `u64` products, with the same bits (`tests/wide_products.rs`).
 - The built-in generator runs an ordered layer stack (`layers.rs`): Warp, Continents,
   Mountains, Hills, Roughness, Erosion, Craters, Basins, Plateau, Cliffs,
-  Rivers, each with a mask (everywhere, land, above deep sea), plus its
+  Rivers, Dunes ([`dunes.md`](../world/docs/dunes.md)), each with a mask (everywhere, land, above deep sea), plus its
   volumes (cave networks, cliff shapes: `volumes.rs`), a climate and a
   material style (Earthlike, Lunar, Layered, Rules). Rivers and the climate
   read the world's planet maps, baked once from its seed and layers
@@ -351,7 +351,7 @@ GPU.
 unit tests and `tests/`: `chunks.rs`, `wide_products.rs`, and
 `voxel_pass_graph.rs`, the pass inside the deferred graph).
 
-- Field: `terrain_programs_are_bit_identical_to_cpu` (every generator and
+- Field: the `.._bit_identical_to_cpu` tests (every generator and
   shape), the field's own unit tests (no steps between columns, bounds,
   the volume layer's connectivity, cover, floors, LOD and cliff attachment).
 - Drawn hits near the eye match CPU ray casts: ground, across a face edge,

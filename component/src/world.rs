@@ -29,9 +29,7 @@ use helio_voxel_world::queries::{Answer, Query, Ticket};
 pub use helio_voxel_world::terrain::material;
 use helio_voxel_world::{
     Brush, BrushOp, BrushShape, Cell, Grid, Matter, Planet, PlanetRecipe, TerrainSource,
-    VolumeTransform,
-    grid::{Shape, Surface},
-    terrain,
+    VolumeTransform, grid::Shape, terrain,
 };
 use pulsar_scene_model::Transform;
 use pulsar_scene_model::frames::world_pose_of;
@@ -80,10 +78,7 @@ fn ground_recipe(
             VoxelWorldShape::Plane => Shape::Plane,
             VoxelWorldShape::InfinitePlane => Shape::InfinitePlane,
         },
-        surface: match component.surface {
-            VoxelSurface::Blocks => Surface::Blocks,
-            VoxelSurface::Smooth => Surface::Smooth,
-        },
+        surface: component.surface.into(),
         radius_m: component.planet_radius * scale,
         plane_size_m: component.plane_size * scale,
         voxel_size_m: component.voxel_size * scale,

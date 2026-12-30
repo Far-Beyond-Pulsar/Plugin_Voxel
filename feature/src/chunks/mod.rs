@@ -10,6 +10,7 @@
 //! pixel with the nearest box its ray enters, then traces each pixel's ray
 //! through the cut in a compute pass (shaders/chunk_draw.wgsl).
 
+mod blown;
 mod brick_cache;
 mod candidates;
 pub mod classify;
@@ -366,6 +367,18 @@ impl<K: Copy + Eq + std::hash::Hash> SlotPool<K> {
 
     fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Frees `key`'s slot, which it is given back, unless `frame` uses it.
+    fn forget(&mut self, key: &K, frame: u64) -> Option<u32> {
+        let slot = *self.slots.get(key)?;
+        if self.used[slot as usize] == frame {
+            return None;
+        }
+        self.slots.remove(key);
+        self.keys[slot as usize] = None;
+        self.referenced[slot as usize] = false;
+        Some(slot)
     }
 
     fn idle_for(&self, frame: u64, threshold: u64) -> bool {
@@ -1420,6 +1433,8 @@ pub struct UpdateStats {
     pub generated_footprints: usize,
     pub cached_footprints: usize,
     pub generated_chunks: usize,
+    /// Footprints made again as the wind moved their dunes.
+    pub blown_footprints: usize,
     pub evicted_chunks: usize,
     /// Evicted chunks that were never drawn, and generated chunks drawn for
     /// the first time (diagnostics: what generation was for).
@@ -3405,6 +3420,7 @@ impl ChunkWorld {
             self.queue
                 .write_buffer(&vol.materials, at as u64, bytemuck::bytes_of(&shapes));
         }
+        self.follow_dunes(&mut vol, planet);
         let sync = self.sync_volume_edits(&mut vol, planet);
         self.put_volume(vol);
         Some(sync)
@@ -3757,6 +3773,7 @@ impl ChunkWorld {
                 vol.urgent.clear();
                 vol.urgent_distance.clear();
                 vol.stale.clear();
+                vol.blown.clear();
                 vol.edits_unsent = None;
                 vol.pool = SlotPool::new(vol.pool.len());
                 vol.pool_measured.iter_mut().for_each(|m| *m = None);
@@ -4365,6 +4382,14 @@ impl ChunkWorld {
         }
         (vol.plan.requests, vol.plan.regions) = (requests, regions);
         drop(requests_scope);
+        self.queue_blown(
+            &mut vol,
+            full,
+            &mut batch,
+            &mut readback,
+            &mut evictions,
+            &mut stats,
+        );
         let GenBatch {
             computed,
             cached,
@@ -5274,6 +5299,7 @@ impl ChunkWorld {
                 && v.last_requests == 0
                 && v.urgent.is_empty()
                 && v.stale.is_empty()
+                && v.blown.is_empty()
         });
         volumes
             && self.unplanned.is_empty()

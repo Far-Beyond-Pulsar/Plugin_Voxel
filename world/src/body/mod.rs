@@ -15,18 +15,24 @@
 //! children are, of the material most of those have. A body is drawn whole
 //! at one level, by its size on the screen.
 //!
+//! A smooth body ([`Surface::Smooth`]) is the same cells, each keeping the
+//! distance of its lowest corner to the surface as well ([`smooth`]).
+//!
 //! Cell `c` spans `[c, c + 1)` voxels in the body's own frame; a piece
 //! split off a body ([`VoxelBody::split`]) keeps the frame, so it stands
 //! where it was.
 //!
 //! * [`rock`]: irregular rocks from a seed.
+//! * [`smooth`]: bodies of a smooth surface.
 //! * [`tree`]: a chunk as the renderer's 64-tree.
 
 pub mod hull;
 mod pieces;
 pub mod rock;
+pub mod smooth;
 pub mod tree;
 
+use crate::grid::Surface;
 use glam::{DMat3, DVec3, IVec3};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -46,6 +52,9 @@ const COARSEST: i32 = 8;
 struct Cells {
     solid: [u64; 8],
     material: Materials,
+    /// A smooth body's: by leaf, then bit, each cell's distance to the
+    /// surface ([`crate::smooth`]).
+    distance: Option<Box<[i8; BLOCKS]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +148,7 @@ impl Block {
             } else {
                 Materials::Each(each)
             },
+            distance: None,
         }))
     }
 
@@ -210,6 +220,13 @@ pub trait BodyShape: Sync {
     fn uniform(&self, lo: IVec3, size: i32) -> Option<u8>;
     /// The material of a cell (0: air). Materials are 1 to 127.
     fn cell(&self, c: IVec3) -> u8;
+    /// Of a smooth body: how deep the lowest corner of cell `c` is in the
+    /// solid (cells; negative: out of it), right to about two cells, and the
+    /// material there where it is in it.
+    fn sample(&self, c: IVec3) -> (f64, u8) {
+        let material = self.cell(c);
+        (if material == 0 { -2.0 } else { 2.0 }, material)
+    }
 }
 
 /// Where a ray meets a body.
@@ -219,8 +236,9 @@ pub struct BodyHit {
     pub distance: f64,
     pub cell: IVec3,
     pub material: u8,
-    /// The side it met, out of the solid (zero: it started inside).
-    pub normal: IVec3,
+    /// The way out of the solid there: of the side it met, or of the smooth
+    /// surface (zero: it started inside).
+    pub normal: DVec3,
 }
 
 /// What a body weighs.
@@ -254,6 +272,7 @@ impl BodyEdit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoxelBody {
     voxel: f64,
+    surface: Surface,
     levels: Vec<Level>,
     reach: hull::Reach,
     /// Made ahead of who draws it ([`VoxelBody::make_trees`]).
@@ -262,8 +281,13 @@ pub struct VoxelBody {
 
 impl VoxelBody {
     /// `shape` in cells of `voxel` metres.
-    pub fn new(voxel: f64, shape: &impl BodyShape) -> Self {
-        let [lo, hi] = shape.bounds();
+    pub fn new(voxel: f64, surface: Surface, shape: &impl BodyShape) -> Self {
+        let [mut lo, mut hi] = shape.bounds();
+        let smooth = surface == Surface::Smooth;
+        if smooth {
+            // The air beside it keeps its distances.
+            (lo, hi) = (lo - smooth::NEAR, hi + smooth::NEAR);
+        }
         let (first, last) = (chunk_of(lo), chunk_of(hi - 1));
         let mut keys = Vec::new();
         for z in first.z..=last.z {
@@ -275,21 +299,35 @@ impl VoxelBody {
         }
         let base = keys
             .into_par_iter()
-            .filter_map(|key| Some((key, shape_chunk(shape, key)?)))
+            .filter_map(|key| {
+                let chunk = if smooth {
+                    smooth::shape_chunk(shape, key)
+                } else {
+                    shape_chunk(shape, key)
+                };
+                Some((key, chunk?))
+            })
             .collect();
-        Self::of_base(voxel, base)
+        Self::of_base(voxel, surface, base)
     }
 
-    fn of_base(voxel: f64, base: Level) -> Self {
+    fn of_base(voxel: f64, surface: Surface, base: Level) -> Self {
+        let smooth = surface == Surface::Smooth;
         let mut body = Self {
             voxel,
-            reach: hull::Reach::of(&base),
+            surface,
+            reach: hull::Reach::of(&base, smooth),
             levels: vec![base],
             trees: Default::default(),
         };
         while body.levels.len() < 32 {
             let level = body.levels.len() - 1;
-            let Some([lo, hi]) = body.bounds_at(level) else {
+            let bounds = if smooth {
+                hull::Reach::of(&body.levels[level], false).bounds()
+            } else {
+                body.bounds_at(level)
+            };
+            let Some([lo, hi]) = bounds else {
                 break;
             };
             if (hi - lo).max_element() <= COARSEST {
@@ -298,16 +336,22 @@ impl VoxelBody {
             let fine = &body.levels[level];
             let keys: FxHashSet<IVec3> = fine
                 .keys()
-                .map(|key| key.div_euclid(IVec3::splat(2)))
+                .flat_map(|key| {
+                    // What is near a smooth surface is near more of the
+                    // coarser cells.
+                    let around = if smooth { 3 } else { 1 };
+                    boxed(around).map(move |c| (*key + c - around / 2).div_euclid(IVec3::splat(2)))
+                })
                 .collect();
             let coarse = keys
                 .into_par_iter()
                 .filter_map(|key| {
-                    let blocks = std::array::from_fn(|i| coarse_block(fine, key * 8 + block_at(i)));
+                    let blocks =
+                        std::array::from_fn(|i| body.coarse_block(fine, key * 8 + block_at(i)));
                     Some((key, Chunk::of(blocks)?))
                 })
                 .collect::<Level>();
-            if coarse.is_empty() {
+            if coarse.is_empty() || (smooth && !coarse.values().any(Chunk::any_solid)) {
                 break;
             }
             body.levels.push(coarse);
@@ -320,8 +364,17 @@ impl VoxelBody {
         self.voxel
     }
 
+    /// How its surface runs through its cells.
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
+
+    pub fn is_smooth(&self) -> bool {
+        self.surface == Surface::Smooth
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.levels[0].is_empty()
+        self.reach.bounds().is_none()
     }
 
     /// Its levels of detail: level `l`'s cells are `2^l` voxels.
@@ -331,7 +384,11 @@ impl VoxelBody {
 
     /// The chunks of `level` that hold anything.
     pub fn chunks(&self, level: u32) -> impl Iterator<Item = IVec3> + '_ {
-        self.levels[level as usize].keys().copied()
+        let level = &self.levels[level as usize];
+        level
+            .keys()
+            .copied()
+            .filter(move |key| !self.is_smooth() || smooth::shows(level, *key))
     }
 
     /// The box of `level`'s solid blocks, in its cells, from the first to one
@@ -381,14 +438,73 @@ impl VoxelBody {
         .filter(|m| *m != 0)
     }
 
+    /// What it is made of at a point of its frame (metres), if that is in it.
+    pub fn material_at(&self, p: DVec3) -> Option<u8> {
+        let p = p / self.voxel;
+        if self.is_smooth() {
+            return smooth::material_at(&self.levels[0], p);
+        }
+        self.material(p.floor().as_ivec3())
+    }
+
     /// Whether a point of its frame (metres) is in it.
     pub fn solid(&self, p: DVec3) -> bool {
-        self.material((p / self.voxel).floor().as_ivec3()).is_some()
+        self.material_at(p).is_some()
+    }
+
+    /// One of its voxels.
+    pub fn any_voxel(&self) -> Option<IVec3> {
+        let level = &self.levels[0];
+        let key = level
+            .iter()
+            .filter(|(_, chunk)| chunk.any_solid())
+            .map(|(key, _)| *key)
+            .min_by_key(|key| key.to_array())?;
+        let chunk = &level[&key];
+        (0..BLOCKS).find_map(|i| {
+            let at = key * CHUNK + block_at(i) * BLOCK;
+            match chunk.block(i) {
+                Block::Air => None,
+                Block::Full(_) => Some(at),
+                Block::Cells(cells) => {
+                    let leaf = cells.solid.iter().position(|mask| *mask != 0)?;
+                    Some(at + cell_of(leaf, cells.solid[leaf].trailing_zeros()))
+                }
+            }
+        })
+    }
+
+    /// Block `b` of the level over `fine`.
+    fn coarse_block(&self, fine: &Level, b: IVec3) -> Block {
+        if self.is_smooth() {
+            smooth::coarse_block(fine, b)
+        } else {
+            coarse_block(fine, b)
+        }
     }
 
     /// Give every voxel of the box from `lo` to one before `hi` the material
-    /// `f(voxel, its material)` (0: air).
-    pub fn edit(&mut self, lo: IVec3, hi: IVec3, f: impl Fn(IVec3, u8) -> u8 + Sync) -> BodyEdit {
+    /// `f(voxel, its material)` (0: air), in a body of blocks.
+    fn edit(&mut self, lo: IVec3, hi: IVec3, f: impl Fn(IVec3, u8) -> u8) -> BodyEdit {
+        self.edit_blocks(lo, hi, |corner, old| {
+            Block::from_fn(|c| {
+                let (cell, was) = (corner + c, old.cell(c));
+                if cell.cmplt(lo).any() || cell.cmpge(hi).any() {
+                    return was;
+                }
+                f(cell, was)
+            })
+        })
+    }
+
+    /// Gives every block that the box from `lo` to one before `hi` meets
+    /// what `f(its first voxel, it)` says.
+    fn edit_blocks(
+        &mut self,
+        lo: IVec3,
+        hi: IVec3,
+        f: impl Fn(IVec3, &Block) -> Block,
+    ) -> BodyEdit {
         self.trees = Default::default();
         let mut counts = [[0u64; 256]; 2];
         let mut blocks = FxHashSet::default();
@@ -422,17 +538,26 @@ impl VoxelBody {
             if level + 1 == whole {
                 break;
             }
+            // A smooth surface's distances reach the blocks beside.
+            let smooth = self.is_smooth();
+            let around = if smooth { 3 } else { 1 };
             let above: FxHashSet<IVec3> = blocks
                 .iter()
-                .map(|b| b.div_euclid(IVec3::splat(2)))
+                .flat_map(|b| {
+                    boxed(around).map(move |c| (*b + c - around / 2).div_euclid(IVec3::splat(2)))
+                })
                 .collect();
-            let (fine, coarse) = self.levels.split_at_mut(level + 1);
-            blocks = above
+            let made: Vec<(IVec3, Block)> = above
                 .into_iter()
-                .filter(|&b| set_block(&mut coarse[0], b, coarse_block(&fine[level], b)))
+                .map(|b| (b, self.coarse_block(&self.levels[level], b)))
+                .collect();
+            let coarse = &mut self.levels[level + 1];
+            blocks = made
+                .into_iter()
+                .filter_map(|(b, block)| set_block(coarse, b, block).then_some(b))
                 .collect();
         }
-        self.reach = hull::Reach::of(&self.levels[0]);
+        self.reach = hull::Reach::of(&self.levels[0], self.is_smooth());
         edit
     }
 
@@ -440,7 +565,7 @@ impl VoxelBody {
         &mut self,
         key: IVec3,
         [lo, hi]: [IVec3; 2],
-        f: &(impl Fn(IVec3, u8) -> u8 + Sync),
+        f: &impl Fn(IVec3, &Block) -> Block,
         counts: &mut [[u64; 256]; 2],
         changed: &mut FxHashSet<IVec3>,
     ) {
@@ -457,18 +582,14 @@ impl VoxelBody {
                     let b = IVec3::new(x, y, z);
                     let at = corner + b * BLOCK;
                     let old = &blocks[block_index(b)];
-                    let new = Block::from_fn(|c| {
-                        let (cell, was) = (at + c, old.cell(c));
-                        if cell.cmplt(lo).any() || cell.cmpge(hi).any() {
-                            return was;
-                        }
-                        let now = f(cell, was);
-                        if now != was {
+                    let new = f(at, old);
+                    for c in boxed(BLOCK) {
+                        let (was, now) = (old.cell(c), new.cell(c));
+                        if was != now {
                             counts[0][usize::from(was)] += 1;
                             counts[1][usize::from(now)] += 1;
                         }
-                        now
-                    });
+                    }
                     if new != *old {
                         blocks[block_index(b)] = new;
                         changed.insert(key * 8 + b);
@@ -491,6 +612,9 @@ impl VoxelBody {
     /// `material`.
     pub fn ball(&mut self, centre: DVec3, radius: f64, material: Option<u8>) -> BodyEdit {
         let (at, r) = (centre / self.voxel, radius / self.voxel);
+        if self.is_smooth() {
+            return self.smooth_ball(at, r, material);
+        }
         let inside = |c: IVec3| (c.as_dvec3() + 0.5 - at).length_squared() <= r * r;
         self.edit(
             (at - r).floor().as_ivec3(),
@@ -531,6 +655,8 @@ impl VoxelBody {
             .floor()
             .as_ivec3()
             .clamp(bounds[0], bounds[1] - 1);
+        // Whether the ray has not left the cell it starts in.
+        let mut started = axis.is_none();
         loop {
             // The empty cube holding the cell, or the cell.
             let size = match self.levels[0].get(&chunk_of(c)) {
@@ -538,10 +664,19 @@ impl VoxelBody {
                 Some(chunk) => {
                     let block = chunk.block(block_index(c.div_euclid(IVec3::splat(BLOCK))));
                     let material = block.cell(c & IVec3::splat(BLOCK - 1));
-                    if material != 0 {
-                        let normal = axis.map_or(IVec3::ZERO, |a: usize| {
-                            let mut n = IVec3::ZERO;
-                            n[a] = if forward.test(a) { -1 } else { 1 };
+                    if self.is_smooth() {
+                        if block != Block::Air {
+                            let corner = c.as_dvec3();
+                            let side = DVec3::select(forward, corner + 1.0, corner);
+                            let leave = ((side - o) * inv).min_element().clamp(t, end.max(t));
+                            if let Some(hit) = self.smooth_hit(c, [o, dir], [t, leave], started) {
+                                return Some(hit);
+                            }
+                        }
+                    } else if material != 0 {
+                        let normal = axis.map_or(DVec3::ZERO, |a: usize| {
+                            let mut n = DVec3::ZERO;
+                            n[a] = if forward.test(a) { -1.0 } else { 1.0 };
                             n
                         });
                         return Some(BodyHit {
@@ -577,6 +712,7 @@ impl VoxelBody {
                 corner[a] - 1
             };
             axis = Some(a);
+            started = false;
             if c.cmplt(bounds[0]).any() || c.cmpge(bounds[1]).any() {
                 return None;
             }
@@ -614,7 +750,8 @@ impl VoxelBody {
 
     /// Its solid voxels but those deep inside: every block (8 voxels a side)
     /// that is not full, or touches one that is not. What collides with it
-    /// meets no other.
+    /// meets no other. A smooth body's are those solid throughout: they lie
+    /// under its [`Self::skin`].
     pub fn shell(&self) -> Vec<IVec3> {
         let full = |b: IVec3| {
             let chunk = b.div_euclid(IVec3::splat(BLOCK));
@@ -632,6 +769,11 @@ impl VoxelBody {
                 cells.push(lo);
                 return;
             }
+            // Under a smooth surface the cells near it are enough: they stop
+            // what got through it.
+            if self.is_smooth() {
+                return;
+            }
             let first = lo / BLOCK;
             for b in boxed(size / BLOCK) {
                 if !deep(first + b) {
@@ -640,6 +782,9 @@ impl VoxelBody {
                 }
             }
         });
+        if self.is_smooth() {
+            return self.whole_cells(cells);
+        }
         cells
     }
 
@@ -654,10 +799,12 @@ impl VoxelBody {
     pub fn mass(&self, density: impl Fn(u8) -> f64) -> Option<BodyMass> {
         let mut cubes = Vec::new();
         let (mut mass, mut moment) = (0.0, DVec3::ZERO);
+        // A smooth body's voxel is about its sample.
+        let shift = if self.is_smooth() { -0.5 } else { 0.0 };
         self.cubes(|lo, size, material| {
             let side = f64::from(size) * self.voxel;
             let m = side.powi(3) * density(material);
-            let centre = lo.as_dvec3() * self.voxel + side * 0.5;
+            let centre = (lo.as_dvec3() + shift) * self.voxel + side * 0.5;
             mass += m;
             moment += centre * m;
             cubes.push((centre, side, m));

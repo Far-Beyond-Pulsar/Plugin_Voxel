@@ -68,6 +68,9 @@ impl Scene {
     }
 }
 
+/// Rocks of blocks, and smooth ones.
+const BOTH: [VoxelSurface; 2] = [VoxelSurface::Blocks, VoxelSurface::Smooth];
+
 fn small() -> AsteroidFieldComponent {
     AsteroidFieldComponent {
         radius: 150.0,
@@ -88,7 +91,14 @@ fn dig(scene: &mut Scene, at: DVec3, radius: f64) -> i64 {
 
 #[test]
 fn a_dig_changes_one_rock_and_can_be_undone() {
-    let mut scene = Scene::new(small());
+    BOTH.into_iter().for_each(dig_and_undo);
+}
+
+fn dig_and_undo(voxel_surface: VoxelSurface) {
+    let mut scene = Scene::new(AsteroidFieldComponent {
+        voxel_surface,
+        ..small()
+    });
     let rocks = scene.rocks();
     let count = rocks.len();
     assert!(count > 50, "{count}");
@@ -149,7 +159,12 @@ fn id(rocks: &Field, n: u64) -> LooseId {
 /// the cut.
 #[test]
 fn a_rock_cut_through_is_two() {
+    BOTH.into_iter().for_each(cut_through);
+}
+
+fn cut_through(voxel_surface: VoxelSurface) {
     let mut scene = Scene::new(AsteroidFieldComponent {
+        voxel_surface,
         count: 1,
         radius: 10.0,
         smallest: 24.0,
@@ -284,4 +299,101 @@ fn near_finds_what_is_near() {
         }
     }
     assert!(found > 10, "{found}");
+}
+
+/// Rocks change between blocks and smooth ones where they are, weigh about
+/// the same, and a smooth one is met by physics at its skin, inside which its
+/// whole cells lie.
+#[test]
+fn rocks_are_blocks_or_smooth_as_the_field_says() {
+    let mut scene = Scene::new(small());
+    let first = |scene: &Scene| {
+        let rocks = scene.rocks();
+        rocks.body(id(&rocks, 0)).unwrap()
+    };
+    let blocks = first(&scene);
+    assert!(blocks.cells.skin.is_empty());
+    scene
+        .world
+        .get_mut::<AsteroidFieldComponent>(scene.entity)
+        .unwrap()
+        .voxel_surface = VoxelSurface::Smooth;
+    scene.settle();
+    let smooth = first(&scene);
+    let ratio = smooth.weight.mass / blocks.weight.mass;
+    assert!((ratio - 1.0).abs() < 0.05, "{ratio}");
+    let skin = smooth.cells.skin.iter().flat_map(|part| &part.vertices);
+    let far = |points: &mut dyn Iterator<Item = glam::Vec3>| {
+        points
+            .map(|p| (p * smooth.cell - smooth.weight.centre).length())
+            .fold(0.0, f32::max)
+    };
+    let out = far(&mut skin.copied());
+    let inner = far(&mut smooth.cells.cells.iter().map(|c| c.as_vec3() + 0.5));
+    assert!(
+        inner < out && out - inner < 3.0 * smooth.cell,
+        "{inner} {out}"
+    );
+}
+
+/// What a field of the largest rocks, 256 voxels across, takes to make, of
+/// blocks and smooth.
+#[test]
+#[ignore = "benchmark"]
+fn what_large_rocks_cost() {
+    use helio_voxel_world::body::{VoxelBody, rock::RockRecipe};
+    for voxels in BOTH {
+        let took = |what: &str, since: Instant| {
+            let ms = since.elapsed().as_secs_f64() * 1e3;
+            println!("{voxels:?} {what}: {ms:.1} ms");
+        };
+        let start = Instant::now();
+        let body = VoxelBody::rock(RockRecipe {
+            seed: 7,
+            size: 128.0,
+            voxel: 0.5,
+            roughness: 0.6,
+            craters: 0.4,
+            surface: material::REGOLITH as u8,
+            inside: material::STONE as u8,
+            ore: material::BASALT as u8,
+            ore_share: 0.08,
+            voxels: voxels.into(),
+        });
+        took("made", start);
+        let start = Instant::now();
+        body.make_trees();
+        took("trees", start);
+        let start = Instant::now();
+        let shape = crate::bodies::Shape::new(body).unwrap();
+        took("weighed", start);
+        let start = Instant::now();
+        let cells = shape.cells();
+        took("shape for physics", start);
+        let skin: usize = cells.skin.iter().map(|part| part.triangles.len()).sum();
+        println!("  {} cells, {skin} triangles", cells.cells.len());
+        let start = Instant::now();
+        let mut dug = (*shape.body).clone();
+        took("copied", start);
+        let start = Instant::now();
+        let [_, top] = dug.bounds().unwrap();
+        assert!(
+            !dug.ball(DVec3::new(0.0, top.y - 4.0, 0.0), 6.0, None)
+                .is_empty()
+        );
+        took("dug", start);
+        let dug = crate::bodies::Shape::cut_from(dug, Some(&shape)).unwrap();
+        let start = Instant::now();
+        let again = dug.cells();
+        took("shape for physics after the dig", start);
+        let same = again
+            .skin
+            .iter()
+            .filter(|part| cells.skin.iter().any(|p| Arc::ptr_eq(p, part)));
+        println!(
+            "  {} of {} parts are the same",
+            same.count(),
+            again.skin.len()
+        );
+    }
 }

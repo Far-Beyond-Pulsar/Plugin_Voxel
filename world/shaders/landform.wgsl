@@ -5,16 +5,16 @@ struct LandformOctave { shift: u32, amplitude: i32, seed: u32, kind: u32 } // ki
 struct StackLayer { kind: u32, mask: u32, a: i32, b: i32 }
 // `landform::PackedRule`: material, speck share, patch shift and threshold;
 // height and slope ranges; depth and moisture ranges; erosion range, band
-// period and parity; temperature range and river beds (0 any, 1 only, 2
-// never).
+// period and parity; temperature range, river beds (0 any, 1 only, 2
+// never) and dunes (the same).
 struct MaterialRule { head: vec4<i32>, height_slope: vec4<i32>, depth_moisture: vec4<i32>, surface_bands: vec4<i32>, climate: vec4<i32> }
 struct TerrainConstants {
     header: vec4<i32>, // octave count, layer mm, soil depth (cells), seed
-    levels: vec4<i32>, // pad, continents layer + 1, pad, low-basin height (mm)
+    levels: vec4<i32>, // the pole (`dunes::pack_pole`), continents layer + 1, pad, low-basin height (mm)
     shape: vec4<i32>,  // ridge display layer + 1, steep slope (cells), ridge display flag, plane (+Y up)
     style: vec4<i32>,  // material style, Layered surface / soil / rock ids
     stack: vec4<i32>,  // layer count, erosion amplitude sum, domain radius, warp octaves
-    materials: vec4<i32>, // rules style: rule count, fallback material; coarsest erosion octave's shift (-1: none)
+    materials: vec4<i32>, // rules style: rule count, fallback material; coarsest erosion or dune octave's shift (-1: none); how far the wind carried the dunes (`dunes::carry`; -1: no waves)
     // Planet maps (`planet_maps::MAP_HEADER`): lookups and the climate.
     maps: array<vec4<i32>, 4>,
     layers: array<StackLayer, 8>,
@@ -37,6 +37,7 @@ const LF_WARP: u32 = 4u;
 const LF_EROSION: u32 = 8u;
 const LF_CRATER: u32 = 9u;
 const LF_BASIN: u32 = 10u;
+const LF_DUNE: u32 = 11u;
 // Layer kinds (`StackLayer::CONTINENTS` ...).
 const LAYER_CONTINENTS: u32 = 2u;
 const LAYER_MOUNTAINS: u32 = 3u;
@@ -46,10 +47,12 @@ const LAYER_BASINS: u32 = 8u;
 const LAYER_PLATEAU: u32 = 9u;
 const LAYER_CLIFFS: u32 = 10u;
 const LAYER_RIVERS: u32 = 11u;
-// Surface words of a river's channel and of sediment (`landform::RIVER_BED`,
-// `landform::ALLUVIUM`).
+const LAYER_DUNES: u32 = 12u;
+// Surface words of a river's channel, of sediment and of dunes
+// (`landform::RIVER_BED`, `landform::ALLUVIUM`, `landform::DUNE_SAND`).
 const RIVER_BED: u32 = 0x80u;
 const ALLUVIUM: u32 = 0x81u;
+const DUNE_SAND: u32 = 0x7fu;
 
 // `landform::terrace`: terraces of `step` height units, rising over the last
 // `riser_q10` / 1024 of each step.
@@ -66,7 +69,7 @@ fn landform_terrace(h: i32, step: i32, riser_q10: i32) -> i32 {
 // cells is omitted (`landform::resolved`).
 fn landform_resolved(o: LandformOctave, level: u32) -> bool {
     let kind = o.kind & 0xffu;
-    return kind <= LF_REGION || kind == LF_BASIN || o.shift >= level + 5u; // landform::RESOLVED_SHIFT
+    return kind <= LF_REGION || kind == LF_BASIN || kind == LF_DUNE || o.shift >= level + 5u; // landform::RESOLVED_SHIFT
 }
 
 fn landform_layer_count() -> u32 { return min(u32(max(terrain.stack.x, 0)), 8u); }
@@ -213,15 +216,22 @@ fn landform_lattice_q16(v: i32, mask: i32, s: u32) -> i32 {
     return (v & mask) << (16u - s);
 }
 
-// One erosion octave (`erosion_octave`): `.x` height, `.yzw` gradient.
-fn landform_erosion(saturation_slope: i32, o: LandformOctave, p: vec3<i32>, g: vec3<i32>, up: vec3<i32>) -> vec4<i32> {
+// Across the slope of `g` and the slope itself (`level_slope`).
+fn landform_level_slope(g: vec3<i32>, up: vec3<i32>) -> vec4<i32> {
     let t = vec3<i32>(
         mul_shr_signed(up.y, g.z, 30u) - mul_shr_signed(up.z, g.y, 30u),
         mul_shr_signed(up.z, g.x, 30u) - mul_shr_signed(up.x, g.z, 30u),
         mul_shr_signed(up.x, g.y, 30u) - mul_shr_signed(up.y, g.x, 30u));
     let tn = unit_q30(t);
+    return vec4<i32>(tn, mul_shr_signed(t.x, tn.x, 30u) + mul_shr_signed(t.y, tn.y, 30u) + mul_shr_signed(t.z, tn.z, 30u));
+}
+
+// One erosion octave (`erosion_octave`): `.x` height, `.yzw` gradient.
+fn landform_erosion(saturation_slope: i32, o: LandformOctave, p: vec3<i32>, g: vec3<i32>, up: vec3<i32>) -> vec4<i32> {
+    let across = landform_level_slope(g, up);
+    let tn = across.xyz;
     if all(tn == vec3<i32>(0)) { return vec4<i32>(0); }
-    let slope = u32(mul_shr_signed(t.x, tn.x, 30u) + mul_shr_signed(t.y, tn.y, 30u) + mul_shr_signed(t.z, tn.z, 30u));
+    let slope = u32(across.w);
     let saturation = u32(max(saturation_slope, 1));
     let strength = i32(((min(slope, saturation) >> 5u) << 16u) / max(saturation >> 5u, 1u));
     let s = o.shift;
@@ -375,7 +385,7 @@ var<private> lf_macro: array<i32, 116>;
 
 fn landform_macro_class(o: LandformOctave, level: u32) -> bool {
     let kind = o.kind & 0xffu;
-    return o.shift >= level + MACRO_GAP && kind != LF_EROSION && kind != LF_CRATER;
+    return o.shift >= level + MACRO_GAP && kind != LF_EROSION && kind != LF_CRATER && kind != LF_DUNE;
 }
 
 // Per-level column programs (`landform::LandformPlan`, `OP_*`, `NODE_*`).
@@ -501,6 +511,24 @@ fn terrain_node_word(slot: u32) -> i32 {
     return lf_macro[slot];
 }
 
+// What the warp adds to a gradient `g` of the warped point, seen from the
+// column's: J^T g.
+fn landform_unwarp(g: vec3<i32>, jx: vec3<i32>, jy: vec3<i32>, jz: vec3<i32>) -> vec3<i32> {
+    return vec3<i32>(
+        mul_fine(g.x, jx.x) + mul_fine(g.y, jy.x) + mul_fine(g.z, jz.x),
+        mul_fine(g.x, jx.y) + mul_fine(g.y, jy.y) + mul_fine(g.z, jz.y),
+        mul_fine(g.x, jx.z) + mul_fine(g.y, jy.z) + mul_fine(g.z, jz.z));
+}
+
+// Set while columns are read as caves are dug by them (`TerrainField::still`):
+// dunes are level sand.
+var<private> terrain_still: bool = false;
+
+// No cave under dunes: they would bury its entrance, and uncover it.
+fn terrain_cave_gate(surface: u32, height: i32) -> i32 {
+    return select(256, 0, surface == DUNE_SAND);
+}
+
 // Height and surface word (`height_parts`). The false mode preserves the
 // canonical operation order. Only generation compiles the display
 // capability; climate, shade and verify_field stay exact.
@@ -574,6 +602,12 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
     // them): the erosion octaves between share one.
     var steer = vec3<i32>(0);
     var steered = false;
+    // How much sand lies about, the wind, and the dunes' sand so far: its
+    // depth (mm), and how much of it smaller dunes may ride on.
+    var supply = -1;
+    var wind: DuneWind;
+    var sand = 0;
+    var ridden = NOISE_ONE;
     let plan = landform_plan_list(level);
     for (var n = 0u; n < plan.y; n++) {
         let op = landform_plan_op(plan.x + n);
@@ -616,6 +650,12 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             gain = ridge_gain;
             gradient = erosion && ridge_gain == FINE_ONE;
         }
+        if !steered && erosion && (kind == LF_EROSION || (kind == LF_DUNE && supply < 0)) {
+            let gq = landform_steering();
+            // (I + J)^T: column j gathers every warp axis' dependence on p_j.
+            steer = gq + landform_unwarp(gq, jx, jy, jz) + ground.slope;
+            steered = true;
+        }
         if kind <= LF_HILLS || kind == LF_BASIN {
             // The octave's one fine-noise evaluation (basins: unwarped), or
             // a macro ridge's from the nodes.
@@ -633,25 +673,40 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
                 lf_value[l] += nd.x;
             }
         } else if kind == LF_EROSION {
-            if !steered {
-                let gq = landform_steering();
-                // (I + J)^T: column j gathers every warp axis' dependence on p_j.
-                steer = gq + vec3<i32>(
-                    mul_fine(gq.x, jx.x) + mul_fine(gq.y, jy.x) + mul_fine(gq.z, jz.x),
-                    mul_fine(gq.x, jx.y) + mul_fine(gq.y, jy.y) + mul_fine(gq.z, jz.y),
-                    mul_fine(gq.x, jx.z) + mul_fine(gq.y, jy.z) + mul_fine(gq.z, jz.z)) + ground.slope;
-                steered = true;
+            var e = landform_erosion(terrain.layers[l].a, o, p, steer + deroded, up);
+            if sand > 0 {
+                let bare = dune_bare(sand);
+                e = vec4<i32>(mul_shr_signed(e.x, bare, 16u), mul_shr_signed(e.y, bare, 16u), mul_shr_signed(e.z, bare, 16u), mul_shr_signed(e.w, bare, 16u));
             }
-            let e = landform_erosion(terrain.layers[l].a, o, p, steer + deroded, up);
             lf_value[l] += e.x;
             eroded += e.x;
             deroded += e.yzw;
+        } else if kind == LF_DUNE {
+            let layer = terrain.layers[l];
+            if supply < 0 {
+                supply = clamp((lf_region[l] - (layer.a << 8u)) * 3, 0, FINE_ONE) >> 8u;
+                if supply > 0 && erosion { supply = mul16(supply, dune_on_slope(landform_level_slope(steer, up).w)); }
+                if supply > 0 && layer.b < NOISE_ONE { supply = mul16(supply, dune_on_moisture(terrain_climate(p, 0).y, layer.b)); }
+                if supply > 0 { wind = dune_wind(terrain.shape.w != 0, terrain.levels.x, i32(layer.kind >> 16u), up); }
+            }
+            if supply == 0 { continue; }
+            let mean = mul16(supply, DUNE_MEAN);
+            var high = mean;
+            // A level that shows no waves is sand where most of it is.
+            let shown = !terrain_still && terrain.materials.w >= 0
+                && o.shift >= level + DUNE_RESOLVED_SHIFT && any(wind.along != vec3<i32>(0));
+            if shown {
+                high = dune_octave(o.shift, o.seed, p, wind, supply, dune_carried(terrain.materials.w, o.shift, level));
+            }
+            if shown || supply >= NOISE_ONE / 5 * 2 { sand += scale_q16(mul16(high, ridden), o.amplitude); }
+            lf_value[l] += scale_q16(mul16(high - mean, ridden), o.amplitude);
+            ridden = min(high * 4, NOISE_ONE);
         } else if kind == LF_CRATER {
             let c = landform_crater(terrain.layers[l], o, p, up);
             lf_value[l] += c.x;
             ejecta = max(ejecta, c.y);
         } else {
-            lf_value[l] += scale_q16(noise(p, o.shift, o.seed), o.amplitude);
+            lf_value[l] += scale_q16(mul16(noise(p, o.shift, o.seed), dune_bare(sand)), o.amplitude);
         }
     }
     // Compose the layers in stack order.
@@ -691,6 +746,10 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             continue;
         } else if layer.kind == LAYER_PLATEAU {
             x = layer.a;
+        } else if (layer.kind & 0xffffu) == LAYER_DUNES {
+            sand = landform_masked(layer.mask, mul_shr_signed(sand, calm, 16u), lw);
+            h += landform_masked(layer.mask, mul_shr_signed(lf_value[l], calm, 16u), lw);
+            continue;
         } else if (layer.kind & 0xffffu) == LAYER_CLIFFS {
             // Escarpments: inside their regions, terraces of what lies below
             // them in the stack.
@@ -706,6 +765,8 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
     var surface = 0;
     if (terrain.style.x == 0 || terrain.style.x == 3) && river_bed {
         surface = i32(RIVER_BED);
+    } else if (terrain.style.x == 0 || terrain.style.x == 3) && sand >= DUNE_COVERED {
+        surface = i32(DUNE_SAND);
     } else if (terrain.style.x == 0 || terrain.style.x == 3) && alluvium {
         surface = i32(ALLUVIUM);
     } else if terrain.style.x == 0 || terrain.style.x == 3 {
@@ -754,8 +815,9 @@ fn ground_rules(surface: u32, top_height: i32, slope: i32) -> u32 {
     if terrain.style.x != 3 { return 0u; }
     // A river bed counts as the deepest gully.
     let river = surface == RIVER_BED;
-    // Sediment is no gully.
-    let erosion = select(max(i32(surface << 24u) >> 24u, -126), 0, surface == ALLUVIUM);
+    let dune = surface == DUNE_SAND;
+    // Sediment is no gully, and neither is a dune.
+    let erosion = select(max(i32(surface << 24u) >> 24u, -126), 0, surface == ALLUVIUM || dune);
     let count = min(u32(max(terrain.materials.x, 0)), 16u);
     var rules = 0u;
     for (var index = 0u; index < count; index++) {
@@ -764,6 +826,8 @@ fn ground_rules(surface: u32, top_height: i32, slope: i32) -> u32 {
         if top_height < height_slope.x || top_height > height_slope.y || slope < height_slope.z || slope > height_slope.w || erosion < bands.x || erosion > bands.y { continue; }
         let mode = terrain.rules[index].climate.z;
         if (mode == 1 && !river) || (mode == 2 && river) { continue; }
+        let on_dunes = terrain.rules[index].climate.w;
+        if (on_dunes == 1 && !dune) || (on_dunes == 2 && dune) { continue; }
         rules |= 1u << index;
     }
     return rules;
@@ -871,6 +935,7 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
         return select(M_CLAY, M_SAND, top_height > SILT);
     }
     let alluvium = surface == ALLUVIUM;
+    let dune = surface == DUNE_SAND;
     // Cells mingle over a hundred metres where one cover gives way to
     // another.
     let mingle = (i32((h >> 8u) & 0xffu) - 128) * (FINE_ONE / 8192);
@@ -891,11 +956,12 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
     }
     // Snow does not hold on faces steeper than ~37 degrees: rock streaks the snowfields.
     if top_height > snowline && depth < dirt && slope + outcrop / 8192 < 6 { return M_SNOW; }
+    if dune && depth < dirt * 4 { return M_SAND; }
     // Rock shows through the soil in the outcrop patches, which grow up the
     // alpine band below the snowline and with the slope (sooner where little
     // grows), and on the ribs between gullies; sediment fills their floors
     // and the valleys'.
-    let gully = select(i32(surface << 24u) >> 24u, 0, alluvium);
+    let gully = select(i32(surface << 24u) >> 24u, 0, alluvium || dune);
     var exposed = outcrop + 2 * alpine - NOISE_ONE + landform_exposure(slope, ground_wet);
     if slope >= 2 { exposed += gully * (NOISE_ONE / 256); }
     // The sea strips what is too steep for its sand down to the rock.

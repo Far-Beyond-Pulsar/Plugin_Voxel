@@ -5,9 +5,10 @@ use engine_backend::scene::level_streaming::sources::AreaReadyRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
-use pulsar_class::replication::ReplicatedLogRegistration;
+use pulsar_class::replication::{ReplicatedLogRegistration, ReplicatedStateRegistration};
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
+use voxel_component::dunes;
 use voxel_component::falling;
 use voxel_component::online;
 use voxel_component::runtime::VoxelWorlds;
@@ -16,6 +17,9 @@ use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrai
 /// Asteroids turn while the game runs, before physics asks where they are.
 const ROCKS: System =
     System::new("pulsar.voxel.rocks", asteroids::run).before(&["pulsar.physics.step"]);
+
+/// Storms move dunes while the game runs.
+const DUNES: System = System::new("pulsar.voxel.dunes", dunes::run);
 
 /// What hangs falls while the game runs, before physics takes it.
 const FALLS: System =
@@ -27,7 +31,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     p.components()
         .class::<VoxelTerrainComponent>(ClassSpec {
-            systems: &[FALLS],
+            systems: &[FALLS, DUNES],
             ..ClassSpec::default()
         })
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
@@ -114,6 +118,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         class: "AsteroidFieldComponent",
         news: online::rocks::news,
         hear: online::rocks::hear,
+    });
+    // How far the wind moved its dunes.
+    p.add(ReplicatedStateRegistration {
+        origin: p.origin(),
+        name: "voxel.dunes",
+        news: dunes::news,
+        hear: dunes::hear,
     });
 
     #[cfg(feature = "gpu")]

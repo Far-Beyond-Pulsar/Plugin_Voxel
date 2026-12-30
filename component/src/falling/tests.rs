@@ -228,7 +228,7 @@ fn a_piece_is_told_of_before_it_falls() {
         Some(payload.downcast_ref::<BodiesFrame>().unwrap().clone())
     };
     let first = frame(&scene).expect("a level whose ground may break");
-    assert!(first.expects && first.bodies.is_empty());
+    assert!(first.expects.is_some() && first.bodies.is_empty());
     scene.frame();
     let dig = cube(STEM, 0.6, VoxelBrushOp::Remove);
     append_edits(&mut scene.world, scene.terrain, vec![dig]).unwrap();
@@ -339,4 +339,27 @@ fn what_is_small_drops_and_is_gone_and_only_so_many_pieces_stay() {
     scene.play();
     scene.dig(STEM, 0.5);
     assert!(scene.solid([0.0, 4.0, 0.0]) && scene.voxels().len() == 3);
+}
+
+/// What falls off smooth ground is smooth: what draws it hears of that before
+/// anything falls, and physics is given its skin.
+#[test]
+fn a_piece_of_smooth_ground_is_smooth() {
+    let mut terrain = block();
+    terrain.surface = crate::component::VoxelSurface::Smooth;
+    let mut scene = Scene::new(terrain);
+    #[cfg(feature = "gpu")]
+    {
+        let payload = crate::bodies::publish_payload(&scene.world, &mut Vec::new()).unwrap();
+        assert!(payload.downcast_ref::<BodiesFrame>().unwrap().smooth());
+    }
+    scene.play();
+    scene.dig([0.0, 2.25, 0.0], 0.75);
+    let [id] = scene.falling()[..] else {
+        panic!("{:?}", scene.falling());
+    };
+    let body = scene.fallen().body(id).unwrap();
+    assert!(!body.cells.skin.is_empty() && !body.cells.cells.is_empty());
+    let middle = body.at.to_world(body.weight.centre.as_dvec3());
+    assert!(middle.distance(DVec3::Y * 4.0) < 0.1, "{middle}");
 }

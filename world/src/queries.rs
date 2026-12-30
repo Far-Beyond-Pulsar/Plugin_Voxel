@@ -391,6 +391,9 @@ struct Reach {
     /// from it, and a ball holding them all.
     brushes: Vec<(DVec3, f64)>,
     all: (DVec3, f64),
+    /// The world with its dunes elsewhere: bricks that hold the ground of
+    /// either are touched where there may be dunes.
+    dunes: Option<Arc<Planet>>,
 }
 
 impl Reach {
@@ -415,11 +418,15 @@ impl Reach {
             columns: FxHashSet::default(),
             brushes,
             all: (middle, radius),
+            dunes: None,
         }
     }
 
     fn touches(&self, planet: &Planet, key: &BrickKey) -> bool {
         if self.columns.contains(&(key.face, key.i, key.j)) {
+            return true;
+        }
+        if (self.dunes.as_ref()).is_some_and(|moved| dunes_reach(planet, moved, key)) {
             return true;
         }
         if self.brushes.is_empty() {
@@ -429,6 +436,36 @@ impl Reach {
         c.distance(self.all.0) <= self.all.1
             && self.brushes.iter().any(|(p, r)| c.distance(*p) <= *r)
     }
+}
+
+/// Whether brick `key` holds the ground of `old` or `new`, worlds of one
+/// recipe with their dunes at two places, where dunes may lie.
+fn dunes_reach(old: &Planet, new: &Planet, key: &BrickKey) -> bool {
+    let tile = [key.i, key.j];
+    if !new.dunes().on_tile(key.face, 0, QUERY_BRICK, tile) {
+        return false;
+    }
+    let grid = new.grid();
+    let [i, j, k] = key.origin();
+    // The ground between the columns asked for stays within a dune's slope.
+    let (mut low, mut high) = (i32::MAX, i32::MIN);
+    for n in 0..5 {
+        let side = QUERY_BRICK - 1;
+        let [a, b] = [
+            [0, 0],
+            [side, 0],
+            [0, side],
+            [side, side],
+            [side / 2, side / 2],
+        ][n];
+        for world in [old, new] {
+            let height = world.column_height(key.face, i + a, j + b, 0);
+            let top = crate::terrain::top_cells(grid, height, 0);
+            (low, high) = (low.min(top), high.max(top));
+        }
+    }
+    let margin = QUERY_BRICK / 2;
+    k <= high + margin + new.features_above() && low - margin <= k + QUERY_BRICK
 }
 
 /// A read over resident bricks.
@@ -1518,7 +1555,10 @@ pub fn region(planet: &Planet, center: DVec3, radius: f64) -> FxHashSet<BrickKey
 /// those appended or undone. `None` when it is not that (another world, a
 /// history rebuilt, brushes since sealed).
 pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
-    if old.recipe_fingerprint() != new.recipe_fingerprint() || old.shapes() != new.shapes() {
+    if old.recipe_fingerprint() != new.recipe_fingerprint()
+        || old.shapes() != new.shapes()
+        || dunes_moved(old, new)
+    {
         return None;
     }
     let (a, b) = (old.edits(), new.edits());
@@ -1529,6 +1569,12 @@ pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
     (shorter.len()..longer.len())
         .map(|i| longer.brush(i))
         .collect()
+}
+
+/// Whether the wind carried the dunes of the one world further than those of
+/// the other, as far as their finest cells tell.
+fn dunes_moved(old: &Planet, new: &Planet) -> bool {
+    new.dunes().moved_since(&old.dunes(), 0)
 }
 
 /// The balls (centre, metres, in the world's frame) that hold every solid cell
@@ -1549,7 +1595,7 @@ pub fn changed_places(old: &Planet, new: &Planet) -> Option<Vec<(DVec3, f64)>> {
     if let Some(brushes) = changed_brushes(old, new) {
         return Some(brushes.into_iter().filter_map(ball).collect());
     }
-    if old.recipe_fingerprint() != new.recipe_fingerprint() {
+    if old.recipe_fingerprint() != new.recipe_fingerprint() || dunes_moved(old, new) {
         return None;
     }
     let baked = new.edits().baked_changes_since(old.edits().baked_state())?;
@@ -1575,7 +1621,7 @@ pub fn changed_places(old: &Planet, new: &Planet) -> Option<Vec<(DVec3, f64)>> {
 /// worlds of one recipe whose histories part after what `old` has sealed:
 /// under any brush since, and in the columns baked since. `None` when `new`
 /// does not know that state (another world, or too long ago).
-fn changed_since(old: &Planet, new: &Planet, ahead: &[Brush]) -> Option<Reach> {
+fn changed_since(old: &Planet, new: &Arc<Planet>, ahead: &[Brush]) -> Option<Reach> {
     if old.recipe_fingerprint() != new.recipe_fingerprint() {
         return None;
     }
@@ -1589,6 +1635,7 @@ fn changed_since(old: &Planet, new: &Planet, ahead: &[Brush]) -> Option<Reach> {
         .chain(ahead.iter().copied())
         .collect();
     let mut reach = Reach::new(new.grid(), &brushes);
+    reach.dunes = dunes_moved(old, new).then(|| new.clone());
     let side = QUERY_BRICK / BRICK;
     reach.columns = baked
         .restated
@@ -2386,6 +2433,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A snapshot whose dunes the wind moved samples the bricks that hold
+    /// their ground again, after edits too, and keeps the rest.
+    #[test]
+    fn a_snapshot_with_moved_dunes_keeps_the_bricks_they_did_not_reach() {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: crate::grid::Shape::Plane,
+            plane_size_m: 5_000.0,
+            terrain: dune_sea().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let ground = planet.surface_point(DVec3::ZERO, 0.0);
+        planet
+            .apply(Brush {
+                center: ground.to_array(),
+                radius: 0.6,
+                shape: BrushShape::Sphere,
+                op: BrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            })
+            .unwrap();
+        let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
+        queries.focus(1, ground, 6.0);
+        settle(&queries);
+        let resident = |queries: &WorldQueries| queries.shared.bricks.read().unwrap().clone();
+        let mut before = resident(&queries);
+        for metres in [0.4, 3.0, 11.0] {
+            planet.set_dunes_moved(metres);
+            let started = Instant::now();
+            queries.publish(Arc::new(planet.clone()));
+            while queries.editing() > 0 {
+                assert!(started.elapsed() < Duration::from_secs(120));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let after = resident(&queries);
+            let kept = before
+                .iter()
+                .filter(|(key, brick)| after.get(key).is_some_and(|now| Arc::ptr_eq(now, brick)))
+                .count();
+            eprintln!(
+                "{metres} m: {kept} of {} bricks kept, {:.1} ms",
+                before.len(),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+            assert_eq!(after.len(), before.len());
+            assert!(kept * 2 > before.len() && kept < before.len());
+            for (key, brick) in &after {
+                let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
+                for (index, cell) in cells.iter().enumerate() {
+                    assert_eq!(
+                        brick.solid(index, Matter::All),
+                        cell.kind() == 1,
+                        "{key:?} {index}"
+                    );
+                }
+            }
+            before = after;
+        }
+    }
+
+    /// Dunes everywhere, 5 m high.
+    fn dune_sea() -> TerrainLayers {
+        use crate::layers::{Layer, LayerKind};
+        let mut stack = TerrainLayers::desert();
+        stack.layers = vec![Layer {
+            height_m: 5.0,
+            scale_km: 0.05,
+            coverage: 1.0,
+            ratio3: 1.0,
+            ..Layer::new(LayerKind::Dunes)
+        }];
+        stack
     }
 
     /// An edit shows once made (before its snapshot), as a whole; the

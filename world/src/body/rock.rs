@@ -7,6 +7,7 @@
 //! and takes roots.
 
 use super::{BodyShape, VoxelBody};
+use crate::grid::Surface;
 use crate::noise::{hash3, noise, NOISE_SLOPE, ONE};
 use glam::{DVec3, IVec3};
 
@@ -28,6 +29,8 @@ pub struct RockRecipe {
     /// Ore in it, and about how much of it (0 to 1).
     pub ore: u8,
     pub ore_share: f64,
+    /// Blocks, or a smooth surface.
+    pub voxels: Surface,
 }
 
 /// Units of noise a cell: its lattice is powers of two of them.
@@ -205,12 +208,26 @@ impl BodyShape for Rock {
         let p = c.as_dvec3() + 0.5;
         self.material(p, self.depth(p))
     }
+
+    fn sample(&self, c: IVec3) -> (f64, u8) {
+        let p = c.as_dvec3();
+        let depth = self.depth(p);
+        let material = self.material(p, depth);
+        // The depth grows faster than the distance: where that shows, by how
+        // much it does there. Half a cell is a whole step of the noise.
+        if depth.abs() > 2.0 * self.slope {
+            return (depth, material);
+        }
+        let slope = DVec3::AXES.map(|axis| (self.depth(p + axis * 0.5) - depth) * 2.0);
+        let steep = DVec3::from_array(slope).length();
+        (depth / steep.clamp(0.5, self.slope), material)
+    }
 }
 
 impl VoxelBody {
     /// The rock of a recipe: its largest piece, centred about its origin.
     pub fn rock(recipe: RockRecipe) -> Self {
-        let body = Self::new(recipe.voxel, &Rock::new(recipe));
+        let body = Self::new(recipe.voxel, recipe.voxels, &Rock::new(recipe));
         let mut pieces = body.split();
         pieces.swap_remove(0)
     }

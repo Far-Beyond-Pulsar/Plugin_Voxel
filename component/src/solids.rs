@@ -12,12 +12,16 @@
 //! terrain's own frame, so one that moves keeps them.
 
 use std::collections::HashMap;
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::{DVec3, Vec3};
 use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
+use helio_voxel_world::smooth;
 use helio_voxel_world::terrain::material;
-use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
+use helio_voxel_world::{
+    Cell, ColumnSolids, Grid, Matter, Planet, RayHit, Standing, VolumeTransform,
+};
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::round::{Ball, RoundArea, Top};
 use pulsar_solids::{
@@ -207,17 +211,41 @@ fn fill_columns(
                 let (low, high) = on().fold((i32::MAX, i32::MIN), |(low, high), cell| {
                     (low.min(along(cell)), high.max(along(cell)))
                 });
-                [low, high + 1]
+                // A smooth world's column takes from the ones after it.
+                [low, high + 1 + i32::from(grid.is_smooth())]
             };
             standing.push((face, planet.standing(face, range(|c| c.i), range(|c| c.j))));
         }
     }
     let nothing = Standing::default();
-    // The half layers down to where a run is asked what it is made of.
-    let deep = 2 * (DEEP / grid.voxel_size()).ceil().max(1.0) as i32;
+    // The layers down to where a run is asked what it is made of.
+    let deep = (DEEP / grid.voxel_size()).ceil().max(1.0);
     // By patches of a metre, this many cells wide.
     let wide = (1.0 / grid.voxel_size()).round().max(1.0) as i32;
     let mut land: HashMap<(u8, [i32; 2]), &'static str> = HashMap::new();
+    let mut surface = |made_of: Cell| {
+        // A smooth world's cell is made of its corners, some of them air.
+        let corners = grid.is_smooth().then(|| smooth::corner_cells(made_of));
+        let corners = corners
+            .as_ref()
+            .map_or(slice::from_ref(&made_of), |all| all);
+        let mut given = corners.iter().map(|corner| planet.given_material(*corner));
+        match given.find(|given| *given != Some(material::AIR)) {
+            Some(Some(given)) => surface_of(given),
+            // The land's own changes little from one to the next, and takes
+            // as long to tell as all the rest.
+            _ => {
+                let patch = [made_of.i, made_of.j].map(|v| v.div_euclid(wide));
+                *land
+                    .entry((made_of.face, patch))
+                    .or_insert_with(|| surface_of(planet.terrain_material(made_of)))
+            }
+        }
+    };
+    // Columns closer together than cells are many to one.
+    let mut told: HashMap<Cell, ColumnSolids> = HashMap::new();
+    let mut surfaces: HashMap<Cell, &'static str> = HashMap::new();
+    let mut runs = Vec::new();
     for &Column {
         index,
         cell,
@@ -225,9 +253,8 @@ fn fill_columns(
         aside,
     } in columns
     {
-        // Of a half layer.
-        let height = |layer: i32| {
-            let radial = grid.layer_radius(f64::from(layer) * 0.5);
+        let height = |layer: f64| {
+            let radial = grid.layer_radius(layer);
             middle
                 + if aside == 0.0 {
                     radial
@@ -237,25 +264,18 @@ fn fill_columns(
         };
         let features = standing.iter().find(|(face, _)| *face == cell.face);
         let features = features.map_or(&nothing, |(_, standing)| standing);
-        for (bottom, top) in planet.solid_halves_with(features, cell, at) {
+        told.entry(Cell { k: 0, ..cell })
+            .or_insert_with(|| planet.column_solids(features, cell))
+            .runs(at, &mut runs);
+        for &(bottom, top) in &runs {
             // A wall on the ground is one run with it: what counts is what
             // stands out, and not the turf on top of it.
-            let half = bottom.map_or(top - deep, |bottom| (top - deep).max((bottom + top) / 2));
+            let half = bottom.map_or(top - deep, |bottom| (top - deep).max((bottom + top) / 2.0));
             let made_of = Cell {
-                k: half.div_euclid(2),
+                k: half.floor() as i32,
                 ..cell
             };
-            let surface = match planet.given_material(made_of) {
-                Some(given) => surface_of(given),
-                // The land's own changes little from one to the next, and
-                // takes as long to tell as all the rest.
-                None => {
-                    let patch = [cell.i, cell.j].map(|v| v.div_euclid(wide));
-                    *land
-                        .entry((cell.face, patch))
-                        .or_insert_with(|| surface_of(planet.terrain_material(made_of)))
-                }
-            };
+            let surface = *surfaces.entry(made_of).or_insert_with(|| surface(made_of));
             let bottom = bottom.map_or(f64::NEG_INFINITY, height);
             out.add_of(index, bottom, height(top), surface);
         }

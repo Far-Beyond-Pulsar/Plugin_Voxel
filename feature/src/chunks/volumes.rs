@@ -7,6 +7,7 @@
 use super::*;
 use crate::shape::BlockShapes;
 use crate::volume::VolumeTransform;
+use helio_voxel_world::dunes::DuneGround;
 
 /// A volume of a [`ChunkWorld`]: its index, the `volume` of its node keys
 /// (`NodeKey::table_key` keeps it in bits 16 and up of the chunk table's
@@ -205,6 +206,9 @@ pub(super) struct Volume {
     /// Urgent nodes' distances from the eye when first ranked.
     pub urgent_distance: FxHashMap<NodeKey, f64>,
     pub stale: FxHashSet<NodeKey>,
+    /// Its dunes, and the ground they moved from under.
+    pub dunes: DuneGround,
+    pub blown: super::blown::Blown,
     /// Events for its next plan, its latest plan and what it was made for.
     pub events: Vec<residency::Event>,
     pub plan: residency::Plan,
@@ -220,9 +224,23 @@ impl Volume {
         self.transform.to_local(eye)
     }
 
+    /// `fp`'s columns are not kept: they are computed when it is next asked
+    /// for. False, and they stay, where something of `frame` reads them.
+    pub fn forget_columns(&mut self, fp: &Footprint, frame: u64) -> bool {
+        match self.pool.forget(fp, frame) {
+            Some(slot) => self.pool_measured[slot as usize] = None,
+            None if self.pool.slots.contains_key(fp) => return false,
+            None => {}
+        }
+        true
+    }
+
     /// Whether anything waits to be generated for it.
     pub fn wants_generation(&self) -> bool {
-        !self.urgent.is_empty() || !self.stale.is_empty() || !self.plan.requests.is_empty()
+        !self.urgent.is_empty()
+            || !self.stale.is_empty()
+            || !self.plan.requests.is_empty()
+            || !self.blown.is_empty()
     }
 }
 
@@ -1216,7 +1234,7 @@ impl ChunkWorld {
             terrain: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk terrain"),
                 contents: &terrain_bytes(&program),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             terrain_tables,
             regions: crate::engine::RegionPool::new(
@@ -1299,6 +1317,8 @@ impl ChunkWorld {
             urgent: FxHashSet::default(),
             urgent_distance: FxHashMap::default(),
             stale: FxHashSet::default(),
+            dunes: planet.dunes(),
+            blown: Default::default(),
             events: Vec::new(),
             plan: Default::default(),
             planned_for: None,

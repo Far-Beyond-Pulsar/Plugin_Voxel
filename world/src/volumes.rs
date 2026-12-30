@@ -1027,6 +1027,24 @@ impl VolumeColumn {
     pub fn is_heightfield(&self) -> bool {
         self.below == 0 && self.above == 0
     }
+    /// The base cells `[from, to)` the volume may change: around the top where
+    /// there is a cliff, and at each primitive. Between a cave and the ground
+    /// over it nothing has to be asked.
+    pub fn layers(&self, volumes: &VolumeLayer) -> impl Iterator<Item = (i32, i32)> + use<'_> {
+        let (rough, margin) = (volumes.roughness(), volumes.margin(0));
+        let [low, high] = [self.top - self.below, self.top + self.above];
+        let cliff = (self.cliff.rise > 0)
+            .then_some([self.top - self.cliff.cells, self.top + self.cliff.cells]);
+        let caves = self.primitives.iter().map(move |p| {
+            let (from, to) = p.z_range(rough, margin);
+            [from.div_euclid(4), to.div_euclid(4) + 1].map(|k| k as i32)
+        });
+        cliff
+            .into_iter()
+            .chain(caves)
+            .map(move |[from, to]| (from.max(low), to.min(high)))
+            .filter(|(from, to)| from < to)
+    }
 }
 
 #[cfg(test)]

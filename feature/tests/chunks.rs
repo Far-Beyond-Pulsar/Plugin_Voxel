@@ -441,53 +441,10 @@ fn xorshift(mut state: u64) -> impl FnMut() -> u64 {
     }
 }
 
-#[test]
-fn terrain_programs_are_bit_identical_to_cpu() {
+/// Every world's terrain program on the GPU makes the CPU's ground.
+fn programs_match(worlds: impl IntoIterator<Item = (Shape, f64, TerrainSource)>) {
     let Some(gpu) = gpu() else { return };
-    let moon = TerrainLayers::moon().source(7);
-    let flat = TerrainLayers {
-        soil_depth_m: 2.0,
-        ..TerrainLayers::flat_at(-1.25)
-    }
-    .source(7);
-    let desert = TerrainLayers::desert().source(7);
-    let mut deep = TerrainLayers::earth();
-    deep.volumes.caves.depth_max_m = 700.0;
-    deep.volumes.caves.max_depth_m = 900.0;
-    let deep = deep.source(7);
-    let mut cliffs = TerrainLayers::earth();
-    cliffs.layers.push(Layer {
-        coverage: 0.6,
-        ..Layer::new(LayerKind::Cliffs)
-    });
-    let cliffs = cliffs.source(7);
-    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
-        let terrain = TerrainLayers::preset(name).unwrap().source(7);
-        (Shape::Sphere, 0.1, terrain)
-    });
-    for (shape, size, terrain) in [
-        (Shape::Sphere, 0.1, TerrainSource::default()),
-        (Shape::Sphere, 0.3, TerrainSource::default()),
-        (Shape::Sphere, 1.0, TerrainSource::default()),
-        (Shape::Plane, 0.1, TerrainSource::default()),
-        (Shape::InfinitePlane, 0.1, TerrainSource::default()),
-        (Shape::InfinitePlane, 1.0, TerrainSource::default()),
-        (Shape::Plane, 0.1, flat.clone()),
-        (Shape::Sphere, 0.1, flat),
-        (Shape::Sphere, 0.1, moon.clone()),
-        (Shape::Sphere, 1.0, moon.clone()),
-        (Shape::Plane, 0.1, moon.clone()),
-        (Shape::InfinitePlane, 0.1, moon),
-        (Shape::Sphere, 0.1, desert.clone()),
-        (Shape::Plane, 0.3, desert),
-        (Shape::Sphere, 0.1, deep),
-        (Shape::Sphere, 0.1, cliffs.clone()),
-        (Shape::Plane, 0.3, cliffs.clone()),
-        (Shape::InfinitePlane, 1.0, cliffs),
-    ]
-    .into_iter()
-    .chain(presets)
-    {
+    for (shape, size, terrain) in worlds {
         let planet = Planet::new(PlanetRecipe {
             shape,
             voxel_size_m: size,
@@ -505,6 +462,88 @@ fn terrain_programs_are_bit_identical_to_cpu() {
             started.elapsed().as_secs_f64()
         );
     }
+}
+
+#[test]
+fn an_earths_program_is_bit_identical_to_cpu() {
+    programs_match([
+        (Shape::Sphere, 0.1, TerrainSource::default()),
+        (Shape::Sphere, 0.3, TerrainSource::default()),
+        (Shape::Sphere, 1.0, TerrainSource::default()),
+        (Shape::Plane, 0.1, TerrainSource::default()),
+        (Shape::InfinitePlane, 0.1, TerrainSource::default()),
+        (Shape::InfinitePlane, 1.0, TerrainSource::default()),
+    ]);
+}
+
+#[test]
+fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
+    let mut deep = TerrainLayers::earth();
+    deep.volumes.caves.depth_max_m = 700.0;
+    deep.volumes.caves.max_depth_m = 900.0;
+    let mut cliffs = TerrainLayers::earth();
+    cliffs.layers.push(Layer {
+        coverage: 0.6,
+        ..Layer::new(LayerKind::Cliffs)
+    });
+    let cliffs = cliffs.source(7);
+    programs_match([
+        (Shape::Sphere, 0.1, deep.source(7)),
+        (Shape::Sphere, 0.1, cliffs.clone()),
+        (Shape::Plane, 0.3, cliffs.clone()),
+        (Shape::InfinitePlane, 1.0, cliffs),
+    ]);
+}
+
+/// Dunes that the wind moved, at every level.
+#[test]
+fn moved_dunes_are_bit_identical_to_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe {
+        terrain: TerrainLayers::desert().source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    planet.set_dunes_moved(123.4);
+    helio_pass_voxel_planet::engine::verify_field(&gpu.device, &gpu.queue, &planet, 20_000)
+        .unwrap();
+}
+
+#[test]
+fn every_presets_program_is_bit_identical_to_cpu() {
+    let moon = TerrainLayers::moon().source(7);
+    let flat = TerrainLayers {
+        soil_depth_m: 2.0,
+        ..TerrainLayers::flat_at(-1.25)
+    }
+    .source(7);
+    let desert = TerrainLayers::desert();
+    // Its wind blows towards the north-west.
+    let mut blown = desert.clone();
+    for l in &mut blown.layers {
+        if l.kind == LayerKind::Dunes {
+            l.ratio2 = 0.37;
+        }
+    }
+    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
+        let terrain = TerrainLayers::preset(name).unwrap().source(7);
+        (Shape::Sphere, 0.1, terrain)
+    });
+    programs_match(
+        [
+            (Shape::Plane, 0.1, flat.clone()),
+            (Shape::Sphere, 0.1, flat),
+            (Shape::Sphere, 0.1, moon.clone()),
+            (Shape::Sphere, 1.0, moon.clone()),
+            (Shape::Plane, 0.1, moon.clone()),
+            (Shape::InfinitePlane, 0.1, moon),
+            (Shape::Sphere, 0.1, desert.source(7)),
+            (Shape::Plane, 0.3, desert.source(7)),
+            (Shape::Plane, 0.1, blown.source(7)),
+        ]
+        .into_iter()
+        .chain(presets),
+    );
 }
 
 /// The ground rivers wear (the relief's tiles, their streams and wide beds)
@@ -601,6 +640,81 @@ fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
             .unwrap();
     }
     matches(&gpu, &planet, view);
+}
+
+/// Dunes that the wind carries under a running world are drawn where the CPU
+/// has them once it caught up, and until then as they were: no pixel near by
+/// shows a coarser level or a hole.
+fn dunes_move_under_a_running_world(surface: Surface) {
+    use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+    let Some(gpu) = gpu() else { return };
+    let mut stack = TerrainLayers::desert();
+    stack.layers = vec![Layer {
+        height_m: 5.0,
+        scale_km: 0.05,
+        coverage: 1.0,
+        octaves: 2,
+        ratio3: 1.0,
+        ..Layer::new(LayerKind::Dunes)
+    }];
+    let mut planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 5_000.0,
+        surface,
+        terrain: stack.source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let size = [320, 180];
+    let stand = planet.surface_point(DVec3::new(31.0, 0.0, 17.0), 0.0) + DVec3::Y * 3.0;
+    let view = View::new(stand, Vec3::new(0.8, -0.6, 0.3).normalize(), size);
+    let mut world = World::new(&gpu, &planet);
+    world.settle(&gpu, &planet, &view);
+    for drift in [300, 900, 2_400] {
+        let before = planet.clone();
+        planet.set_drift(drift);
+        let moved = (0..200)
+            .filter(|n| {
+                let at = |p: &Planet| p.surface_point(DVec3::new(f64::from(*n), 0.0, 0.0), 0.0);
+                at(&before).distance(at(&planet)) > 1e-3
+            })
+            .count();
+        assert!(moved > 40, "the wind moves {moved} of 200 places");
+        world.sync(&gpu, &planet);
+        let held = world.chunks.read_hits();
+        let (mut made, mut coarser, mut frames) = (0, 0, 0);
+        while !world.chunks.settled() {
+            let stats = world.frame(&gpu, &planet, &view, None);
+            made += stats.blown_footprints;
+            frames += 1;
+            assert!(frames < 2_000, "{stats:?}");
+            let now = world.chunks.read_hits();
+            coarser += (held.iter().zip(&now))
+                .filter(|(old, new)| {
+                    let was = old.as_ref().filter(|h| h.distance < 40.0);
+                    was.is_some_and(|h| new.as_ref().is_none_or(|n| n.level > h.level + 1))
+                })
+                .count();
+        }
+        let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+        eprintln!("{surface:?} {drift}: {made} footprints in {frames} frames, {coarser} coarser");
+        assert!(
+            made > 0 && compared > 1000,
+            "{made} made, {compared} compared"
+        );
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+        assert!(coarser * 1000 <= frames * held.len(), "{coarser} coarser");
+    }
+}
+
+#[test]
+fn dunes_of_blocks_move_under_a_running_world() {
+    dunes_move_under_a_running_world(Surface::Blocks);
+}
+
+#[test]
+fn smooth_dunes_move_under_a_running_world() {
+    dunes_move_under_a_running_world(Surface::Smooth);
 }
 
 /// Pictures of block and smooth ground from the same eyes (a report:
@@ -7257,11 +7371,12 @@ fn seen_surface(
 }
 
 /// An occlusion ray from surface point `p` (face `n`) toward `dir`, `width`
-/// wide, off the surface by the stream contract's offset (`surface_offset`).
+/// wide, off the surface by the stream contract's offset, which is the same
+/// however wide the ray (`surface_offset` of no width).
 fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
     let off = f64::from(helio_frame_api::rays::stream::surface_offset(
         (p - eye).as_vec3().to_array(),
-        width,
+        0.0,
     ));
     let mut r = common::scene_ray(eye, p + n * off, dir, 1e30, 0.0);
     r.cone = SceneRay::cone(width, 0.0, helio_frame_api::rays::stream::MASK_ALL);
@@ -7926,7 +8041,7 @@ fn surface_rays_ask_for_the_pages_they_read() {
         .filter_map(|&(p, n)| {
             let off = f64::from(helio_frame_api::rays::stream::surface_offset(
                 (p - eye).as_vec3().to_array(),
-                width,
+                0.0,
             ));
             let at = p + n * off + sun * texel - eye;
             pages.read(at.as_vec3().to_array(), [0.0; 3], 0.5 * width)
@@ -8039,7 +8154,7 @@ fn sun_requests_header_prevents_page_boundary_aliasing() {
         .filter_map(|&(p, n)| {
             let off = f64::from(helio_frame_api::rays::stream::surface_offset(
                 (p - eye).as_vec3().to_array(),
-                width,
+                0.0,
             ));
             // Relative to `view.eye` (the eye `pages1` was framed for).
             let at = p + n * off + sun * texel - view.eye;

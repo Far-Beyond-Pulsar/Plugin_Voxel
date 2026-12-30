@@ -26,6 +26,7 @@ struct Body {
     hi: vec3<f32>,
     // Its shape's first row of `body_levels`, and how many it has.
     first_level: u32,
+    // How many, and `BODY_SMOOTH`.
     levels: u32,
     // Whose materials it shows (`BodyLook`).
     look: u32,
@@ -61,6 +62,11 @@ const BODY_LEAF: u32 = 0x80000000u;
 // Nodes a walk has waiting at most (`bvh::DEPTH`: three a level, and one).
 const BODY_STACK: u32 = 32u;
 
+// In `Body::levels`: the body's surface is a smooth world's, not blocks.
+// Bodies of both kinds are drawn and traced by one shader, which asks each
+// (`SMOOTH`, chunk_tree.wgsl) where the frame has any smooth one.
+const BODY_SMOOTH: u32 = 0x80000000u;
+
 struct BodyLook {
     index: u32,
     nodes: u32,
@@ -93,6 +99,20 @@ fn solid_near(slot: u32, key: vec4<i32>, c: vec3<i32>) -> bool {
     let at = key.yzw * 64 + c;
     let beside = body_chunk(body_levels[key.x], at >> vec3<u32>(6u));
     return beside != NONE && solid_at(beside, at & vec3<i32>(63));
+}
+
+// Cell `c` of chunk `slot` (at `key.yzw` of level row `key.x`; past its sides,
+// the chunk's beside it) in the chunk holding it: x its slot (-1: air), yzw the
+// cell in it.
+fn cell_owner(slot: u32, key: vec4<i32>, c: vec3<i32>) -> vec4<i32> {
+    if all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(63)) { return vec4<i32>(i32(slot), c); }
+    let at = key.yzw * 64 + c;
+    let beside = body_chunk(body_levels[key.x], at >> vec3<u32>(6u));
+    return vec4<i32>(select(i32(beside), -1, beside == NONE), at & vec3<i32>(63));
+}
+
+fn body_level_count(body: Body) -> u32 {
+    return body.levels & ~BODY_SMOOTH;
 }
 
 // A body's blocks are cubes.
@@ -155,7 +175,7 @@ fn plane_words(at: u32) -> vec4<f32> {
     return bitcast<vec4<f32>>(vec4<u32>(body_chunks[at], body_chunks[at + 1u], body_chunks[at + 2u], body_chunks[at + 3u]));
 }
 
-// Where a ray (cells of `level`) can meet a shape's voxels: between its hull's
+// Where a ray (cells of `level`) can meet a shape's surface: between its hull's
 // planes across the edges and corners of a cube (`storage::hull_planes`, at
 // `at`; the box is the other six). A rock fills half of its box and most of
 // its hull, so this spares the walks of rays that only cross the box's
@@ -230,10 +250,18 @@ struct BodyFace {
     material: u32,
 }
 
-fn hit_face(level: u32, h: BodyHit) -> BodyFace {
+// The face `h` met on `level`, at `at` of the chunk's cells.
+fn hit_face(level: u32, h: BodyHit, at: vec3<f32>) -> BodyFace {
     var material = h.hit.material & 0xffu;
-    let own = cell_detail(h.slot, h.hit.cell);
-    if own != 0u { material = own; }
+    if !SMOOTH {
+        let own = cell_detail(h.slot, h.hit.cell);
+        if own != 0u { material = own; }
+    } else {
+        let index = stored_leaf(h.slot, h.hit.cell);
+        if index != NONE {
+            material = smooth_look(index, h.hit.cell, clamp(at - vec3<f32>(h.hit.cell), vec3<f32>(0.0), vec3<f32>(1.0))).material;
+        }
+    }
     return BodyFace(level, h.slot, h.key, h.hit.cell, h.hit.axis, u32(!h.hit.positive), material_slot(material));
 }
 
@@ -268,12 +296,24 @@ fn body_surface(body: Body, f: BodyFace, position: vec3<f32>, at: vec3<f32>, vie
     let z = turned(body.turn, vec3<f32>(0.0, 0.0, 1.0));
     let c = CellAxes(x * cell_m, y * cell_m, z * cell_m, x / cell_m, y / cell_m, z / cell_m);
     let out_axis = select(select(z, y, f.axis == 1u), x, f.axis == 0u);
-    let face_n = out_axis * select(-1.0, 1.0, f.sign == 1u);
+    var face_n = out_axis * select(-1.0, 1.0, f.sign == 1u);
+    let local = at - vec3<f32>(f.key) * 64.0;
+    let key = vec4<i32>(i32(body.first_level + f.level), f.key);
     // Cells of a few pixels and less are lit as the surface they stand for,
     // not by which of its steps a pixel meets.
     var shading = face_n;
-    let steps = 1.0 - smoothstep(1.0, 3.0, projected);
-    if steps > 0.0 {
+    let steps = select(1.0 - smoothstep(1.0, 3.0, projected), 0.0, SMOOTH);
+    if SMOOTH {
+        // The surface's own, and what it is lit by: the same turning evenly
+        // from cell to cell, which only the camera is near enough to miss.
+        let own = smooth_normal(f.slot, key, f.cell, local, c, false);
+        if any(own != vec3<f32>(0.0)) { face_n = own; }
+        shading = face_n;
+        if full {
+            let wide = smooth_normal(f.slot, key, f.cell, local, c, true);
+            if dot(wide, view) < 0.0 { shading = wide; }
+        }
+    } else if steps > 0.0 {
         let leaf = stored_leaf(f.slot, f.cell);
         if leaf != NONE {
             let n = leaf_out(leaf);
@@ -284,11 +324,11 @@ fn body_surface(body: Body, f: BodyFace, position: vec3<f32>, at: vec3<f32>, vie
             }
         }
     }
-    let local = at - vec3<f32>(f.key) * 64.0;
     let base = f.key * 64 + f.cell;
     // The cell's place in the noise: its own frame's, so a body keeps its
     // patches as it turns, and each cell its own brightness and hue.
-    let centre = (vec3<f32>(base) + 0.5) * cell_m;
+    // Smooth ground has no cells to tell apart: its own point.
+    let centre = select(vec3<f32>(base) + 0.5, at, SMOOTH) * cell_m;
     let p = vec3<i32>(floor(centre / DOMAIN_UNIT));
     if !full {
         let face = face_of(f.axis, f.sign);
@@ -299,18 +339,23 @@ fn body_surface(body: Body, f: BodyFace, position: vec3<f32>, at: vec3<f32>, vie
         return BodySurface(voxel_surface_data(albedo, shading, row.roughness_metallic.x, row.roughness_metallic.y,
             albedo * glow * strength, material_transmitted(row, albedo), 1.0), face_n);
     }
-    let key = vec4<i32>(i32(body.first_level + f.level), f.key);
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
     let clump = f32(noise(p, 5u, 0x3a1f9e27u)) / f32(NOISE_ONE);
     let mosaic = mosaic_weight(projected);
     let shade = 0.6 * (f32(hash3(base.x, base.y, base.z, 0x68bc21ebu) & 255u) / 255.0 - 0.5) + 0.4 * clump;
     let hue = 0.6 * (f32(hash3(base.x, base.y, base.z, 0x1b873593u) & 255u) / 255.0 - 0.5) + 0.4 * clump;
-    let np = NoiseParams(p, mosaic, 1.0 + voxel_materials.detail.y * shade * mosaic, hue);
+    var np = NoiseParams(p, mosaic, 1.0 + voxel_materials.detail.y * shade * mosaic, hue);
+    if SMOOTH { np = NoiseParams(p, 0.0, 1.0, 0.0); }
     let detail = surface_detail(f.slot, key, f.cell, f.axis, f.sign, local, pixel_m, projected, 1.0);
     let in_cell = clamp(local - vec3<f32>(f.cell), vec3<f32>(0.0), vec3<f32>(1.0));
     // No shore reaches a body: a point past any water's map.
     let point = LookPoint(f.cell, f.level, base, in_cell, local, position, vec2<f32>(1e9), pixel_m, slant, projected, 1.0);
-    let look = material_look(f.material, f.axis, f.sign, point, np, shading, c);
+    var look: Look;
+    if SMOOTH {
+        look = smooth_ground_look(f.slot, f.material, point, np, shading, c);
+    } else {
+        look = material_look(f.material, f.axis, f.sign, point, np, shading, c);
+    }
     var normal = look.normal;
     if dot(detail.bevel, detail.bevel) > 0.0 {
         normal = normalize(normal + select(x, y, f.axis == 0u) * detail.bevel.x + select(z, y, f.axis == 2u) * detail.bevel.y);
@@ -349,7 +394,8 @@ fn dissolve(pixel: vec2<f32>) -> f32 {
 // The body's pixel at `in` along its ray from `start`; discards a miss.
 fn body_pixel(in: BodyVertex, start: vec3<f32>, dir: vec3<f32>) -> GBufferDepthOutput {
     let body = bodies[in.body];
-    let level = min(u32(body.level + dissolve(in.clip.xy)), body.levels - 1u);
+    OF_BODY(body)
+    let level = min(u32(body.level + dissolve(in.clip.xy)), body_level_count(body) - 1u);
     let scale = 1.0 / (body.place.w * f32(1u << level));
     let o = unturned(body.turn, start - body.place.xyz) * scale;
     let d = unturned(body.turn, dir) * scale;
@@ -368,7 +414,7 @@ fn body_pixel(in: BodyVertex, start: vec3<f32>, dir: vec3<f32>) -> GBufferDepthO
     let clip = cameras[0].proj * view_position;
     // A pixel's width there.
     let pixel_m = 2.0 * clip.w / (abs(cameras[0].proj[1].y) * body_look.screen.y);
-    let face = hit_face(level, h);
+    let face = hit_face(level, h, o + d * h.hit.t - vec3<f32>(h.key) * 64.0);
     let shown = body_surface(body, face, position, o + d * h.hit.t, dir, pixel_m, true);
     let at = unturned(body.turn, position - body.place.xyz) / body.place.w;
     let before = body.prev_place.xyz + turned(body.prev_turn, at * body.prev_place.w);
@@ -433,7 +479,7 @@ struct Found {
 // meet the finer cells under it.
 fn ray_level(body: Body, footprint: f32) -> u32 {
     let wide = log2(max(footprint / body.place.w, 1.0));
-    return min(u32(max(ceil(body.level), floor(wide))), body.levels - 1u);
+    return min(u32(max(ceil(body.level), floor(wide))), body_level_count(body) - 1u);
 }
 
 // Where `ray` meets `body` no further than `reach`, walking its cells
@@ -441,6 +487,7 @@ fn ray_level(body: Body, footprint: f32) -> u32 {
 fn trace_body(ray: SceneRay, row: u32, enter: f32, reach: f32) -> Found {
     var found = Found(reach, false, NONE, 0u, BodyHit(Hit(reach, vec3<i32>(0), 0u, false, 0u, false), NONE, vec3<i32>(0)));
     let body = bodies[row];
+    OF_BODY(body)
     if !scene_ray_sees_space(ray, body.space) { return found; }
     let level = ray_level(body, scene_ray_footprint(ray, max(enter, 0.0)));
     let cell_m = body.place.w * f32(1u << level);
@@ -533,7 +580,11 @@ fn body_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.t_max <= 0.0 { return; }
     let found = trace_bodies(ray, scene_hit_reach(ray, stream_hits[row]), false);
     if found.body == NONE { return; }
-    let f = hit_face(found.level, found.h);
+    let body = bodies[found.body];
+    OF_BODY(body)
+    let cell_m = body.place.w * f32(1u << found.level);
+    let at = unturned(body.turn, ray.origin + ray.dir * found.t - body.place.xyz) / cell_m - vec3<f32>(found.h.key) * 64.0;
+    let f = hit_face(found.level, found.h, at);
     // `surface_face` reads it back.
     let payload = found.body | (f.axis << 20u) | (f.sign << 22u);
     let c = vec3<u32>(f.cell);
@@ -560,6 +611,7 @@ fn stream_surface(row: u32, full: bool) {
     let payload = scene_hit_payload(hit);
     let body = bodies[payload & 0xfffffu];
     if body.look != body_look.index { return; }
+    OF_BODY(body)
     let ray = stream_rays[row];
     let level = hit.b >> 27u;
     let cell = vec3<i32>(vec3<u32>(hit.c, hit.c >> 6u, hit.c >> 12u) & vec3<u32>(63u));

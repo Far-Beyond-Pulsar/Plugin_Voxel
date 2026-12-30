@@ -22,6 +22,7 @@ use helio_voxel_world::terrain::material;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::Ray;
 
+use crate::component::VoxelSurface;
 use crate::materials::{VoxelMaterial, VoxelMaterialRef};
 use field::{Field, RockAt};
 use layout::{Layout, MAX_ROCKS, MAX_SHAPES};
@@ -132,6 +133,10 @@ pub struct AsteroidFieldComponent {
         label = "Voxel size (m)"
     )]
     pub voxel_size: f64,
+    /// Whether the rocks are made of blocks or have a smooth surface, as a
+    /// voxel terrain's ground. Those of either are dug and built on alike.
+    #[property(category = "Rocks", label = "Blocks or smooth")]
+    pub voxel_surface: VoxelSurface,
     /// How many shapes the rocks share: more look less alike and take more
     /// memory.
     #[property(min = 1, max = 64, step = 1, category = "Rocks")]
@@ -201,6 +206,7 @@ impl Default for AsteroidFieldComponent {
             smallest: 6.0,
             largest: 60.0,
             voxel_size: 0.5,
+            voxel_surface: VoxelSurface::default(),
             shapes: 24,
             roughness: 0.6,
             craters: 0.4,
@@ -248,6 +254,7 @@ impl AsteroidFieldComponent {
             count: self.count.clamp(1, MAX_ROCKS),
             sizes: [smallest, within(self.largest * scale, smallest, 1000.0)],
             voxel: within(self.voxel_size, 0.1, 4.0),
+            voxels: self.voxel_surface.into(),
             seed: self.seed,
             shapes: self.shapes.clamp(1, MAX_SHAPES),
             roughness: self.roughness.clamp(0.0, 1.0).into(),
