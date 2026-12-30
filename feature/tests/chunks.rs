@@ -1081,6 +1081,49 @@ fn plane_views_match_canonical_cpu_ray_casts() {
     }
 }
 
+/// A plan's nodes are generated once: those found empty (a plane's estimated
+/// layers are mostly air) not again each frame until the next plan, which
+/// kept the planner reading their events for seconds.
+#[test]
+fn a_plan_is_generated_once() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 3_000.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let eye = planet.surface_point(DVec3::new(12.3, 0.0, -45.6), 1.7);
+    let view = View::new(eye, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
+    let mut world = World::new(gpu, &planet);
+    let (mut since_plan, mut emptied) = (0, 0);
+    loop {
+        let stats = world.frame(gpu, &planet, &view, None);
+        if stats.planned {
+            since_plan = 0;
+        }
+        since_plan += stats.generated_chunks;
+        emptied += stats.emptied_chunks;
+        assert!(
+            since_plan <= stats.requests,
+            "frame {}: {since_plan} chunks generated for a plan of {}",
+            world.frame,
+            stats.requests
+        );
+        if world.chunks.settled() {
+            break;
+        }
+        assert!(world.frame < 4000, "residency did not settle: {stats:?}");
+    }
+    eprintln!("settled in {} frames, {emptied} found empty", world.frame);
+    // About 4200; 5659 when those a plan still wanted were generated again
+    // each frame until the next.
+    assert!(
+        (100..4_900).contains(&emptied),
+        "{emptied} chunks found empty"
+    );
+}
+
 /// A dug sphere and a raised cube.
 #[test]
 fn brushes_render_exactly() {

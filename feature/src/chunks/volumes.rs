@@ -212,6 +212,8 @@ pub(super) struct Volume {
     /// Events for its next plan, its latest plan and what it was made for.
     pub events: Vec<residency::Event>,
     pub plan: residency::Plan,
+    /// Nodes found empty that its plan may still want.
+    pub found_empty: super::found_empty::FoundEmpty,
     pub planned_for: Option<residency::PlannedFor>,
     /// Nodes its plan wants and does not have (settling), and whether
     /// anything structural happened since it was planned.
@@ -1321,6 +1323,7 @@ impl ChunkWorld {
             blown: Default::default(),
             events: Vec::new(),
             plan: Default::default(),
+            found_empty: Default::default(),
             planned_for: None,
             last_requests: 1,
         });

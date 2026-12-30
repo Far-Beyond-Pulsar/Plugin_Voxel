@@ -377,7 +377,8 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
 
 Results come back a frame later without waiting (a readback ring):
 measured footprint ranges reclassify their nodes, empty chunks free their
-slot, and each chunk's occupied layers and mean top give its raster box.
+slot (`FoundEmpty` keeps the plan in use, which still wants them, from
+generating them again), and each chunk's occupied layers and mean top give its raster box.
 
 ## Edits
 

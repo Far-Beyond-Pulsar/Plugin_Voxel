@@ -16,6 +16,7 @@ mod candidates;
 pub mod classify;
 mod cut;
 mod drawn;
+mod found_empty;
 mod kernels;
 mod region_keys;
 mod roots_over;
@@ -3779,6 +3780,7 @@ impl ChunkWorld {
             self.removed_drawn.extend(drawn);
             if let Some(vol) = self.volumes[usize::from(index)].as_mut() {
                 vol.events.clear();
+                vol.found_empty.clear();
                 vol.plan = Default::default();
                 vol.planned_for = None;
                 vol.urgent.clear();
@@ -3955,6 +3957,7 @@ impl ChunkWorld {
                         let old = self.remove_resident(key).unwrap();
                         evictions.push(old.slot);
                         vol.events.push(residency::Event::Emptied(key));
+                        vol.found_empty.insert(key);
                         stats.emptied_chunks += 1;
                     } else {
                         // Out of detail pages: its leaves' pairs show until
@@ -4029,6 +4032,7 @@ impl ChunkWorld {
                     continue;
                 };
                 vol.plan = planned.plan;
+                vol.found_empty.plan_came();
                 vol.planned_for = Some(planned.made_for);
                 evicted.extend(planned.evicted);
                 added.append(&mut vol.plan.added);
@@ -4159,6 +4163,7 @@ impl ChunkWorld {
                 vol.events.clear();
             }
             if !self.worker.busy() {
+                vol.found_empty.job_sent();
                 jobs.push(residency::VolumeJob {
                     volume: vol.index,
                     eye: local_eye,
@@ -4365,10 +4370,10 @@ impl ChunkWorld {
         let footprints = requests.chunk_by(residency::same_footprint);
         let mut room = true;
         for (wanted, keys) in footprints.zip(&regions).take(4 * most) {
-            // Generated since that plan.
+            // Not those generated since that plan, found empty among them.
             let czs: Vec<i32> = wanted
                 .iter()
-                .filter(|k| !self.nodes.contains_key(k))
+                .filter(|k| !self.nodes.contains_key(k) && !vol.found_empty.contains(k))
                 .map(|k| k.cz)
                 .collect();
             if czs.is_empty() {
