@@ -299,8 +299,8 @@ pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<
 /// to its grid: how scripts, gameplay and the editor's sculpt tool edit a
 /// terrain. The terrain's runtime applies them to its world off the game
 /// thread ([`crate::runtime`]); once that world is shown, the blocks each
-/// edit broke, placed and recoloured become the terrain's block events,
-/// counted from what it baked (`Planet::edit_yield`): cell by cell for a
+/// edit broke, placed and recoloured become the terrain's block events (on a
+/// server that has a part of the world, those of its own edits), counted from what it baked (`Planet::edit_yield`): cell by cell for a
 /// small edit, by region past `edit_yield::EXACT_CELLS` cells, so a
 /// planet-scale blast costs what a small one does.
 ///
@@ -338,7 +338,7 @@ pub fn append_edits(
     }
     change_edits(world, entity, |journal| {
         let first = journal.len();
-        journal.extend(crate::author(), edits);
+        crate::write_edits(journal, edits);
         Ok(first)
     })
 }
@@ -353,9 +353,14 @@ pub(crate) fn change_edits(
     let mut component = world
         .get_mut::<VoxelTerrainComponent>(entity)
         .ok_or("the entity has no voxel terrain")?;
+    let before = component.edits.len();
     let first = change(&mut component.edits)?;
     component.source_revision = component.source_revision.wrapping_add(1);
-    let new: Vec<Brush> = component.edits.iter_from(first).map(planet_brush).collect();
+    // Those that came between others show with the world built with them.
+    let new: Vec<Brush> = match first < before {
+        true => Vec::new(),
+        false => component.edits.iter_from(first).map(planet_brush).collect(),
+    };
     drop(component);
     // Brick walks (sculpt samples near the last stamp) see the edits at
     // once, before the world built with them lands.
