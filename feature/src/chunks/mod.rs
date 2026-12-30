@@ -5234,10 +5234,14 @@ impl ChunkWorld {
             .flatten()
             .map(|v| {
                 format!(
-                    "volume {}: current {} requests {} urgent {} stale {} blown {}",
+                    "volume {}: current {} requests {} (asked {} waiting {} held back {} events {}) urgent {} stale {} blown {}",
                     v.tag,
                     v.planned_for.is_some_and(|p| p.edits == v.edits.version),
                     v.last_requests,
+                    v.plan.requests.len(),
+                    v.plan.waiting,
+                    v.plan.held_back,
+                    v.events.len(),
                     v.urgent.len(),
                     v.stale.len(),
                     !v.blown.is_empty(),
@@ -5256,8 +5260,11 @@ impl ChunkWorld {
             },
         );
         format!(
-            "drawable {}; {}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            "drawable {}; steady {} scale {:?} planned {}; {}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
             self.drawable,
+            self.steady,
+            self.plan_made.2,
+            self.planned == Some(self.worker.events_sent()),
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
