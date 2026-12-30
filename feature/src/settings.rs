@@ -3,6 +3,7 @@
 //! UI and read the values back through it.
 
 use helio_settings::{choice, integer, number, pick, Group};
+use helio_settings::{following, quality_preset};
 
 /// Voxel worlds' host settings ([`crate::VoxelSettings`]): which chunks are
 /// generated and kept and the time generation gets
@@ -15,14 +16,14 @@ pub static VOXELS: Group = Group {
     title: "Voxels",
     description: "Voxel world detail, streaming, generation budgets, memory limits and lighting",
     settings: &[
-        number(
+        following(quality_preset!(Number: 2.0, 1.5, 1.0, 0.75), number(
             "lod_pixels",
             "Detail (pixels a cell)",
             "Detail",
             (0.25, 16.0, 0.25),
             1.0,
             "Pixels a voxel may cover on screen before a finer level is wanted (twice as many in a smooth world)",
-        ),
+        )),
         number(
             "view_distance_km",
             "View Distance (km)",
@@ -63,7 +64,7 @@ pub static VOXELS: Group = Group {
             0.0,
             "Milliseconds a frame may take: generation grows into what the frame leaves; 0: the display's frame time",
         ),
-        pick(
+        following(quality_preset!(Text: "1024", "2048", "3072", "4096"), pick(
             "memory_mb",
             "Voxel Memory",
             "Memory",
@@ -79,8 +80,8 @@ pub static VOXELS: Group = Group {
             "Most GPU memory the terrain takes. It starts small and grows as views need it; a \
              view that wants more draws every cell a little larger instead. The device's buffer \
              limits may lower it. Changing it loads the voxel worlds again",
-        ),
-        pick(
+        )),
+        following(quality_preset!(Text: "1", "2", "4", "8"), pick(
             "sky_rays",
             "Sky Occlusion Quality",
             "Lighting",
@@ -96,7 +97,7 @@ pub static VOXELS: Group = Group {
              rays are less noisy and cost more. The terrain casts them only where global \
              illumination is off or set to its probes alone; with rays from every pixel it \
              already holds this occlusion",
-        ),
+        )),
         number(
             "sky_range_cells",
             "Sky Ray Reach (cells)",
