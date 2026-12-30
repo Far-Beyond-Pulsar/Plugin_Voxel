@@ -539,8 +539,9 @@ impl TerrainWorld {
         state.rejected = Some((None, error));
     }
 
-    /// Take the builds that landed. Returns whether any did.
-    fn receive(&self) -> bool {
+    /// Take the builds that landed, and with `count_edits` start counting
+    /// what their edits changed. Returns whether any did.
+    fn receive(&self, count_edits: bool) -> bool {
         let (landed, stopped) = {
             let results = lock(&self.results);
             let mut landed = Vec::new();
@@ -584,7 +585,7 @@ impl TerrainWorld {
                     self.fallen
                         .landed(&world, since.map(|(base, brushes)| (base, &brushes[..])));
                     state.shown = Some(Arc::new(world));
-                    if let Some((base, brushes)) = applied {
+                    if let Some((base, brushes)) = applied.filter(|_| count_edits) {
                         self.count(base, brushes);
                     }
                 }
@@ -858,7 +859,9 @@ impl VoxelWorlds {
         let runtimes = runtimes(world);
         let mut landed = false;
         for (entity, runtime) in &runtimes {
-            landed |= runtime.receive() | runtime.again();
+            let terrain = world.get::<VoxelTerrainComponent>(*entity);
+            let block_events = terrain.is_some_and(|terrain| terrain.block_events);
+            landed |= runtime.receive(block_events) | runtime.again();
             runtime.fallen.receive();
             queue_events(world, *entity, runtime.counted());
         }
@@ -1098,11 +1101,11 @@ mod tests {
         }
     }
 
-    /// Take what lands until nothing is building.
-    fn land(world: &TerrainWorld) {
+    /// Take what lands until nothing is building ([`TerrainWorld::receive`]).
+    fn land(world: &TerrainWorld, count_edits: bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while world.building() {
-            world.receive();
+            world.receive(count_edits);
             assert!(Instant::now() < deadline, "the build never landed");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1156,7 +1159,7 @@ mod tests {
         });
         world.want(target(1));
         assert!(world.building());
-        land(&world);
+        land(&world, true);
         let error = world.error().expect("the panic is the terrain's error");
         assert!(error.contains("the ground gave way"), "{error}");
         assert!(!world.settling() && world.world().is_none());
@@ -1165,7 +1168,7 @@ mod tests {
         assert!(!world.building());
         // Another is, by the same builder.
         world.want(target(2));
-        land(&world);
+        land(&world, true);
         assert_eq!(world.error().as_deref(), Some("seed 2 refused"));
         assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
@@ -1181,14 +1184,14 @@ mod tests {
             })
         });
         world.want(target(1));
-        land(&world);
+        land(&world, true);
         let first = lock(&world.state).late_since;
         assert!(first.is_some() && world.error().is_some() && !world.has_failed());
         // The next try fails too: it is as late as before.
         lock(&world.state).rejected = None;
         world.want(target(1));
         assert!(world.building() && !world.has_failed());
-        land(&world);
+        land(&world, true);
         assert_eq!(lock(&world.state).late_since, first);
         let long_ago = Instant::now().checked_sub(crate::area_ready::LONGEST);
         lock(&world.state).late_since = Some(long_ago.expect("the clock runs for longer"));
@@ -1206,17 +1209,17 @@ mod tests {
             });
         world.want(target(1));
         assert!(!world.is_replacing(), "there is no ground to replace");
-        land(&world);
+        land(&world, true);
         world.want(target(1));
         assert!(!world.is_replacing());
         world.want(target(2));
         assert!(world.is_replacing());
-        land(&world);
+        land(&world, true);
         world.want(target(2));
         assert!(!world.is_replacing(), "it is there");
         world.want(target(3));
         assert!(world.is_replacing());
-        land(&world);
+        land(&world, true);
         assert!(!world.is_replacing(), "it does not come");
         world.want(target(4));
         assert!(world.is_replacing(), "the next one may");
@@ -1230,11 +1233,11 @@ mod tests {
         let (outbox, results) = mpsc::channel::<Landed>();
         let world = TerrainWorld::over(requests, results);
         world.want(target(1));
-        assert!(world.building() && !world.receive());
+        assert!(world.building() && !world.receive(true));
         assert!(world.building(), "nothing landed yet, the builder lives");
         // The builder ends without landing the build.
         drop(outbox);
-        assert!(!world.receive());
+        assert!(!world.receive(true));
         assert!(!world.building() && !world.settling());
         assert_eq!(world.error().as_deref(), Some(BUILDER_STOPPED));
         // Asked again with the builder's inbox gone too: the same answer.
@@ -1251,7 +1254,7 @@ mod tests {
     fn a_world_shows_before_its_edits_are_counted() {
         let world = TerrainWorld::built_by(build);
         world.want(target(1));
-        land(&world);
+        land(&world, true);
         let first = world.world().expect("built");
         let ground = first.surface_point(DVec3::Y, 0.0);
         let mut dug = target(1);
@@ -1269,7 +1272,7 @@ mod tests {
             }),
         );
         world.want(dug.clone());
-        land(&world);
+        land(&world, true);
         assert!(world.shown().is_some_and(|shown| shown.target == dug));
         let mut counted = world.counted();
         assert!(counted.is_empty() && world.settling(), "still counted");
@@ -1286,5 +1289,22 @@ mod tests {
             .map(|edit| replay.apply_counted(planet_brush(edit)).unwrap().1)
             .collect();
         assert_eq!(counted, expected);
+
+        // Nobody is told of these: they are not counted.
+        dug.edits.extend(
+            0,
+            [VoxelBrushEdit {
+                center: (ground - DVec3::X * 4.0).to_array(),
+                radius: 1.6,
+                shape: VoxelBrushShape::Sphere,
+                op: VoxelBrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            }],
+        );
+        world.want(dug.clone());
+        land(&world, false);
+        assert!(world.shown().is_some_and(|shown| shown.target == dug));
+        assert!(!world.settling());
     }
 }

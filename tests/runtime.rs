@@ -95,6 +95,31 @@ fn edits_extend_the_terrains_one_world_off_thread() {
     assert_eq!(terrain.edits.len(), 1);
 }
 
+/// A terrain whose block events are off digs the same, counts nothing and
+/// tells nothing; on again, the next dig is told.
+#[test]
+fn a_terrain_without_block_events_digs_and_tells_none() {
+    let mut terrain = planet_terrain();
+    terrain.block_events = false;
+    let (mut world, entity) = scene_with(terrain);
+    settle(&mut world);
+    for (block_events, side) in [(false, 0.3), (true, 0.4)] {
+        let mut terrain = world.get_mut::<VoxelTerrainComponent>(entity).unwrap();
+        terrain.block_events = block_events;
+        drop(terrain);
+        let before = shown(&world, entity);
+        let eye = before.surface_point(DVec3::new(0.2, 1.0, side), 3.0);
+        let target = before.raycast(eye, -eye.normalize(), 100.0).unwrap().cell;
+        let at = before.grid().cell_center(target);
+        voxel_component::world::append_edits(&mut world, entity, vec![dig(at, 0.5)]).unwrap();
+        settle(&mut world);
+        assert_ne!(before.material(target), 0);
+        assert_eq!(shown(&world, entity).material(target), 0);
+        let terrain = world.get::<VoxelTerrainComponent>(entity).unwrap();
+        assert_eq!(!terrain.pending_block_broken().is_empty(), block_events);
+    }
+}
+
 /// A change that does not build keeps the last good world shown, says
 /// why, and is not built again until it changes.
 #[test]

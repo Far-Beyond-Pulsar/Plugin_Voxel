@@ -290,7 +290,8 @@ fn felling_takes_the_piece_and_can_be_undone() {
     assert!(stands.solid(piece.cell()));
 }
 
-/// A long history, most of it baked at once, is the one applied in turn.
+/// A long history, most of it baked at once, is the one applied in turn, and
+/// its latest edits undo to the same world, pieces that fell put back.
 #[test]
 fn a_long_history_with_falls_is_the_same_baked_at_once() {
     let mut planet = flat();
@@ -316,9 +317,23 @@ fn a_long_history_with_falls_is_the_same_baked_at_once() {
     let mut once = flat();
     once.apply_all(&brushes).unwrap();
     assert_eq!(once.edits().hash(), planet.edits().hash());
-    for level in 0..3 {
-        assert_eq!(cells(&once, level), cells(&planet, level), "level {level}");
+    let assert_alike = |once: &Planet, planet: &Planet| {
+        for level in 0..3 {
+            assert_eq!(cells(once, level), cells(planet, level), "level {level}");
+        }
+    };
+    assert_alike(&once, &planet);
+
+    let undone = 2048;
+    for brush in brushes.iter().rev().take(undone) {
+        assert_eq!(once.undo(), Some(*brush));
     }
+    let mut before = flat();
+    before
+        .apply_all(&brushes[..brushes.len() - undone])
+        .unwrap();
+    assert_eq!(once.edits().hash(), before.edits().hash());
+    assert_alike(&once, &before);
 }
 
 /// A piece of smooth ground falls as it was seen: rays meet the body where

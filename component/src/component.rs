@@ -468,6 +468,12 @@ pub struct VoxelTerrainComponent {
     /// Whether it can be dug and built (the sculpt tool, block methods).
     #[property(category = "Editing")]
     pub editable: bool,
+    /// Whether the blocks that edits break, place and recolour are told as
+    /// events. Counting them costs more than the edit itself: a game that
+    /// listens to none of them turns it off.
+    #[serde(default = "yes")]
+    #[property(category = "Editing")]
+    pub block_events: bool,
     /// Whether what a dig leaves hanging on nothing falls while the game
     /// runs.
     #[serde(default = "yes")]
@@ -540,6 +546,7 @@ impl Default for VoxelTerrainComponent {
             edge_darkening: 1.0,
             step_softness: 1.0,
             editable: true,
+            block_events: true,
             falling: true,
             largest_piece: default_largest_piece(),
             most_pieces: default_most_pieces(),
@@ -629,6 +636,7 @@ impl Clone for VoxelTerrainComponent {
             dune_speed: self.dune_speed,
             dunes_moved: self.dunes_moved,
             editable: self.editable,
+            block_events: self.block_events,
             falling: self.falling,
             largest_piece: self.largest_piece,
             most_pieces: self.most_pieces,

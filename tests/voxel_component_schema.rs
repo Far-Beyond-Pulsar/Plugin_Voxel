@@ -82,6 +82,7 @@ fn the_inspector_shows_the_whole_world_description() {
             "dune_speed",
             "dunes_moved",
             "editable",
+            "block_events",
             "falling",
             "largest_piece",
             "most_pieces",

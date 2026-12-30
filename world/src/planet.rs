@@ -135,9 +135,10 @@ pub fn bake_level(fb: &FaceBrush) -> u32 {
         .find(|&level| (fb.radius_half >> level) <= BAKE_RADIUS_HALF)
         .unwrap_or(31)
 }
-/// Seals kept undoable (the latest `UNDO_SEALS * SEAL_BATCH` sealed
-/// brushes undo without rebuilding the world).
-const UNDO_SEALS: usize = 128;
+/// Sealed brushes that undo without rebuilding the world: at least the
+/// latest this many. Seals are kept whole, so there are fewer than twice as
+/// many.
+const UNDO_KEPT: usize = 2048;
 /// Baked column changes kept for renderers to catch up with.
 const CHANGES_KEPT: usize = 8192;
 /// ...and the columns they list, at most (about 12 MB): a decoration batch
@@ -208,9 +209,9 @@ pub struct ChangedColumn {
     pub bricks: [i32; 2],
 }
 
-/// Baked columns a change touched, between two baked states. A seal or its
-/// undo restates brushes renderers already follow (the world is the same);
-/// a batch sealed at once changes the world (`world`).
+/// Baked columns a change touched, between two baked states. A seal of recent
+/// brushes, or its undo, restates what renderers already follow (the world is
+/// the same); a seal of brushes new to the world changes it (`world`).
 #[derive(Clone)]
 pub struct BakedChange {
     pub before: BakedState,
@@ -293,7 +294,12 @@ impl Edits {
     fn keep_undo(&mut self, seal: SealUndo) {
         let undo_seals = Arc::make_mut(&mut self.undo_seals);
         undo_seals.push_back(Arc::new(seal));
-        if undo_seals.len() > UNDO_SEALS {
+        let mut kept: usize = undo_seals.iter().map(|u| u.brushes.len()).sum();
+        while let Some(oldest) = undo_seals.front().map(|u| u.brushes.len()) {
+            if kept - oldest < UNDO_KEPT {
+                break;
+            }
+            kept -= oldest;
             undo_seals.pop_front();
         }
     }
@@ -965,50 +971,77 @@ impl Planet {
     /// is cells, not a shape.
     fn fell(&mut self, brush: Brush) -> Result<u32, String> {
         self.seal_all()?;
-        let before = self.edits.baked_state();
-        let large = self.edits.large.clone();
-        let store = self.bake(&[brush])?;
-        let edits = &mut self.edits;
-        let hash = crate::edits::brush_hash(edits.sealed_hash, &brush);
-        (edits.sealed_count, edits.sealed_hash) = (edits.sealed_count + 1, hash);
-        let columns = changed_columns(&store, &edits.baked);
-        edits.keep_undo(SealUndo {
-            brushes: vec![(brush, hash)],
-            store,
-            large,
-            before,
-        });
-        edits.changed(before, columns, true);
+        self.seal_new(&[brush])?;
         self.revision += 1;
         Ok((self.edits.len() - 1) as u32)
     }
 
-    /// Apply `brushes` in order. A long list (a level's edits) seals all but
-    /// the latest [`RECENT_BRUSHES`] at once: each brick they reach is
-    /// written once, and none of those is undone after.
+    /// Apply `brushes` in order, or none of them when one cannot be. All but
+    /// the latest [`RECENT_BRUSHES`] of a long list (a level's edits, a large
+    /// stamp) are sealed at once, so each brick they reach is written once.
+    /// The latest [`UNDO_KEPT`] of those still undo.
     pub fn apply_all(&mut self, brushes: &[Brush]) -> Result<(), String> {
-        let bulk = brushes.len().saturating_sub(RECENT_BRUSHES);
-        let (sealed, recent) = brushes.split_at(if bulk > UNDO_SEALS * SEAL_BATCH {
-            bulk
-        } else {
-            0
-        });
-        if !sealed.is_empty() {
+        for brush in brushes {
+            brush.resolve(&self.grid)?;
+        }
+        // One by one, this many could seal some of themselves, as if
+        // renderers followed them already ([`BakedChange::world`]).
+        if brushes.len() > RECENT_BRUSHES - SEAL_BATCH {
             self.seal_all()?;
-            let before = self.edits.baked_state();
-            let store = self.bake(sealed)?;
-            let edits = &mut self.edits;
-            edits.sealed_count += sealed.len();
-            edits.sealed_hash = sealed
-                .iter()
-                .fold(edits.sealed_hash, |h, b| crate::edits::brush_hash(h, b));
-            edits.undo_seals = Default::default();
-            let columns = changed_columns(&store, &edits.baked);
-            edits.changed(before, columns, true);
+        }
+        let (sealed, recent) = brushes.split_at(brushes.len().saturating_sub(RECENT_BRUSHES));
+        let (past, undoable) = sealed.split_at(sealed.len().saturating_sub(UNDO_KEPT));
+        if !past.is_empty() {
+            self.seal_new(past)?;
+            self.edits.undo_seals = Default::default();
+        }
+        // A felled piece is a seal of its own (see [`Edits`]).
+        let shape = |brush: &Brush| brush.op != BrushOp::Fell;
+        for run in undoable.chunk_by(|a, b| shape(a) && shape(b)) {
+            self.seal_new(run)?;
         }
         for brush in recent {
             self.apply(*brush)?;
         }
+        Ok(())
+    }
+
+    /// Seal `brushes`, new to the world, after every brush before them is
+    /// sealed.
+    fn seal_new(&mut self, brushes: &[Brush]) -> Result<(), String> {
+        let hashes = brushes
+            .iter()
+            .scan(self.edits.sealed_hash, |hash, brush| {
+                *hash = crate::edits::brush_hash(*hash, brush);
+                Some(*hash)
+            })
+            .collect();
+        self.seal_brushes(brushes, hashes, true)
+    }
+
+    /// Bake `brushes`, the history's next after the sealed ones, `hashes`
+    /// its hash after each, and keep what undoes them. `world`: they are new
+    /// to it ([`BakedChange::world`]).
+    fn seal_brushes(
+        &mut self,
+        brushes: &[Brush],
+        hashes: Vec<u64>,
+        world: bool,
+    ) -> Result<(), String> {
+        let before = self.edits.baked_state();
+        let large = self.edits.large.clone();
+        let store = self.bake(brushes)?;
+        let edits = &mut self.edits;
+        edits.sealed_count += brushes.len();
+        edits.sealed_hash = *hashes.last().unwrap_or(&edits.sealed_hash);
+        let columns = changed_columns(&store, &edits.baked);
+        edits.keep_undo(SealUndo {
+            brushes: brushes.iter().copied().zip(hashes).collect(),
+            store,
+            large,
+            before,
+        });
+        edits.changed(before, columns, world);
         Ok(())
     }
 
@@ -1124,6 +1157,11 @@ impl Planet {
     pub fn undo(&mut self) -> Option<Brush> {
         if self.edits.recent.is_empty() {
             self.unseal()?;
+            // Of a long seal only the latest stay recent.
+            let n = self.edits.recent.len();
+            if n > RECENT_BRUSHES {
+                self.seal(n - RECENT_BRUSHES).ok()?;
+            }
         }
         let brush = self.edits.recent.pop(&self.grid)?;
         self.edits.recent_hash.pop();
@@ -1134,24 +1172,10 @@ impl Planet {
     /// Seal the `n` oldest recent brushes (see [`Edits`]).
     fn seal(&mut self, n: usize) -> Result<(), String> {
         let brushes: Vec<Brush> = self.edits.recent.brushes().copied().collect();
-        let n = n.min(brushes.len());
-        let before = self.edits.baked_state();
-        let large = self.edits.large.clone();
-        let store = self.bake(&brushes[..n])?;
-        let edits = &mut self.edits;
-        let hashes: Vec<u64> = edits.recent_hash.drain(..n).collect();
-        edits.sealed_count += n;
-        edits.sealed_hash = *hashes.last().unwrap_or(&edits.sealed_hash);
-        edits.recent = Edits::log(&self.grid, brushes[n..].iter().copied())?;
-        let columns = changed_columns(&store, &edits.baked);
-        edits.keep_undo(SealUndo {
-            brushes: brushes[..n].iter().copied().zip(hashes).collect(),
-            store,
-            large,
-            before,
-        });
-        edits.changed(before, columns, false);
-        Ok(())
+        let (sealed, recent) = brushes.split_at(n.min(brushes.len()));
+        self.edits.recent = Edits::log(&self.grid, recent.iter().copied())?;
+        let hashes = self.edits.recent_hash.drain(..sealed.len()).collect();
+        self.seal_brushes(sealed, hashes, false)
     }
 
     /// Undo the latest seal: its bricks and large brushes go back, its

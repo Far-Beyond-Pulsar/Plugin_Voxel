@@ -59,9 +59,9 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `../world/src/features.rs` | Features: procedural content (trees, rocks, buildings) from the recipe's `FeatureSet`, generated like the terrain wherever a cell is asked for, on CPU and GPU bit for bit ([`helio-voxel-world/docs/features.md`](../world/docs/features.md)). |
 | `../world/src/stamp.rs` | Stamps: small voxel models of material cells around an anchor, placed by features or as edits (`Stamp::brushes`). |
 | `../world/src/edits.rs` | Brushes (sphere/cube, remove/add/paint), per-face integer resolution (`FaceBrush`), the ordered `EditLog` and its spatial index. |
-| `../world/src/edit_store.rs` | Baked edits: what sealed brushes did to each cell, in sparse 8³ bricks with majority-built coarser levels. |
+| `../world/src/edit_store.rs` | Baked edits: what sealed brushes did to each cell, in sparse 8³ bricks with majority-built coarser levels. How a brick is kept in few bytes: `edit_store/packed.rs`, and `edit_store/planes.rs` where every sample has a depth of its own. |
 | `../world/src/planet.rs` | `PlanetRecipe` + `Planet`: canonical queries (`kind`, `material`, `solid`), exact ray casts, `surface_point`, `smooth_normal`, `ground_height`; `Edits` (large, baked and recent brushes, sealing, undo). |
-| `../world/src/fingerprint.rs` | Fingerprints of a recipe and of a grid. A world is saved as its edits: the ordered journal (`helio_voxel_data::VoxelEditJournal`), in a file beside the level that saves only add to (`helio_voxel_data::edit_file`); `Planet::apply_all` bakes a loaded list, each brick once. |
+| `../world/src/fingerprint.rs` | Fingerprints of a recipe and of a grid. A world is saved as its edits: the ordered journal (`helio_voxel_data::VoxelEditJournal`), in a file beside the level that saves only add to (`helio_voxel_data::edit_file`); `Planet::apply_all` bakes a loaded list, each brick once, or refuses it whole. |
 | `src/chunks/mod.rs` | `ChunkWorld`: chunk generation jobs, GPU storage (slots, leaf pages, detail pages, the footprint pool), edit sync, the draw (seed raster, trace, sky occlusion, gbuffer publish), picks, timings. |
 | `src/chunks/classify.rs` | Nodes and footprints; what a node holds (Mixed, Empty, Solid) from its footprint's ranges and the edits over it. |
 | `src/chunks/residency.rs` | The planner (on a worker thread): which nodes are drawn, generated next and released for a moving eye: one error rule, one budget. |
@@ -169,7 +169,8 @@ A planet's `Edits` hold every brush in three layers, applied in order:
 8³ bricks per column, coarser levels by majority) and the **recent** brushes
 (analytic, undoable one by one). Recent brushes are sealed into the store in
 batches; memory follows what the edits left, not how many there were, and the
-latest seals stay undoable. A history hash identifies every state, so a
+latest 2,048 sealed brushes stay undoable, whatever batches they came in. A
+history hash identifies every state, so a
 `ChunkWorld` syncs by difference: changed brushes regenerate the nodes they
 touch first (coarsest, then drawn ones nearest first, within the frame's
 budget: a small dig shows the frame it is made, a blast's far and hidden
