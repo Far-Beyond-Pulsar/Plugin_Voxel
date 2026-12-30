@@ -11,6 +11,13 @@
 //! A dig meets the pieces that lie around too, and one under a piece at rest
 //! has it fall again. The terrain keeps its pieces with where they lie
 //! ([`FallenPiece`]); a loaded one makes their shapes again from its edits.
+//!
+//! Where several servers edit one terrain, each looks around its own digs. Of
+//! two that cut a piece loose only together, the one whose dig comes later in
+//! the terrain's edits looks again when the other's arrives: so one of them
+//! does, whoever hears of the other first. What takes a piece out is an edit
+//! like any other, and edits that come before it may leave it nothing to take:
+//! then the piece is in the ground, or another edit's.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -33,7 +40,7 @@ use crate::VoxelTerrainComponent;
 use crate::bodies::{Bodies, Body, Motion, Shape, meets};
 #[cfg(feature = "gpu")]
 use crate::runtime::GroundLook;
-use crate::runtime::{BuiltWorld, TerrainWorld, runtimes};
+use crate::runtime::{Applied, BuiltWorld, TerrainWorld, runtimes};
 use crate::world::{append_edits, planet_brush};
 
 /// A piece of fewer voxels is a shard.
@@ -47,11 +54,42 @@ const MAX_FOUND: usize = 256;
 /// the world.
 const FALLS_SECONDS: f64 = 300.0;
 
+/// The newest digs made here that are looked around again when others' edits
+/// come before them.
+const MOST_AGAIN: usize = 64;
+
+/// Which of a terrain's edits took a piece out of the ground.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum FellBy {
+    /// Its number: for those in the level's edit file, which has no names, and
+    /// before which none comes.
+    At(u32),
+    Named(EditKey),
+}
+
+impl FellBy {
+    fn of(edits: &VoxelEditJournal, key: EditKey) -> Option<Self> {
+        let at = edits.place(key)?;
+        let filed = edits.filed().is_some_and(|filed| at < filed.edits);
+        Some(match filed {
+            true => Self::At(at as u32),
+            false => Self::Named(key),
+        })
+    }
+
+    fn find(self, edits: &VoxelEditJournal) -> Option<usize> {
+        match self {
+            Self::At(at) => Some(at as usize),
+            Self::Named(key) => edits.place(key),
+        }
+    }
+}
+
 /// A piece that fell off a terrain, as the terrain keeps it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FallenPiece {
-    /// Which of the terrain's edits took it out of the ground.
-    pub edit: u32,
+    pub edit: FellBy,
     /// What was dug of it since, in its own frame: centres and radii, metres.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuts: Vec<[f32; 4]>,
@@ -141,6 +179,14 @@ struct Piece {
     out: bool,
 }
 
+/// A dig to look around.
+struct Dig {
+    key: EditKey,
+    edit: VoxelBrushEdit,
+    /// The edit that it takes for something to hang, itself or another's.
+    with: EditKey,
+}
+
 /// Pieces made from a terrain's edits, by the edit.
 type Made = Vec<(EditKey, FallenPiece, Shape)>;
 
@@ -154,16 +200,17 @@ struct State {
     shards: Bodies,
     shards_born: Vec<f64>,
 
-    /// The game runs: the last edit it has seen of the terrain's.
-    seen: Option<Option<EditKey>>,
+    /// The game runs: the terrain's edits as it has seen them.
+    seen: Option<VoxelEditJournal>,
     /// Digs to look around, and what looks around some.
-    digs: Vec<(EditKey, VoxelBrushEdit)>,
+    digs: Vec<Dig>,
     search: Option<mpsc::Receiver<Found>>,
     /// What was found last, and the last edit that takes it out: nothing is
     /// looked for until that is made.
     found: Option<(EditKey, Found)>,
-    /// Pieces of edits nobody looked for here, on their way.
-    making: VecDeque<mpsc::Receiver<Vec<(EditKey, Fell)>>>,
+    /// What edits took out that nobody looked for here, on its way. `None`:
+    /// nothing any more.
+    making: VecDeque<mpsc::Receiver<Vec<(EditKey, Option<Fell>)>>>,
 
     /// The terrain's pieces as it has them, and those being made again.
     kept: Vec<FallenPiece>,
@@ -334,7 +381,7 @@ impl State {
                 let shape = self.bodies.list()[n].shape.as_ref()?;
                 let at = self.bodies.origin(n)?;
                 Some(FallenPiece {
-                    edit: edits.find(piece.of)? as u32,
+                    edit: FellBy::of(edits, piece.of)?,
                     cuts: piece.cuts.clone(),
                     part: shape.body.any_voxel()?.to_array(),
                     position: at.position.to_array(),
@@ -344,6 +391,11 @@ impl State {
             })
             .collect()
     }
+}
+
+/// How far from its centre an edit reaches.
+fn reach(radius: f64, height: f64) -> f64 {
+    radius * 3f64.sqrt() + height
 }
 
 /// Whether the ball `cut` took a voxel of `body`.
@@ -377,13 +429,16 @@ fn felled(planet: &Planet, brush: &Brush) -> Option<Fell> {
 /// The bodies of `kept`, from the world and the edits they fell off.
 fn make_again(world: &BuiltWorld, kept: &[FallenPiece]) -> Result<Made, String> {
     let edits = &world.target.edits;
-    let mut wanted: Vec<&FallenPiece> = kept.iter().collect();
-    wanted.sort_by_key(|piece| piece.edit);
+    let found = |piece: &'_ FallenPiece| piece.edit.find(edits);
+    let mut wanted: Vec<(usize, &FallenPiece)> = (kept.iter())
+        .filter_map(|piece| Some((found(piece)?, piece)))
+        .collect();
+    wanted.sort_by_key(|(at, _)| *at);
     let mut planet = Planet::new(world.target.source.grown())?;
     let mut made = Made::new();
     let mut applied = 0;
-    for of in wanted.chunk_by(|a, b| a.edit == b.edit) {
-        let at = of[0].edit as usize;
+    for of in wanted.chunk_by(|(a, _), (b, _)| a == b) {
+        let at = of[0].0;
         let (Some(key), Some(edit)) = (edits.key(at), edits.get(at)) else {
             continue;
         };
@@ -402,7 +457,7 @@ fn make_again(world: &BuiltWorld, kept: &[FallenPiece]) -> Result<Made, String> 
             continue;
         };
         let (whole, _) = planet.loose_body(&piece);
-        for &piece in of {
+        for &(_, piece) in of {
             let mut body = whole.clone();
             for cut in &piece.cuts {
                 cut_out(&mut body, *cut);
@@ -479,10 +534,9 @@ impl Fallen {
         });
     }
 
-    /// `world` is shown now: `applied` brought it about, the edits after its
-    /// first `alike`, applied to the world before it. None: it was made anew
-    /// or others' edits came between.
-    pub(crate) fn landed(&self, world: &BuiltWorld, applied: Option<(&Arc<Planet>, &[Brush])>) {
+    /// `world` is shown now, which came from the one before by `applied`. None:
+    /// it is that one with fewer edits, or was made anew.
+    pub(crate) fn landed(&self, world: &BuiltWorld, applied: Option<&Applied>) {
         let edits = &world.target.edits;
         let state = &mut *self.state();
         // Those whose edit was undone are in the ground again.
@@ -493,44 +547,60 @@ impl Fallen {
         for n in undone {
             state.remove(n);
         }
-        let Some((base, brushes)) = applied else {
+        let Some(Applied {
+            base,
+            edits: applied,
+        }) = applied
+        else {
             return;
         };
         let voxel = base.grid().voxel_size();
-        for brush in brushes.iter().filter(|brush| brush.op != BrushOp::Paint) {
-            let reach = brush.radius * 3f64.sqrt() + brush.height + voxel;
-            state.wake(DVec3::from_array(brush.center), reach);
+        for edit in applied.iter().filter(|edit| edit.new) {
+            let brush = &edit.brush;
+            if brush.op != BrushOp::Paint {
+                let reach = reach(brush.radius, brush.height) + voxel;
+                state.wake(DVec3::from_array(brush.center), reach);
+            }
         }
         // A scene that does not run has what it kept.
-        if state.seen.is_none() || !brushes.iter().any(|brush| brush.op == BrushOp::Fell) {
+        let fells = applied.iter().any(|edit| edit.brush.op == BrushOp::Fell);
+        if state.seen.is_none() || !fells {
             return;
         }
-        let first = edits.len() - brushes.len();
         let same = |found: &Found| {
-            found.edits == edits.prefix_hash(first)
-                && found.pieces.iter().map(|fell| &fell.brush).eq(brushes)
+            let brushes = found.pieces.iter().map(|fell| &fell.brush);
+            applied.iter().all(|edit| edit.new)
+                && found.edits == edits.prefix_hash(edits.len() - applied.len())
+                && brushes.eq(applied.iter().map(|edit| &edit.brush))
         };
-        let keys: Vec<Option<EditKey>> = (first..edits.len()).map(|n| edits.key(n)).collect();
         if let Some((_, found)) = state.found.take_if(|(_, found)| same(found)) {
-            for (key, fell) in keys.into_iter().zip(found.pieces) {
-                if let Some(key) = key {
-                    state.begin(key, fell);
-                }
+            for (edit, fell) in applied.iter().zip(found.pieces) {
+                state.begin(edit.key, fell);
             }
             return;
         }
         // Others' edits, or found in a world that has changed since.
         let (reply, made) = mpsc::channel();
         state.making.push_back(made);
-        let (mut planet, brushes) = ((**base).clone(), brushes.to_vec());
+        let mut planet = (**base).clone();
+        let applied: Vec<_> = (applied.iter())
+            .map(|edit| (edit.key, edit.brush, edit.new))
+            .collect();
         helio_tasks::submit(job("Voxel pieces that fell"), move |_| {
             let mut fallen = Vec::new();
-            for (key, brush) in keys.into_iter().zip(&brushes) {
-                if let (Some(key), BrushOp::Fell) = (key, brush.op) {
-                    fallen.extend(felled(&planet, brush).map(|fell| (key, fell)));
+            for (key, brush, new) in applied {
+                if brush.op == BrushOp::Fell {
+                    // One that is not new took its piece out then. Whether there
+                    // is something to take still is all there is to ask.
+                    let (cell, _) = planet.grid().locate(DVec3::from_array(brush.center));
+                    if new {
+                        fallen.push((key, felled(&planet, &brush)));
+                    } else if planet.loose_at(cell, MAX_LOOSE).is_none() {
+                        fallen.push((key, None));
+                    }
                 }
                 // The world shown applied it.
-                if planet.apply(*brush).is_err() {
+                if planet.apply(brush).is_err() {
                     break;
                 }
             }
@@ -544,9 +614,10 @@ impl Fallen {
         let mut came = false;
         while let Some(next) = state.making.front() {
             match next.try_recv() {
-                Ok(made) => made
-                    .into_iter()
-                    .for_each(|(key, fell)| state.begin(key, fell)),
+                Ok(made) => made.into_iter().for_each(|(key, fell)| match fell {
+                    Some(fell) => state.begin(key, fell),
+                    None => state.take_back(key),
+                }),
                 Err(mpsc::TryRecvError::Empty) => break,
                 // Its job died: reported by its host.
                 Err(mpsc::TryRecvError::Disconnected) => {}
@@ -562,6 +633,8 @@ impl Fallen {
             Err(mpsc::TryRecvError::Disconnected) => {}
             Ok(made) => {
                 let now = state.bodies.now;
+                // Numbers of old levels become names.
+                state.changed = true;
                 for (of, kept, shape) in made {
                     let at = Placement {
                         position: DVec3::from_array(kept.position),
@@ -597,21 +670,26 @@ impl Fallen {
     ) -> Vec<VoxelBrushEdit> {
         let state = &mut *self.state();
         state.advance(seconds, gravity);
-        let author = crate::author();
-        let newest = edits.last_key();
         // What hung when the game began was made so.
-        let Some(seen) = state.seen.replace(newest) else {
+        let Some(seen) = state.seen.replace(edits.clone()) else {
             return Vec::new();
         };
-        if newest > seen {
-            for (key, dig) in edits.since_by(seen, author) {
-                if dig.op != VoxelBrushOp::Remove {
+        if seen != *edits {
+            let new = edits.new_since(&seen);
+            let looks = state.rules.on && decides;
+            for (key, edit) in &new {
+                if edit.op != VoxelBrushOp::Remove || !edits.is_own(*key) {
                     continue;
                 }
-                state.dig_pieces(&dig, shown);
-                if state.rules.on && decides {
-                    state.digs.push((key, dig));
+                state.dig_pieces(edit, shown);
+                if looks {
+                    let (key, edit) = (*key, *edit);
+                    let with = key;
+                    state.digs.push(Dig { key, edit, with });
                 }
+            }
+            if let Some(shown) = shown.filter(|_| looks) {
+                state.dig_again(edits, &new, shown.planet.grid().voxel_size());
             }
         }
         if let Some(search) = &state.search {
@@ -628,15 +706,18 @@ impl Fallen {
             return Vec::new();
         };
         // Digs undone meanwhile left nothing hanging.
-        state.digs.retain(|(key, _)| edits.find(*key).is_some());
+        let there = |key: EditKey| edits.find(key).is_some();
+        state.digs.retain(|dig| there(dig.key) && there(dig.with));
         let has = |key: EditKey| shown.target.edits.find(key).is_some();
-        let waits = |(key, _): &(EditKey, Found)| edits.find(*key).is_some() && !has(*key);
-        if state.found.as_ref().is_some_and(waits)
-            || !state.digs.last().is_some_and(|(key, _)| has(*key))
+        let waits = |(key, _): &(EditKey, Found)| there(*key) && !has(*key);
+        let seen = |dig: &Dig| has(dig.key) && has(dig.with);
+        if state.digs.is_empty()
+            || state.found.as_ref().is_some_and(waits)
+            || !state.digs.iter().all(seen)
         {
             return Vec::new();
         }
-        let digs: Vec<_> = state.digs.drain(..).map(|(_, dig)| dig).collect();
+        let digs: Vec<_> = state.digs.drain(..).map(|dig| dig.edit).collect();
         let (reply, found) = mpsc::channel();
         state.search = Some(found);
         let (shown, largest) = (shown.clone(), state.rules.largest);
@@ -693,6 +774,49 @@ impl Fallen {
 }
 
 impl State {
+    /// The edit `of` takes nothing out of the ground any more.
+    fn take_back(&mut self, of: EditKey) {
+        let gone: Vec<usize> = (self.there())
+            .filter(|&n| self.pieces[n].of == of)
+            .collect();
+        gone.into_iter().for_each(|n| self.remove(n));
+    }
+
+    /// Look again around the digs made here that others' among `new` come
+    /// before, near enough that both cut the same piece loose.
+    fn dig_again(
+        &mut self,
+        edits: &VoxelEditJournal,
+        new: &[(EditKey, VoxelBrushEdit)],
+        voxel: f64,
+    ) {
+        let cuts =
+            |edit: &VoxelBrushEdit| matches!(edit.op, VoxelBrushOp::Remove | VoxelBrushOp::Fell);
+        let others: Vec<_> = new
+            .iter()
+            .filter(|(key, edit)| cuts(edit) && !edits.is_own(*key))
+            .collect();
+        let Some((first, _)) = others.first() else {
+            return;
+        };
+        // Across the largest piece, were it twice as long as a cube.
+        let across = 2.0 * (self.rules.largest as f64).cbrt() * voxel;
+        let own = edits.since(Some(*first));
+        let own = own.filter(|(key, edit)| edit.op == VoxelBrushOp::Remove && edits.is_own(*key));
+        for (key, edit) in own.take(MOST_AGAIN) {
+            let near = |other: &VoxelBrushEdit| {
+                let apart = DVec3::from_array(edit.center) - DVec3::from_array(other.center);
+                let reaches = [&edit, other].map(|edit| reach(edit.radius, edit.height));
+                apart.length() <= reaches[0] + reaches[1] + across
+            };
+            let before = others.iter().take_while(|(other, _)| *other < key);
+            if let Some((with, _)) = before.filter(|(_, other)| near(other)).last() {
+                let with = *with;
+                self.digs.push(Dig { key, edit, with });
+            }
+        }
+    }
+
     /// The dig of a terrain, on its pieces.
     fn dig_pieces(&mut self, dig: &VoxelBrushEdit, shown: Option<&Arc<BuiltWorld>>) {
         let mut radius = dig.radius;
@@ -719,7 +843,8 @@ impl State {
                 height: 0.0,
             })
             .collect();
-        if let (false, Some(Some(seen))) = (edits.is_empty(), self.seen) {
+        let newest = self.seen.as_ref().and_then(VoxelEditJournal::last_key);
+        if let (false, Some(seen)) = (edits.is_empty(), newest) {
             // Its key is known once they are made ([`Fallen::asked`]).
             self.found = Some((seen, found));
         }

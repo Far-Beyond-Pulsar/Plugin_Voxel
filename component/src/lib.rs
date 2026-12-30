@@ -71,13 +71,28 @@ pub use shapes::{VoxelBlockForm, VoxelBlockShape};
 
 use helio_voxel_world::terrain::material;
 
-/// Who makes edits here, by which a journal tells them from others' made at
-/// once ([`data::EditKey`]): drawn once a process, which nobody shares.
-pub fn author() -> u32 {
+/// Everyone this program has written edits as ([`write_edits`]).
+static AUTHORS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Add `edits`, made here, after all others of `journal`
+/// ([`data::VoxelEditJournal::write`]).
+pub fn write_edits(
+    journal: &mut data::VoxelEditJournal,
+    edits: impl IntoIterator<Item = data::VoxelBrushEdit>,
+) {
     use std::hash::{BuildHasher, RandomState};
-    static AUTHOR: std::sync::LazyLock<u32> =
-        std::sync::LazyLock::new(|| RandomState::new().hash_one(0) as u32);
-    *AUTHOR
+    journal.write(edits, || RandomState::new().hash_one(0) as u32);
+    let mut authors = AUTHORS.lock().unwrap_or_else(|p| p.into_inner());
+    authors.extend(journal.writer());
+}
+
+/// Whether this program made the edit named `key`, on whichever copy of its
+/// journal. On the copy it was made on, [`data::VoxelEditJournal::is_own`]
+/// says so too.
+pub fn is_made_here(key: data::EditKey) -> bool {
+    let authors = AUTHORS.lock().unwrap_or_else(|p| p.into_inner());
+    authors.contains(&key.author())
 }
 
 /// The voxel feature: the chunk terrain at the G-buffer, its sun, its ray

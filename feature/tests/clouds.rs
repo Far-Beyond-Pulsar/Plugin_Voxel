@@ -266,15 +266,6 @@ fn camera(eye: Vec3, forward: Vec3, fov_deg: f32, aspect: f32) -> Camera {
     )
 }
 
-/// Calm, with small cells: no region (a clear high, a hole between cells)
-/// wider than the views.
-fn calm_small_cells() -> PlanetWeather {
-    PlanetWeather {
-        mesoscale_km: 8.0,
-        ..PlanetWeather::calm()
-    }
-}
-
 fn band() -> CloudLayer {
     CloudLayer {
         bottom_km: 1.5,
@@ -282,7 +273,12 @@ fn band() -> CloudLayer {
         coverage: 0.8,
         kind: 0.6,
         wind: [0.0; 3],
-        weather: calm_small_cells(),
+        // Calm, with small cells: no region (a clear high, a hole between
+        // cells) wider than the views.
+        weather: PlanetWeather {
+            mesoscale_km: 8.0,
+            ..PlanetWeather::calm()
+        },
         ..CloudLayer::cumulus()
     }
 }
@@ -458,7 +454,6 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
         shape_km: 1.2,
         detail_km: 0.3,
         wind: [0.0; 3],
-        weather: calm_small_cells(),
         ..CloudLayer::cumulus()
     };
     // The down view's eye: along the sun from the ground point, below the
@@ -556,7 +551,8 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
                 continue;
             };
             let g = y * n + x;
-            darkening.push(luminance(unshaded_ground[g]) - luminance(cloudy_ground[g]));
+            darkening
+                .push(1.0 - luminance(cloudy_ground[g]) / luminance(unshaded_ground[g]).max(1.0));
             cover.push(cover_at(s));
             cover_above.push(cover_at(a));
         }
@@ -566,16 +562,22 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
         "the views do not overlap: {}",
         darkening.len()
     );
-    let mean_darkening = darkening.iter().sum::<f64>() / darkening.len() as f64;
+    // How many clouds there are over this ground is the weather's matter, so the
+    // ground under the most cloud is compared with the clearer half of it.
+    let mut by_cover: Vec<usize> = (0..cover.len()).collect();
+    by_cover.sort_by(|&a, &b| cover[a].total_cmp(&cover[b]));
+    let mean = |of: &[usize]| of.iter().map(|&i| darkening[i]).sum::<f64>() / of.len() as f64;
+    let clear = mean(&by_cover[..by_cover.len() / 2]);
+    let covered = mean(&by_cover[by_cover.len() - by_cover.len() / 20..]);
     let r = correlation(&darkening, &cover);
     let r_above = correlation(&darkening, &cover_above);
     eprintln!(
-        "CLOUD_SHADOW ground darkening {mean_darkening:.2}, correlation with the cover along the sun {r:.3}, straight above {r_above:.3} ({} pixels)",
+        "CLOUD_SHADOW the ground loses {covered:.3} of its light under the most cloud and {clear:.3} where it is clearer, correlation with the cover along the sun {r:.3}, straight above {r_above:.3} ({} pixels)",
         darkening.len()
     );
     assert!(
-        mean_darkening > 1.5,
-        "the clouds cast no shadow: {mean_darkening:.2}"
+        covered > clear + 0.25,
+        "the clouds cast no shadow: {covered:.3} under them, {clear:.3} beside them"
     );
     assert!(
         r > 0.5,
