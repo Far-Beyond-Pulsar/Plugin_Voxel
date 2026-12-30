@@ -162,7 +162,7 @@ fn graph(name: &str) -> String {
 }
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    engine_fs::virtual_fs::write_file(&dir.join(name), bytes)
+    engine_fs::virtual_fs::save_file(&dir.join(name), bytes)
         .map_err(|e| format!("{}: {e}", dir.join(name).display()))
 }
 
