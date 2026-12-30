@@ -5174,6 +5174,7 @@ fn moon_pole_rays_end_on_chunks() {
         },
         ..ResidencyConfig::default()
     };
+    let started = world.frame;
     let mut patience = Patience::new();
     while !world.chunks.settled() {
         let stats = world.frame_with(&gpu, &planet, &view, &config);
