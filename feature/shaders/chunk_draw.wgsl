@@ -2845,6 +2845,14 @@ fn on_solid_face(org: vec3<f32>, r: i32, within: f32, bare: f32) -> SolidFace {
     return out;
 }
 
+// Whether cell `c` of the chunk of key `key` lies past its face's last
+// columns. A chunk there is stored whole, but those cells hold no ground:
+// what lies past the edge is the next face's, on a grid of its own.
+fn past_face(key: vec4<i32>, c: vec3<i32>) -> bool {
+    let cells = i32(params.table.y >> u32(key_level(key.x)));
+    return any(key.yz * 64 + c.xy >= vec2<i32>(cells));
+}
+
 // Cell `c` of chunk `slot` (key `key`; past its sides, the drawn chunk's
 // beside it at its level) in the chunk holding it: x that chunk's slot (-1:
 // none drawn there, a Solid node), yzw the cell in it.

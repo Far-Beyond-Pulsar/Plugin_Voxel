@@ -610,6 +610,59 @@ fn relief_is_bit_identical_to_cpu() {
     }
 }
 
+/// A smooth, flat world is lit by its up everywhere, over a cube face's edge
+/// too: the cells across it are the next face's (they were read as air, and
+/// the row along every edge was lit as the side of a cliff).
+#[test]
+fn a_smooth_flat_world_is_lit_flat_across_a_face_edge() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        radius_m: 1_000.0,
+        voxel_size_m: 1.0,
+        surface: Surface::Smooth,
+        terrain: TerrainLayers::flat_at(20.0).source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let cells = planet.grid().cells();
+    // Over an edge, a little beside it: rays in the plane of the edge and
+    // the centre run between the two faces.
+    for toward in [
+        DVec3::new(1.0, 1.02, 0.3),
+        DVec3::new(0.2, -1.02, 1.0),
+        DVec3::new(-1.0, 0.1, -1.02),
+    ] {
+        let eye = toward.normalize() * 1_170.0;
+        let view = View::new(eye, -eye.as_vec3(), [320, 180]);
+        let mut world = World::new(gpu, &planet);
+        let hits = world.settle(gpu, &planet, &view);
+        let normals = &world.chunks.targets().expect("drawn").normal;
+        let [nx, ny, nz] = [0, 1, 2].map(|c| read_rgba16(gpu, normals, c));
+        let view_proj = view.view_proj(&planet);
+        let (mut beside, mut leaning) = (0, Vec::new());
+        for (k, hit) in hits.iter().enumerate() {
+            let hit = hit.as_ref().expect("the ground fills the view");
+            let (x, y) = (k as u32 % view.size[0], k as u32 / view.size[0]);
+            let up = (eye + view.pixel_dir(view_proj, x, y) * f64::from(hit.distance)).normalize();
+            let last = (cells >> hit.level) - 1;
+            let edge = [hit.cell.i, hit.cell.j]
+                .iter()
+                .any(|&c| c == 0 || c == last);
+            beside += usize::from(edge);
+            if Vec3::new(nx[k], ny[k], nz[k]).as_dvec3().dot(up) < 0.99 {
+                leaning.push((hit.cell, edge));
+            }
+        }
+        assert!(beside > 100, "{beside} pixels beside the edge");
+        assert!(
+            leaning.is_empty(),
+            "{toward}: {} pixels lean, the first {:?}",
+            leaning.len(),
+            &leaning[..leaning.len().min(8)]
+        );
+    }
+}
+
 /// A smooth world's ground, a hole dug and a ball built in it are where the
 /// CPU's rays meet them.
 #[test]

@@ -2,7 +2,8 @@
 // (`bodies.wgsl`). The material table and its variation, the scene materials
 // a face shows, and the detail of a face seen up close. Whoever is composed
 // with it says how long a voxel's side is (`voxel_side`), which cells
-// around a cell are solid (`solid_near`) and whose they are (`cell_owner`).
+// around a cell are solid (`solid_near`), whose they are (`cell_owner`) and
+// whether they lie past the edge of the grid (`past_face`).
 
 // The terrain's materials (`engine::material_table`): each voxel material
 // id's material, an ordinary material row (the materials' `GpuMaterial`,
@@ -335,8 +336,8 @@ fn smooth_outward(g: vec3<f32>, f: CellAxes) -> vec3<f32> {
 // sides), or `wide` as the difference of its distances half a cell to each
 // side, which does not. Of each axis' two points one is in the cell, the
 // other in the one beside it, else (no stored leaf there: the surface does
-// not reach it) read off the cell's own blend carried on. Zero where the
-// cell stores no surface.
+// not reach it; or a cell past the face's edge) read off the cell's own blend
+// carried on. Zero where the cell stores no surface.
 fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellAxes, wide: bool) -> vec3<f32> {
     let index = stored_leaf(slot, c);
     if index == NONE { return vec3<f32>(0.0); }
@@ -354,7 +355,7 @@ fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellA
         beside[axis] += i32(side);
         var value = smooth_blend(own, far);
         let owner = cell_owner(slot, key, beside);
-        if owner.x >= 0 {
+        if owner.x >= 0 && !past_face(key, beside) {
             let there = stored_leaf(u32(owner.x), owner.yzw);
             if there != NONE {
                 far[axis] -= side;
