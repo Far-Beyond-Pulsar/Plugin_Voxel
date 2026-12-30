@@ -257,6 +257,42 @@ impl VoxelEditJournal {
         Ok(changed)
     }
 
+    /// Forget every edit that is counted ([`Self::counts`]) and take in `all`
+    /// ([`Self::merge`]), in one go: the journal its edits came from went back
+    /// to an earlier state.
+    pub fn restart<'a>(
+        &mut self,
+        all: impl IntoIterator<Item = Entries<&'a [u8]>>,
+    ) -> Result<usize, String> {
+        let mut new = self.clone();
+        let mut aside = std::mem::take(&mut new.aside).to_vec();
+        std::iter::once(&mut new)
+            .chain(&mut aside)
+            .for_each(Self::keep_brought);
+        aside.retain(|part| !part.is_empty());
+        new.aside = aside.into();
+        new.count();
+        new.merge(all)?;
+        let alike = self.common(&new).unwrap_or(new.unread);
+        *self = new;
+        Ok(alike)
+    }
+
+    /// Leave of this grid's edits what the level brought.
+    fn keep_brought(&mut self) {
+        let filed = self.len - self.unfiled();
+        let brought: Vec<Entry> = (self.entries(filed))
+            .filter(|entry| entry.key.author == 0)
+            .copied()
+            .collect();
+        while self.len > filed {
+            self.pop();
+        }
+        for entry in brought {
+            self.put(entry.key, entry.edit);
+        }
+    }
+
     /// Put `new`, in their order, between the others. Returns the number of the
     /// first of them.
     fn insert(&mut self, new: Vec<(EditKey, VoxelBrushEdit)>) -> usize {

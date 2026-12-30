@@ -74,14 +74,22 @@ pub mod terrain {
         );
     }
 
-    pub fn hear(world: &mut World, entity: Entity, all: &[Entries]) -> Result<(), String> {
+    pub fn hear(
+        world: &mut World,
+        entity: Entity,
+        anew: bool,
+        all: &[Entries],
+    ) -> Result<(), String> {
         let all = all.iter().map(|entries| helio_voxel_data::Entries {
             author: entries.author,
             first: entries.first,
             count: entries.count,
             bytes: &entries.bytes[..],
         });
-        change_edits(world, entity, |journal| journal.merge(all))
+        change_edits(world, entity, |journal| match anew {
+            true => journal.restart(all),
+            false => journal.merge(all),
+        })
     }
 
     pub fn digest(world: &World, entity: Entity) -> u64 {
@@ -102,8 +110,6 @@ pub mod rocks {
 
     const EDIT_BYTES: usize = 21;
     const HEAD_BYTES: usize = 8;
-    /// Whose the edits are.
-    const SERVER: u32 = 1;
     const PIECE_EDITS: usize = 2000;
     const _: () = assert!(HEAD_BYTES + PIECE_EDITS * EDIT_BYTES <= MAX_PIECE);
 
@@ -141,6 +147,12 @@ pub mod rocks {
         }
     }
 
+    /// Whose the edits are: a level that is loaded again has another field.
+    fn author(entity: Entity) -> u32 {
+        let bits = entity.bits();
+        ((bits ^ (bits >> 32)) as u32).max(1)
+    }
+
     fn age(world: &World, entity: Entity) -> Option<f64> {
         Field::of(world, entity)?.age()
     }
@@ -157,19 +169,19 @@ pub mod rocks {
 
     pub fn heads(world: &World, entity: Entity) -> Arc<Heads> {
         let count = edits(world, entity).len() as u32 + 1;
-        Arc::new([(SERVER, count)].into_iter().collect())
+        Arc::new([(author(entity), count)].into_iter().collect())
     }
 
     pub fn since(world: &World, entity: Entity, from: &Heads, say: &mut dyn FnMut(Entries)) {
         let Some(age) = age(world, entity) else {
             return;
         };
-        let known = from.of(SERVER);
+        let known = from.of(author(entity));
         let mut tell = |first: u32, count: u32, edits: &[RockEdit]| {
             let mut bytes = age.to_le_bytes().to_vec();
             edits.iter().for_each(|edit| write(edit, &mut bytes));
             say(Entries {
-                author: SERVER,
+                author: author(entity),
                 first,
                 count,
                 bytes,
@@ -187,7 +199,9 @@ pub mod rocks {
         }
     }
 
-    pub fn hear(world: &mut World, entity: Entity, all: &[Entries]) -> Result<(), String> {
+    /// The first entry takes all edits back, so it does not matter whether the
+    /// log began again.
+    pub fn hear(world: &mut World, entity: Entity, _: bool, all: &[Entries]) -> Result<(), String> {
         for entries in all {
             let (age, edits) = (entries.bytes.split_first_chunk()).ok_or("no edits of rocks")?;
             let age = f64::from_le_bytes(*age);

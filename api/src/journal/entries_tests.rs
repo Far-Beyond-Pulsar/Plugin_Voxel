@@ -234,3 +234,35 @@ fn counts_follow_what_is_undone_and_filed() {
     check(&journal);
     assert_eq!(journal.counts()[&5], 2);
 }
+
+/// An older save of the same level is loaded where the edits come from: a copy
+/// that has more goes back to it, and keeps what the level brought.
+#[test]
+fn a_copy_goes_back_with_the_journal_it_follows() {
+    let mut ours = empty();
+    ours.extend(0, (0..5).map(edit));
+    let mut theirs = loaded(&ours);
+    write(&mut ours, 1, 10..13);
+    let save = loaded(&ours);
+    ours.on_grid(7);
+    write(&mut ours, 2, 70..72);
+    ours.on_grid(6);
+    write(&mut ours, 1, 13..20);
+    tell(&ours, &mut theirs);
+    assert_eq!((theirs.len(), theirs.set_aside()), (15, 2));
+
+    let mut ours = save;
+    let all = lacked(&ours, &empty());
+    assert_eq!(theirs.restart(borrowed(&all)), Ok(8), "eight are alike");
+    assert!(theirs == ours && theirs.set_aside() == 0);
+    assert_eq!(theirs.counts(), ours.counts());
+    check(&theirs);
+    write(&mut ours, 3, 30..31);
+    assert_eq!(tell(&ours, &mut theirs), (8, 1));
+    assert_eq!(theirs, ours);
+
+    // To before anything was dug.
+    assert_eq!(theirs.restart([]), Ok(5));
+    assert!(theirs.counts().is_empty() && theirs.len() == 5);
+    check(&theirs);
+}
