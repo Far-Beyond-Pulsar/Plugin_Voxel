@@ -1380,7 +1380,9 @@ mod tests {
     #[test]
     fn own_edits_are_counted_wherever_others_come_between() {
         let world = TerrainWorld::built_by(build);
-        world.want(target(1));
+        let mut ours = target(1);
+        ours.edits.on_grid(7);
+        world.want(ours.clone());
         land(&world, Counted::Own);
         let ground = world.world().expect("built").surface_point(DVec3::Y, 0.0);
         let dig = |x: f64| VoxelBrushEdit {
@@ -1403,8 +1405,6 @@ mod tests {
             }
             counted.len()
         };
-        let mut ours = target(1);
-        ours.edits.on_grid(7);
         let mut theirs = ours.clone();
         // Of two edits made at once, the one with the lower name comes first.
         theirs.edits.write([dig(0.0), dig(4.0)], || 5);
