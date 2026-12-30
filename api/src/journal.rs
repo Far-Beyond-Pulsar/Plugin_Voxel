@@ -117,6 +117,9 @@ pub struct VoxelEditJournal {
     /// The sum of the hashes of the edits on this grid that no file has and
     /// nobody is known to have made ([`Self::brought`]).
     unnamed: u64,
+    /// The block names the listed edits use ([`VoxelBrushEdit::block_name`]),
+    /// each with the first edit that does, in the order of those.
+    names: Arc<Vec<(EditKey, u32)>>,
     /// Who writes here ([`Self::write`]), on this grid. Never saved: whoever
     /// loads the journal is somebody else.
     writer: Option<u32>,
@@ -270,7 +273,21 @@ impl VoxelEditJournal {
         let chunk = Arc::make_mut(self.chunks.last_mut().expect("pushed above"));
         chunk.push(Entry { key, edit, hash });
         self.len += 1;
+        self.name(key, &edit);
         self.tally(key, &edit, true);
+    }
+    /// `edit` comes after all others: note the name it uses first.
+    fn name(&mut self, key: EditKey, edit: &VoxelBrushEdit) {
+        if let Some(name) = edit.block_name()
+            && !self.names.iter().any(|(_, known)| *known == name)
+        {
+            Arc::make_mut(&mut self.names).push((key, name));
+        }
+    }
+    /// The block names the edits use, in the order they first do, each with
+    /// that edit's name. Those of unread edits are missing.
+    pub fn block_names(&self) -> &[(EditKey, u32)] {
+        &self.names
     }
     /// Add `author`'s edit after all others.
     pub fn push(&mut self, author: u32, edit: VoxelBrushEdit) {
@@ -290,6 +307,9 @@ impl VoxelEditJournal {
             self.chunks.pop();
         }
         self.len -= 1;
+        if self.names.last().is_some_and(|(key, _)| *key == entry.key) {
+            Arc::make_mut(&mut self.names).pop();
+        }
         // The file has the edits before it, too.
         if self.filed().is_none_or(|f| f.edits <= self.len) {
             self.tally(entry.key, &entry.edit, false);
@@ -362,6 +382,10 @@ impl VoxelEditJournal {
     fn list(&mut self, read: impl Iterator<Item = Entry>) {
         let since: Vec<Entry> = self.entries(self.unread).copied().collect();
         let all: Vec<Entry> = read.chain(since).collect();
+        self.names = Arc::default();
+        for entry in &all {
+            self.name(entry.key, &entry.edit);
+        }
         self.unread = 0;
         self.len = all.len();
         self.chunks = all

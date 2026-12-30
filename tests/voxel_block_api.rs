@@ -762,10 +762,9 @@ fn scripts_place_slabs_and_stairs() {
         assert_eq!(*is.unwrap().downcast::<String>().unwrap(), form);
     }
     set_shape(&mut world, entity, [4.0, y, 0.0], "slab", DVec3::X, false).unwrap();
-    let shapes = &world
-        .get::<VoxelTerrainComponent>(entity)
-        .unwrap()
-        .block_shapes;
-    assert_eq!(shapes.len(), 4, "{shapes:?}");
+    // The edits say what they are: the level lists nothing for them.
+    let terrain = world.get::<VoxelTerrainComponent>(entity).unwrap();
+    assert!(terrain.block_shapes.is_empty());
+    assert_eq!(terrain.edits.block_names().len(), 4);
     assert!(set_shape(&mut world, entity, [0.0; 3], "ramp", DVec3::X, false).is_err());
 }
