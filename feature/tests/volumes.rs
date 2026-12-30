@@ -1724,3 +1724,35 @@ fn a_volume_added_as_another_goes_takes_nothing_of_it() {
         eprintln!("{frames} frames: {old:?}, then {new:?}");
     }
 }
+
+/// A volume has ground from the frame that first shows it, not before: what
+/// lies on it waits for that (`VolumeAnswers::set_drawn`).
+#[test]
+fn a_volume_has_ground_once_it_shows() {
+    let Some(gpu) = gpu() else { return };
+    let earth = Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
+    let dir = land(&earth, 4, 0.37, 0.61);
+    let eye = earth.surface_point(dir, 3.0);
+    let up = eye.normalize();
+    let forward = (up.any_orthonormal_vector() - up * 0.2).normalize();
+    let volumes = Volumes::new(vec![VoxelVolume::new(1, earth, VolumeTransform::IDENTITY)]);
+    let camera = Camera {
+        eye,
+        forward: forward.as_vec3(),
+        up: up.as_vec3(),
+        size: [128, 80],
+    };
+    let mut scene = Scene::new(gpu, &volumes);
+    let ground = scene.ids[0];
+    assert!(!scene.world.has_ground(ground), "nothing was drawn yet");
+    for _ in 0..4000 {
+        scene.frame(gpu, &camera, None);
+        let shown = scene.world.read_hits().iter().flatten().count();
+        if scene.world.has_ground(ground) {
+            assert!(shown > 1000, "only {shown} pixels show it");
+            return;
+        }
+        assert_eq!(shown, 0, "it shows, and has no ground");
+    }
+    panic!("the volume never had ground");
+}
