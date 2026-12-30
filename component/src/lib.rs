@@ -71,6 +71,12 @@ pub use shapes::{VoxelBlockForm, VoxelBlockShape};
 
 use helio_voxel_world::terrain::material;
 
+/// A number at random.
+fn draw() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(0) as u32
+}
+
 /// Everyone this program has written edits as ([`write_edits`]).
 static AUTHORS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -81,8 +87,7 @@ pub fn write_edits(
     journal: &mut data::VoxelEditJournal,
     edits: impl IntoIterator<Item = data::VoxelBrushEdit>,
 ) {
-    use std::hash::{BuildHasher, RandomState};
-    journal.write(edits, || RandomState::new().hash_one(0) as u32);
+    journal.write(edits, draw);
     let mut authors = AUTHORS.lock().unwrap_or_else(|p| p.into_inner());
     authors.extend(journal.writer());
 }
