@@ -27,7 +27,8 @@ A system of the terrain, while the game runs:
 1. each dig made here is looked around on a job, in the world that shows it;
 2. what was found goes to the terrain's edits;
 3. when the world without it is shown, a `VoxelBody` ([free-form bodies](bodies.md)) is where the ground had it, with
-   its materials and their weight;
+   its materials and their weight, and the ground's surface: blocks, or smooth. A planet's cells lie askew to a body's,
+   so smooth ground is read between its samples: a fiftieth of a cell off on average, a seventh at sharp edges;
 4. physics takes it in (`pulsar_solids::loose`, `LooseSource::falling`) once the ground around it is read again, and
    lets go of it when it lies still and nothing is near.
 

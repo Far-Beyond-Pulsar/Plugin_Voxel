@@ -108,7 +108,8 @@ It is chunked and hashed, so a copy is nearly free and "equal" and "only grew" a
 ## From component to picture
 
 1. The scene subsystem `VoxelWorlds` steps each terrain: keeps its journal on its grid, asks its worker for the world the
-   component describes, and turns the edits a build applied into block events.
+   component describes, and turns the edits a build applied into block events. Counting the blocks costs more than the
+   edit, so a game that listens to none turns `block_events` off.
 2. Each frame `runtime::publish_payload` hands the shown terrains to the renderer as the scene payload `VOXEL_FRAME` (a
    `PlanetFrame`: every world, its placement, look and requests). `bodies::publish_payload` does the same for rocks and
    fallen pieces (`VOXEL_BODIES`). The viewport keeps drawing while either is `settling`.

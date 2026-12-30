@@ -11,13 +11,16 @@
 //! base columns of a face, jittered by hash in the square's middle half; a
 //! candidate grows where its hash passes the spawn's density, its noise
 //! field passes its threshold, its ground's material (the terrain's rules
-//! at its top cell on level ground), height, climate (the terrain's
-//! temperature and moisture there: forests follow the rain, tree lines the
-//! cold) and relief (across its footprint's corners) suit it, and its
+//! at its top cell on the slope there: the ground that is drawn), height,
+//! climate (the terrain's temperature and moisture there: forests follow
+//! the rain, tree lines the cold) and relief (across its footprint, on that
+//! slope) suit it, and its
 //! footprint (its stamp's reach each way) lies on the face: a raw
 //! candidate. It is placed unless its
-//! footprint meets an earlier spawn's raw candidate (exclusion reads raw
-//! candidates, never placements, so it does not chain from spawn to spawn).
+//! footprint meets what an earlier spawn's raw candidate stands on
+//! ([`CompiledStamp::stand`]: a trunk, all of a hut; young trees and bushes
+//! grow under crowns). Exclusion reads raw candidates, never placements, so
+//! it does not chain from spawn to spawn.
 //! Spawns go from the widest spacing to the narrowest (structures before
 //! trees before rocks). Its stamp, turn and mirror are hashed too; its
 //! anchor is the layer over its ground, less the spawn's sink.
@@ -42,10 +45,10 @@
 //! canopy over the area it grows in, as a mountain is drawn by its
 //! envelope: a level column whose ground its rules accept (its field at the
 //! column's middle, or past the field's scale the field's majority; its
-//! ground material and heights) holds, with the spawn's coverage for odds
-//! (by hash: the share of ground its stamps cover, `1 - e^-(density area /
-//! spacing^2)`), the canopy's layers from its ground up (`far_height`), a
-//! cell solid where they fill half of it. Sparse woods are scattered
+//! heights, ground material and relief, on the column's own slope) holds,
+//! with the spawn's coverage for odds (by hash: the share of ground its
+//! stamps cover on its squares, `cover_of`), the canopy's layers from its
+//! ground up (`far_height`), a cell solid where they fill half of it. Sparse woods are scattered
 //! columns, dense forests a canopy, each as much ground as the trees cover.
 //! Cells taller than twice the canopy keep only its colour: the GPU draws a
 //! covered column's top in the far material, so a forest shows to the
@@ -65,7 +68,7 @@ pub const MAX_SPAWNS: usize = 32;
 const SURFACES: u32 = u128::BITS;
 const _: () = assert!(crate::terrain::MATERIALS <= SURFACES as usize);
 /// Words a spawn has in [`CompiledFeatures::gpu_words`].
-const SPAWN_WORDS: usize = 26;
+const SPAWN_WORDS: usize = 27;
 /// Widest spacing (placements pack their anchor's offset in a square in 10
 /// bits), and the levels it makes near (`(2 << level) <= spacing` at most).
 pub const MAX_SPACING: u32 = 1024;
@@ -101,6 +104,10 @@ pub struct Spawn {
     /// it must pass (-1 to 1).
     pub field_scale_m: f64,
     pub field_threshold: f32,
+    /// An earlier spawn's name (empty: none): its noise is that spawn's, so
+    /// with that field and those heights it grows where that one does
+    /// (young trees in a wood).
+    pub grows_in: String,
     /// Ground surface materials it grows on (empty: any).
     pub surfaces: Vec<u32>,
     /// Ground heights over the datum it grows between (m).
@@ -140,6 +147,7 @@ impl Default for Spawn {
             density: 0.5,
             field_scale_m: 0.0,
             field_threshold: -1.0,
+            grows_in: String::new(),
             surfaces: Vec::new(),
             heights_m: [-1e9, 1e9],
             height_wander_m: [0.0, 0.0],
@@ -163,12 +171,18 @@ pub struct CompiledStamp {
     pub parts: Vec<CompiledPart>,
     /// Most base columns it reaches from its anchor in x or z (any turn).
     pub reach: i32,
-    /// Columns its solid parts cover, kept share of them counted.
-    pub area: u32,
+    /// Most base columns it stands on, each way: its reach within
+    /// [`STAND_M`] of the ground (a tree's trunk and roots, all of a hut).
+    /// Later spawns keep out of these, and grow under what hangs higher.
+    pub stand: i32,
 }
 
+/// How high over the ground what a stamp holds takes it from later spawns
+/// (m).
+const STAND_M: f64 = 1.0;
+
 impl CompiledStamp {
-    fn new(stamp: &Stamp) -> Result<Self, String> {
+    fn new(stamp: &Stamp, voxel: f64) -> Result<Self, String> {
         let parts = stamp.compile()?;
         let (lo, hi) = stamp.bounds().unwrap_or(([0; 3], [-1; 3]));
         let size = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
@@ -177,33 +191,39 @@ impl CompiledStamp {
             .map(i32::abs)
             .max()
             .unwrap_or(0);
-        // The columns under its solid parts (their outlines from above).
-        let mut covered = 0.0;
-        for z in lo[2]..=hi[2] {
-            for x in lo[0]..=hi[0] {
-                let c = [x * UNIT + UNIT / 2, z * UNIT + UNIT / 2];
-                let keep = parts
-                    .iter()
-                    .filter(|p| {
-                        p.material != 0
-                            && p.lo[0] <= x
-                            && x <= p.hi[0]
-                            && p.lo[2] <= z
-                            && z <= p.hi[2]
-                            && from_above(p, c)
-                    })
-                    .map(|p| f64::from(p.keep) / 256.0)
-                    .fold(0.0, f64::max);
-                covered += keep;
-            }
-        }
+        let low = (STAND_M / voxel).ceil() as i32;
+        let stand = parts
+            .iter()
+            .filter(|p| p.lo[1] < low)
+            .flat_map(|p| [p.lo[0], p.lo[2], p.hi[0], p.hi[2]])
+            .map(i32::abs)
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             lo,
             size,
             parts,
             reach,
-            area: covered.round() as u32,
+            stand,
         })
+    }
+
+    /// The share of the column at offset `(x, z)` its solid parts cover
+    /// (their outlines from above, the kept share of a sparse one).
+    fn covers(&self, x: i32, z: i32) -> f64 {
+        let c = [x * UNIT + UNIT / 2, z * UNIT + UNIT / 2];
+        self.parts
+            .iter()
+            .filter(|p| {
+                p.material != 0
+                    && p.lo[0] <= x
+                    && x <= p.hi[0]
+                    && p.lo[2] <= z
+                    && z <= p.hi[2]
+                    && from_above(p, c)
+            })
+            .map(|p| f64::from(p.keep) / 256.0)
+            .fold(0.0, f64::max)
     }
 
     /// What it holds at offset `p` (its own frame): `None` nothing,
@@ -248,6 +268,59 @@ fn from_above(p: &CompiledPart, c: [i32; 2]) -> bool {
     e[0] * e[0] + e[1] * e[1] <= r * r
 }
 
+/// The share of ground (0 to 1) that crowns of `stamps` cover, one with
+/// `density` for odds in the middle of each square of `spacing` columns,
+/// `inset` from its sides: the odds a far form takes. (Squares keep crowns
+/// apart: crowns strewn at random would overlap more, and cover less.)
+fn cover_of(stamps: &[&CompiledStamp], spacing: i32, inset: i32, density: f64) -> f64 {
+    let r = stamps.iter().map(|s| s.reach).max().unwrap_or(0);
+    let side = (2 * r + 1) as usize;
+    // The stamps' mean cover, any turn, summed over the columns before each.
+    let mut sums = vec![0.0; (side + 1) * (side + 1)];
+    let covers: Vec<f64> = (-r..=r)
+        .flat_map(|z| (-r..=r).map(move |x| (x, z)))
+        .map(|(x, z)| stamps.iter().map(|s| s.covers(x, z)).sum::<f64>())
+        .collect();
+    let last = side - 1;
+    for z in 0..side {
+        for x in 0..side {
+            let turns = [(x, z), (z, last - x), (last - x, last - z), (last - z, x)];
+            let mean = turns.map(|(x, z)| covers[z * side + x]).iter().sum::<f64>()
+                / (4 * stamps.len()) as f64;
+            sums[(z + 1) * (side + 1) + x + 1] =
+                mean + sums[z * (side + 1) + x + 1] + sums[(z + 1) * (side + 1) + x]
+                    - sums[z * (side + 1) + x];
+        }
+    }
+    let slack = spacing - 2 * inset;
+    // The mean cover, at offset `(x, z)` in a square, of an anchor of the
+    // square `(gx, gz)` away.
+    let from = |x: i32, z: i32, gx: i32, gz: i32| {
+        // Offsets from the anchors to the point: `[at - slack + 1, at]`.
+        let range = |v: i32, g: i32| {
+            let at = v - g * spacing - inset;
+            let i = |v: i32| (v + r).clamp(0, side as i32) as usize;
+            (i(at - slack + 1), i(at + 1))
+        };
+        let ((x0, x1), (z0, z1)) = (range(x, gx), range(z, gz));
+        let at = |x: usize, z: usize| sums[z * (side + 1) + x];
+        (at(x1, z1) - at(x0, z1) - at(x1, z0) + at(x0, z0)) / f64::from(slack * slack)
+    };
+    let far = r / spacing + 1;
+    let step = (spacing / 16).max(1);
+    let (mut bare, mut points) = (0.0, 0.0);
+    for z in (0..spacing).step_by(step as usize) {
+        for x in (0..spacing).step_by(step as usize) {
+            bare += (-far..=far)
+                .flat_map(|gz| (-far..=far).map(move |gx| (gx, gz)))
+                .map(|(gx, gz)| 1.0 - density * from(x, z, gx, gz))
+                .product::<f64>();
+            points += 1.0;
+        }
+    }
+    1.0 - bare / points
+}
+
 /// A spawn as evaluation reads it.
 #[derive(Clone, Debug)]
 pub struct CompiledSpawn {
@@ -282,6 +355,9 @@ pub struct CompiledSpawn {
     pub far_material: u32,
     pub far_height: i32,
     pub field_level: u32,
+    /// Its seed's part for the noise it grows by: its own seed, or that of
+    /// the spawn it grows in.
+    pub place_seed: u32,
     /// The share of ground its stamps cover (Q16): the odds of a far
     /// column holding its canopy.
     pub cover: u32,
@@ -303,7 +379,7 @@ impl CompiledSpawn {
         let p = grid.domain_point(face, i, j, 0);
         let wander = if self.wander_shift > 0 {
             scale(
-                noise(p, self.wander_shift, self.seed ^ 0x7a3d_e1f1),
+                noise(p, self.wander_shift, self.place_seed ^ 0x7a3d_e1f1),
                 self.wander,
             )
         } else {
@@ -318,6 +394,12 @@ impl CompiledSpawn {
         };
         let (t, m) = field.climate(p, ground.wrapping_mul(grid.layer_mm() as i32));
         t >= lo && t <= hi && m >= wet & 0xffff && m <= (wet >> 16) & 0xffff
+    }
+
+    /// Whether its rules read the ground around it: what it is made of
+    /// (which hangs on the slope) or how far it rises.
+    fn reads_around(&self) -> bool {
+        self.surfaces != 0 || self.max_relief < i32::MAX
     }
 
     /// Whether it grows on ground of `material`.
@@ -398,6 +480,12 @@ impl Placement {
         let r = features.stamps[self.stamp as usize].reach;
         ([self.i - r, self.i + r + 1], [self.j - r, self.j + r + 1])
     }
+    /// The base columns it stands on, kept from later spawns
+    /// ([`CompiledStamp::stand`]).
+    pub fn stands(&self, features: &CompiledFeatures) -> ([i32; 2], [i32; 2]) {
+        let r = features.stamps[self.stamp as usize].stand;
+        ([self.i - r, self.i + r + 1], [self.j - r, self.j + r + 1])
+    }
     /// A world box of offsets `[lo, hi)` in the stamp's frame.
     fn local_box(&self, lo: [i32; 3], hi: [i32; 3]) -> ([i32; 3], [i32; 3]) {
         let a = self.local(lo);
@@ -417,12 +505,12 @@ impl CompiledFeatures {
                 "at most {MAX_STAMPS} stamps and {MAX_SPAWNS} spawns"
             ));
         }
+        let voxel = grid.voxel_size();
         let stamps: Vec<CompiledStamp> = set
             .stamps
             .iter()
-            .map(CompiledStamp::new)
+            .map(|stamp| CompiledStamp::new(stamp, voxel))
             .collect::<Result<_, _>>()?;
-        let voxel = grid.voxel_size();
         let mut spawns = Vec::new();
         let (mut above, mut below) = (0, 0);
         for (n, s) in set.spawns.iter().enumerate() {
@@ -453,11 +541,9 @@ impl CompiledFeatures {
             }
             let mut reach = 0;
             let mut heights = 0;
-            let mut area = 0.0;
             for &i in &s.stamps {
                 let st = &stamps[i as usize];
                 reach = reach.max(st.reach);
-                area += f64::from(st.area) / s.stamps.len() as f64;
                 above = above.max(st.lo[1] + st.size[1] - s.sink);
                 below = below.max(s.sink - st.lo[1]);
                 heights += st.lo[1] + st.size[1] - s.sink;
@@ -476,6 +562,22 @@ impl CompiledFeatures {
             if s.far_material != 0 {
                 above = above.max(far_height);
             }
+            let own_seed = hash3(n as i32, (seed >> 32) as i32, seed as i32, 0x5eed_f00d) | 1;
+            let place_seed = if s.grows_in.is_empty() {
+                own_seed
+            } else {
+                let wood = set.spawns[..n]
+                    .iter()
+                    .position(|w| w.name == s.grows_in)
+                    .ok_or_else(|| {
+                        format!(
+                            "spawn {} grows in {}, which is no spawn before it",
+                            s.name, s.grows_in
+                        )
+                    })?;
+                let wood: &CompiledSpawn = &spawns[wood];
+                wood.place_seed
+            };
             // The field's scale as the layer stack's noise takes it.
             let field_shift = if s.field_scale_m > 0.0 {
                 (s.field_scale_m / crate::grid::DOMAIN_UNIT)
@@ -515,7 +617,8 @@ impl CompiledFeatures {
                 field_shift,
                 field_threshold: (f64::from(s.field_threshold.clamp(-1.0, 1.0)) * f64::from(ONE))
                     .round() as i32,
-                seed: (hash3(n as i32, (seed >> 32) as i32, seed as i32, 0x5eed_f00d)) | 1,
+                seed: own_seed,
+                place_seed,
                 surfaces,
                 tops: [layer(s.heights_m[0]) + 1, layer(s.heights_m[1]) + 1],
                 wander: if wander_shift > 0 {
@@ -538,13 +641,15 @@ impl CompiledFeatures {
                 } else {
                     0
                 },
-                // Overlapping crowns: the union of placements at this density.
-                cover: ((1.0
-                    - (-f64::from(s.density.clamp(0.0, 1.0)) * area
-                        / f64::from(s.spacing * s.spacing))
-                    .exp())
-                    * 65_536.0)
-                    .round() as u32,
+                cover: if s.far_material == 0 {
+                    0
+                } else {
+                    let of: Vec<&CompiledStamp> =
+                        s.stamps.iter().map(|&i| &stamps[i as usize]).collect();
+                    let density = f64::from(s.density.clamp(0.0, 1.0));
+                    let spacing = s.spacing as i32;
+                    (cover_of(&of, spacing, spacing / 4, density) * 65_536.0).round() as u32
+                },
             });
         }
         let mut features = Self {
@@ -611,26 +716,30 @@ impl CompiledFeatures {
             .unwrap_or(0)
     }
 
-    /// The far form over level column `(i, j)` of `face` (`level` > 0),
-    /// whose ground (first air layer, base layers) and material are
-    /// `ground`: the first spawn not drawn at `level` whose far form holds
-    /// the column (its coverage by hash; its field at the column's middle
-    /// base column, or from its field level the field's majority, a
-    /// threshold under zero; its heights and ground materials) gives its
-    /// material and canopy, layers `[ground, ground + height)`.
+    /// The far form over level column `(i, j)` of `face` (`level` > 0) of
+    /// ground `heights`: the first spawn not drawn at `level` whose far form
+    /// holds the column (its coverage by hash; its field at the column's
+    /// middle base column, or from its field level the field's majority, a
+    /// threshold under zero; its heights, ground materials and relief, as a
+    /// candidate's, from the column's own slope) gives its material and
+    /// canopy, layers `[ground, ground + height)`.
     pub fn far_cover(
         &self,
         grid: &Grid,
         field: &dyn TerrainField,
+        heights: Heights,
         face: u8,
         level: u32,
         i: i32,
         j: i32,
-        (ground, surface): (i32, i32),
     ) -> Option<(u32, i32, i32)> {
         if level == 0 {
             return None;
         }
+        let height = heights(face, i, j, level);
+        let ground = top_cells(grid, height, 0);
+        // The ground's rise to the columns `span` base columns on, once.
+        let mut rise = None;
         for (s, sp) in self.spawns.iter().enumerate() {
             let mid = 1 << (level - 1);
             if self.drawn(s, level)
@@ -657,9 +766,6 @@ impl CompiledFeatures {
             {
                 continue;
             }
-            if !sp.grows_on(surface) {
-                continue;
-            }
             if sp.field_shift > 0 {
                 let pass = if level >= sp.field_level {
                     sp.field_threshold < 0
@@ -667,10 +773,36 @@ impl CompiledFeatures {
                     noise(
                         grid.domain_point(face, (i << level) + mid, (j << level) + mid, 0),
                         sp.field_shift,
-                        sp.seed ^ 0x632b_e5ab,
+                        sp.place_seed ^ 0x632b_e5ab,
                     ) > sp.field_threshold
                 };
                 if !pass {
+                    continue;
+                }
+            }
+            if sp.reads_around() {
+                let (di, dj, span) = *rise.get_or_insert_with(|| {
+                    let n = (SLOPE_REACH >> level).clamp(1, 8);
+                    let cells = grid.cells() >> level;
+                    let on = |c: i32| if c + n < cells { c + n } else { (c - n).max(0) };
+                    let layers = |i, j| top_cells(grid, heights(face, i, j, level), 0) - ground;
+                    (layers(on(i), j), layers(i, on(j)), n << level)
+                });
+                let slope = 8 * gradient_length(di, dj) / span;
+                if !sp.grows_on(ground_material(
+                    grid,
+                    field,
+                    Column { face, i, j, level },
+                    height,
+                    slope,
+                )) {
+                    continue;
+                }
+                // How far the ground rises across a stamp on that slope.
+                if sp.max_relief < i32::MAX
+                    && 2 * i64::from(sp.reach) * (i64::from(di.abs()) + i64::from(dj.abs()))
+                        > i64::from(sp.max_relief) * i64::from(span)
+                {
                     continue;
                 }
             }
@@ -805,13 +937,14 @@ impl CompiledFeatures {
                 sp.climate.map_or(0xffff_0000, |c| c[2] as u32),
                 (sp.surfaces >> 64) as u32,
                 (sp.surfaces >> 96) as u32,
+                sp.place_seed,
             ]);
         }
         for (n, st) in self.stamps.iter().enumerate() {
             let parts: Vec<u32> = st.parts.iter().flat_map(|p| p.gpu_words()).collect();
             let parts = put(&mut tail, &parts);
             let r = &mut w[stamps_at + 16 * n..stamps_at + 16 * n + 16];
-            r[..9].copy_from_slice(&[
+            r[..10].copy_from_slice(&[
                 st.lo[0] as u32,
                 st.lo[1] as u32,
                 st.lo[2] as u32,
@@ -821,6 +954,7 @@ impl CompiledFeatures {
                 st.size[2] as u32,
                 st.parts.len() as u32,
                 parts,
+                st.stand as u32,
             ]);
         }
         for (level, l) in self.levels.iter().enumerate() {
@@ -851,7 +985,7 @@ impl CompiledFeatures {
         s: usize,
         grid: &Grid,
         field: &dyn TerrainField,
-        top: &dyn Fn(u8, i32, i32) -> (i32, i32),
+        heights: Heights,
         face: u8,
         gx: i32,
         gy: i32,
@@ -869,25 +1003,24 @@ impl CompiledFeatures {
             gx * sp.spacing + jitter(0x9e37_79b9),
             gy * sp.spacing + jitter(0x85eb_ca6b),
         );
-        // Its footprint on the face.
+        // Its footprint, and the ground it reads, on the face.
         let n = grid.cells();
-        if i < sp.reach || j < sp.reach || i >= n - sp.reach || j >= n - sp.reach {
+        let edge = sp.reach.max(SLOPE_REACH);
+        if i < edge || j < edge || i >= n - edge || j >= n - edge {
             return None;
         }
         if sp.field_shift > 0
             && noise(
                 grid.domain_point(face, i, j, 0),
                 sp.field_shift,
-                sp.seed ^ 0x632b_e5ab,
+                sp.place_seed ^ 0x632b_e5ab,
             ) <= sp.field_threshold
         {
             return None;
         }
-        let (ground, surface) = top(face, i, j);
+        let height = heights(face, i, j, 0);
+        let ground = top_cells(grid, height, 0);
         if !sp.grows_at(grid, field, face, i, j, ground) {
-            return None;
-        }
-        if !sp.grows_on(surface) {
             return None;
         }
         let v = hash3(gx, gy, i32::from(face), sp.seed ^ 0xc2b2_ae35);
@@ -902,15 +1035,28 @@ impl CompiledFeatures {
             turn: (v >> 8) & 3,
             mirror: (v >> 10) & 1 == 1,
         };
-        if sp.max_relief < i32::MAX {
-            let r = self.stamps[stamp as usize].reach.max(1);
-            let (mut lo, mut hi) = (ground, ground);
-            for (a, b) in [(-r, -r), (r, -r), (-r, r), (r, r)] {
-                let g = top(face, i + a, j + b).0;
-                lo = lo.min(g);
-                hi = hi.max(g);
+        if sp.reads_around() {
+            // The ground at the corners of the square around it: its slope
+            // there, and how far it rises across the stamp.
+            let reach = self.stamps[stamp as usize].reach.max(1);
+            let d = reach.max(SLOPE_REACH);
+            let corner = [(-d, -d), (d, -d), (-d, d), (d, d)]
+                .map(|(a, b)| top_cells(grid, heights(face, i + a, j + b, 0), 0));
+            let [a, b, c, e] = corner;
+            let slope = 2 * gradient_length(b + e - a - c, c + e - a - b) / d;
+            let column = Column {
+                face,
+                i,
+                j,
+                level: 0,
+            };
+            if !sp.grows_on(ground_material(grid, field, column, height, slope)) {
+                return None;
             }
-            if hi - lo > sp.max_relief {
+            let (lo, hi) = corner
+                .iter()
+                .fold((ground, ground), |(lo, hi), &g| (lo.min(g), hi.max(g)));
+            if i64::from(hi - lo) * i64::from(reach) > i64::from(sp.max_relief) * i64::from(d) {
                 return None;
             }
         }
@@ -946,8 +1092,7 @@ pub struct FeatureEval<'a, C: PlacementStore + ?Sized = PlacementCache> {
     pub features: &'a CompiledFeatures,
     pub grid: &'a Grid,
     pub field: &'a dyn TerrainField,
-    /// The ground top layer and surface material of a base column.
-    pub top: &'a dyn Fn(u8, i32, i32) -> (i32, i32),
+    pub heights: Heights<'a>,
     cache: &'a mut C,
 }
 
@@ -956,10 +1101,10 @@ impl<'a> FeatureEval<'a, PlacementCache> {
         features: &'a CompiledFeatures,
         grid: &'a Grid,
         field: &'a dyn TerrainField,
-        top: &'a dyn Fn(u8, i32, i32) -> (i32, i32),
+        heights: Heights<'a>,
         cache: &'a mut PlacementCache,
     ) -> Self {
-        Self::with_store(features, grid, field, top, cache)
+        Self::with_store(features, grid, field, heights, cache)
     }
 }
 
@@ -968,14 +1113,14 @@ impl<'a, C: PlacementStore + ?Sized> FeatureEval<'a, C> {
         features: &'a CompiledFeatures,
         grid: &'a Grid,
         field: &'a dyn TerrainField,
-        top: &'a dyn Fn(u8, i32, i32) -> (i32, i32),
+        heights: Heights<'a>,
         cache: &'a mut C,
     ) -> Self {
         Self {
             features,
             grid,
             field,
-            top,
+            heights,
             cache,
         }
     }
@@ -988,7 +1133,7 @@ impl<'a, C: PlacementStore + ?Sized> FeatureEval<'a, C> {
         }
         let p = self
             .features
-            .candidate(s, self.grid, self.field, self.top, face, gx, gy);
+            .candidate(s, self.grid, self.field, self.heights, face, gx, gy);
         self.cache.insert(key, (p, None));
         p
     }
@@ -1009,7 +1154,7 @@ impl<'a, C: PlacementStore + ?Sized> FeatureEval<'a, C> {
         placed.then_some(p)
     }
 
-    /// Whether a raw candidate of spawn `s` has its footprint meet columns
+    /// Whether a raw candidate of spawn `s` stands on some of columns
     /// `[i0, i1)` x `[j0, j1)`.
     fn raw_meets(&mut self, s: usize, face: u8, i: [i32; 2], j: [i32; 2]) -> bool {
         let features = self.features;
@@ -1017,7 +1162,7 @@ impl<'a, C: PlacementStore + ?Sized> FeatureEval<'a, C> {
         (gy0..=gy1).any(|gy| {
             (gx0..=gx1).any(|gx| {
                 self.raw(s, face, gx, gy).is_some_and(|p| {
-                    let (fi, fj) = p.footprint(features);
+                    let (fi, fj) = p.stands(features);
                     fi[0] < i[1] && fi[1] > i[0] && fj[0] < j[1] && fj[1] > j[0]
                 })
             })
@@ -1146,31 +1291,44 @@ impl<'a, C: PlacementStore + ?Sized> FeatureEval<'a, C> {
     }
 }
 
-/// The ground's first air layer (base layers) and material of column
-/// `(i, j)` of `level` (what candidates and far forms read), from `height`:
-/// the terrain's height there. The material is the terrain's rules' at the
-/// column's top cell on level ground (slope 0: the same at every level, a
-/// column's own inputs).
-pub fn ground(
+/// How far from an anchor the ground is read for its slope, at least (base
+/// columns: 3.2 m of 10 cm cells, the distance `Planet::material_slope`
+/// reads, so a tree's ground is the ground that is drawn).
+pub const SLOPE_REACH: i32 = 32;
+
+/// The heights a spawn's rules read, in mm: of column `(i, j)` of a face
+/// and a level.
+pub type Heights<'a> = &'a dyn Fn(u8, i32, i32, u32) -> i32;
+
+/// The ground's material (the terrain's rules' at the top cell) of column
+/// `(i, j)` of `level`, of `height` (mm) and `slope` (eighths of a cell per
+/// cell): what grows, near and far, reads the ground that is drawn, so none
+/// stands on a slope's bare rock.
+fn ground_material(
     grid: &Grid,
     field: &dyn TerrainField,
-    face: u8,
-    i: i32,
-    j: i32,
-    level: u32,
+    column: Column,
     height: i32,
-) -> (i32, i32) {
+    slope: i32,
+) -> i32 {
+    let Column { face, i, j, level } = column;
     let top = top_cells(grid, height, level) - 1;
-    let surface = field.surface(Column { face, i, j, level }, height) & 0xff;
-    let material = field.ground_material(
+    let surface = field.surface(column, height) & 0xff;
+    (field.ground_material(
         grid.volume_point(face, i, j, top, level),
         surface,
         height,
         0,
-        0,
+        slope,
         top << level,
-    ) & crate::terrain::material::ID;
-    (top_cells(grid, height, 0), material as i32)
+    ) & crate::terrain::material::ID) as i32
+}
+
+/// The length of a gradient's differences, rounded down exactly
+/// (`gradient_length` in chunk_generate.wgsl).
+fn gradient_length(di: i32, dj: i32) -> i32 {
+    let (a, b) = (di.unsigned_abs().min(46_340), dj.unsigned_abs().min(46_340));
+    (a * a + b * b).isqrt() as i32
 }
 
 /// A cell's features as a cell of the world.
@@ -1277,7 +1435,7 @@ mod tests {
         );
         let mut held = 0;
         for (n, stamp) in all.iter().enumerate() {
-            let compiled = CompiledStamp::new(stamp).unwrap();
+            let compiled = CompiledStamp::new(stamp, 0.1).unwrap();
             let (lo, size) = (compiled.lo, compiled.size);
             for y in lo[1] - 3..lo[1] + size[1] + 3 {
                 for z in lo[2] - 3..lo[2] + size[2] + 3 {
@@ -1347,11 +1505,9 @@ mod tests {
 
     /// Every spawn's placements reaching the block, spawns in order.
     fn placements(p: &Planet, (face, i0, j0): (u8, i32, i32)) -> Vec<Placement> {
-        let top = |f: u8, i: i32, j: i32| {
-            ground(p.grid(), p.field(), f, i, j, 0, p.column_height(f, i, j, 0))
-        };
+        let heights = |f: u8, i: i32, j: i32, level: u32| p.column_height(f, i, j, level);
         let mut cache = PlacementCache::default();
-        let mut eval = FeatureEval::new(p.features(), p.grid(), p.field(), &top, &mut cache);
+        let mut eval = FeatureEval::new(p.features(), p.grid(), p.field(), &heights, &mut cache);
         (0..p.features().spawns.len())
             .flat_map(|s| eval.placements_near(s, face, [i0, i0 + 40], [j0, j0 + 40]))
             .collect()
@@ -1439,12 +1595,16 @@ mod tests {
                     "{a:?} off its square's middle"
                 );
             }
-            let (ai, aj) = a.footprint(p.features());
+            let meet = |a: ([i32; 2], [i32; 2]), b: ([i32; 2], [i32; 2])| {
+                a.0[0] < b.0[1] && b.0[0] < a.0[1] && a.1[0] < b.1[1] && b.1[0] < a.1[1]
+            };
             for b in &all[n + 1..] {
-                let (bi, bj) = b.footprint(p.features());
-                let meet = ai[0] < bi[1] && bi[0] < ai[1] && aj[0] < bj[1] && bj[0] < aj[1];
-                assert!(!meet || a.spawn == b.spawn, "{a:?} meets {b:?}");
-                overlapping += usize::from(meet);
+                let over = b.footprint(p.features());
+                assert!(
+                    a.spawn == b.spawn || !meet(a.stands(p.features()), over),
+                    "{b:?} on {a:?}"
+                );
+                overlapping += usize::from(meet(a.footprint(p.features()), over));
             }
         }
         assert!(overlapping > 0, "no crowns interlock");
@@ -1515,16 +1675,10 @@ mod tests {
         assert!(fc.drawn(1, 0) && !fc.drawn(1, 1) && fc.spawns[1].far_height == 9);
         let (face, i0, j0) = block(&p);
         let side = 256;
-        let top = |f: u8, i: i32, j: i32| {
-            ground(p.grid(), p.field(), f, i, j, 0, p.column_height(f, i, j, 0))
-        };
+        let heights = |f: u8, i: i32, j: i32, level: u32| p.column_height(f, i, j, level);
         let mut cache = PlacementCache::default();
-        let trees = FeatureEval::new(fc, p.grid(), p.field(), &top, &mut cache).placements_near(
-            1,
-            face,
-            [i0, i0 + side],
-            [j0, j0 + side],
-        );
+        let trees = FeatureEval::new(fc, p.grid(), p.field(), &heights, &mut cache)
+            .placements_near(1, face, [i0, i0 + side], [j0, j0 + side]);
         let mut crowns = rustc_hash::FxHashSet::default();
         for t in &trees {
             let st = &fc.stamps[t.stamp as usize];
@@ -1549,16 +1703,8 @@ mod tests {
             for (i, j) in
                 (0..n).flat_map(|a| (0..n).map(move |b| ((i0 >> level) + a, (j0 >> level) + b)))
             {
-                let g = ground(
-                    p.grid(),
-                    p.field(),
-                    face,
-                    i,
-                    j,
-                    level,
-                    p.column_height(face, i, j, level),
-                );
-                let Some(cover) = fc.far_cover(p.grid(), p.field(), face, level, i, j, g) else {
+                let Some(cover) = fc.far_cover(p.grid(), p.field(), &heights, face, level, i, j)
+                else {
                     continue;
                 };
                 assert_eq!((cover.0, cover.2 - cover.1), (11, 9));
@@ -1579,6 +1725,85 @@ mod tests {
                 5 => assert_eq!(solid, 0),
                 _ => {}
             }
+        }
+    }
+
+    /// What grows on a slope is there from afar: over hills, a far form
+    /// covers the columns on whose ground its spawn grows, by the ground's
+    /// material (rock from some slope on) and by a relief limit.
+    #[test]
+    fn slopes_are_wooded_near_as_far() {
+        let mut plate = Stamp::new();
+        plate.fill([-6, 0, -6], [6, 2, 6], 11);
+        let spawn = Spawn {
+            name: "all over".into(),
+            stamps: vec![0],
+            spacing: 8,
+            density: 1.0,
+            far_material: 11,
+            ..Spawn::default()
+        };
+        let rules = [
+            ("ground", vec![crate::terrain::material::GRASS], u32::MAX),
+            ("relief", vec![], 4),
+        ];
+        for (rule, surfaces, max_relief) in rules {
+            let p = world(FeatureSet {
+                stamps: vec![plate.clone()],
+                spawns: vec![Spawn {
+                    surfaces,
+                    max_relief,
+                    ..spawn.clone()
+                }],
+            });
+            let fc = p.features();
+            let heights = |f: u8, i: i32, j: i32, level: u32| p.column_height(f, i, j, level);
+            // Places 100 m apart over the foot of a mountain range: slopes
+            // of 10 to 45 degrees.
+            let first = |place: i32| {
+                let (x, z) = (place % 24 * 125, place / 24 * 125);
+                [85_939_200 / 8 + x, 22_444_032 / 8 + z]
+            };
+            let grows = |gx: i32, gy: i32| {
+                let near = fc.candidate(0, p.grid(), p.field(), &heights, 4, gx, gy);
+                near.is_some()
+            };
+            // Squares by (grows, covered from afar), of places with both kinds.
+            let mut squares = [[0u32; 2]; 2];
+            let mut places = 0;
+            for place in 0..576 {
+                let [gx, gy] = first(place);
+                let wooded = (0..4)
+                    .filter(|n| grows(gx + n % 2 * 30, gy + n / 2 * 30))
+                    .count();
+                if wooded == 0 || wooded == 4 {
+                    continue;
+                }
+                places += 1;
+                for n in 0..64 {
+                    let (gx, gy) = (gx + n % 8 * 5, gy + n / 8 * 5);
+                    // The level column at the square's middle.
+                    let (i, j) = ((gx * 8 + 4) >> 3, (gy * 8 + 4) >> 3);
+                    let far = fc.far_cover(p.grid(), p.field(), &heights, 4, 3, i, j);
+                    squares[usize::from(grows(gx, gy))][usize::from(far.is_some())] += 1;
+                }
+            }
+            println!("{places} places");
+            let total: u32 = squares.iter().flatten().sum();
+            let share = |n: u32| f64::from(n) / f64::from(total);
+            println!("{rule}: {squares:?}");
+            assert!(
+                total > 640,
+                "{rule}: {total} squares on the edge of the rule"
+            );
+            assert!(
+                share(squares[0][1].abs_diff(squares[1][0])) < 0.08,
+                "{rule}: as much near as far, {squares:?}"
+            );
+            assert!(
+                share(squares[0][0] + squares[1][1]) > 0.8,
+                "{rule}: at the same places, {squares:?}"
+            );
         }
     }
 

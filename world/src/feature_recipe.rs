@@ -47,6 +47,8 @@ pub enum Form {
     /// A spire of `material`, `min_size_m` to `max_size_m` tall, under a
     /// block of `second_material`; to a point when that is air.
     Spire,
+    /// A tree of its species grown to `min_size_m` to `max_size_m` tall.
+    YoungTree,
 }
 
 /// Stamps grown by one of the engine's flora generators: `variants` of
@@ -55,13 +57,13 @@ pub enum Form {
 #[serde(default)]
 pub struct Growth {
     pub form: Form,
-    /// A tree's species.
+    /// A tree's species (young or grown).
     pub species: Species,
     /// The materials its form names (wood, leaves, body, rim, rocks).
     pub material: u32,
     pub second_material: u32,
     /// Size range (m): a boulder's, a crater's diameter, an arch's width, a
-    /// spire's height.
+    /// spire's height, a young tree's.
     pub min_size_m: f64,
     pub max_size_m: f64,
     /// Blocks a crater throws out.
@@ -98,6 +100,22 @@ impl Growth {
             second_material: leaves,
             seed,
             ..Self::default()
+        }
+    }
+    /// Trees of `species` grown to `size_m` tall: a wood's young ones.
+    pub fn young_tree(
+        species: Species,
+        wood: u32,
+        leaves: u32,
+        size_m: [f64; 2],
+        seed: u64,
+    ) -> Self {
+        Self {
+            form: Form::YoungTree,
+            min_size_m: size_m[0],
+            max_size_m: size_m[1],
+            variants: 4,
+            ..Self::tree(species, wood, leaves, seed)
         }
     }
     pub fn bush(leaves: u32, seed: u64) -> Self {
@@ -182,6 +200,14 @@ impl Growth {
                         seed,
                         voxel,
                     ),
+                    Form::YoungTree => flora::young_tree(
+                        self.species,
+                        self.material,
+                        self.second_material,
+                        seed,
+                        voxel,
+                        size,
+                    ),
                     Form::Bush => flora::bush(self.material, seed, voxel),
                     Form::Shrub => flora::shrub(self.material, self.second_material, seed, voxel),
                     Form::Cactus => flora::cactus(self.material, seed, voxel),
@@ -229,6 +255,9 @@ pub struct SpawnRecipe {
     /// it must pass (-1 to 1).
     pub field_scale_m: f64,
     pub field_threshold: f32,
+    /// An earlier spawn's name (empty: none): with its field and heights, it
+    /// grows where that one does (young trees in a wood).
+    pub grows_in: String,
     /// Ground surface materials it grows on (empty: any).
     pub surfaces: Vec<u32>,
     /// Ground heights over the datum it grows between (m), how far they
@@ -243,8 +272,7 @@ pub struct SpawnRecipe {
     pub max_temperature_c: f64,
     pub min_moisture: f64,
     pub max_moisture: f64,
-    /// Most rise (m) between the ground at its anchor and its footprint's
-    /// corners; 0: any.
+    /// Most rise (m) of the ground across its footprint; 0: any.
     pub max_relief_m: f64,
     /// Metres its anchor lies under the ground's top.
     pub sink_m: f64,
@@ -263,6 +291,7 @@ impl Default for SpawnRecipe {
             density: 0.5,
             field_scale_m: 0.0,
             field_threshold: -1.0,
+            grows_in: String::new(),
             surfaces: Vec::new(),
             min_height_m: -1e9,
             max_height_m: 1e9,
@@ -309,6 +338,7 @@ impl FeatureRecipe {
                 density: s.density,
                 field_scale_m: s.field_scale_m,
                 field_threshold: s.field_threshold,
+                grows_in: s.grows_in.clone(),
                 surfaces: s.surfaces.clone(),
                 heights_m: [s.min_height_m, s.max_height_m],
                 height_wander_m: [s.height_wander_m, s.height_wander_scale_m],
@@ -389,7 +419,7 @@ impl FeatureRecipe {
             min_moisture: woods_moisture,
             height_wander_m: lowland_wander,
             height_wander_scale_m: lowland_scale,
-            max_relief_m: 3.0,
+            sink_m: 0.2,
             far_material,
             ..SpawnRecipe::default()
         };
@@ -402,9 +432,45 @@ impl FeatureRecipe {
             Growth::tree(Species::Spruce, WOOD, NEEDLES, 5),
             Growth::tree(Species::Pine, WOOD, NEEDLES, 6),
         ];
+        // A wood's young trees, under its tall ones and between them.
+        let young = |wood: &SpawnRecipe, growths: Vec<Growth>| SpawnRecipe {
+            name: format!("young {}", wood.name),
+            growths,
+            spacing_m: 4.5,
+            density: 0.45,
+            grows_in: wood.name.clone(),
+            far_material: 0,
+            ..wood.clone()
+        };
+        let broadleaf_woods = forest("broadleaf woods", broadleaf, 2_400.0, 0.05, LEAVES);
+        let conifer_woods = SpawnRecipe {
+            min_temperature_c: tree_line,
+            max_temperature_c: conifer_line,
+            min_moisture: woods_moisture - 0.08,
+            height_wander_m: tree_line_wander,
+            height_wander_scale_m: tree_line_scale,
+            ..forest("conifers", conifers, 1_600.0, -0.25, NEEDLES)
+        };
+        let young_broadleaves = young(
+            &broadleaf_woods,
+            vec![
+                Growth::young_tree(Species::Oak, WOOD, LEAVES, [2.0, 5.0], 12),
+                Growth::young_tree(Species::Birch, BIRCH_BARK, LEAVES, [2.5, 5.5], 13),
+            ],
+        );
+        let young_conifers = young(
+            &conifer_woods,
+            vec![Growth::young_tree(
+                Species::Spruce,
+                WOOD,
+                NEEDLES,
+                [1.5, 5.0],
+                14,
+            )],
+        );
         Self {
             spawns: vec![
-                forest("broadleaf woods", broadleaf, 2_400.0, 0.05, LEAVES),
+                broadleaf_woods,
                 forest(
                     "birch woods",
                     vec![Growth::tree(Species::Birch, BIRCH_BARK, LEAVES, 4)],
@@ -412,14 +478,7 @@ impl FeatureRecipe {
                     0.45,
                     LEAVES,
                 ),
-                SpawnRecipe {
-                    min_temperature_c: tree_line,
-                    max_temperature_c: conifer_line,
-                    min_moisture: woods_moisture - 0.08,
-                    height_wander_m: tree_line_wander,
-                    height_wander_scale_m: tree_line_scale,
-                    ..forest("conifers", conifers, 1_600.0, -0.25, NEEDLES)
-                },
+                conifer_woods,
                 SpawnRecipe {
                     name: "boulders".into(),
                     growths: vec![Growth::boulder(STONE, DARK_STONE, [0.5, 1.3], 8)],
@@ -444,9 +503,13 @@ impl FeatureRecipe {
                     field_scale_m: 300.0,
                     field_threshold: -0.4,
                     surfaces: vec![SAND],
+                    // Dry land's: not the sea's floor, nor where waves wash.
+                    min_height_m: 1.5,
                     max_relief_m: 1.0,
                     ..SpawnRecipe::default()
                 },
+                young_broadleaves,
+                young_conifers,
                 SpawnRecipe {
                     name: "bushes".into(),
                     growths: vec![Growth::bush(LEAVES, 9)],
@@ -626,7 +689,7 @@ impl FeatureRecipe {
             field_threshold: -0.35,
             surfaces: vec![GRASS, DIRT],
             min_height_m: 4.0,
-            max_relief_m: 3.5,
+            sink_m: 0.2,
             far_material: LEAVES,
             ..SpawnRecipe::default()
         });
@@ -730,8 +793,9 @@ mod tests {
         let (fine, coarse) = (earth.grow(0.1, 7), earth.grow(0.5, 7));
         assert_eq!((fine.spawns[0].spacing, coarse.spawns[0].spacing), (90, 18));
         assert_eq!(
-            (fine.spawns[0].max_relief, fine.spawns[3].max_relief),
-            (30, u32::MAX)
+            (fine.spawns[0].sink, coarse.spawns[0].sink),
+            (2, 0),
+            "a tree sinks 0.2 m"
         );
         let empty: FeatureRecipe = serde_json::from_str("[{}]").unwrap();
         assert_eq!(

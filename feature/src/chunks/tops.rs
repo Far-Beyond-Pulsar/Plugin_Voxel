@@ -5,10 +5,11 @@
 //! a crater's rim elsewhere on the planet sets.
 //!
 //! The rings are about the eye's vertical, each twice as wide as the one
-//! inside it, the last without an end. A ring's top is the radial height no
-//! drawn cell within its radius of that vertical stands higher than. Seen
-//! along the vertical a sphere's cell only stands lower than that (the ground
-//! falls away), so the bound holds for a straight ray over curved ground.
+//! inside it, the last without an end. A ring's top is the height along the
+//! vertical no drawn cell within its radius of that vertical stands higher
+//! than. On a sphere that is at most a cell's radial height, and less the
+//! farther away it is: the ground falls away, down to the far side of the
+//! planet, which is about the same vertical and a diameter below.
 //!
 //! Finding the tops walks the octree's content boxes (`drawn::Content`) from
 //! the coarsest nodes to such as are small beside their ring. That is some
@@ -16,7 +17,7 @@
 //! raised by the nodes drawn since. Nodes that left only leave it higher than
 //! it need be, until it is found again.
 
-use super::classify::NodeKey;
+use super::classify::{Kind, NodeKey};
 use super::cut::Entry;
 use super::drawn::{Content, DrawnSet};
 use super::CHUNK;
@@ -51,23 +52,28 @@ struct Found {
     up: DVec3,
     /// How far (m) an eye may be from `eye` and they still hold.
     slack: f64,
-    /// Radial heights (m); below everything where nothing stands.
+    /// Heights (m) along the vertical, as radial ones; below everything
+    /// where nothing stands.
     tops: [f64; TOPS],
     /// Nodes left the cut since, and the questions answered.
     lowered: bool,
     asked: u32,
 }
 
-/// A node to look at, by its top (base cells).
+/// A node to look at.
 struct Open {
-    top: i64,
     id: u32,
-    content: Content,
+    /// No higher than this it stands.
+    top: f64,
+    /// No nearer than this ring.
+    ring: usize,
+    /// How it stands, once it is the highest left.
+    standing: Option<Standing>,
 }
 
 impl PartialEq for Open {
     fn eq(&self, o: &Self) -> bool {
-        self.top == o.top
+        self.cmp(o).is_eq()
     }
 }
 
@@ -81,17 +87,19 @@ impl PartialOrd for Open {
 
 impl Ord for Open {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        self.top.cmp(&o.top)
+        self.top.total_cmp(&o.top)
     }
 }
 
 /// A node's content as the rings see it.
+#[derive(Clone, Copy)]
 struct Standing {
-    /// Its top's radial height (m).
+    /// Its top's height (m) along the eye's vertical, as a radial height.
     top: f64,
     /// Its ring.
     ring: usize,
-    /// Its top may be its whole ring's: it is no wider than that is.
+    /// Its top may be its whole ring's: it is no wider than that is, or than
+    /// the eye may move.
     small: bool,
 }
 
@@ -126,7 +134,6 @@ impl Found {
             ]
         };
         let (lo, hi) = (at(content.lo), at(content.hi));
-        let top = top_of(grid, key, content);
         // A ball about its content: from the middle along the grid's axes,
         // whose cells are nowhere wider than at a face's middle.
         let middle = grid.position(key.face, [0, 1, 2].map(|a| (lo[a] + hi[a]) / 2.0));
@@ -137,6 +144,13 @@ impl Found {
         };
         let half =
             0.5 * ((hi[0] - lo[0] + hi[1] - lo[1]) * wide + (hi[2] - lo[2]) * grid.voxel_size());
+        // The ball's top along the vertical, for an eye whose vertical leans
+        // by what it moved.
+        let mut top = top_of(grid, key, content);
+        if !grid.is_plane() {
+            let lean = 2.0 * self.slack * (middle.length() + half) / self.eye.length().max(1.0);
+            top = top.min(middle.dot(self.up) + half + lean - grid.radius());
+        }
         let to = middle - self.eye;
         // An eye beside this one is over ground beside this one's by as much,
         // and its vertical leans by what it moved on the sphere: across the
@@ -147,7 +161,7 @@ impl Found {
         Standing {
             top,
             ring,
-            small: ring == TOPS - 1 || half <= first * f64::from(1u32 << ring),
+            small: ring == TOPS - 1 || half <= (first * f64::from(1u32 << ring)).max(self.slack),
         }
     }
 
@@ -175,7 +189,7 @@ impl Tops {
         if content.is_empty() {
             return;
         }
-        // No ring is lower than the first: most nodes stand under it.
+        // No ring is lower than the first: most nodes about it stand under it.
         let top = top_of(grid, key, content);
         let under = |f: &Found| f.volume == key.volume && f.tops[0] < top;
         for f in self.found.iter_mut().filter(|f| under(f)) {
@@ -238,37 +252,61 @@ impl DrawnSet {
         let mut found = Found::about(volume, eye, grid, slack);
         let mut looked = 0;
         let mut open = BinaryHeap::new();
-        let put = |open: &mut BinaryHeap<Open>, id: u32| {
+        // A node's content is its parent's too: no higher and no nearer.
+        let put = |open: &mut BinaryHeap<Open>, id: u32, over: f64, under: f64, ring: usize| {
             let node = &self.cut[id];
             if let Some(Entry { content, .. }) = node.entry.filter(|e| !e.content.is_empty()) {
-                let top = (i64::from(node.key.cz) * i64::from(CHUNK) + i64::from(content.hi[2]))
-                    << node.key.level;
-                open.push(Open { top, id, content });
+                let top = top_of(grid, node.key, content).min(under);
+                if top > over {
+                    open.push(Open {
+                        id,
+                        top,
+                        ring,
+                        standing: None,
+                    });
+                }
             }
         };
-        for id in self.roots(volume) {
-            put(&mut open, id);
-        }
-        // The highest first: the first node that stands for a ring is its top,
-        // and that of every ring past it until one farther in was higher.
-        while let Some(Open { id, content, .. }) = open.pop() {
-            looked += 1;
-            let node = &self.cut[id];
-            let s = found.standing(grid, node.key, content);
-            if s.top <= found.tops[s.ring] {
-                continue;
+        // Most of a planet's coarsest nodes are its core's rock, under all of
+        // the ground about the eye: once that is found, they are not looked at.
+        let is_rock = |id: &u32| self.cut[*id].drawn.is_some_and(|d| d.kind == Kind::Solid);
+        let (rock, ground): (Vec<u32>, Vec<u32>) = self.roots(volume).partition(is_rock);
+        for roots in [ground, rock] {
+            let lowest = found.tops[0];
+            for id in roots {
+                put(&mut open, id, lowest, f64::INFINITY, 0);
             }
-            if s.small || node.drawn.is_some() {
-                found.raise(&s);
-                if s.ring == 0 {
-                    break;
+            // The highest first: the first node that stands for a ring is its top,
+            // and that of every ring past it until one farther in was higher.
+            while let Some(mut o) = open.pop() {
+                let node = &self.cut[o.id];
+                let Some(s) = o.standing else {
+                    looked += 1;
+                    let content = node.entry.expect("put for its content").content;
+                    let mut s = found.standing(grid, node.key, content);
+                    (s.top, s.ring) = (s.top.min(o.top), s.ring.max(o.ring));
+                    if s.top > found.tops[s.ring] {
+                        (o.top, o.ring, o.standing) = (s.top, s.ring, Some(s));
+                        open.push(o);
+                    }
+                    continue;
+                };
+                if s.top <= found.tops[s.ring] {
+                    continue;
+                }
+                if s.small || node.drawn.is_some() {
+                    found.raise(&s);
+                    if s.ring == 0 {
+                        break;
+                    }
+                }
+                if !s.small {
+                    for child in self.cut.under(o.id) {
+                        put(&mut open, child, found.tops[0], s.top, s.ring);
+                    }
                 }
             }
-            if !s.small {
-                for child in self.cut.under(id) {
-                    put(&mut open, child);
-                }
-            }
+            open.clear();
         }
         (found, looked)
     }
@@ -276,7 +314,6 @@ impl DrawnSet {
 
 #[cfg(test)]
 mod tests {
-    use super::super::classify::Kind;
     use super::super::drawn::tests::{random_cut, rng};
     use super::super::drawn::NodeChunk;
     use super::*;
@@ -319,6 +356,51 @@ mod tests {
             }
         }
         highest
+    }
+
+    /// The far side of a planet is about the eye's vertical too, a diameter
+    /// below: it stands for no ring but by that.
+    #[test]
+    fn the_far_side_of_a_planet_stands_under_every_ring() {
+        let grid = Grid::new(6_371_000.0, 0.1).unwrap();
+        let level = grid.levels() - 3;
+        let near = NodeKey {
+            volume: 0,
+            face: 0,
+            level: 0,
+            cx: (grid.cells() / 128) as i32,
+            cy: (grid.cells() / 128) as i32,
+            cz: 0,
+        };
+        let far = NodeKey {
+            face: 1,
+            level,
+            cx: 2,
+            cy: 2,
+            ..near
+        };
+        let up = |face| grid.up(grid.position(face, [f64::from(grid.cells()) / 2.0; 3]));
+        assert!(up(0).dot(up(1)) < -0.9, "the faces are no opposite ones");
+        let mut set = DrawnSet::new(1 << 10, 1 << 11);
+        set.set_volume(0, grid);
+        let mut slot = 0;
+        set.update(
+            &[(near, Kind::Mixed), (far, Kind::Mixed)],
+            &[],
+            &FxHashSet::default(),
+            0,
+            |_| {
+                slot += 1;
+                let z = (0.0, 40.0);
+                Some(NodeChunk { slot, z })
+            },
+        );
+        let middle = f64::from(grid.cells()) / 2.0;
+        let eye = grid.position(0, [middle + 32.0, middle + 32.0, 60.0]);
+        let tops = set.tops(0, eye);
+        // Forty cells of ground, the eye at sixty.
+        assert!((-2.1..-1.5).contains(&tops[0]), "{tops:?}");
+        assert!(tops[TOPS - 1] < 0.0, "{tops:?}");
     }
 
     /// No drawn cell stands over the top of its ring, seen from eyes low,

@@ -41,11 +41,12 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 ## What a voxel world does
 
 - **Is solid ground for the engine**: the terrain answers `pulsar_solids` (`voxel.terrain`), caves and edits
-  included, so a fluid stands on it without knowing what it is, and a body or a character collides with
+  included, so a fluid stands on it without knowing what it is, all the way round a planet
+  (`round_columns`), and a body or a character collides with
   its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),
   and NPCs walk on it, around its trees and rocks. It says what it is made of at each place (grass, snow, the
   planks of a wall), so steps, impacts and walls sound of it; a world's own materials do not say yet. A planet also tells its floors all the way round (`round_footing`),
-  which navigation does not read yet: NPCs walk around its top only.
+  so NPCs walk round all of it.
 - **Is a place to stand, all the way round**: a planet pulls toward its centre out to its reach (`pulsar_gravity`),
   so bodies, characters, cameras and particles near it take its up, and ground that moves carries what stands on it.
   A level holds any number of worlds; **Add a Planet** in the terrain's panel puts one in the sky of the first, with
@@ -55,7 +56,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Lets fall what a dig leaves hanging**: a felled tree, an undermined ledge. The piece is a body with the weight of its
   materials, can be dug and lies where it fell when the level is saved ([falling pieces](world/docs/falling.md)).
 - **Has asteroid fields**: an `AsteroidFieldComponent` is a ball or a ring of up to 50,000 floating rocks of voxels that
-  turn, share a few dozen shapes and are dug one at a time ([free-form bodies](world/docs/bodies.md)). Physics takes in
+  turn, share a few dozen shapes, are blocks or smooth, and are dug one at a time ([free-form bodies](world/docs/bodies.md)). Physics takes in
   those near something that moves (`pulsar_solids::loose`).
 
 ## Documentation
@@ -65,19 +66,24 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 | [`docs/voxel-system.md`](docs/voxel-system.md) | Voxel worlds in a level: the component, edits and saving, the tools, scripting, the example worlds. Start here |
 | [`feature/README.md`](feature/README.md) | The world and its renderer: data model, invariants, settings, measuring, tests, load-in times |
 | [`feature/docs/chunk-octree.md`](feature/docs/chunk-octree.md) | How chunks are generated, kept, drawn and traced; [`smooth.md`](feature/docs/smooth.md): smooth ground |
-| [`world/docs/`](world/docs/) | How the ground is made: [columns](world/docs/two-rate-field.md), [caves and cliffs](world/docs/volumes.md), [climate](world/docs/planet-maps.md), [rivers](world/docs/relief.md), [features](world/docs/features.md); [bodies](world/docs/bodies.md), [falling pieces](world/docs/falling.md), [collisions](world/docs/collisions.md) |
+| [`world/docs/`](world/docs/) | How the ground is made: [columns](world/docs/two-rate-field.md), [caves and cliffs](world/docs/volumes.md), [climate](world/docs/planet-maps.md), [rivers](world/docs/relief.md), [dunes](world/docs/dunes.md), [features](world/docs/features.md); [bodies](world/docs/bodies.md), [falling pieces](world/docs/falling.md), [collisions](world/docs/collisions.md) |
 
 ## Digging in a multiplayer game
 
 The server digs and builds, and every player sees it, whoever joins late too: a terrain's edits and an asteroid field's
-are logs `pulsar_game::net` sends piece by piece (`component/src/online.rs`). On a player's machine `set_block`,
+are logs `pulsar_game` sends piece by piece (`component/src/online.rs`). On a player's machine `set_block`,
 `fill_sphere`, `dig_rocks` and the like return an error. To let a player dig, give their character an event that runs on
 the server and dig in it. The server takes that event only from the player whose character it is, at most 60 calls a
 second, but what is in it is theirs to say, so check it there: how far the point is from the character, how large the
 hole is, and how long ago the last one was. Block events fire on every machine; give drops on the server.
 
-Not built: guessing a player's own dig before the server answers (it shows after the way there and back), worlds in
-zones (the server says so once in its log), and rocks that physics pushed (each machine moves its own).
+In a world in zones, which several servers share, each server digs in its terrain at once and tells the others. All of
+them, and all players, put the edits in the same order, so they get the same ground, also after a server was away. A
+zone's server fires block events for the edits it made itself and not for those of the others, so a drop given there is
+given once. Dunes stand still in such a world, because each server has a wind of its own.
+
+Not built: guessing a player's own dig before the server answers (it shows after the way there and back), digging in
+asteroid fields in a world in zones, and rocks that physics pushed (each machine moves its own).
 
 ## Building and testing
 
@@ -101,7 +107,7 @@ checks the plugin inside a Pulsar-Native checkout: rustfmt, clippy and the
 A change that spans this plugin and Pulsar-Native (or Helio) merges
 dependency-first: merge here, re-pin `plugins/vendor/voxel` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
-`.agents/CRATES.md`, "Submodule pins").
+`docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
 ## Architecture
 
@@ -112,7 +118,7 @@ this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
   contracts, extension points and why the renderer has this shape.
 - [The `helio-architecture` skill](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/.agents/skills/helio-architecture/SKILL.md): required reading for any change
   here (see `AGENTS.md`).
-- Pulsar-Native's `.agents/PLUGIN_SYSTEM.md` and `.agents/CRATES.md`: plugin
+- Pulsar-Native's `docs/public/docs/engine-dev/foundations/plugin-system.md` and `docs/public/docs/engine-dev/foundations/crates.md`: plugin
   descriptors, the installed set and the submodule pins.
 
 History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in

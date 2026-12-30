@@ -29,14 +29,14 @@ definition (its fingerprint; saves keep the recipe):
     the square's middle half (neighbours' anchors keep half a spacing
     apart);
   - a density (a share of candidates by hash) and a noise field of the
-    world (`field_scale_m`, `field_threshold`);
+    world (`field_scale_m`, `field_threshold`), its own or an earlier
+    spawn's (`grows_in`: young trees in the woods the grown ones make);
   - ground rules: the materials it grows on, the heights (which may
     wander by noise of the world, `height_wander_m`: a tree line ragged
     like the terrain's snowline, not a contour), the climate (temperature
     and moisture ranges, the terrain's `climate` at its ground at the
     wandered height: [`planet-maps.md`](planet-maps.md)), the most relief
-    between its anchor's ground and its footprint's corners, how deep it
-    sinks;
+    across its footprint on the slope it stands on, how deep it sinks;
   - its stamps (variants chosen by hash), turned and mirrored by hash;
   - its **far form** (below): material and canopy height.
 
@@ -53,14 +53,22 @@ own stamps (voxel_craft's structures).
 
 A candidate's ground is the terrain's height over its column (the
 generator's height function) and its ground material the terrain's rules
-at its top cell on level ground (slope 0: a column's own inputs, the same
-at every level). Features read the terrain alone, never edits, so every
+at its top cell on the slope it stands on: the ground that is drawn, so
+no tree stands on a slope's bare rock. The slope is read from the four
+corners of the square around it, 3.2 m out or its stamps' reach if that is
+more; the relief is the difference between them, taken to its reach. A
+wood needs no relief limit: the slope at which its ground turns to rock is
+its limit, and it sinks a little so that a trunk's downhill side stands in
+the ground. Features read the terrain alone, never edits, so every
 chunk and every query sees the same placements; edits apply over them.
 
 **Overlap and exclusion.** A spawn's own placements overlap where their
 stamps reach past their squares: a forest's crowns interlock. A candidate
-whose footprint (its stamp's reach each way) meets an earlier spawn's
-placement does not grow: a tree never grows through a house. A base cell
+whose footprint (its stamp's reach each way) meets what an earlier spawn's
+placement stands on (its reach within a metre of the ground: a trunk and
+its roots, all of a house) does not grow: a tree never grows through a
+house, and young trees, bushes and rocks grow under the crowns of a wood.
+A base cell
 is what the last placement holding it makes of it (spawns in order, a
 spawn's squares by row then column).
 
@@ -76,9 +84,12 @@ spawn's squares by row then column).
 - **Far levels**: a spawn with a far form draws as a canopy over the area
   it grows in, as a mountain is drawn by its envelope: a level column whose
   ground its rules accept (its field at the column's middle, or past the
-  field's scale the field's majority; heights; ground material) holds the
-  canopy's layers from its ground up, a cell solid where they fill half of
-  it. Wandering heights are read at the column's middle base column. Cells taller than twice the canopy keep its colour: a covered
+  field's scale the field's majority; heights; ground material and relief on
+  the column's own slope) holds, with the share of ground its crowns cover
+  for odds (exact for its grid: `features::cover_of`), the canopy's layers
+  from its ground up, a cell solid where they fill half of it. The same
+  rules decide near and far, so a wood seen from afar is there when one
+  reaches it. Wandering heights are read at the column's middle base column. Cells taller than twice the canopy keep its colour: a covered
   column's natural top is drawn in the far material, so a forest shows to
   the horizon. Near stamps stand over far forms where both apply.
 
@@ -125,7 +136,8 @@ canopies) is solid on the CPU.
 ## Costs
 
 A footprint keeps `CompiledFeatures::stride` squares (8 bytes each). A
-candidate costs one height evaluation, plus four with a relief rule, once
+candidate costs one height evaluation, plus four where its rules read the
+ground around it (ground materials or relief), once
 while its block stays in the pool (512 bytes a block), however many
 footprints and levels keep its square (a level-0 footprint's tree squares
 reach some 150 columns past its 64 each way: each was evaluated by some 30

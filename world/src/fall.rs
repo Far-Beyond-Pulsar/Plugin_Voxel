@@ -24,8 +24,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::body::{BodyShape, VoxelBody};
 use crate::edit_store::{Brick, BrickKey, EditStore, Mask, BRICK_CELLS};
 use crate::edits::{Brush, BrushOp, BrushShape};
-use crate::grid::{Cell, Grid, BRICK};
+use crate::grid::{Cell, Grid, Surface, BRICK};
 use crate::planet::{Planet, Standing};
+use crate::smooth;
 use crate::terrain::material;
 use crate::volume::VolumeTransform;
 
@@ -408,8 +409,46 @@ impl Planet {
         let x = (along - up * along.dot(up)).normalize();
         let rotation = DQuat::from_mat3(&DMat3::from_cols(x, up, x.cross(up))).normalize();
         let place = VolumeTransform::new(corner, rotation);
-        let shape = Shape::new(grid, piece, &materials, place);
-        (VoxelBody::new(grid.voxel_size(), &shape), place)
+        let distances = if grid.is_smooth() {
+            self.distances_around(piece)
+        } else {
+            FxHashMap::default()
+        };
+        let shape = Shape::new(grid, piece, &materials, &distances, place);
+        let surface = if grid.is_smooth() {
+            Surface::Smooth
+        } else {
+            Surface::Blocks
+        };
+        (VoxelBody::new(grid.voxel_size(), surface, &shape), place)
+    }
+
+    /// The samples' distances of a piece's bricks and those around them, by
+    /// [`Brick::index`].
+    fn distances_around(&self, piece: &Loose) -> FxHashMap<BrickKey, Box<[i8; BRICK_CELLS]>> {
+        let mut near: Vec<BrickKey> = piece
+            .bricks
+            .iter()
+            .flat_map(|(key, _)| {
+                let [i, j, k] = origin(key);
+                (0..27).map(move |n| {
+                    let step = [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1].map(|s| s * BRICK);
+                    BrickKey::of_cell(key.face, 0, i + step[0], j + step[1], k + step[2])
+                })
+            })
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        near.into_par_iter()
+            .map(|key| {
+                let sampled = self.sample_brick(key.face, origin(&key), BRICK, true);
+                let of = |at: usize| {
+                    let (x, y, z) = (at % 8, at / 8 % 8, at / 64);
+                    sampled[(y * 8 + x) * 8 + z].all
+                };
+                (key, Box::new(std::array::from_fn(of)))
+            })
+            .collect()
     }
 
     /// The materials of `cells` of a brick, by [`Brick::index`].
@@ -474,6 +513,8 @@ struct Shape<'a> {
     grid: &'a Grid,
     face: u8,
     materials: &'a FxHashMap<BrickKey, Box<[u8; BRICK_CELLS]>>,
+    /// A smooth world's samples.
+    distances: &'a FxHashMap<BrickKey, Box<[i8; BRICK_CELLS]>>,
     place: VolumeTransform,
     /// The body's blocks of 8 cells that may have any of it.
     blocks: FxHashSet<IVec3>,
@@ -485,6 +526,7 @@ impl<'a> Shape<'a> {
         grid: &'a Grid,
         piece: &Loose,
         materials: &'a FxHashMap<BrickKey, Box<[u8; BRICK_CELLS]>>,
+        distances: &'a FxHashMap<BrickKey, Box<[i8; BRICK_CELLS]>>,
         place: VolumeTransform,
     ) -> Self {
         let mut blocks = FxHashSet::default();
@@ -518,10 +560,28 @@ impl<'a> Shape<'a> {
             grid,
             face: piece.bricks[0].0.face,
             materials,
+            distances,
             place,
             blocks,
             bounds,
         }
+    }
+
+    /// The distance of the world's sample (i, j, k) to the piece's surface,
+    /// and its material there. What is solid and not the piece's touches it at
+    /// an edge at most: air a cell away.
+    fn at(&self, [i, j, k]: [i32; 3]) -> (i32, u8) {
+        let key = BrickKey::of_cell(self.face, 0, i, j, k);
+        let at = Brick::index(i, j, k);
+        let material = self.materials.get(&key).map_or(0, |brick| brick[at]);
+        let distance = self
+            .distances
+            .get(&key)
+            .map_or(-smooth::FAR, |d| d[at].into());
+        if distance > 0 && material == 0 {
+            return (-smooth::CELL, 0);
+        }
+        (distance, material)
     }
 }
 
@@ -553,6 +613,32 @@ impl BodyShape for Shape<'_> {
         self.materials
             .get(&BrickKey::of_cell(self.face, 0, i, j, k))
             .map_or(0, |brick| brick[Brick::index(i, j, k)])
+    }
+
+    fn sample(&self, c: IVec3) -> (f64, u8) {
+        let p = self.place.to_world(c.as_dvec3() * self.grid.voxel_size());
+        let Some(at) = self.grid.face_coords(self.face, p) else {
+            return (-2.0, 0);
+        };
+        // The world's own samples, blended where the body's lie between them.
+        let low = at.map(f64::floor);
+        let within = DVec3::from_array(at) - DVec3::from_array(low);
+        let corners: [(i32, u8); 8] = std::array::from_fn(|n| {
+            self.at(std::array::from_fn(|a| low[a] as i32 + (n as i32 >> a & 1)))
+        });
+        let depth = smooth::blend(&corners.map(|(distance, _)| distance), within);
+        if depth <= 0.0 {
+            return (depth / f64::from(smooth::CELL), 0);
+        }
+        let weight = |n: usize| {
+            let to = DVec3::from_array(std::array::from_fn(|a| (n >> a & 1) as f64));
+            (DVec3::ONE - (within - to).abs()).element_product()
+        };
+        let material = (0..8)
+            .filter(|n| corners[*n].1 != 0)
+            .max_by(|a, b| weight(*a).total_cmp(&weight(*b)))
+            .map_or(1, |n| corners[n].1);
+        (depth / f64::from(smooth::CELL), material)
     }
 }
 

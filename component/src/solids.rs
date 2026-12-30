@@ -4,21 +4,26 @@
 //! from the world its runtime shows.
 //!
 //! Columns are vertical, so a planet answers them only around its top, where
-//! its own vertical is the world's. What walks all the way round it asks for
-//! columns out of its middle ([`SolidSource::round_footing`]). Its surface, for what collides with it, it
+//! its own vertical is the world's. What goes on all the way round it asks for
+//! columns out of its middle ([`SolidSource::round_columns`],
+//! [`SolidSource::round_footing`]). Its surface, for what collides with it, it
 //! answers everywhere: a block is a query brick, features included, as the
 //! world's queries hold it ([`WorldQueries::skin`]). Blocks are in the
 //! terrain's own frame, so one that moves keeps them.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::slice;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::{DVec3, Vec3};
 use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
+use helio_voxel_world::smooth;
 use helio_voxel_world::terrain::material;
-use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
+use helio_voxel_world::{
+    Cell, ColumnSolids, Grid, Matter, Planet, RayHit, Standing, VolumeTransform,
+};
 use pulsar_scenedb::{Entity, World};
-use pulsar_solids::round::{Ball, RoundArea};
+use pulsar_solids::round::{Ball, RoundArea, Top};
 use pulsar_solids::{
     Block, BlockId, ChangeLog, ColumnArea, Footing, Met, Owner, PlacedSource, Placement, Ray,
     Region, SolidColumns, SolidSource, Surface, UNNAMED,
@@ -153,6 +158,20 @@ fn fill(
     true
 }
 
+/// Adds what is solid of `matter` in each column of `area`, from the
+/// planet's middle. False, and nothing added, on a plane.
+fn fill_round(planet: &Planet, area: &RoundArea, matter: Matter, out: &mut SolidColumns) -> bool {
+    let grid = planet.grid();
+    if grid.is_plane() {
+        return false;
+    }
+    let columns = area
+        .centres()
+        .filter_map(|(index, there)| column(grid, index, there.up() * grid.radius(), 0.0));
+    fill_columns(planet, &columns.collect::<Vec<_>>(), 0.0, matter, out);
+    true
+}
+
 /// The column through `point` of the terrain's frame, if there is ground.
 fn column(grid: &Grid, index: usize, point: DVec3, aside: f64) -> Option<Column> {
     let (cell, [i, j, _]) = grid.locate(point);
@@ -192,17 +211,41 @@ fn fill_columns(
                 let (low, high) = on().fold((i32::MAX, i32::MIN), |(low, high), cell| {
                     (low.min(along(cell)), high.max(along(cell)))
                 });
-                [low, high + 1]
+                // A smooth world's column takes from the ones after it.
+                [low, high + 1 + i32::from(grid.is_smooth())]
             };
             standing.push((face, planet.standing(face, range(|c| c.i), range(|c| c.j))));
         }
     }
     let nothing = Standing::default();
-    // The half layers down to where a run is asked what it is made of.
-    let deep = 2 * (DEEP / grid.voxel_size()).ceil().max(1.0) as i32;
+    // The layers down to where a run is asked what it is made of.
+    let deep = (DEEP / grid.voxel_size()).ceil().max(1.0);
     // By patches of a metre, this many cells wide.
     let wide = (1.0 / grid.voxel_size()).round().max(1.0) as i32;
     let mut land: HashMap<(u8, [i32; 2]), &'static str> = HashMap::new();
+    let mut surface = |made_of: Cell| {
+        // A smooth world's cell is made of its corners, some of them air.
+        let corners = grid.is_smooth().then(|| smooth::corner_cells(made_of));
+        let corners = corners
+            .as_ref()
+            .map_or(slice::from_ref(&made_of), |all| all);
+        let mut given = corners.iter().map(|corner| planet.given_material(*corner));
+        match given.find(|given| *given != Some(material::AIR)) {
+            Some(Some(given)) => surface_of(given),
+            // The land's own changes little from one to the next, and takes
+            // as long to tell as all the rest.
+            _ => {
+                let patch = [made_of.i, made_of.j].map(|v| v.div_euclid(wide));
+                *land
+                    .entry((made_of.face, patch))
+                    .or_insert_with(|| surface_of(planet.terrain_material(made_of)))
+            }
+        }
+    };
+    // Columns closer together than cells are many to one.
+    let mut told: HashMap<Cell, ColumnSolids> = HashMap::new();
+    let mut surfaces: HashMap<Cell, &'static str> = HashMap::new();
+    let mut runs = Vec::new();
     for &Column {
         index,
         cell,
@@ -210,9 +253,8 @@ fn fill_columns(
         aside,
     } in columns
     {
-        // Of a half layer.
-        let height = |layer: i32| {
-            let radial = grid.layer_radius(f64::from(layer) * 0.5);
+        let height = |layer: f64| {
+            let radial = grid.layer_radius(layer);
             middle
                 + if aside == 0.0 {
                     radial
@@ -222,25 +264,18 @@ fn fill_columns(
         };
         let features = standing.iter().find(|(face, _)| *face == cell.face);
         let features = features.map_or(&nothing, |(_, standing)| standing);
-        for (bottom, top) in planet.solid_halves_with(features, cell, at) {
+        told.entry(Cell { k: 0, ..cell })
+            .or_insert_with(|| planet.column_solids(features, cell))
+            .runs(at, &mut runs);
+        for &(bottom, top) in &runs {
             // A wall on the ground is one run with it: what counts is what
             // stands out, and not the turf on top of it.
-            let half = bottom.map_or(top - deep, |bottom| (top - deep).max((bottom + top) / 2));
+            let half = bottom.map_or(top - deep, |bottom| (top - deep).max((bottom + top) / 2.0));
             let made_of = Cell {
-                k: half.div_euclid(2),
+                k: half.floor() as i32,
                 ..cell
             };
-            let surface = match planet.given_material(made_of) {
-                Some(given) => surface_of(given),
-                // The land's own changes little from one to the next, and
-                // takes as long to tell as all the rest.
-                None => {
-                    let patch = [cell.i, cell.j].map(|v| v.div_euclid(wide));
-                    *land
-                        .entry((cell.face, patch))
-                        .or_insert_with(|| surface_of(planet.terrain_material(made_of)))
-                }
-            };
+            let surface = *surfaces.entry(made_of).or_insert_with(|| surface(made_of));
             let bottom = bottom.map_or(f64::NEG_INFINITY, height);
             out.add_of(index, bottom, height(top), surface);
         }
@@ -271,19 +306,36 @@ impl SolidSource for TerrainSolids {
         })
     }
 
+    fn round_columns(&self, area: &RoundArea, out: &mut SolidColumns) -> bool {
+        let shown = self.state().shown.clone();
+        shown.is_some_and(|(planet, _)| fill_round(&planet, area, Matter::Ground, out))
+    }
+
+    fn round_map(&self, area: &RoundArea, tops: &mut Vec<Option<Top>>) -> bool {
+        let Some((planet, _)) = self.state().shown.clone() else {
+            return false;
+        };
+        let radius = planet.grid().radius();
+        tops.clear();
+        tops.extend(area.centres().map(|(_, there)| {
+            let (height, material) = planet.ground_on_map(there.up() * radius, area.cell * radius);
+            Some(Top {
+                height: radius + height,
+                surface: surface_of(material),
+            })
+        }));
+        true
+    }
+
     fn round_footing(&self, area: &RoundArea, out: &mut SolidColumns) -> Footing {
         let Some((planet, _)) = self.state().shown.clone() else {
             return Footing::Loading;
         };
-        let grid = planet.grid();
-        if grid.is_plane() {
-            return Footing::Components;
+        if fill_round(&planet, area, Matter::All, out) {
+            Footing::Known
+        } else {
+            Footing::Components
         }
-        let columns = area
-            .centres()
-            .filter_map(|(index, there)| column(grid, index, there.up() * grid.radius(), 0.0));
-        fill_columns(&planet, &columns.collect::<Vec<_>>(), 0.0, Matter::All, out);
-        Footing::Known
     }
 
     fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
@@ -333,9 +385,10 @@ impl SolidSource for TerrainSolids {
             return;
         };
         let grid = planet.grid();
-        let half = (region.max - region.min) * 0.5;
-        let centre = region.min + half;
-        for key in helio_voxel_world::queries::region(&planet, centre, half.length()) {
+        for key in helio_voxel_world::queries::boxed(&planet, region.min, region.max) {
+            if !may_reach(grid, key, region) {
+                continue;
+            }
             let bounds = brick_bounds(grid, key);
             if bounds.meets(region) {
                 out.push((BlockId([key.face.into(), key.i, key.j, key.k]), bounds));
@@ -401,6 +454,24 @@ pub(crate) fn first_met(
     planet.long_ray(from, way, reach, Matter::All)
 }
 
+/// Whether brick `key` may reach into `region`, told by its middle alone: false
+/// only where [`brick_bounds`] does not meet it.
+fn may_reach(grid: &Grid, key: BrickKey, region: &Region) -> bool {
+    let half = f64::from(QUERY_BRICK) * 0.5;
+    let first = key.origin().map(f64::from);
+    let middle = grid.position(key.face, first.map(|first| first + half));
+    // A planet's cells are wider the higher they are.
+    let wide = if grid.is_plane() {
+        1.0
+    } else {
+        (middle.length() / grid.radius()).max(1.0)
+    };
+    // With the cell around it, and one for how a planet bends them.
+    let reach = (half + 2.0) * grid.voxel_size() * wide * 3.0_f64.sqrt();
+    let away = middle - middle.clamp(region.min, region.max);
+    away.length_squared() <= reach * reach
+}
+
 /// A box around brick `key`'s surface, in the terrain's frame: a smooth one's
 /// reaches a cell out of it.
 fn brick_bounds(grid: &Grid, key: BrickKey) -> Region {
@@ -417,23 +488,26 @@ fn brick_bounds(grid: &Grid, key: BrickKey) -> Region {
     Region { min, max }
 }
 
-/// Shows no world: a terrain that has no runtime yet.
-static UNKNOWN: LazyLock<Arc<TerrainSolids>> = LazyLock::new(Arc::default);
-
 /// Where the ground of a terrain that has no world yet will be.
-fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Region {
+pub(crate) fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Region {
     match crate::world::owner_transform(world, entity) {
         Ok((at, scale)) if terrain.shape == VoxelWorldShape::Sphere => {
             let reach = terrain.planet_radius * scale * crate::gravity::NEAREST;
             Region::around(at.position, DVec3::splat(reach))
+        }
+        Ok((at, scale))
+            if terrain.shape == VoxelWorldShape::Plane && at.rotation.is_near_identity() =>
+        {
+            let half = terrain.plane_size * scale / 2.0;
+            Region::around(at.position, DVec3::new(half, f64::INFINITY, half))
         }
         _ => Region::EVERYWHERE,
     }
 }
 
 /// The scene's enabled terrains (`SolidsRegistration::sources`). One whose
-/// first world is still being built is there, and does not know yet; one
-/// whose world cannot be built is not.
+/// first world is still being built is there, and does not know yet, also while
+/// its edits' file is late, for 30 s; one whose world cannot be built is not.
 pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
     for (entity, terrain) in world.query::<&VoxelTerrainComponent>() {
         if !terrain.enabled || !pulsar_scene_model::attachments::is_enabled(world, entity) {
@@ -443,7 +517,7 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
             Some(runtime) => {
                 let planet = runtime.world();
                 if planet.is_none() {
-                    if runtime.error().is_some() {
+                    if runtime.has_failed() {
                         continue;
                     }
                     runtime.solids().expect(coming(world, entity, terrain));
@@ -458,7 +532,11 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
                 runtime.solids().clone()
             }
             // Its runtime comes with the scene's next step.
-            None if crate::world::is_generated(terrain) => UNKNOWN.clone(),
+            None if crate::world::is_generated(terrain) => {
+                let solids = TerrainSolids::default();
+                solids.expect(coming(world, entity, terrain));
+                Arc::new(solids)
+            }
             None => continue,
         };
         out.push(PlacedSource {
@@ -478,6 +556,7 @@ mod tests {
     use glam::DQuat;
     use helio_voxel_world::PlanetRecipe;
     use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
+    use pulsar_scene_model::attachments::ComponentOwner;
     use pulsar_solids::round::OnFace;
 
     fn planet() -> Planet {
@@ -519,6 +598,22 @@ mod tests {
         let planet = Arc::new(planet());
         solids.show(&planet, VolumeTransform::IDENTITY, None);
         assert!(solids.coming().is_none() && solids.frame().is_some());
+    }
+
+    /// Before its first step too: a lake on it would be laid flat.
+    #[test]
+    fn a_terrain_with_no_runtime_is_coming() {
+        let mut world = World::new();
+        let planet = world.spawn();
+        let terrain = VoxelTerrainComponent::planet(1200.0);
+        world.spawn_bundle((terrain, ComponentOwner::new(planet, true)));
+        let mut found = Vec::new();
+        sources(&world, &mut found);
+        let [source] = found.as_slice() else {
+            panic!("{} sources", found.len())
+        };
+        let place = source.source.coming().expect("on its way");
+        assert!(place.holds(&Region::around(DVec3::X * 1200.0, DVec3::ONE)));
     }
 
     /// Around a planet's top, columns are open above the ground its own
@@ -609,6 +704,7 @@ mod tests {
         };
         let anywhere = area(0, [0.0; 2]);
         assert_eq!(solids.round_footing(&anywhere, &mut out), Footing::Loading);
+        assert!(!solids.round_columns(&anywhere, &mut out));
         assert!(solids.ball().is_none());
         let place = VolumeTransform::new(DVec3::X * 7.0e6, DQuat::from_rotation_x(2.0));
         solids.show(&dug, place, None);
@@ -624,6 +720,14 @@ mod tests {
                 assert_eq!(solids.round_footing(&area, &mut out), Footing::Known);
                 let mut columns = Vec::new();
                 out.open(area.len(), |spans| columns.push(spans.to_vec()));
+                // Without what stands on the ground it is no higher.
+                out.clear();
+                assert!(solids.round_columns(&area, &mut out));
+                let mut index = 0;
+                out.open(area.len(), |spans| {
+                    assert!(spans.last().unwrap()[0] <= columns[index].last().unwrap()[0]);
+                    index += 1;
+                });
                 for (index, there) in area.centres() {
                     let up = there.up();
                     let above = up * (radius + planet.max_terrain_height() + 10.0);
@@ -668,6 +772,50 @@ mod tests {
                 assert!(at.iter().all(|at| (at - 0.5).abs() < 1.0e-3), "{at:?}");
             }
         }
+    }
+
+    /// Up close the map is the ground, and from far away it is about as high.
+    #[test]
+    fn the_map_of_a_planet_shows_its_ground() {
+        let planet = Arc::new(planet());
+        let solids = TerrainSolids::default();
+        let near = RoundArea {
+            face: 4,
+            min: [planet.grid().angle(5000.0); 2],
+            cell: planet.grid().delta(),
+            size: [64; 2],
+        };
+        let mut map = Vec::new();
+        assert!(!solids.round_map(&near, &mut map), "not known yet");
+        let place = VolumeTransform::from_position(DVec3::new(1.0e7, 0.0, 0.0));
+        solids.show(&planet, place, None);
+        let mean = |area: &RoundArea, map: &mut Vec<Option<Top>>| {
+            assert!(solids.round_map(area, map));
+            assert_eq!(map.len(), area.len());
+            let heights = map.iter().map(|top| top.unwrap().height);
+            heights.sum::<f64>() / area.len() as f64
+        };
+        let height = mean(&near, &mut map);
+        let mut columns = SolidColumns::default();
+        assert!(solids.round_columns(&near, &mut columns));
+        let (mut index, mut off) = (0, 0);
+        columns.solid(near.len(), |solid| {
+            let (top, map) = (solid.last().unwrap(), map[index].unwrap());
+            // A cave may open there, or a cliff hang over.
+            let same = (top.top - map.height).abs() <= 2.0 * planet.grid().voxel_size();
+            off += usize::from(!same);
+            // A column says what is under the turf.
+            assert_eq!((top.surface, map.surface), ("stone", "grass"));
+            index += 1;
+        });
+        assert!(off * 10 < near.len(), "{off} of {}", near.len());
+        let far = RoundArea {
+            cell: near.cell * 64.0,
+            size: [1; 2],
+            ..near
+        };
+        let away = (mean(&far, &mut map) - height).abs();
+        assert!(away < 0.1 * 64.0 * planet.grid().voxel_size(), "{away} m");
     }
 
     /// What stands on the ground is footing, and not the ground's own.

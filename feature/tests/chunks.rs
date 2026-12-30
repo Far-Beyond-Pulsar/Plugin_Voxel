@@ -11,7 +11,9 @@ use helio_pass_voxel_planet::chunks::{
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
-use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+use helio_pass_voxel_planet::layers::{
+    Layer, LayerKind, MaterialRule, MaterialStyle, TerrainLayers,
+};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
@@ -133,6 +135,8 @@ struct World {
     /// The projection jittered each frame as Helio's (`r1_r2_jitter`): the
     /// next frame's place in the jitter's sequence.
     jitter: Option<u64>,
+    /// How fast the eye moves (m/s), as the pass tells the planner.
+    velocity: DVec3,
     /// The last frame's view-projection and jitter (NDC).
     last: Option<(Mat4, glam::Vec2)>,
     /// Milliseconds the last frame took: its update, its draw recorded, its
@@ -158,6 +162,7 @@ impl World {
             scene_depth: None,
             sun_occlusion: false,
             jitter: None,
+            velocity: DVec3::ZERO,
             last: None,
             spent: [0.0; 4],
         }
@@ -230,7 +235,7 @@ impl World {
         let stats = self.chunks.update(
             &mut recorder,
             view.eye,
-            DVec3::ZERO,
+            self.velocity,
             Some(cone),
             self.frame,
             config,
@@ -438,53 +443,10 @@ fn xorshift(mut state: u64) -> impl FnMut() -> u64 {
     }
 }
 
-#[test]
-fn terrain_programs_are_bit_identical_to_cpu() {
+/// Every world's terrain program on the GPU makes the CPU's ground.
+fn programs_match(worlds: impl IntoIterator<Item = (Shape, f64, TerrainSource)>) {
     let Some(gpu) = gpu() else { return };
-    let moon = TerrainLayers::moon().source(7);
-    let flat = TerrainLayers {
-        soil_depth_m: 2.0,
-        ..TerrainLayers::flat_at(-1.25)
-    }
-    .source(7);
-    let desert = TerrainLayers::desert().source(7);
-    let mut deep = TerrainLayers::earth();
-    deep.volumes.caves.depth_max_m = 700.0;
-    deep.volumes.caves.max_depth_m = 900.0;
-    let deep = deep.source(7);
-    let mut cliffs = TerrainLayers::earth();
-    cliffs.layers.push(Layer {
-        coverage: 0.6,
-        ..Layer::new(LayerKind::Cliffs)
-    });
-    let cliffs = cliffs.source(7);
-    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
-        let terrain = TerrainLayers::preset(name).unwrap().source(7);
-        (Shape::Sphere, 0.1, terrain)
-    });
-    for (shape, size, terrain) in [
-        (Shape::Sphere, 0.1, TerrainSource::default()),
-        (Shape::Sphere, 0.3, TerrainSource::default()),
-        (Shape::Sphere, 1.0, TerrainSource::default()),
-        (Shape::Plane, 0.1, TerrainSource::default()),
-        (Shape::InfinitePlane, 0.1, TerrainSource::default()),
-        (Shape::InfinitePlane, 1.0, TerrainSource::default()),
-        (Shape::Plane, 0.1, flat.clone()),
-        (Shape::Sphere, 0.1, flat),
-        (Shape::Sphere, 0.1, moon.clone()),
-        (Shape::Sphere, 1.0, moon.clone()),
-        (Shape::Plane, 0.1, moon.clone()),
-        (Shape::InfinitePlane, 0.1, moon),
-        (Shape::Sphere, 0.1, desert.clone()),
-        (Shape::Plane, 0.3, desert),
-        (Shape::Sphere, 0.1, deep),
-        (Shape::Sphere, 0.1, cliffs.clone()),
-        (Shape::Plane, 0.3, cliffs.clone()),
-        (Shape::InfinitePlane, 1.0, cliffs),
-    ]
-    .into_iter()
-    .chain(presets)
-    {
+    for (shape, size, terrain) in worlds {
         let planet = Planet::new(PlanetRecipe {
             shape,
             voxel_size_m: size,
@@ -502,6 +464,88 @@ fn terrain_programs_are_bit_identical_to_cpu() {
             started.elapsed().as_secs_f64()
         );
     }
+}
+
+#[test]
+fn an_earths_program_is_bit_identical_to_cpu() {
+    programs_match([
+        (Shape::Sphere, 0.1, TerrainSource::default()),
+        (Shape::Sphere, 0.3, TerrainSource::default()),
+        (Shape::Sphere, 1.0, TerrainSource::default()),
+        (Shape::Plane, 0.1, TerrainSource::default()),
+        (Shape::InfinitePlane, 0.1, TerrainSource::default()),
+        (Shape::InfinitePlane, 1.0, TerrainSource::default()),
+    ]);
+}
+
+#[test]
+fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
+    let mut deep = TerrainLayers::earth();
+    deep.volumes.caves.depth_max_m = 700.0;
+    deep.volumes.caves.max_depth_m = 900.0;
+    let mut cliffs = TerrainLayers::earth();
+    cliffs.layers.push(Layer {
+        coverage: 0.6,
+        ..Layer::new(LayerKind::Cliffs)
+    });
+    let cliffs = cliffs.source(7);
+    programs_match([
+        (Shape::Sphere, 0.1, deep.source(7)),
+        (Shape::Sphere, 0.1, cliffs.clone()),
+        (Shape::Plane, 0.3, cliffs.clone()),
+        (Shape::InfinitePlane, 1.0, cliffs),
+    ]);
+}
+
+/// Dunes that the wind moved, at every level.
+#[test]
+fn moved_dunes_are_bit_identical_to_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe {
+        terrain: TerrainLayers::desert().source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    planet.set_dunes_moved(123.4);
+    helio_pass_voxel_planet::engine::verify_field(&gpu.device, &gpu.queue, &planet, 20_000)
+        .unwrap();
+}
+
+#[test]
+fn every_presets_program_is_bit_identical_to_cpu() {
+    let moon = TerrainLayers::moon().source(7);
+    let flat = TerrainLayers {
+        soil_depth_m: 2.0,
+        ..TerrainLayers::flat_at(-1.25)
+    }
+    .source(7);
+    let desert = TerrainLayers::desert();
+    // Its wind blows towards the north-west.
+    let mut blown = desert.clone();
+    for l in &mut blown.layers {
+        if l.kind == LayerKind::Dunes {
+            l.ratio2 = 0.37;
+        }
+    }
+    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
+        let terrain = TerrainLayers::preset(name).unwrap().source(7);
+        (Shape::Sphere, 0.1, terrain)
+    });
+    programs_match(
+        [
+            (Shape::Plane, 0.1, flat.clone()),
+            (Shape::Sphere, 0.1, flat),
+            (Shape::Sphere, 0.1, moon.clone()),
+            (Shape::Sphere, 1.0, moon.clone()),
+            (Shape::Plane, 0.1, moon.clone()),
+            (Shape::InfinitePlane, 0.1, moon),
+            (Shape::Sphere, 0.1, desert.source(7)),
+            (Shape::Plane, 0.3, desert.source(7)),
+            (Shape::Plane, 0.1, blown.source(7)),
+        ]
+        .into_iter()
+        .chain(presets),
+    );
 }
 
 /// The ground rivers wear (the relief's tiles, their streams and wide beds)
@@ -566,6 +610,59 @@ fn relief_is_bit_identical_to_cpu() {
     }
 }
 
+/// A smooth, flat world is lit by its up everywhere, over a cube face's edge
+/// too: the cells across it are the next face's (they were read as air, and
+/// the row along every edge was lit as the side of a cliff).
+#[test]
+fn a_smooth_flat_world_is_lit_flat_across_a_face_edge() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        radius_m: 1_000.0,
+        voxel_size_m: 1.0,
+        surface: Surface::Smooth,
+        terrain: TerrainLayers::flat_at(20.0).source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let cells = planet.grid().cells();
+    // Over an edge, a little beside it: rays in the plane of the edge and
+    // the centre run between the two faces.
+    for toward in [
+        DVec3::new(1.0, 1.02, 0.3),
+        DVec3::new(0.2, -1.02, 1.0),
+        DVec3::new(-1.0, 0.1, -1.02),
+    ] {
+        let eye = toward.normalize() * 1_170.0;
+        let view = View::new(eye, -eye.as_vec3(), [320, 180]);
+        let mut world = World::new(gpu, &planet);
+        let hits = world.settle(gpu, &planet, &view);
+        let normals = &world.chunks.targets().expect("drawn").normal;
+        let [nx, ny, nz] = [0, 1, 2].map(|c| read_rgba16(gpu, normals, c));
+        let view_proj = view.view_proj(&planet);
+        let (mut beside, mut leaning) = (0, Vec::new());
+        for (k, hit) in hits.iter().enumerate() {
+            let hit = hit.as_ref().expect("the ground fills the view");
+            let (x, y) = (k as u32 % view.size[0], k as u32 / view.size[0]);
+            let up = (eye + view.pixel_dir(view_proj, x, y) * f64::from(hit.distance)).normalize();
+            let last = (cells >> hit.level) - 1;
+            let edge = [hit.cell.i, hit.cell.j]
+                .iter()
+                .any(|&c| c == 0 || c == last);
+            beside += usize::from(edge);
+            if Vec3::new(nx[k], ny[k], nz[k]).as_dvec3().dot(up) < 0.99 {
+                leaning.push((hit.cell, edge));
+            }
+        }
+        assert!(beside > 100, "{beside} pixels beside the edge");
+        assert!(
+            leaning.is_empty(),
+            "{toward}: {} pixels lean, the first {:?}",
+            leaning.len(),
+            &leaning[..leaning.len().min(8)]
+        );
+    }
+}
+
 /// A smooth world's ground, a hole dug and a ball built in it are where the
 /// CPU's rays meet them.
 #[test]
@@ -598,6 +695,81 @@ fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
             .unwrap();
     }
     matches(&gpu, &planet, view);
+}
+
+/// Dunes that the wind carries under a running world are drawn where the CPU
+/// has them once it caught up, and until then as they were: no pixel near by
+/// shows a coarser level or a hole.
+fn dunes_move_under_a_running_world(surface: Surface) {
+    use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+    let Some(gpu) = gpu() else { return };
+    let mut stack = TerrainLayers::desert();
+    stack.layers = vec![Layer {
+        height_m: 5.0,
+        scale_km: 0.05,
+        coverage: 1.0,
+        octaves: 2,
+        ratio3: 1.0,
+        ..Layer::new(LayerKind::Dunes)
+    }];
+    let mut planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 5_000.0,
+        surface,
+        terrain: stack.source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let size = [320, 180];
+    let stand = planet.surface_point(DVec3::new(31.0, 0.0, 17.0), 0.0) + DVec3::Y * 3.0;
+    let view = View::new(stand, Vec3::new(0.8, -0.6, 0.3).normalize(), size);
+    let mut world = World::new(&gpu, &planet);
+    world.settle(&gpu, &planet, &view);
+    for drift in [300, 900, 2_400] {
+        let before = planet.clone();
+        planet.set_drift(drift);
+        let moved = (0..200)
+            .filter(|n| {
+                let at = |p: &Planet| p.surface_point(DVec3::new(f64::from(*n), 0.0, 0.0), 0.0);
+                at(&before).distance(at(&planet)) > 1e-3
+            })
+            .count();
+        assert!(moved > 40, "the wind moves {moved} of 200 places");
+        world.sync(&gpu, &planet);
+        let held = world.chunks.read_hits();
+        let (mut made, mut coarser, mut frames) = (0, 0, 0);
+        while !world.chunks.settled() {
+            let stats = world.frame(&gpu, &planet, &view, None);
+            made += stats.blown_footprints;
+            frames += 1;
+            assert!(frames < 2_000, "{stats:?}");
+            let now = world.chunks.read_hits();
+            coarser += (held.iter().zip(&now))
+                .filter(|(old, new)| {
+                    let was = old.as_ref().filter(|h| h.distance < 40.0);
+                    was.is_some_and(|h| new.as_ref().is_none_or(|n| n.level > h.level + 1))
+                })
+                .count();
+        }
+        let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+        eprintln!("{surface:?} {drift}: {made} footprints in {frames} frames, {coarser} coarser");
+        assert!(
+            made > 0 && compared > 1000,
+            "{made} made, {compared} compared"
+        );
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+        assert!(coarser * 1000 <= frames * held.len(), "{coarser} coarser");
+    }
+}
+
+#[test]
+fn dunes_of_blocks_move_under_a_running_world() {
+    dunes_move_under_a_running_world(Surface::Blocks);
+}
+
+#[test]
+fn smooth_dunes_move_under_a_running_world() {
+    dunes_move_under_a_running_world(Surface::Smooth);
 }
 
 /// Pictures of block and smooth ground from the same eyes (a report:
@@ -942,6 +1114,69 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
     }
 }
 
+/// A planet and its asteroids get as fine as wanted soon after they come. The
+/// roots of smooth worlds, not measured yet, can pass the chunk budget alone,
+/// which makes the cut the coarsest there is; that goes with their count, not
+/// 2% a plan.
+#[test]
+fn worlds_that_just_came_get_fine_soon() {
+    let Some(gpu) = gpu() else { return };
+    let recipe = |radius_m, height_m, scale_km, seed| {
+        let mut terrain = TerrainLayers::flat().heightfield();
+        terrain.layers = vec![Layer {
+            height_m,
+            scale_km,
+            octaves: 5,
+            persistence: 0.4,
+            ..Layer::new(LayerKind::Hills)
+        }];
+        PlanetRecipe {
+            radius_m,
+            voxel_size_m: 0.25,
+            surface: Surface::Smooth,
+            terrain: terrain.source(seed),
+            ..Default::default()
+        }
+    };
+    let planet = Planet::new(recipe(20_000.0, 44.0, 0.48, 1)).unwrap();
+    let mut world = World::with_capacity(gpu, &planet, Capacity::default());
+    for n in 0..6u32 {
+        let rock = Planet::new(recipe(1_000.0, 110.0, 0.9, 11 + u64::from(n))).unwrap();
+        world.chunks.add_volume(
+            u64::from(n) + 1,
+            &rock,
+            helio_pass_voxel_planet::volume::VolumeTransform {
+                position: DVec3::new(f64::from(n) * 4_000.0, 0.0, -60_000.0),
+                ..Default::default()
+            },
+        );
+    }
+    world.chunks.wait_for_pipelines().unwrap();
+    let eye = planet.surface_point(DVec3::new(-0.6, 0.35, -0.7), 400.0);
+    let view = View::new(eye, -eye.as_vec3(), [640, 360]);
+    let (mut coarsest, mut scale) = (1.0f64, 0.0);
+    for _ in 0..400 {
+        scale = world.frame(gpu, &planet, &view, None).scale;
+        coarsest = coarsest.max(scale);
+        if world.chunks.settled() {
+            break;
+        }
+    }
+    eprintln!(
+        "scale {coarsest:.0}, then {scale:.2} after {} frames",
+        world.frame
+    );
+    assert!(
+        coarsest > 1000.0,
+        "the roots alone pass the budget: {coarsest}"
+    );
+    assert!(
+        world.chunks.settled() && scale == 1.0,
+        "scale {scale:.2} after {} frames",
+        world.frame
+    );
+}
+
 /// Finite and infinite planes, from the ground and from above.
 #[test]
 fn plane_views_match_canonical_cpu_ray_casts() {
@@ -962,6 +1197,49 @@ fn plane_views_match_canonical_cpu_ray_casts() {
             );
         }
     }
+}
+
+/// A plan's nodes are generated once: those found empty (a plane's estimated
+/// layers are mostly air) not again each frame until the next plan, which
+/// kept the planner reading their events for seconds.
+#[test]
+fn a_plan_is_generated_once() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 3_000.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let eye = planet.surface_point(DVec3::new(12.3, 0.0, -45.6), 1.7);
+    let view = View::new(eye, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
+    let mut world = World::new(gpu, &planet);
+    let (mut since_plan, mut emptied) = (0, 0);
+    loop {
+        let stats = world.frame(gpu, &planet, &view, None);
+        if stats.planned {
+            since_plan = 0;
+        }
+        since_plan += stats.generated_chunks;
+        emptied += stats.emptied_chunks;
+        assert!(
+            since_plan <= stats.requests,
+            "frame {}: {since_plan} chunks generated for a plan of {}",
+            world.frame,
+            stats.requests
+        );
+        if world.chunks.settled() {
+            break;
+        }
+        assert!(world.frame < 4000, "residency did not settle: {stats:?}");
+    }
+    eprintln!("settled in {} frames, {emptied} found empty", world.frame);
+    // About 4200; 5659 when those a plan still wanted were generated again
+    // each frame until the next.
+    assert!(
+        (100..4_900).contains(&emptied),
+        "{emptied} chunks found empty"
+    );
 }
 
 /// A dug sphere and a raised cube.
@@ -2511,6 +2789,91 @@ fn orbital_view_has_complete_coverage() {
     assert_eq!(wrong, 0);
 }
 
+/// Hills seen from kilometres up show the rock their rules keep for steep
+/// ground where the ground is steep, and nowhere else: a coarse cell's slope
+/// is that of its heights, not of whole cells stepping (one step across two
+/// columns read as a slope of a half, and gentle hills far off were strewn
+/// with rock).
+#[test]
+fn far_ground_is_rock_where_it_is_steep() {
+    let Some(gpu) = gpu() else { return };
+    let rule = |name: &str, min_slope, max_depth_m| MaterialRule {
+        min_slope,
+        max_depth_m,
+        ..MaterialRule::new(name)
+    };
+    // Hills this far apart (km), the voxel, the height seen from (m).
+    for (scale_km, voxel, height) in [
+        (0.48, 0.25, 2_200.0),
+        (0.48, 0.25, 8_000.0),
+        (0.48, 1.0, 12_000.0),
+        (0.12, 0.25, 2_200.0),
+        (0.12, 0.25, 4_000.0),
+        (0.12, 1.0, 8_000.0),
+    ] {
+        let mut terrain = TerrainLayers::flat().heightfield();
+        terrain.layers = vec![Layer {
+            height_m: 44.0,
+            scale_km,
+            octaves: 5,
+            persistence: 0.35,
+            ..Layer::new(LayerKind::Hills)
+        }];
+        terrain.materials = MaterialStyle::Rules;
+        terrain.rules = vec![
+            rule("Stone", 0.6, 4.0),
+            rule("Grass", 0.0, 0.9),
+            rule("Dirt", 0.0, 3.9),
+        ];
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: 20_000.0,
+            voxel_size_m: voxel,
+            terrain: terrain.source(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let up = DVec3::new(0.35, 0.62, 0.7).normalize();
+        let view = View::new(
+            up * (grid.radius() + height),
+            (up.any_orthonormal_vector() - up * 0.8)
+                .normalize()
+                .as_vec3(),
+            [640, 360],
+        );
+        let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
+        // Coarse pixels by level: all, drawn as rock, rock by the CPU at
+        // the cell's middle.
+        let mut levels = std::collections::BTreeMap::<u32, [usize; 3]>::new();
+        for h in hits.iter().flatten().filter(|h| h.level >= 4) {
+            let half = (1 << h.level) >> 1;
+            let (i, j) = ((h.cell.i << h.level) + half, (h.cell.j << h.level) + half);
+            if i >= grid.cells() || j >= grid.cells() {
+                continue;
+            }
+            let top = planet.generated_top(h.cell.face, i, j, 0);
+            let own = planet.material(Cell::new(h.cell.face, i, j, top - 1));
+            let n = levels.entry(h.level).or_default();
+            n[0] += 1;
+            n[1] += usize::from(h.material == material::STONE);
+            n[2] += usize::from(own == material::STONE);
+        }
+        let name = format!("hills {scale_km} km apart, {voxel} m cells from {height} m");
+        eprintln!("{name}: {levels:?}");
+        let [all, drawn, own] = levels
+            .values()
+            .fold([0; 3], |a, n| [a[0] + n[0], a[1] + n[1], a[2] + n[2]]);
+        assert!(all > 20_000, "{name}: {all} coarse pixels");
+        // Drawn from the middles of 16 columns, asked at one: alike in
+        // number, not pixel by pixel.
+        let slack = all / 20 + own / 10;
+        assert!(
+            drawn.abs_diff(own) <= slack,
+            "{name}: {drawn} of {all} pixels are rock, {own} by the CPU"
+        );
+    }
+}
+
 /// Terrain shades the meshes in front of it through the scene occlusion ray
 /// stream (`RayClass::Occlusion`): a mesh wall across a ground view (the
 /// scene's depth one view depth everywhere, as a mesh pass leaves it), with a
@@ -3102,6 +3465,14 @@ fn read_sky_samples(gpu: &Gpu, world: &World) -> Vec<f32> {
 
 /// Channel `channel` of a 32-bit float target of `channels`, row by row.
 fn read_f32(gpu: &Gpu, texture: &wgpu::Texture, channels: u32, channel: u32) -> Vec<f32> {
+    read_u32(gpu, texture, channels, channel)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect()
+}
+
+/// One channel of a texture of 32-bit words.
+fn read_u32(gpu: &Gpu, texture: &wgpu::Texture, channels: u32, channel: u32) -> Vec<u32> {
     let [w, h] = [texture.width(), texture.height()];
     let row = (w * 4 * channels).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3139,7 +3510,7 @@ fn read_f32(gpu: &Gpu, texture: &wgpu::Texture, channels: u32, channel: u32) -> 
         .flat_map(|y| (0..w).map(move |x| (y, x)))
         .map(|(y, x)| {
             let at = (y * row + (x * channels + channel) * 4) as usize;
-            f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
         })
         .collect()
 }
@@ -3467,6 +3838,20 @@ fn forest(ground_m: f64) -> FeatureSet {
                 sink: 1,
                 ..Spawn::default()
             },
+            // Small rocks in the trees' own woods (their noise), under the
+            // crowns, on ground its slope decides.
+            Spawn {
+                name: "undergrowth".into(),
+                stamps: vec![2],
+                spacing: 6,
+                density: 0.3,
+                field_scale_m: 30.0,
+                field_threshold: -0.4,
+                grows_in: "trees".into(),
+                surfaces: vec![material::GRASS, material::DIRT],
+                far_material: material::LEAVES,
+                ..Spawn::default()
+            },
         ],
     }
 }
@@ -3650,23 +4035,13 @@ fn footprint_placements_are_the_cpus() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir) = forest_planet();
     let (features, grid) = (planet.features(), planet.grid());
-    let top = |f: u8, i: i32, j: i32| {
-        helio_pass_voxel_planet::features::ground(
-            grid,
-            planet.field(),
-            f,
-            i,
-            j,
-            0,
-            planet.column_height(f, i, j, 0),
-        )
-    };
+    let heights = |f: u8, i: i32, j: i32, level: u32| planet.column_height(f, i, j, level);
     let mut cache = Default::default();
     let mut eval = helio_pass_voxel_planet::features::FeatureEval::new(
         features,
         grid,
         planet.field(),
-        &top,
+        &heights,
         &mut cache,
     );
     let mut by_level = [0usize; 10];
@@ -3697,7 +4072,8 @@ fn footprint_placements_are_the_cpus() {
                     let (gx, gy) = (g0[0] + n as i32 % side, g0[1] + n as i32 / side);
                     let at = 2 * (slot as usize * features.stride + offset + n);
                     let (x, y) = (words[at], words[at + 1]);
-                    let want = features.candidate(s, grid, planet.field(), &top, fp.face, gx, gy);
+                    let want =
+                        features.candidate(s, grid, planet.field(), &heights, fp.face, gx, gy);
                     let got = (x != 0).then(|| {
                         (
                             sp.stamps[((x >> 21) & 0x7f) as usize],
@@ -4681,7 +5057,10 @@ fn ground_probes_meet_the_drawn_surface() {
 /// or fallen between two boxes' tops to the Moon's far side, once crossed
 /// the ground untraced and ended on Solid nodes; rays nearly parallel to
 /// any side two chunks share went on under the ground between their
-/// frames. Once residency settles, no primary ray ends on a Solid
+/// frames. A ray come in by the top of a chunk's layers a rounding before a
+/// side of the empty space there once landed back over them, out of the
+/// chunk (one pixel, at the 123rd place of the jitter). Once residency
+/// settles, no primary ray ends on a Solid
 /// node, and every drawn hit is a solid cell entered from air as
 /// the cut draws it (at the level of the chunk the ray came from), but
 /// along an edge with air, where frames meet to a 64th of a cell.
@@ -4744,7 +5123,10 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     let mut ends = 0;
-    for _ in 0..30 {
+    for frame in 0..31 {
+        if frame == 30 {
+            world.jitter = Some(123);
+        }
         world.frame_with(&gpu, &planet, &view, &config);
         let counts = world.chunks.take_counts();
         ends += counts.rock_ends;
@@ -4851,8 +5233,8 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     eprintln!(
-        "settled in {} frames; {ends} rays ended on rock over 30 frames; {} of {} hits wrong",
-        world.frame - started - 30,
+        "settled in {} frames; {ends} rays ended on rock over 31 frames; {} of {} hits wrong",
+        world.frame - started - 31,
         wrong.len(),
         (w / 2) * (h / 2)
     );
@@ -6346,9 +6728,10 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
     gpu.queue.submit([encoder.finish()]);
     let albedo = read_rgba8(gpu, &gbuffer[0]);
     let orm = read_rgba8(gpu, &gbuffer[2]);
-    let halves =
-        |t: usize| -> [Vec<f32>; 4] { std::array::from_fn(|c| read_rgba16(gpu, &gbuffer[t], c)) };
-    let [normal, emissive, sss, extra] = [halves(1), halves(3), halves(5), halves(6)];
+    let normal = read_u32(gpu, &gbuffer[1], 1, 0);
+    let emissive = read_u32(gpu, &gbuffer[3], 1, 0);
+    let subsurface = read_u32(gpu, &gbuffer[5], 2, 0);
+    let specular = read_u32(gpu, &gbuffer[6], 1, 0);
     let view_proj = view.view_proj(&planet);
     let mut pixels = Vec::new();
     let mut rays = Vec::new();
@@ -6390,19 +6773,19 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
             bad.push("roughness");
         }
         let f0 = s.specular_f0();
-        let texel_f0 = [normal[3][at], unorm(orm[at][3]), emissive[3][at]];
+        let texel_f0 = [0, 10, 20].map(|bit| ((specular[at] >> bit) & 1023) as f32 / 1023.0);
         if (0..3).any(|c| !near(f0[c], texel_f0[c], 1.5 / 255.0)) {
             bad.push("reflectance");
         }
-        let glow = unpack_radiance(s.emissive);
-        if (0..3).any(|c| !near(glow[c], emissive[c][at], emissive[c][at] / 128.0 + 1e-3)) {
+        let [glow, texel_glow] = [s.emissive, emissive[at]].map(unpack_radiance);
+        if (0..3).any(|c| !near(glow[c], texel_glow[c], texel_glow[c] / 128.0 + 1e-3)) {
             bad.push("emission");
         }
-        if s.flags() != extra[3][at].round() as u32 {
+        if s.flags() != u32::from(orm[at][3]) {
             bad.push("flags");
         }
-        let through = unpack_radiance(s.subsurface);
-        if (0..3).any(|c| !near(through[c], sss[c][at], sss[c][at] / 128.0 + 2e-3)) {
+        let [through, sss] = [s.subsurface, subsurface[at]].map(unpack_radiance);
+        if (0..3).any(|c| !near(through[c], sss[c], sss[c] / 128.0 + 2e-3)) {
             bad.push("let through");
         }
         // A two-sided cell lets through its share of its colour, the
@@ -6412,14 +6795,13 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
             .clamp(0.0, 1.0);
         if share > 0.0
             && (s.flags() == 0
-                || (0..3).any(|c| !near(sss[c][at], share * unorm(albedo[at][c]), 2.0 / 255.0)))
+                || (0..3).any(|c| !near(sss[c], share * unorm(albedo[at][c]), 2.0 / 255.0)))
         {
             bad.push("share let through");
         }
         leaves += usize::from(m == material::LEAVES);
-        let n = unpack_unit(s.normal);
-        let texel_n = glam::Vec3::new(normal[0][at], normal[1][at], normal[2][at]).normalize();
-        let cos = glam::Vec3::from_array(n).dot(texel_n);
+        let [n, texel_n] = [s.normal, normal[at]].map(|w| glam::Vec3::from_array(unpack_unit(w)));
+        let cos = n.dot(texel_n);
         worst_normal = worst_normal.min(cos);
         if cos < 0.999 {
             bad.push("normal");
@@ -7243,11 +7625,12 @@ fn seen_surface(
 }
 
 /// An occlusion ray from surface point `p` (face `n`) toward `dir`, `width`
-/// wide, off the surface by the stream contract's offset (`surface_offset`).
+/// wide, off the surface by the stream contract's offset, which is the same
+/// however wide the ray (`surface_offset` of no width).
 fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
     let off = f64::from(helio_frame_api::rays::stream::surface_offset(
         (p - eye).as_vec3().to_array(),
-        width,
+        0.0,
     ));
     let mut r = common::scene_ray(eye, p + n * off, dir, 1e30, 0.0);
     r.cone = SceneRay::cone(width, 0.0, helio_frame_api::rays::stream::MASK_ALL);
@@ -7912,7 +8295,7 @@ fn surface_rays_ask_for_the_pages_they_read() {
         .filter_map(|&(p, n)| {
             let off = f64::from(helio_frame_api::rays::stream::surface_offset(
                 (p - eye).as_vec3().to_array(),
-                width,
+                0.0,
             ));
             let at = p + n * off + sun * texel - eye;
             pages.read(at.as_vec3().to_array(), [0.0; 3], 0.5 * width)
@@ -8025,7 +8408,7 @@ fn sun_requests_header_prevents_page_boundary_aliasing() {
         .filter_map(|&(p, n)| {
             let off = f64::from(helio_frame_api::rays::stream::surface_offset(
                 (p - eye).as_vec3().to_array(),
-                width,
+                0.0,
             ));
             // Relative to `view.eye` (the eye `pages1` was framed for).
             let at = p + n * off + sun * texel - view.eye;
@@ -8284,6 +8667,7 @@ fn load_in_from_a_new_world() {
         scene_depth: None,
         sun_occlusion: false,
         jitter: None,
+        velocity: DVec3::ZERO,
         last: None,
         spent: [0.0; 4],
     };
@@ -8347,9 +8731,11 @@ fn load_in_from_a_new_world() {
 /// ground up to 130 km in two seconds, over by 300 km in two, down to the
 /// ground in three, by the clock (what a frame costs is part of it). Prints,
 /// for each quarter second, the longest frame and its parts, how old the plan
-/// was and the share of the nodes in view that were coarser than wanted; and
-/// when the last of them went after the landing. A measurement: `--ignored
-/// --nocapture coarse_ground`.
+/// was and the share of the nodes in view that were coarser than wanted; when
+/// the last of them went after the landing; and, over the flight, how many
+/// levels too coarse what the view shows was (its hits read back ten times a
+/// second, off the clock). A measurement: `--ignored --nocapture
+/// coarse_ground`.
 #[test]
 #[ignore]
 fn coarse_ground_after_a_fast_flight() {
@@ -8405,6 +8791,7 @@ fn coarse_ground_after_a_fast_flight() {
         scene_depth: None,
         sun_occlusion: false,
         jitter: None,
+        velocity: DVec3::ZERO,
         last: None,
         spent: [0.0; 4],
     };
@@ -8415,12 +8802,16 @@ fn coarse_ground_after_a_fast_flight() {
         assert!(started.elapsed().as_secs() < 300, "the view did not settle");
     }
     world.chunks.take_timings();
-    let (began, mut slot) = (std::time::Instant::now(), 0);
+    let (mut began, mut slot) = (std::time::Instant::now(), 0);
+    let pixel = 2.0 * f64::from((FOV_Y * 0.5).tan()) / f64::from(size[1]);
+    // Levels too coarse, summed over the seconds, the last time some of the
+    // view was half a level so, and when that was last read.
+    let (mut levels, mut last_coarse, mut read) = (0.0, 0.0f64, 0.0);
     let (mut frames, mut longest, mut parts, mut coarse, mut age) =
         (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
     let (mut spent, mut grew) = ([0.0; 4], 0.0);
     let mut fine_since = None;
-    let (mut last, mut seen_coarse) = (0.0, 0.0);
+    let (mut last, mut eye, mut seen_coarse) = (0.0, at(0.0).eye, 0.0);
     loop {
         let t = began.elapsed().as_secs_f64();
         // As `ChunkPass` paces it on a 60 Hz display.
@@ -8429,9 +8820,30 @@ fn coarse_ground_after_a_fast_flight() {
             generate_ms: config.generate_ms.map(|ms| ms * share),
             ..config
         };
-        let stats = world.frame_with(gpu, &planet, &at(t), &config);
-        (last, seen_coarse) = (t, stats.coarse_share);
+        let view = at(t);
+        world.velocity = (view.eye - eye) / (t - last).max(1e-3);
+        let stats = world.frame_with(gpu, &planet, &view, &config);
+        (last, eye, seen_coarse) = (t, view.eye, stats.coarse_share);
         let took = (began.elapsed().as_secs_f64() - t) * 1e3;
+        if t - read >= 0.1 {
+            let off = std::time::Instant::now();
+            let hits = world.chunks.read_hits();
+            let over: Vec<f64> = hits
+                .iter()
+                .flatten()
+                .filter(|h| h.level > 0)
+                .map(|h| planet.grid().level_size(h.level) / (h.distance * pixel))
+                .filter(|px| *px > 1.0)
+                .collect();
+            let over_levels: f64 = over.iter().map(|px| px.log2()).sum();
+            levels += over_levels / hits.len() as f64 * (t - read);
+            // (A thousandth of the view: the odd grazing cell is no block.)
+            if over.iter().filter(|px| **px > 1.5).count() * 1000 > hits.len() {
+                last_coarse = t;
+            }
+            read = t;
+            began += off.elapsed();
+        }
         if took > longest {
             (longest, parts) = (took, stats.cpu_ms);
             (spent, grew) = (world.spent, stats.grow_ms);
@@ -8447,7 +8859,7 @@ fn coarse_ground_after_a_fast_flight() {
         if (t * 4.0) as u32 > slot {
             let cpu = parts.map(|v| (v * 10.0).round() / 10.0);
             eprintln!(
-                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large",
+                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large; {levels:.3} levels s so far",
                 f64::from(slot) / 4.0,
                 100.0 * coarse,
                 stats.requests,
@@ -8479,7 +8891,53 @@ fn coarse_ground_after_a_fast_flight() {
             break;
         }
     }
-    eprintln!("COARSE as fine as wanted {fine_since:.2?} s after the landing");
+    eprintln!(
+        "COARSE as fine as wanted {fine_since:.2?} s after the landing; the view {levels:.3} levels s too coarse, until {:.2} s after it",
+        last_coarse - 7.0
+    );
+}
+
+/// While ground is wanted, what the view shows is counted and comes back
+/// (`chunks::shown`): the footprints of the frame's hits, over the share of the
+/// view the hits cover. At rest nothing is counted.
+#[test]
+fn what_the_view_shows_is_counted_while_ground_is_wanted() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [640, 360]);
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    // What the last frames with ground wanted counted comes back.
+    for _ in 0..8 {
+        world.frame(gpu, &planet, &view, None);
+    }
+    for _ in 0..8 {
+        let stats = world.frame(gpu, &planet, &view, None);
+        assert_eq!(stats.shown, None, "counted at rest");
+    }
+
+    let turned = View::new(view.eye, -view.forward, view.size);
+    let mut counts = Vec::new();
+    while counts.is_empty() || !world.chunks.settled() {
+        let stats = world.frame(gpu, &planet, &turned, None);
+        counts.extend(stats.shown);
+        assert!(world.frame < 4000, "nothing was counted: {stats:?}");
+    }
+    let hits = world.chunks.read_hits();
+    let hit = hits.iter().flatten().count() as f32 / hits.len() as f32;
+    let chunks: std::collections::HashSet<_> = hits
+        .iter()
+        .flatten()
+        .map(|h| (h.level, [h.cell.i, h.cell.j].map(|c| c.div_euclid(64))))
+        .collect();
+    let (footprints, share) = *counts.last().unwrap();
+    eprintln!(
+        "{} counts; the last: {footprints} footprints over {share:.3} of the view; {} over {hit:.3} hit",
+        counts.len(),
+        chunks.len()
+    );
+    assert!((share - hit).abs() < 0.03, "{share} of the view, {hit} hit");
+    assert!(footprints > 10 && footprints <= chunks.len() * 3 / 2);
 }
 
 /// A planner whose thread ends (a panic in it) is started again: the world

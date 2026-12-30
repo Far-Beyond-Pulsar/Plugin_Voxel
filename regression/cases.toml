@@ -1,6 +1,6 @@
 # The voxel plugin's render regression cases: Pulsar-Native's
 # `tools/render_regress` (`just render-regress`; Pulsar
-# `.agents/RENDER_REGRESSION.md`) runs each as its own GPU run of a
+# `docs/public/docs/engine-dev/rendering/render-regression.md`) runs each as its own GPU run of a
 # helio-voxel-examples executable or the editor harness and measures its frames.
 # `refs/<case>/` holds the stored values (`expect.toml`: reference, noise floor,
 # tolerance) and the reduced reference images; `render_regress bless <case>`

@@ -1,8 +1,9 @@
 // What voxels look like: the terrain's (`chunk_draw.wgsl`) and the bodies'
 // (`bodies.wgsl`). The material table and its variation, the scene materials
 // a face shows, and the detail of a face seen up close. Whoever is composed
-// with it says how long a voxel's side is (`voxel_side`) and which cells
-// around a cell are solid (`solid_near`).
+// with it says how long a voxel's side is (`voxel_side`), which cells
+// around a cell are solid (`solid_near`), whose they are (`cell_owner`) and
+// whether they lie past the edge of the grid (`past_face`).
 
 // The terrain's materials (`engine::material_table`): each voxel material
 // id's material, an ordinary material row (the materials' `GpuMaterial`,
@@ -316,4 +317,86 @@ fn height_share(a: f32, b: f32, w: f32) -> f32 {
     let wa = max(ha - floor_height, 0.0);
     let wb = max(hb - floor_height, 0.0);
     return wb / (wa + wb);
+}
+
+// ---- Smooth ground ----
+
+// The outward normal (unnormalised, the volume's frame) for ground whose
+// distance grows by `g` along each cell axis (axes `f`): a covector, by
+// their inverse transposed. Zero where there is none.
+fn smooth_outward(g: vec3<f32>, f: CellAxes) -> vec3<f32> {
+    let n = -(g.x * f.i0 + g.y * f.i1 + g.z * f.i2);
+    let l = dot(n, n);
+    if !(l > 1e-12) { return vec3<f32>(0.0); }
+    return n * inverseSqrt(l);
+}
+
+// The ground's normal at point `o` in cell `c` of chunk `slot` (axes `f`):
+// of the surface itself (the blend's gradient, which turns at the cells'
+// sides), or `wide` as the difference of its distances half a cell to each
+// side, which does not. Of each axis' two points one is in the cell, the
+// other in the one beside it, else (no stored leaf there: the surface does
+// not reach it; or a cell past the face's edge) read off the cell's own blend
+// carried on. Zero where the cell stores no surface.
+fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellAxes, wide: bool) -> vec3<f32> {
+    let index = stored_leaf(slot, c);
+    if index == NONE { return vec3<f32>(0.0); }
+    let own = smooth_cell(index, c);
+    let p = clamp(o - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0));
+    if !wide { return smooth_outward(smooth_gradient(own, p), f); }
+    var g = vec3<f32>(0.0);
+    for (var axis = 0u; axis < 3u; axis++) {
+        let side = select(-1.0, 1.0, p[axis] >= 0.5);
+        var near = p;
+        near[axis] -= 0.5 * side;
+        var far = p;
+        far[axis] += 0.5 * side;
+        var beside = c;
+        beside[axis] += i32(side);
+        var value = smooth_blend(own, far);
+        let owner = cell_owner(slot, key, beside);
+        if owner.x >= 0 && !past_face(key, beside) {
+            let there = stored_leaf(u32(owner.x), owner.yzw);
+            if there != NONE {
+                far[axis] -= side;
+                value = smooth_blend(smooth_cell(there, owner.yzw), far);
+            }
+        }
+        g[axis] = side * (value - smooth_blend(own, near));
+    }
+    return smooth_outward(g, f);
+}
+
+// Material `m` on smooth ground of normal `shading`: its textures laid
+// along each cell axis the ground faces, blended by how much it does.
+fn draped_look(m: u32, at: LookPoint, np: NoiseParams, shading: vec3<f32>, c: CellAxes) -> Look {
+    let along = vec3<f32>(dot(normalize(c.m0), shading), dot(normalize(c.m1), shading), dot(normalize(c.m2), shading));
+    // Nothing of an axis past 60 degrees from it, where its textures stretch
+    // to twice their length.
+    var share = max(abs(along) - 0.5, vec3<f32>(0.0));
+    share *= share;
+    let first = smooth_axis(along).x;
+    var look = material_look(m, first, u32(along[first] > 0.0), at, np, shading, c);
+    if !look.textured { return look; }
+    var sum = share[first];
+    for (var axis = 0u; axis < 3u; axis++) {
+        if axis == first || share[axis] <= 0.02 * share[first] { continue; }
+        sum += share[axis];
+        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, np, shading, c), share[axis] / sum);
+    }
+    return look;
+}
+
+// The look of smooth ground at `at` of chunk `slot`: its materials there, one
+// standing out of the other (`smooth_look`), `m` where it stores none.
+fn smooth_ground_look(slot: u32, m: u32, at: LookPoint, np: NoiseParams, shading: vec3<f32>, c: CellAxes) -> Look {
+    let index = stored_leaf(slot, at.cell);
+    if index == NONE { return draped_look(m, at, np, shading, c); }
+    let mixed = smooth_look(index, at.cell, at.in_cell);
+    let first = material_slot(mixed.material);
+    let look = draped_look(first, at, np, shading, c);
+    let other = material_slot(mixed.other);
+    if mixed.share <= 0.01 || other == first { return look; }
+    let over = draped_look(other, at, np, shading, c);
+    return look_mix(look, over, height_share(look.height, over.height, mixed.share));
 }

@@ -62,7 +62,16 @@ macro_rules! one {
     }};
 }
 
+/// How many waters the level has.
+fn seas(level: &World) -> usize {
+    level
+        .query::<&attachments::ComponentMeta>()
+        .filter(|(_, meta)| meta.class_name == "WaterVolumeComponent")
+        .count()
+}
+
 /// Example `name` is voxel_flight's `world`, on flat ground when `flat`.
+/// Only the round Earth has a sea.
 fn check(name: &str, world: Preset, flat: bool) {
     let (level, camera) = level(name);
     let terrains: Vec<(Entity, VoxelTerrainComponent)> = level
@@ -104,6 +113,8 @@ fn check(name: &str, world: Preset, flat: bool) {
         terrain.enabled && terrain.editable,
         "{name}: sculpted as it is"
     );
+    let wet = !flat && matches!(world, Preset::Earth);
+    assert_eq!(seas(&level), usize::from(wet), "{name}");
 
     // The air: sky and clouds, the ground haze.
     let sky = one!(level, AtmosphereComponent);
@@ -248,11 +259,7 @@ fn check_preset(name: &str, preset: &str, water: bool) {
     assert_eq!(f64::from(sky.planet_radius_km) * 1_000.0, radius, "{name}");
     let haze = one!(level, GlobalFogComponent).expect("a haze");
     assert_eq!(f64::from(haze.medium.planet_radius), radius, "{name}");
-    let seas = level
-        .query::<&attachments::ComponentMeta>()
-        .filter(|(_, meta)| meta.class_name == "WaterVolumeComponent")
-        .count();
-    assert_eq!(seas, usize::from(water), "{name}");
+    assert_eq!(seas(&level), usize::from(water), "{name}");
     let planet = voxel_component::world::terrain_world(&level, instance).unwrap();
     let eye = DVec3::from_array(camera.position);
     let height = planet.ground_height(eye);
@@ -347,6 +354,9 @@ fn the_worlds_level_is_earth_with_two_planets_added() {
         std::time::Duration::from_secs(300)
     ));
     let (level, _) = level("voxel_worlds");
+    // The sea too, though this test links no water plugin: it is kept for a
+    // build that has one.
+    assert_eq!((seas(&level), seas(&made)), (1, 1));
     let (level, made) = (planets(&level), planets(&made));
     assert_eq!(level.len(), 3);
     assert_eq!(level, made);

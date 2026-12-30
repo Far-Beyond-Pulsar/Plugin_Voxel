@@ -104,6 +104,7 @@ impl RenderPass for BodiesPass {
         };
         let wanted = shared.wanted.clone();
         let world = shared.world(ctx.device, self.view);
+        world.programs.smooth = frame.smooth();
         world.programs.want(Program::Draw);
         for program in wanted {
             world.programs.want(program);

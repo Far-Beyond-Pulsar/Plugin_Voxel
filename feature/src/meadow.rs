@@ -195,7 +195,7 @@ pub fn meadow() -> Meadow {
         },
         tufts_per_m2: 13.0,
         blades_per_tuft: 9.5,
-        range: 200.0,
+        range: 320.0,
     }
 }
 

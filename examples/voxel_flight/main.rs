@@ -1758,6 +1758,8 @@ fn chunk_engine_hold(flight: &mut Flight, view: &str, eye: DVec3, forward: Vec3)
             .join(", ")
     );
     pass.take_timings();
+    // The held frames below lock the pass to draw it.
+    drop(pass);
     let seconds: f64 = std::env::var("HELIO_VOXEL_FLIGHT_HOLD_SECONDS")
         .ok()
         .and_then(|v| v.parse().ok())

@@ -412,6 +412,29 @@ pub fn tree(species: Species, wood: u32, leaves: u32, seed: u64, voxel: f64) -> 
     b.stamp
 }
 
+/// A tree of `species` of `height` (m, from and to) tall: a grown one of the
+/// same seed, all of it that much smaller.
+pub fn young_tree(
+    species: Species,
+    wood: u32,
+    leaves: u32,
+    seed: u64,
+    voxel: f64,
+    height: [f64; 2],
+) -> Stamp {
+    let grown = tree(species, wood, leaves, seed, voxel);
+    let tall = grown.bounds().map_or(1, |(_, hi)| hi[1] + 1).max(1);
+    let mut rng = Rng::new(seed ^ 0x5a91_1e55);
+    let want = rng.uniform(height[0], height[1]);
+    tree(
+        species,
+        wood,
+        leaves,
+        seed,
+        voxel * f64::from(tall) * voxel / want,
+    )
+}
+
 /// A cactus of `material` grown from `seed`: a column and up to two arms.
 pub fn cactus(material: u32, seed: u64, voxel: f64) -> Stamp {
     let mut rng = Rng::new(seed);

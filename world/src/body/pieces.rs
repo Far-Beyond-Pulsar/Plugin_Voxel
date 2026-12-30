@@ -43,6 +43,12 @@ impl Joined {
         }
         n
     }
+    fn found(&self, mut n: u32) -> u32 {
+        while self.0[n as usize] != n {
+            n = self.0[n as usize];
+        }
+        n
+    }
     fn join(&mut self, a: u32, b: u32) {
         if a != NO_NODE && b != NO_NODE {
             let (a, b) = (self.root(a), self.root(b));
@@ -176,6 +182,20 @@ impl VoxelBody {
             .enumerate()
             .map(|(i, (root, _))| (*root, i))
             .collect();
+        if self.is_smooth() {
+            let node = |c: IVec3| {
+                if let Some(node) = whole.get(&chunk_of(c)) {
+                    return *node;
+                }
+                blocks
+                    .get(&c.div_euclid(IVec3::splat(BLOCK)))
+                    .map_or(NO_NODE, |nodes| nodes.at(c & IVec3::splat(BLOCK - 1)))
+            };
+            return self.smooth_pieces(order.len(), &whole, &blocks, |c| {
+                let node = node(c);
+                (node != NO_NODE).then(|| of[&joined.found(node)])
+            });
+        }
         let mut pieces: Vec<Level> = vec![Level::default(); order.len()];
         for (key, node) in &whole {
             let piece = of[&joined.root(*node)];
@@ -228,7 +248,41 @@ impl VoxelBody {
         }
         pieces
             .into_iter()
-            .map(|base| Self::of_base(self.voxel, base))
+            .map(|base| Self::of_base(self.voxel, self.surface, base))
+            .collect()
+    }
+
+    /// The `count` pieces of a smooth body, sample `c` of piece `of(c)`.
+    fn smooth_pieces(
+        &self,
+        count: usize,
+        whole: &FxHashMap<IVec3, u32>,
+        blocks: &FxHashMap<IVec3, Nodes>,
+        of: impl Fn(IVec3) -> Option<usize> + Sync,
+    ) -> Vec<Self> {
+        let mut held: Vec<Vec<IVec3>> = vec![Vec::new(); count];
+        for key in whole.keys() {
+            if let Some(piece) = of(*key * CHUNK) {
+                held[piece].extend(boxed(8).map(|b| *key * 8 + b));
+            }
+        }
+        for (b, nodes) in blocks {
+            let mut pieces: Vec<usize> = match nodes {
+                Nodes::One(_) => of(*b * BLOCK).into_iter().collect(),
+                Nodes::Each(_) => boxed(BLOCK).filter_map(|c| of(*b * BLOCK + c)).collect(),
+            };
+            pieces.sort_unstable();
+            pieces.dedup();
+            for piece in pieces {
+                held[piece].push(*b);
+            }
+        }
+        let parts = held.iter().enumerate();
+        parts
+            .map(|(piece, blocks)| {
+                let base = self.smooth_part(&|c| of(c) == Some(piece), blocks);
+                Self::of_base(self.voxel, self.surface, base)
+            })
             .collect()
     }
 }

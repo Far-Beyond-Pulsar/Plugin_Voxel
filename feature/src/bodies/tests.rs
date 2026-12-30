@@ -2,6 +2,7 @@
 
 use super::*;
 use helio_frame_api::rays::stream::{SceneHit, SceneRay, SceneSurface, StreamHeader, MASK_ALL};
+use helio_voxel_world::Surface;
 
 #[test]
 fn a_level_is_the_coarsest_whose_cells_no_pixel_sees() {
@@ -68,8 +69,13 @@ fn read<T: bytemuck::Pod>(gpu: &Gpu, buffer: &wgpu::Buffer) -> Vec<T> {
 /// Rocks turned, scaled and dug, far from the world's origin: the first dug
 /// from the second's shape.
 fn rocks() -> BodiesFrame {
+    rocks_of(&[Surface::Blocks; 3])
+}
+
+/// Those rocks, each with its surface.
+fn rocks_of(voxels: &[Surface; 3]) -> BodiesFrame {
     use helio_voxel_world::body::rock::RockRecipe;
-    let recipe = |seed, size, voxel| RockRecipe {
+    let recipe = |seed, size, voxel, voxels| RockRecipe {
         seed,
         size,
         voxel,
@@ -79,12 +85,13 @@ fn rocks() -> BodiesFrame {
         inside: 16,
         ore: 21,
         ore_share: 0.05,
+        voxels,
     };
-    let whole = Arc::new(VoxelBody::rock(recipe(3, 24.0, 0.25)));
-    let mut dug = (*whole).clone();
+    let whole = Arc::new(VoxelBody::rock(recipe(3, 24.0, 0.25, voxels[1])));
+    let mut dug = VoxelBody::rock(recipe(3, 24.0, 0.25, voxels[0]));
     let edit = dug.ball(DVec3::new(0.0, 9.0, 2.0), 5.0, None);
     assert!(!edit.is_empty());
-    let other = Arc::new(VoxelBody::rock(recipe(8, 11.0, 0.1)));
+    let other = Arc::new(VoxelBody::rock(recipe(8, 11.0, 0.1, voxels[2])));
     let at =
         |id: u64, shape: &Arc<VoxelBody>, p: [f64; 3], turn: [f64; 3], scale: f64| BodyInstance {
             id,
@@ -128,6 +135,7 @@ fn world(
     number: u64,
     world: &mut BodyWorld,
 ) {
+    world.programs.smooth = frame.smooth();
     let buffer = gpu
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -150,13 +158,21 @@ fn world(
     );
 }
 
-/// The first solid voxel of `frame` along a ray, by the cells themselves.
-fn cast(frame: &BodiesFrame, origin: DVec3, dir: DVec3) -> Option<(f64, usize)> {
+/// The first solid of `frame` along a ray, by the cells themselves: how far, in
+/// which body, and how squarely it is met. The GPU keeps the distances of a
+/// smooth surface to a 64th of a cell, so its surface lies up to that much
+/// deeper: farther along a ray the less squarely it is met.
+fn cast(frame: &BodiesFrame, origin: DVec3, dir: DVec3) -> Option<(f64, usize, f64)> {
     let hits = frame.bodies.iter().enumerate().filter_map(|(i, b)| {
         let back = b.rotation.inverse();
         let o = back * (ORIGIN + origin - b.position) / b.scale;
         let hit = b.shape.raycast(o, back * dir, 1e3)?;
-        Some((hit.distance * b.scale, i))
+        let squarely = if b.shape.is_smooth() {
+            hit.normal.dot(back * dir).abs()
+        } else {
+            1.0
+        };
+        Some((hit.distance * b.scale, i, squarely))
     });
     hits.min_by(|a, b| a.0.total_cmp(&b.0))
 }
@@ -238,7 +254,9 @@ fn traced(
         (Program::Occlusion, &occluded),
     ] {
         bodies.programs.want(program);
-        bodies.programs.compiled[&program].wait().unwrap();
+        bodies.programs.compiled[&(program, bodies.programs.smooth)]
+            .wait()
+            .unwrap();
         let Some(Pipelines::Rays(pipeline)) = bodies.programs.ready(program) else {
             panic!("no ray program");
         };
@@ -317,8 +335,19 @@ fn hull_planes_change_no_hit() {
 /// CPU's ray through it meets one, and none where it meets none.
 #[test]
 fn pixels_show_the_voxels_their_rays_meet() {
+    pixels_show(rocks());
+}
+
+/// And their smooth surfaces, blocks beside them.
+#[test]
+fn pixels_show_the_smooth_surfaces_their_rays_meet() {
+    pixels_show(rocks_of(&MIXED));
+}
+
+const MIXED: [Surface; 3] = [Surface::Smooth, Surface::Smooth, Surface::Blocks];
+
+fn pixels_show(mut frame: BodiesFrame) {
     let Some(gpu) = gpu() else { return };
-    let mut frame = rocks();
     let eye = Vec3::new(1.0, 2.0, 3.0);
     let camera = camera(eye);
     let mut bodies = BodyWorld::new(Programs::new(
@@ -331,7 +360,9 @@ fn pixels_show_the_voxels_their_rays_meet() {
     world(&gpu, &frame, &camera, 2, &mut bodies);
     assert!(bodies.storage.settled());
     bodies.programs.want(Program::Draw);
-    bodies.programs.compiled[&Program::Draw].wait().unwrap();
+    bodies.programs.compiled[&(Program::Draw, bodies.programs.smooth)]
+        .wait()
+        .unwrap();
     let Some(Pipelines::Draw([outside, inside])) = bodies.programs.ready(Program::Draw) else {
         panic!("no draw programs");
     };
@@ -424,12 +455,12 @@ fn pixels_show_the_voxels_their_rays_meet() {
             let shown = (shown > 0.0).then(|| {
                 f64::from(helio_core::depth::view_depth(&proj, shown)).abs() * dir.length()
             });
-            if let Some((_, body)) = hit {
+            if let Some((_, body, _)) = hit {
                 met += 1;
                 per_body[body] += 1;
             }
             let same = match (hit, shown) {
-                (Some((a, _)), Some(b)) => (a - b).abs() < 0.02,
+                (Some((a, _, squarely)), Some(b)) => (a - b).abs() * squarely < 0.02,
                 (None, None) => true,
                 _ => false,
             };
@@ -439,8 +470,9 @@ fn pixels_show_the_voxels_their_rays_meet() {
         }
     }
     eprintln!(
-        "{met} pixels of bodies {per_body:?}, {} differ",
-        wrong.len()
+        "{met} pixels of bodies {per_body:?}, {} differ; {} KB of shapes",
+        wrong.len(),
+        bodies.storage.bytes() >> 10
     );
     assert!(per_body.iter().all(|n| *n > 500), "{per_body:?}");
     // A ray along an edge may pass it on the other side.
@@ -469,16 +501,20 @@ fn every_program_compiles_beside_the_scenes_textures() {
         eprintln!("GPU_VALIDATION_SKIPPED: no binding arrays");
         return;
     }
-    for program in [
+    for (program, smooth) in [
         Program::Draw,
         Program::Nearest,
         Program::Occlusion,
         Program::SurfaceDiffuse,
         Program::SurfaceFull,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|program| [(program, false), (program, true)])
+    {
+        bodies.programs.smooth = smooth;
         bodies.programs.want(program);
-        if let Err(error) = bodies.programs.compiled[&program].wait() {
-            panic!("{program:?}: {error}");
+        if let Err(error) = bodies.programs.compiled[&(program, bodies.programs.smooth)].wait() {
+            panic!("{program:?}, smooth {smooth}: {error}");
         }
     }
 }
@@ -496,7 +532,11 @@ fn programs_outlive_the_bodies() {
         .want(Program::Nearest);
     let started = |shared: &mut Shared| {
         let programs = &shared.world(&gpu.device, view).programs;
-        std::ptr::from_ref(programs.compiled[&Program::Nearest].wait().unwrap())
+        std::ptr::from_ref(
+            programs.compiled[&(Program::Nearest, false)]
+                .wait()
+                .unwrap(),
+        )
     };
     let first = started(&mut shared);
     shared.clear();
@@ -508,8 +548,16 @@ fn programs_outlive_the_bodies() {
 
 #[test]
 fn rays_meet_the_voxels() {
+    rays_meet(rocks());
+}
+
+#[test]
+fn rays_meet_the_smooth_surfaces() {
+    rays_meet(rocks_of(&MIXED));
+}
+
+fn rays_meet(frame: BodiesFrame) {
     let Some(gpu) = gpu() else { return };
-    let frame = rocks();
     let camera = camera(Vec3::ZERO);
     let mut bodies = BodyWorld::new(Programs::new(
         &gpu.device,
@@ -521,13 +569,13 @@ fn rays_meet_the_voxels() {
     let (nearest, occluded, surfaces) = traced(&gpu, &mut bodies, &rows);
     let (mut met, mut inside, mut wrong) = (0, 0, Vec::new());
     for (i, (o, d)) in rays.iter().enumerate() {
-        let hit = cast(&frame, *o, *d).map(|(t, _)| t);
+        let hit = cast(&frame, *o, *d).map(|(t, _, squarely)| (t, squarely));
         let row = nearest[i];
         let found = (row.t > 0.0).then_some(f64::from(row.t));
         met += usize::from(hit.is_some());
         inside += usize::from(row.t > 0.0 && row.inside());
         let same = match (hit, found) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.01,
+            (Some((a, squarely)), Some(b)) => (a - b).abs() * squarely < 0.01,
             (None, None) => true,
             _ => false,
         };
@@ -575,6 +623,7 @@ fn a_piece_is_whole_in_the_frame_it_leaves_the_ground() {
         inside: 16,
         ore: 21,
         ore_share: 0.0,
+        voxels: Surface::Blocks,
     });
     assert!(!body.ball(DVec3::ZERO, 1.0, None).is_empty());
     let coming = [Arc::new(body)];
@@ -628,6 +677,7 @@ fn bodies_ask_for_frames_until_their_shapes_are_up_and_then_stop() {
             inside: 16,
             ore: 21,
             ore_share: 0.0,
+            voxels: Surface::Blocks,
         },
     ))];
     large[0].make_trees();

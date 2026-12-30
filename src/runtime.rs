@@ -1,12 +1,14 @@
 //! What the voxel plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::scene::level_streaming::sources::AreaReadyRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
-use pulsar_class::replication::ReplicatedLogRegistration;
+use pulsar_class::replication::{ReplicatedLogRegistration, ReplicatedStateRegistration};
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
+use voxel_component::dunes;
 use voxel_component::falling;
 use voxel_component::online;
 use voxel_component::runtime::VoxelWorlds;
@@ -15,6 +17,9 @@ use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrai
 /// Asteroids turn while the game runs, before physics asks where they are.
 const ROCKS: System =
     System::new("pulsar.voxel.rocks", asteroids::run).before(&["pulsar.physics.step"]);
+
+/// Storms move dunes while the game runs.
+const DUNES: System = System::new("pulsar.voxel.dunes", dunes::run);
 
 /// What hangs falls while the game runs, before physics takes it.
 const FALLS: System =
@@ -26,7 +31,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     p.components()
         .class::<VoxelTerrainComponent>(ClassSpec {
-            systems: &[FALLS],
+            systems: &[FALLS, DUNES],
             ..ClassSpec::default()
         })
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
@@ -85,6 +90,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         sources: voxel_component::solids::sources,
     });
 
+    // Whether there is ground to stand on yet, for who waits to go somewhere.
+    p.add(AreaReadyRegistration {
+        origin: p.origin(),
+        name: "voxel.ground",
+        is_ready: voxel_component::area_ready::is_ready,
+    });
+
     // The rocks of asteroid fields and what fell off terrains, for physics.
     p.add(pulsar_solids::loose::LooseRegistration {
         origin: p.origin(),
@@ -94,18 +106,33 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // ── Multiplayer ─────────────────────────────────────────────────────────
 
-    // What the server dug and built, for its players.
+    // What the servers dug and built, for each other and the players.
     p.add(ReplicatedLogRegistration {
         origin: p.origin(),
         class: "VoxelTerrainComponent",
-        news: online::terrain::news,
+        each: online::terrain::each,
+        base: online::terrain::base,
+        heads: online::terrain::heads,
+        since: online::terrain::since,
         hear: online::terrain::hear,
+        digest: online::terrain::digest,
     });
     p.add(ReplicatedLogRegistration {
         origin: p.origin(),
         class: "AsteroidFieldComponent",
-        news: online::rocks::news,
+        each: online::rocks::each,
+        base: online::rocks::base,
+        heads: online::rocks::heads,
+        since: online::rocks::since,
         hear: online::rocks::hear,
+        digest: online::rocks::digest,
+    });
+    // How far the wind moved its dunes.
+    p.add(ReplicatedStateRegistration {
+        origin: p.origin(),
+        name: "voxel.dunes",
+        news: dunes::news,
+        hear: dunes::hear,
     });
 
     #[cfg(feature = "gpu")]

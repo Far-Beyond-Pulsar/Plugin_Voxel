@@ -609,7 +609,9 @@ fn copy_object(
     world.spawn_object(spec).map_err(|error| error.to_string())
 }
 
-/// Attach a copy of `source`'s `instance` to `owner` in `world`.
+/// Attach a copy of `source`'s `instance` to `owner` in `world`. One whose
+/// class this build lacks (its plugin is off: a sea without the water
+/// plugin) is kept as it is saved, as loading the level keeps it.
 fn copy_instance(
     source: &World,
     instance: Entity,
@@ -619,17 +621,25 @@ fn copy_instance(
     use pulsar_world_registry::{ComponentPayload, InstanceValue};
     let snapshot = pulsar_world_registry::snapshot_instance(source, instance)
         .ok_or("a preset component cannot be copied")?;
-    let class = snapshot.meta.class_name;
-    let InstanceValue::Value(value) = snapshot.value else {
-        return Err(format!("{class} is not a class of this build"));
-    };
     let spec = NewInstance {
         enabled: snapshot.enabled,
-        ..NewInstance::new(class)
+        ..NewInstance::new(snapshot.meta.class_name)
     };
-    pulsar_world_registry::attach_component(world, owner, spec, ComponentPayload::Value(value))
+    match snapshot.value {
+        InstanceValue::Value(value) => pulsar_world_registry::attach_component(
+            world,
+            owner,
+            spec,
+            ComponentPayload::Value(value),
+        )
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string()),
+        InstanceValue::Unresolved(kept) => {
+            pulsar_world_registry::attach_unresolved(world, owner, spec, kept.data, kept.reason)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    }
 }
 
 /// Give `world`'s `instance` the value of `source`'s `from` (same class).

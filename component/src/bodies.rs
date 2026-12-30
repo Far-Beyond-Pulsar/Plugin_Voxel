@@ -15,10 +15,11 @@ use std::sync::{Arc, OnceLock};
 
 use glam::{DMat3, DQuat, DVec3, IVec3};
 use helio_voxel_world::body::VoxelBody;
+use helio_voxel_world::body::tree::BodyChunk;
 #[cfg(feature = "gpu")]
 use helio_voxel_world::frame::{BodiesFrame, BodyInstance, BodyLook};
 use pulsar_scenedb::{Entity, World};
-use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, PlacedLoose, SolidCells, Weight};
+use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, PlacedLoose, Skin, SolidCells, Weight};
 use pulsar_solids::{ChangeLog, Everything, Met, Placement, Ray, Region};
 
 use crate::materials::density;
@@ -36,12 +37,23 @@ pub(crate) struct Shape {
     pub voxels: u64,
     /// The farthest it reaches from its middle, metres.
     pub reach: f64,
-    cells: OnceLock<Arc<SolidCells>>,
+    /// What physics has of it, and what each part of its skin was made from.
+    cells: OnceLock<(Arc<SolidCells>, Vec<SkinPart>)>,
+    /// Of the shape it was cut from: the parts that are the same.
+    known: HashMap<SkinPart, Arc<Skin>>,
 }
+
+/// A chunk of a shape: the same content at the same place has the same skin.
+type SkinPart = (IVec3, BodyChunk);
 
 impl Shape {
     /// None when nothing is left of it.
     pub fn new(body: VoxelBody) -> Option<Self> {
+        Self::cut_from(body, None)
+    }
+
+    /// [`Self::new`] of what is left of `whole`.
+    pub fn cut_from(body: VoxelBody, whole: Option<&Self>) -> Option<Self> {
         let weight = body.mass(|material| density(material.into()))?;
         let [lo, hi] = body.bounds()?;
         let far = (lo - weight.centre).abs().max((hi - weight.centre).abs());
@@ -53,16 +65,54 @@ impl Shape {
             inertia: weight.inertia,
             reach: far.length(),
             cells: OnceLock::new(),
+            known: whole.map(Self::parts).unwrap_or_default(),
         })
     }
 
     pub fn cells(&self) -> Arc<SolidCells> {
-        let cells = self.cells.get_or_init(|| {
-            Arc::new(SolidCells {
+        let (cells, _) = self.cells.get_or_init(|| {
+            let parts: Vec<SkinPart> = if self.body.is_smooth() {
+                let keys = self.body.chunks(0);
+                keys.filter_map(|key| Some((key, self.body.chunk(0, key)?)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let new: Vec<IVec3> = parts
+                .iter()
+                .filter(|part| !self.known.contains_key(part))
+                .map(|(key, _)| *key)
+                .collect();
+            let mut made = self.body.skin(&new).into_iter();
+            let skin = parts.iter().map(|part| {
+                let known = self.known.get(part).cloned();
+                known.unwrap_or_else(|| {
+                    let (vertices, triangles) = made.next().unwrap_or_default();
+                    Arc::new(Skin {
+                        vertices,
+                        triangles,
+                    })
+                })
+            });
+            let cells = SolidCells {
+                skin: skin.collect(),
                 cells: self.body.shell(),
-            })
+            };
+            (Arc::new(cells), parts)
         });
         cells.clone()
+    }
+
+    /// The parts of its skin that were made.
+    fn parts(&self) -> HashMap<SkinPart, Arc<Skin>> {
+        let Some((cells, parts)) = self.cells.get() else {
+            return self.known.clone();
+        };
+        parts
+            .iter()
+            .cloned()
+            .zip(cells.skin.iter().cloned())
+            .collect()
     }
 }
 
@@ -422,17 +472,18 @@ impl Bodies {
         least: u64,
         edit: impl FnOnce(&mut VoxelBody) -> bool,
     ) -> Option<std::ops::Range<usize>> {
-        let shape = self.list.get(n)?.shape.as_ref()?;
+        let shape = &self.list.get(n)?.shape.clone()?;
         let mut body = (*shape.body).clone();
         if !edit(&mut body) {
             return None;
         }
         let whole = Part::of(&self.list[n], self.motion(&self.list[n]));
         let mut pieces = body.split().into_iter();
-        let largest = pieces.next().and_then(Shape::new).map(Arc::new);
+        let cut = |body| Shape::cut_from(body, Some(shape)).map(Arc::new);
+        let largest = pieces.next().and_then(cut);
         let first = self.list.len();
         for piece in pieces.filter(|piece| piece.voxels() >= least) {
-            if let Some(shape) = Shape::new(piece).map(Arc::new) {
+            if let Some(shape) = cut(piece) {
                 let motion = whole.motion(&shape, self.now);
                 self.add(Body::new(shape, whole.scale, motion));
             }
@@ -479,7 +530,7 @@ impl Bodies {
                     material: hit.material,
                     at: Met {
                         distance: hit.distance * scale,
-                        normal: at.rotation * hit.normal.as_dvec3(),
+                        normal: at.rotation * hit.normal,
                     },
                 });
             }

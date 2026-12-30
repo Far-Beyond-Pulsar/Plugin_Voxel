@@ -331,7 +331,7 @@ impl ChunkPass {
         let s = &self.stats;
         let gpu = self.timings.last();
         format!(
-            "chunks settled={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} fading={} waiting={} footprints={} chunks={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} scale={:.2} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
+            "chunks settled={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} fading={} waiting={} footprints={} chunks={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} scale={:.2} chunk_budget={} root_chunks={} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
             self.settled(),
             s.detail_pages.0,
             s.detail_pages.1,
@@ -358,6 +358,8 @@ impl ChunkPass {
             s.plan_age,
             s.plan_ms,
             s.scale,
+            s.chunk_budget,
+            s.root_chunks,
             s.out_of_slots,
             s.out_of_leaves,
             s.cpu_ms,

@@ -26,6 +26,9 @@ The terrain is a source of the engine's `pulsar_solids` contract
 those around its bodies and characters only, and again where an edit was. It
 knows no terrain, and the terrain no body.
 
+Whoever waits before going somewhere asks `component/src/area_ready.rs`, which
+has the bricks around a place made before a body is there.
+
 An edit is in the queries a few milliseconds after it is made; until then a
 block answers that it is loading and the old surface stays. A body never
 moves into ground that has not been read yet: the simulation waits for it.

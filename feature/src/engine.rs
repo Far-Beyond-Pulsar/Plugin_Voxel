@@ -547,7 +547,7 @@ pub fn validation_sources() -> Vec<(String, String)> {
         .field(&grid, 1)
         .expect("Earth terrain");
     let program = crate::terrain::TerrainField::program(&field);
-    let bodies = crate::bodies::draw_source(false);
+    let bodies = crate::bodies::draw_source(false, true);
     let textured = crate::chunks::scene::scene_source(&bodies, 64);
     let bodies = [
         ("voxel bodies".to_owned(), bodies),
@@ -729,6 +729,10 @@ pub(crate) fn terrain_source(
     if !program.wgsl.contains("fn terrain_cave_gate") {
         // Networks wherever their share allows (`TerrainField::cave_gate`).
         s.push_str("fn terrain_cave_gate(surface: u32, height: i32) -> i32 { return 256; }\n");
+    }
+    if !program.wgsl.contains("terrain_still") {
+        // Nothing moves over the ground (`TerrainField::still`).
+        s.push_str("var<private> terrain_still: bool = false;\n");
     }
     // The volume layer (`docs/volumes.md`), reading the `volumes` uniform.
     s.push_str(helio_voxel_world::wgsl::SMOOTH);
@@ -1398,7 +1402,9 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
             for (var s = 0u; s < VOLUME_SITES; s++) {
                 let site = volume_site(face, region.x, region.y, s);
                 if site.used {
+                    terrain_still = true;
                     let g = generation_column(face, site.x >> reference, site.y >> reference, reference, reference >= 1u);
+                    terrain_still = false;
                     ground[s] = vec2<i32>(g.x, terrain_cave_gate(u32(g.y) & 0xffu, g.x));
                 }
             }

@@ -34,21 +34,39 @@ pub struct Leaf {
     /// Which way out of the solid it faces, by the cells around it (zero:
     /// no way more than another): what its cells are lit by from afar.
     pub normal: Vec3,
+    /// A smooth body's: the samples of its cells' corners and their two
+    /// materials, as the shaders keep them (`smooth_words` of
+    /// chunk_tree.wgsl).
+    pub samples: Option<Box<[u8; 128]>>,
 }
 
 /// A chunk of a body's level, by what it holds: bodies made from one another
 /// (a rock and its dug copy) share the chunks no edit touched, and equal
-/// handles are the same chunk.
+/// handles are the same chunk. A smooth body's cells end on the first samples
+/// of the chunks past it, which are part of what it holds.
 #[derive(Clone, Debug)]
-pub struct BodyChunk(Chunk);
+pub struct BodyChunk {
+    own: Option<Chunk>,
+    past: Option<Box<[Option<Chunk>; 7]>>,
+}
+
+fn same(a: &Option<Chunk>, b: &Option<Chunk>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(Chunk::Full(a)), Some(Chunk::Full(b))) => a == b,
+        (Some(Chunk::Blocks(a)), Some(Chunk::Blocks(b))) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
 
 impl PartialEq for BodyChunk {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Chunk::Full(a), Chunk::Full(b)) => a == b,
-            (Chunk::Blocks(a), Chunk::Blocks(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        same(&self.own, &other.own)
+            && match (&self.past, &other.past) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.iter().zip(b.iter()).all(|(a, b)| same(a, b)),
+                _ => false,
+            }
     }
 }
 
@@ -56,9 +74,13 @@ impl Eq for BodyChunk {}
 
 impl std::hash::Hash for BodyChunk {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match &self.0 {
-            Chunk::Full(m) => u64::from(*m).hash(state),
-            Chunk::Blocks(blocks) => (Arc::as_ptr(blocks) as usize as u64).hash(state),
+        let past = self.past.iter().flat_map(|past| past.iter());
+        for chunk in std::iter::once(&self.own).chain(past) {
+            match chunk {
+                None => u64::MAX.hash(state),
+                Some(Chunk::Full(m)) => u64::from(*m).hash(state),
+                Some(Chunk::Blocks(blocks)) => (Arc::as_ptr(blocks) as usize as u64).hash(state),
+            }
         }
     }
 }
@@ -88,7 +110,7 @@ impl PartialEq for Trees {
 }
 
 /// The most common of `materials` but air (the lower on a tie; 0: none).
-fn most(materials: impl Iterator<Item = u8>) -> u8 {
+pub(super) fn most(materials: impl Iterator<Item = u8>) -> u8 {
     let mut counts = [0u16; 256];
     for m in materials {
         counts[usize::from(m)] += 1;
@@ -103,8 +125,20 @@ fn most(materials: impl Iterator<Item = u8>) -> u8 {
 impl VoxelBody {
     /// Chunk `key` of `level` (`None`: air).
     pub fn chunk(&self, level: u32, key: IVec3) -> Option<BodyChunk> {
-        let chunk = self.levels.get(level as usize)?.get(&key)?;
-        Some(BodyChunk(chunk.clone()))
+        let chunks = self.levels.get(level as usize)?;
+        let own = chunks.get(&key);
+        if !self.is_smooth() {
+            return own.cloned().map(|chunk| BodyChunk {
+                own: Some(chunk),
+                past: None,
+            });
+        }
+        smooth::shows(chunks, key).then(|| BodyChunk {
+            own: own.cloned(),
+            past: Some(Box::new(std::array::from_fn(|i| {
+                chunks.get(&(key + cube_of(i as i32 + 1, 2))).cloned()
+            }))),
+        })
     }
 
     /// How many cells of each pair cube (2x2x2 cells) of chunk `key` and of
@@ -151,6 +185,9 @@ impl VoxelBody {
     }
 
     fn make_tree(&self, level: u32, key: IVec3) -> Option<ChunkTree> {
+        if self.is_smooth() {
+            return self.smooth_tree(level, key);
+        }
         let chunk = self.levels.get(level as usize)?.get(&key)?;
         let mut tree = ChunkTree::empty();
         if let Chunk::Full(m) = chunk {
@@ -239,6 +276,7 @@ impl VoxelBody {
                     material,
                     cells: (!one).then_some(cells),
                     normal: leaf_normal(&pairs, at * 4 + cell_of_64(leaf)),
+                    samples: None,
                 });
             }
         }
@@ -268,7 +306,7 @@ fn leaf_normal(pairs: &[u8], leaf: IVec3) -> Vec3 {
 }
 
 /// Child or cell `bit` of a node.
-fn cell_of_64(bit: usize) -> IVec3 {
+pub(super) fn cell_of_64(bit: usize) -> IVec3 {
     let b = bit as i32;
     IVec3::new(b & 3, (b >> 2) & 3, b >> 4)
 }

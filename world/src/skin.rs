@@ -244,9 +244,13 @@ fn net(quads: &mut Quads, samples: &Samples, end: IVec3) {
                         continue;
                     }
                     let around = [low - u - v, low - v, low, low - u].map(|cell| {
-                        *vertices
-                            .entry(cell)
-                            .or_insert_with(|| quads.vertex(net_vertex(samples, cell)))
+                        *vertices.entry(cell).or_insert_with(|| {
+                            let corners: Corners = std::array::from_fn(|c| {
+                                let c = c as i32;
+                                samples.at(cell + IVec3::new(c & 1, c >> 1 & 1, c >> 2))
+                            });
+                            quads.vertex(cell.as_dvec3() + net_vertex(&corners))
+                        })
                     });
                     quads.quad(around, out);
                 }
@@ -255,13 +259,9 @@ fn net(quads: &mut Quads, samples: &Samples, end: IVec3) {
     }
 }
 
-/// Where cell `cell`'s vertex is: on its surface, by the middle of where the
-/// surface crosses its edges.
-fn net_vertex(samples: &Samples, cell: IVec3) -> DVec3 {
-    let corners: Corners = std::array::from_fn(|c| {
-        let c = c as i32;
-        samples.at(cell + IVec3::new(c & 1, c >> 1 & 1, c >> 2))
-    });
+/// Where the vertex of a cell of these corners is, in its own [0, 1]
+/// coordinates: on its surface, by the middle of where that crosses its edges.
+pub(crate) fn net_vertex(corners: &Corners) -> DVec3 {
     let (mut sum, mut count) = (DVec3::ZERO, 0.0);
     for (axis, along) in AXES.iter().enumerate() {
         for low in (0..8usize).filter(|c| c >> axis & 1 == 0) {
@@ -275,14 +275,14 @@ fn net_vertex(samples: &Samples, cell: IVec3) -> DVec3 {
     }
     let mut at = sum / count;
     for _ in 0..3 {
-        let slope = smooth::gradient(&corners, at);
+        let slope = smooth::gradient(corners, at);
         let steep = slope.length_squared();
         if steep < 1.0 {
             break;
         }
-        at = (at - slope * (smooth::blend(&corners, at) / steep)).clamp(DVec3::ZERO, DVec3::ONE);
+        at = (at - slope * (smooth::blend(corners, at) / steep)).clamp(DVec3::ZERO, DVec3::ONE);
     }
-    cell.as_dvec3() + at
+    at
 }
 
 #[cfg(test)]

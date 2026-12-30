@@ -33,6 +33,8 @@ pulsar_world_registry = { workspace = true }
 pulsar_gravity = { workspace = true }
 # Where a terrain is solid, for whoever simulates on it.
 pulsar_solids = { workspace = true }
+# The wind and the weather that move its dunes.
+pulsar_air = { workspace = true }
 pulsar_events = { workspace = true }
 pulsar_class = { workspace = true }
 helio_component = { workspace = true }

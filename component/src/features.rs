@@ -49,6 +49,8 @@ pub enum VoxelGrowthForm {
     /// A spire of Material, Min to Max size tall, under a block of Second
     /// material (0: to a point).
     Spire,
+    /// A tree of its species grown to Min to Max size tall.
+    YoungTree,
 }
 
 /// A tree's species (`flora::Species`).
@@ -133,9 +135,11 @@ impl VoxelFeatureGrowth {
     pub fn reads(&self, name: &str) -> bool {
         use VoxelGrowthForm::*;
         match name {
-            "species" => self.form == Tree,
+            "species" => matches!(self.form, Tree | YoungTree),
             "second_material" => !matches!(self.form, Bush | Cactus),
-            "min_size_m" | "max_size_m" => matches!(self.form, Boulder | Crater | Arch | Spire),
+            "min_size_m" | "max_size_m" => {
+                matches!(self.form, Boulder | Crater | Arch | Spire | YoungTree)
+            }
             "blocks" => self.form == Crater,
             _ => true,
         }
@@ -149,6 +153,7 @@ impl helio_component::components::reflected_list::ReflectedListItem for VoxelFea
     fn title(&self, index: usize) -> String {
         let what = match self.form {
             VoxelGrowthForm::Tree => format!("{:?}", self.species),
+            VoxelGrowthForm::YoungTree => format!("Young {:?}", self.species),
             form => format!("{form:?}"),
         };
         format!("{}. {what} x{}", index + 1, self.variants)
@@ -202,6 +207,10 @@ pub struct VoxelFeatureSpawn {
     pub field_scale_m: f64,
     #[property(min = -1.0, max = 1.0, step = 0.01)]
     pub field_threshold: f32,
+    /// An earlier spawn's name (empty: none): with its field and heights, it
+    /// grows where that one does (young trees in a wood).
+    #[property(label = "Grows in")]
+    pub grows_in: String,
     /// Ground surface materials it grows on (empty: any).
     #[property]
     pub surfaces: GroundMaterialList,
@@ -226,8 +235,7 @@ pub struct VoxelFeatureSpawn {
     pub min_moisture: f64,
     #[property(min = 0.0, max = 1.0, step = 0.01)]
     pub max_moisture: f64,
-    /// Most rise between the ground at its anchor and its footprint's
-    /// corners (0: any).
+    /// Most rise of the ground across its footprint (0: any).
     #[property(min = 0.0, max = 1000.0, step = 0.1, label = "Max relief (m)")]
     pub max_relief_m: f64,
     /// How far its anchor lies under the ground's top.
@@ -278,6 +286,7 @@ impl Default for VoxelFeatureSpawn {
             density: 0.5,
             field_scale_m: 0.0,
             field_threshold: -1.0,
+            grows_in: String::new(),
             surfaces: GroundMaterialList::default(),
             min_height_m: -1e9,
             max_height_m: 1e9,

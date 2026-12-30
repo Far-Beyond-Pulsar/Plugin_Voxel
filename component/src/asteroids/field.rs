@@ -356,8 +356,7 @@ impl Field {
             let Some((at, shape, scale)) = bodies.placed(n) else {
                 return;
             };
-            let voxel = (at.to_local(point) / scale / shape.body.voxel()).floor();
-            if let Some(material) = shape.body.material(voxel.as_ivec3()) {
+            if let Some(material) = shape.body.material_at(at.to_local(point) / scale) {
                 found = Some(RockAt {
                     rock: n as u32,
                     material,

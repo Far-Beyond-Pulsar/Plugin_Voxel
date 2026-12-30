@@ -2,6 +2,7 @@
 //! owner asks of the drawn world: plain data, which whoever draws reads and
 //! answers. Without a renderer nothing is asked and nothing is answered.
 use crate::body::VoxelBody;
+use crate::grid::Surface;
 use crate::planet::Planet;
 use crate::terrain::TerrainAppearance;
 use crate::volume::{VolumeTransform, VoxelVolume};
@@ -73,8 +74,9 @@ pub struct BodiesFrame {
     pub looks: Vec<BodyLook>,
     pub bodies: Vec<BodyInstance>,
     /// Bodies may come at any moment (the game runs, and its ground breaks):
-    /// what draws them gets ready, so the first is seen when it comes.
-    pub expects: bool,
+    /// what draws them gets ready, so the first is seen when it comes. Smooth
+    /// where any may be.
+    pub expects: Option<Surface>,
     /// The shapes of those about to come.
     pub coming: Vec<Arc<VoxelBody>>,
 }
@@ -82,7 +84,21 @@ pub struct BodiesFrame {
 impl BodiesFrame {
     /// Whether there is nothing to draw, nor to get ready for.
     pub fn is_empty(&self) -> bool {
-        self.bodies.is_empty() && !self.expects
+        self.bodies.is_empty() && self.expects.is_none()
+    }
+
+    /// Bodies with this surface may come at any moment ([`Self::expects`]).
+    pub fn expect(&mut self, surface: Surface) {
+        if self.expects != Some(Surface::Smooth) {
+            self.expects = Some(surface);
+        }
+    }
+
+    /// Whether any body is smooth, or may be.
+    pub fn smooth(&self) -> bool {
+        self.expects == Some(Surface::Smooth)
+            || self.bodies.iter().any(|body| body.shape.is_smooth())
+            || self.coming.iter().any(|shape| shape.is_smooth())
     }
 }
 

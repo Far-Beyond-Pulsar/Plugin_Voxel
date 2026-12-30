@@ -47,14 +47,30 @@ use crate::terrain::material;
 use glam::{DVec3, IVec3};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Edge of a query brick, in base cells.
 pub const QUERY_BRICK: i32 = 16;
+/// The grid level whose cells are as wide as a brick.
+const BRICK_LEVEL: u32 = QUERY_BRICK.ilog2();
 const CELLS: usize = (QUERY_BRICK * QUERY_BRICK * QUERY_BRICK) as usize;
 const WORDS: usize = CELLS / 64;
+/// A cell of each brick that a skin reads ([`skin::REACH`]), from the brick's
+/// first: its own, then of those around it.
+const ENDS: [[i32; 3]; 27] = {
+    let ends = [0, -1, QUERY_BRICK];
+    let mut all = [[0; 3]; 27];
+    let mut n = 0;
+    while n < 27 {
+        all[n] = [ends[n % 3], ends[n / 3 % 3], ends[n / 9]];
+        n += 1;
+    }
+    all
+};
 
 /// A brick's place: its face and its cell indices over [`QUERY_BRICK`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,6 +108,28 @@ impl BrickKey {
             cell.k.rem_euclid(QUERY_BRICK),
         );
         ((j * QUERY_BRICK + i) * QUERY_BRICK + k) as usize
+    }
+
+    /// Whether it is all open air, over everything that stands or hangs around
+    /// there: told by one height, where its cells would take one for each of
+    /// their columns.
+    fn is_open(&self, planet: &Planet) -> bool {
+        let grid = planet.grid();
+        let on_face = 0..grid.cells().div_euclid(QUERY_BRICK);
+        if BRICK_LEVEL >= grid.levels() || !on_face.contains(&self.i) || !on_face.contains(&self.j)
+        {
+            // Beside a face's cells: only over the whole world.
+            let diagonal = f64::from(QUERY_BRICK) * grid.voxel_size();
+            return grid.radial(self.center(planet)) - diagonal > planet.outer_radius();
+        }
+        // A smooth world's samples know the surface from some cells away.
+        let near = if grid.is_smooth() {
+            grid.brush_margin(BRICK_LEVEL) as i32
+        } else {
+            0
+        };
+        let open = planet.open_from(BRICK_LEVEL, self.face, self.i, self.j, Matter::All);
+        self.origin()[2] >= open.saturating_add(near)
     }
 
     /// Its middle, planet-centred.
@@ -132,9 +170,7 @@ impl Brick {
     }
 
     fn sample(planet: &Planet, key: BrickKey, tick: u64) -> Self {
-        // Open air: over everything the world holds.
-        let diagonal = f64::from(QUERY_BRICK) * planet.grid().voxel_size();
-        if planet.grid().radial(key.center(planet)) - diagonal > planet.outer_radius() {
+        if key.is_open(planet) {
             return Self::air(tick);
         }
         let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
@@ -176,6 +212,23 @@ impl Brick {
             Matter::Ground => &self.ground,
         };
         words[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    /// Whether it is all open or all solid blocks, with no surface near:
+    /// which of them, or `None`.
+    fn all_one(&self, matter: Matter) -> Option<bool> {
+        let words = match matter {
+            Matter::All => &self.all,
+            Matter::Ground => &self.ground,
+        };
+        let one = words[0];
+        let solid = one != 0;
+        let is_one = self.distances.is_none()
+            && (one == 0 || one == u64::MAX)
+            && words.iter().all(|word| *word == one)
+            // Its blocks may have other shapes than a cube's.
+            && (!solid || self.materials.is_none());
+        is_one.then_some(solid)
     }
 
     /// Cell `index`'s distance to the surface of `matter`.
@@ -391,6 +444,9 @@ struct Reach {
     /// from it, and a ball holding them all.
     brushes: Vec<(DVec3, f64)>,
     all: (DVec3, f64),
+    /// The world with its dunes elsewhere: bricks that hold the ground of
+    /// either are touched where there may be dunes.
+    dunes: Option<Arc<Planet>>,
 }
 
 impl Reach {
@@ -415,11 +471,15 @@ impl Reach {
             columns: FxHashSet::default(),
             brushes,
             all: (middle, radius),
+            dunes: None,
         }
     }
 
     fn touches(&self, planet: &Planet, key: &BrickKey) -> bool {
         if self.columns.contains(&(key.face, key.i, key.j)) {
+            return true;
+        }
+        if (self.dunes.as_ref()).is_some_and(|moved| dunes_reach(planet, moved, key)) {
             return true;
         }
         if self.brushes.is_empty() {
@@ -429,6 +489,36 @@ impl Reach {
         c.distance(self.all.0) <= self.all.1
             && self.brushes.iter().any(|(p, r)| c.distance(*p) <= *r)
     }
+}
+
+/// Whether brick `key` holds the ground of `old` or `new`, worlds of one
+/// recipe with their dunes at two places, where dunes may lie.
+fn dunes_reach(old: &Planet, new: &Planet, key: &BrickKey) -> bool {
+    let tile = [key.i, key.j];
+    if !new.dunes().on_tile(key.face, 0, QUERY_BRICK, tile) {
+        return false;
+    }
+    let grid = new.grid();
+    let [i, j, k] = key.origin();
+    // The ground between the columns asked for stays within a dune's slope.
+    let (mut low, mut high) = (i32::MAX, i32::MIN);
+    for n in 0..5 {
+        let side = QUERY_BRICK - 1;
+        let [a, b] = [
+            [0, 0],
+            [side, 0],
+            [0, side],
+            [side, side],
+            [side / 2, side / 2],
+        ][n];
+        for world in [old, new] {
+            let height = world.column_height(key.face, i + a, j + b, 0);
+            let top = crate::terrain::top_cells(grid, height, 0);
+            (low, high) = (low.min(top), high.max(top));
+        }
+    }
+    let margin = QUERY_BRICK / 2;
+    k <= high + margin + new.features_above() && low - margin <= k + QUERY_BRICK
 }
 
 /// A read over resident bricks.
@@ -576,6 +666,10 @@ struct State {
     watch_taken: FxHashMap<u64, u64>,
     watched: FxHashMap<u64, (Query, Answer)>,
     next_ticket: u64,
+    /// The bricks sampled so far, and those left the last time those over
+    /// budget went ([`sample`]).
+    came: usize,
+    kept: usize,
     stop: bool,
 }
 
@@ -592,13 +686,47 @@ const FRESH_WANTED: usize = 64;
 /// when a focus is listed (the distances changed); the few a read adds in
 /// between are looked through as they are until there are enough to sort
 /// in. Entries of bricks no longer wanted are skipped when met.
+///
+/// Where no focus tells them apart they are taken in the order they were first
+/// asked for: who goes fast asks for what it comes to first before what is
+/// further on. Asking again does not change it: whoever asks for thousands is
+/// always in the middle of doing so, and those asked for again already would
+/// come last, the first ones again and again. A brick a read asked for that
+/// nobody has asked for since is one that it passed, or needs no more: those
+/// wait until nothing else does.
 #[derive(Default)]
 struct Wanted {
-    set: FxHashSet<BrickKey>,
+    set: FxHashMap<BrickKey, Ask>,
+    /// How many were asked for so far.
+    asks: u64,
     /// Farthest first (the nearest is popped), as of the last sort.
-    sorted: Vec<(f64, BrickKey)>,
+    sorted: Vec<Place>,
     fresh: Vec<BrickKey>,
     resort: bool,
+    /// Those nobody asks for any more, the last one passed at the end.
+    passed: Vec<BrickKey>,
+}
+
+/// How long after a read asked for a brick it is still taken to need it:
+/// readers ask again every frame or step until they have it.
+const NEEDED: Duration = Duration::from_millis(100);
+
+/// A wanted brick's distance, its turn and the brick.
+type Place = (f64, u64, BrickKey);
+
+/// How a brick is wanted.
+#[derive(Clone, Copy)]
+struct Ask {
+    /// The place in the order they were asked for.
+    turn: u64,
+    /// When a read last asked for it. `None`: it is wanted until it is there.
+    last: Option<Instant>,
+}
+
+impl Ask {
+    fn is_passed(&self, now: Instant) -> bool {
+        self.last.is_some_and(|last| now - last > NEEDED)
+    }
 }
 
 impl Wanted {
@@ -606,12 +734,33 @@ impl Wanted {
         self.set.len()
     }
 
-    fn insert(&mut self, key: BrickKey) -> bool {
-        let new = self.set.insert(key);
-        if new {
-            self.fresh.push(key);
+    /// `key` is wanted until it is there.
+    fn insert(&mut self, key: BrickKey) {
+        self.ask(key, None);
+    }
+
+    /// A read at `now` wants `key`. False where it was wanted already.
+    fn read(&mut self, key: BrickKey, now: Instant) -> bool {
+        self.ask(key, Some(now))
+    }
+
+    fn ask(&mut self, key: BrickKey, last: Option<Instant>) -> bool {
+        let turn = self.asks;
+        match self.set.entry(key) {
+            Entry::Vacant(entry) => _ = entry.insert(Ask { turn, last }),
+            Entry::Occupied(mut entry) => {
+                let ask = entry.get_mut();
+                let back = last.is_some_and(|now| ask.is_passed(now));
+                ask.last = ask.last.and(last);
+                if !back {
+                    return false;
+                }
+                ask.turn = turn;
+            }
         }
-        new
+        self.asks += 1;
+        self.fresh.push(key);
+        true
     }
 
     fn clear(&mut self) {
@@ -625,32 +774,51 @@ impl Wanted {
         distance: impl Fn(&BrickKey) -> f64,
         resident: impl Fn(&BrickKey) -> bool,
     ) -> Option<BrickKey> {
+        let now = Instant::now();
+        let before = |a: &Place, b: &Place| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         if self.resort || self.fresh.len() > FRESH_WANTED {
-            self.sorted = self.set.iter().map(|key| (distance(key), *key)).collect();
-            self.sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            self.sorted.clear();
+            self.passed.clear();
+            for (key, ask) in &self.set {
+                if ask.is_passed(now) {
+                    self.passed.push(*key);
+                } else {
+                    self.sorted.push((distance(key), ask.turn, *key));
+                }
+            }
+            self.sorted.sort_unstable_by(|a, b| before(b, a));
+            self.passed.sort_unstable_by_key(|key| self.set[key].last);
             self.fresh.clear();
             self.resort = false;
         }
         loop {
-            while self
-                .sorted
-                .last()
-                .is_some_and(|(_, key)| !self.set.contains(key))
-            {
+            // The bricks that are still wanted there, those passed by put aside.
+            let (set, passed) = (&self.set, &mut self.passed);
+            let mut is_next = |key: &BrickKey| match set.get(key) {
+                Some(ask) if ask.is_passed(now) => {
+                    passed.push(*key);
+                    false
+                }
+                ask => ask.is_some(),
+            };
+            while self.sorted.last().is_some_and(|(.., key)| !is_next(key)) {
                 self.sorted.pop();
             }
-            let set = &self.set;
-            self.fresh.retain(|key| set.contains(key));
+            self.fresh.retain(&mut is_next);
             let fresh = self
                 .fresh
                 .iter()
-                .map(|key| (distance(key), *key))
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let key = match (self.sorted.last().copied(), fresh) {
-                (Some(sorted), Some(fresh)) if fresh.0 < sorted.0 => fresh.1,
-                (Some(sorted), _) => sorted.1,
-                (None, Some(fresh)) => fresh.1,
-                (None, None) => return None,
+                .map(|key| (distance(key), self.set[key].turn, *key))
+                .min_by(before);
+            let first = self.sorted.last().copied().into_iter().chain(fresh);
+            let key = match first.min_by(before) {
+                Some((.., key)) => key,
+                None => loop {
+                    let key = self.passed.pop()?;
+                    if self.set.contains_key(&key) {
+                        break key;
+                    }
+                },
             };
             self.set.remove(&key);
             if !resident(&key) {
@@ -810,6 +978,8 @@ impl WorldQueries {
                 watch_taken: Default::default(),
                 watched: Default::default(),
                 next_ticket: 1,
+                came: 0,
+                kept: 0,
                 stop: false,
             }),
             work: Condvar::new(),
@@ -946,19 +1116,25 @@ impl WorldQueries {
     /// that are not are asked for. A body waits on this for the space it
     /// moves in, not a whole focus.
     pub fn resident_within(&self, center: DVec3, radius: f64) -> bool {
-        let planet = self.planet();
-        let keys = region(&planet, center, radius);
-        let missing: Vec<BrickKey> = {
+        let keys = region(&self.planet(), center, radius);
+        let mut missing: Vec<BrickKey> = keys.into_iter().collect();
+        self.want_missing(&mut missing, usize::MAX);
+        missing.is_empty()
+    }
+
+    /// Take the resident bricks out of `keys` and ask for the first `at_once`
+    /// of the others. For whoever waits for the same bricks for many frames:
+    /// listing them ([`region`]) costs far more than this does. Where nothing
+    /// is in focus, bricks are made about in the order they are asked for, so a
+    /// long list asked for whole keeps everybody else waiting.
+    pub fn want_missing(&self, keys: &mut Vec<BrickKey>, at_once: usize) {
+        {
             let bricks = self.shared.bricks.read().expect("bricks");
-            keys.into_iter()
-                .filter(|key| !bricks.contains_key(key))
-                .collect()
-        };
-        if missing.is_empty() {
-            return true;
+            keys.retain(|key| !bricks.contains_key(key));
         }
-        self.want(&missing);
-        false
+        if !keys.is_empty() {
+            self.want(&keys[..keys.len().min(at_once)]);
+        }
     }
 
     /// Bricks resident.
@@ -1043,6 +1219,45 @@ impl WorldQueries {
             grid.neighbour(from, axis, (i - from.i) + (j - from.j))
         };
         let mut missing = FxHashSet::default();
+        // Most bricks a body comes by are air, deep in the ground or not there
+        // yet: all told without a look at the cells. A block's faces are all its
+        // own brick's, so what is around air does not matter there.
+        {
+            let bricks = self.shared.bricks.read().expect("bricks");
+            let tick = self.shared.tick.load(Ordering::Relaxed);
+            let mut one = None;
+            let mut plain = true;
+            for at in ENDS.iter().map(|at| IVec3::from_array(*at)) {
+                let outside = at.to_array().iter().filter(|a| **a != 0).count();
+                if !grid.is_smooth() && (outside > 1 || (outside > 0 && one == Some(false))) {
+                    continue;
+                }
+                let key = BrickKey::of(cell(at));
+                match bricks.get(&key) {
+                    Some(brick) => {
+                        brick.used.store(tick, Ordering::Relaxed);
+                        let its = brick.all_one(matter);
+                        plain &= its.is_some() && (outside == 0 || its == one);
+                        if outside == 0 {
+                            one = its;
+                        }
+                    }
+                    None => {
+                        missing.insert(key);
+                        if !grid.is_smooth() && outside == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if missing.is_empty() && plain {
+                return Resident::Ready(None);
+            }
+        }
+        if !missing.is_empty() {
+            self.want(&missing.into_iter().collect::<Vec<_>>());
+            return Resident::Pending;
+        }
         let samples = {
             let bricks = self.shared.bricks.read().expect("bricks");
             let tick = self.shared.tick.load(Ordering::Relaxed);
@@ -1137,10 +1352,11 @@ impl WorldQueries {
     fn want(&self, keys: &[BrickKey]) {
         let mut state = self.shared.state.lock().expect("queries");
         let bricks = self.shared.bricks.read().expect("bricks");
+        let now = Instant::now();
         let mut added = false;
         for key in keys {
             if !bricks.contains_key(key) && !state.sampling.contains(key) {
-                added |= state.wanted.insert(*key);
+                added |= state.wanted.read(*key, now);
             }
         }
         drop(bricks);
@@ -1478,6 +1694,54 @@ fn listed(shared: &Shared, id: u64, keys: FxHashSet<BrickKey>) {
     shared.notify_all();
 }
 
+/// The bricks that may reach into the box from `min` to `max` of the planet's
+/// frame, those over its highest top left out. Some may lie a little beside it.
+pub fn boxed(planet: &Planet, min: DVec3, max: DVec3) -> Vec<BrickKey> {
+    let grid = planet.grid();
+    let corners = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| {
+        let pick = |axis: usize| if n >> axis & 1 == 1 { max } else { min }[axis];
+        grid.locate(DVec3::new(pick(0), pick(1), pick(2)))
+    });
+    let face = corners[0].0.face;
+    let (mut low, mut high) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+    for (_, at) in corners {
+        low = low.min(DVec3::from_array(at));
+        high = high.max(DVec3::from_array(at));
+    }
+    // A cell of what is around a brick is its own too.
+    let (low_at, high_at) = (low - 1.0, high + 1.0);
+    let last = f64::from(grid.cells());
+    let one_face = corners.iter().all(|(cell, _)| cell.face == face);
+    if !one_face || low_at.x.min(low_at.y) < 0.0 || high_at.x.max(high_at.y) >= last {
+        // Over a face's edge.
+        return region(planet, (min + max) * 0.5, (max - min).length() * 0.5)
+            .into_iter()
+            .collect();
+    }
+    // Planes through the middle bound a face's columns, so the box's corners
+    // are the ends of it there, and its highest. Its lowest is where it comes
+    // closest to the middle.
+    let mut lowest = low_at.z;
+    if !grid.is_plane() {
+        let closest = DVec3::ZERO.clamp(min, max).length();
+        lowest = (closest - grid.radius()) / grid.voxel_size() - 1.0;
+    }
+    let top = (planet.outer_radius() - grid.radius()) / grid.voxel_size() + 1.0;
+    let bricks = |from: f64, to: f64| {
+        let brick = |at: f64| (at.floor() as i32).div_euclid(QUERY_BRICK);
+        brick(from)..=brick(to)
+    };
+    let mut keys = Vec::new();
+    for i in bricks(low_at.x, high_at.x) {
+        for j in bricks(low_at.y, high_at.y) {
+            for k in bricks(lowest, high_at.z.min(top)) {
+                keys.push(BrickKey { face, i, j, k });
+            }
+        }
+    }
+    keys
+}
+
 /// The bricks whose cells come within `radius` of `center`: those of a
 /// lattice of points finer than a brick, located on the grid, so faces'
 /// edges are crossed like anywhere else (none above the world).
@@ -1512,7 +1776,10 @@ pub fn region(planet: &Planet, center: DVec3, radius: f64) -> FxHashSet<BrickKey
 /// those appended or undone. `None` when it is not that (another world, a
 /// history rebuilt, brushes since sealed).
 pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
-    if old.recipe_fingerprint() != new.recipe_fingerprint() || old.shapes() != new.shapes() {
+    if old.recipe_fingerprint() != new.recipe_fingerprint()
+        || old.shapes() != new.shapes()
+        || dunes_moved(old, new)
+    {
         return None;
     }
     let (a, b) = (old.edits(), new.edits());
@@ -1523,6 +1790,12 @@ pub fn changed_brushes(old: &Planet, new: &Planet) -> Option<Vec<Brush>> {
     (shorter.len()..longer.len())
         .map(|i| longer.brush(i))
         .collect()
+}
+
+/// Whether the wind carried the dunes of the one world further than those of
+/// the other, as far as their finest cells tell.
+fn dunes_moved(old: &Planet, new: &Planet) -> bool {
+    new.dunes().moved_since(&old.dunes(), 0)
 }
 
 /// The balls (centre, metres, in the world's frame) that hold every solid cell
@@ -1543,7 +1816,7 @@ pub fn changed_places(old: &Planet, new: &Planet) -> Option<Vec<(DVec3, f64)>> {
     if let Some(brushes) = changed_brushes(old, new) {
         return Some(brushes.into_iter().filter_map(ball).collect());
     }
-    if old.recipe_fingerprint() != new.recipe_fingerprint() {
+    if old.recipe_fingerprint() != new.recipe_fingerprint() || dunes_moved(old, new) {
         return None;
     }
     let baked = new.edits().baked_changes_since(old.edits().baked_state())?;
@@ -1569,7 +1842,7 @@ pub fn changed_places(old: &Planet, new: &Planet) -> Option<Vec<(DVec3, f64)>> {
 /// worlds of one recipe whose histories part after what `old` has sealed:
 /// under any brush since, and in the columns baked since. `None` when `new`
 /// does not know that state (another world, or too long ago).
-fn changed_since(old: &Planet, new: &Planet, ahead: &[Brush]) -> Option<Reach> {
+fn changed_since(old: &Planet, new: &Arc<Planet>, ahead: &[Brush]) -> Option<Reach> {
     if old.recipe_fingerprint() != new.recipe_fingerprint() {
         return None;
     }
@@ -1583,6 +1856,7 @@ fn changed_since(old: &Planet, new: &Planet, ahead: &[Brush]) -> Option<Reach> {
         .chain(ahead.iter().copied())
         .collect();
     let mut reach = Reach::new(new.grid(), &brushes);
+    reach.dunes = dunes_moved(old, new).then(|| new.clone());
     let side = QUERY_BRICK / BRICK;
     reach.columns = baked
         .restated
@@ -1944,11 +2218,22 @@ fn sample(shared: &Shared, key: BrickKey, planet: &Planet, pending: &[Brush], ep
             if state.changing {
                 state.inserted.push(key);
             }
-            shared
-                .bricks
-                .write()
-                .expect("bricks")
-                .insert(key, Arc::new(brick));
+            let kept = {
+                let mut bricks = shared.bricks.write().expect("bricks");
+                bricks.insert(key, Arc::new(brick));
+                bricks.len()
+            };
+            // With no focus that moves, this is what tells old from new.
+            state.came += 1;
+            if state.came.is_multiple_of(shared.budget / 16) {
+                shared.tick.fetch_add(1, Ordering::Relaxed);
+            }
+            // It goes over all of them, so many go at once: again when a
+            // quarter of the budget came since.
+            if kept > state.kept.max(shared.budget) + shared.budget / 4 {
+                evict(shared, &state, shared.tick.load(Ordering::Relaxed));
+                state.kept = shared.bricks.read().expect("bricks").len();
+            }
             return;
         }
         let Some(newer) = (have..shown)
@@ -2055,7 +2340,6 @@ mod tests {
     use crate::feature_recipe::FeatureRecipe;
     use crate::layers::TerrainLayers;
     use crate::{BrushShape, PlanetRecipe};
-    use std::time::{Duration, Instant};
 
     fn earth() -> Planet {
         Planet::new(PlanetRecipe {
@@ -2382,6 +2666,81 @@ mod tests {
         }
     }
 
+    /// A snapshot whose dunes the wind moved samples the bricks that hold
+    /// their ground again, after edits too, and keeps the rest.
+    #[test]
+    fn a_snapshot_with_moved_dunes_keeps_the_bricks_they_did_not_reach() {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: crate::grid::Shape::Plane,
+            plane_size_m: 5_000.0,
+            terrain: dune_sea().source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let ground = planet.surface_point(DVec3::ZERO, 0.0);
+        planet
+            .apply(Brush {
+                center: ground.to_array(),
+                radius: 0.6,
+                shape: BrushShape::Sphere,
+                op: BrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            })
+            .unwrap();
+        let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
+        queries.focus(1, ground, 6.0);
+        settle(&queries);
+        let resident = |queries: &WorldQueries| queries.shared.bricks.read().unwrap().clone();
+        let mut before = resident(&queries);
+        for metres in [0.4, 3.0, 11.0] {
+            planet.set_dunes_moved(metres);
+            let started = Instant::now();
+            queries.publish(Arc::new(planet.clone()));
+            while queries.editing() > 0 {
+                assert!(started.elapsed() < Duration::from_secs(120));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let after = resident(&queries);
+            let kept = before
+                .iter()
+                .filter(|(key, brick)| after.get(key).is_some_and(|now| Arc::ptr_eq(now, brick)))
+                .count();
+            eprintln!(
+                "{metres} m: {kept} of {} bricks kept, {:.1} ms",
+                before.len(),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+            assert_eq!(after.len(), before.len());
+            assert!(kept * 2 > before.len() && kept < before.len());
+            for (key, brick) in &after {
+                let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
+                for (index, cell) in cells.iter().enumerate() {
+                    assert_eq!(
+                        brick.solid(index, Matter::All),
+                        cell.kind() == 1,
+                        "{key:?} {index}"
+                    );
+                }
+            }
+            before = after;
+        }
+    }
+
+    /// Dunes everywhere, 5 m high.
+    fn dune_sea() -> TerrainLayers {
+        use crate::layers::{Layer, LayerKind};
+        let mut stack = TerrainLayers::desert();
+        stack.layers = vec![Layer {
+            height_m: 5.0,
+            scale_km: 0.05,
+            coverage: 1.0,
+            ratio3: 1.0,
+            ..Layer::new(LayerKind::Dunes)
+        }];
+        stack
+    }
+
     /// An edit shows once made (before its snapshot), as a whole; the
     /// snapshot that holds it re-samples its bricks to the planet's own
     /// cells.
@@ -2662,5 +3021,149 @@ mod tests {
             ready(|| queries.raycast(DVec3::new(150.0, 4.0, 0.0), DVec3::NEG_Y, 10.0, Matter::All))
                 .expect("remaining slab hit");
         assert_eq!(hit.id, 6);
+    }
+
+    /// The nearest a focus come first; with none, those asked for first; at the
+    /// end those that nobody asks for any more.
+    #[test]
+    fn wanted_bricks_come_in_the_order_they_are_needed() {
+        let key = |i: i32| BrickKey {
+            face: 0,
+            i,
+            j: 0,
+            k: 0,
+        };
+        let take = |wanted: &mut Wanted, distance: fn(&BrickKey) -> f64| {
+            std::iter::from_fn(|| wanted.take_nearest(distance, |_| false))
+                .map(|key| key.i)
+                .collect::<Vec<_>>()
+        };
+        let far = |_: &BrickKey| f64::INFINITY;
+        let now = Instant::now();
+        let mut wanted = Wanted::default();
+        for i in 0..200 {
+            assert!(wanted.read(key(i), now));
+        }
+        // It is taken from while they are asked for again: the first stay first.
+        for i in 0..100 {
+            assert!(!wanted.read(key(i), now));
+        }
+        let taken = take(&mut wanted, far);
+        assert_eq!(taken, (0..200).collect::<Vec<_>>());
+
+        let Some(long_ago) = now.checked_sub(NEEDED * 2) else {
+            return;
+        };
+        for i in 0..100 {
+            wanted.read(key(i), long_ago);
+        }
+        for i in 100..200 {
+            wanted.read(key(i), Instant::now());
+        }
+        // Asked for again after a while, it is needed again.
+        assert!(wanted.read(key(50), Instant::now()));
+        let taken = take(&mut wanted, far);
+        assert_eq!(taken[..100], (100..200).collect::<Vec<_>>());
+        assert_eq!((taken[100], taken.len()), (50, 200));
+
+        for i in 0..200 {
+            wanted.insert(key(i));
+        }
+        let near = take(&mut wanted, |key| -f64::from(key.i));
+        assert_eq!(near, (0..200).rev().collect::<Vec<_>>());
+    }
+
+    /// Who flies on for hours asks for ever more bricks: those behind go, with no
+    /// focus either.
+    #[test]
+    fn bricks_over_the_budget_go() {
+        let planet = Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
+        let foot = planet.surface_point(DVec3::Z, 0.0);
+        let high = foot + planet.grid().up(foot) * 9000.0;
+        let first = BrickKey::of(planet.grid().locate(high).0);
+        let queries = WorldQueries::new(planet, 2);
+        let budget = queries.shared.budget;
+        let row = |n: i32| -> Vec<_> {
+            let brick = |i| BrickKey {
+                i: first.i + i % 100,
+                j: first.j + n * 10 + i / 100,
+                ..first
+            };
+            (0..1000).map(brick).collect()
+        };
+        let rows = budget as i32 / 1000 * 3 / 2;
+        for n in 0..rows {
+            queries.want(&row(n));
+            while queries.loading() > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(queries.resident() <= budget + budget / 4 + 1);
+        let bricks = queries.shared.bricks.read().unwrap();
+        let there = |n: i32| row(n).iter().filter(|key| bricks.contains_key(key)).count();
+        assert_eq!((there(0), there(rows - 1)), (0, 1000));
+    }
+
+    /// A brick told to be open has no cell in it, and those high over the ground
+    /// are told, whatever hangs or was built there.
+    #[test]
+    fn open_bricks_have_no_cells() {
+        let mut planet = earth();
+        let foot = forest(&planet);
+        let up = planet.grid().up(foot);
+        planet
+            .apply(Brush {
+                center: (foot + up * 90.0).into(),
+                radius: 1.0,
+                height: 0.0,
+                op: BrushOp::Add,
+                material: material::STONE,
+                shape: BrushShape::Sphere,
+            })
+            .unwrap();
+        let (mut open, mut high) = (0, 0);
+        for aside in [-8.0, 0.0, 8.0, 500.0] {
+            let place = foot + up.any_orthonormal_vector() * aside;
+            let ground = planet.surface_point_of(place, 0.0, Matter::Ground);
+            for n in 0..90 {
+                let over = f64::from(n) * 1.6;
+                let at = ground + up * over;
+                let key = BrickKey::of(planet.grid().locate(at).0);
+                high += u32::from(over > 100.0);
+                if !key.is_open(&planet) {
+                    continue;
+                }
+                open += u32::from(over > 100.0);
+                let cells = planet.sample_brick(key.face, key.origin(), QUERY_BRICK, true);
+                assert!(cells.iter().all(|c| c.all <= 0), "{key:?}, {over} m up");
+            }
+        }
+        assert_eq!(open, high);
+    }
+
+    /// The bricks of a box are those whose cells are in it, on a face's middle
+    /// and over its edges.
+    #[test]
+    fn a_box_has_the_bricks_in_it() {
+        let planet = earth();
+        for way in [
+            DVec3::new(0.1, 1.0, 0.3),
+            DVec3::new(-0.6, 0.2, 1.0),
+            DVec3::new(1.0, 1.0, 0.2),
+            DVec3::new(1.0, 1.0, 1.0),
+        ] {
+            let at = planet.surface_point(way.normalize(), 1.0);
+            let half = DVec3::new(3.0, 1.0, 7.0);
+            let boxed: FxHashSet<_> = boxed(&planet, at - half, at + half).into_iter().collect();
+            for x in -6..=6 {
+                for y in -6..=6 {
+                    for z in -20..=20 {
+                        let p = IVec3::new(x, y, z).as_dvec3() / DVec3::new(6.0, 6.0, 20.0);
+                        let key = BrickKey::of(planet.grid().locate(at + p * half).0);
+                        assert!(boxed.contains(&key), "{key:?} at {p} of {way}");
+                    }
+                }
+            }
+        }
     }
 }

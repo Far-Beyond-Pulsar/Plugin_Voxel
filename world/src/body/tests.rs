@@ -46,6 +46,7 @@ fn rock(seed: u32) -> RockRecipe {
         inside: 3,
         ore: 9,
         ore_share: 0.05,
+        voxels: Surface::Blocks,
     }
 }
 
@@ -65,7 +66,7 @@ fn a_body_and_its_trees_hold_the_shape() {
         (DVec3::new(-30.0, 4.0, 8.0), 6.0, 0),
         (DVec3::new(60.0, 61.0, 62.0), 9.0, 4),
     ]);
-    let body = VoxelBody::new(0.5, &shape);
+    let body = VoxelBody::new(0.5, Surface::Blocks, &shape);
     let [lo, hi] = shape.bounds();
     let mut solid = 0;
     for c in cells_in([lo - 3, hi + 3]) {
@@ -112,11 +113,16 @@ fn a_body_and_its_trees_hold_the_shape() {
 fn a_hull_is_close_around_the_voxels() {
     let ball = |x: f64, r: f64, m: u8| (DVec3::new(x, 0.3 * x, 2.0), r, m);
     let bodies = [
-        VoxelBody::new(0.5, &Balls(vec![ball(0.0, 30.0, 3)])),
-        VoxelBody::new(0.5, &Balls(vec![ball(-20.0, 11.0, 3), ball(40.0, 1.2, 4)])),
-        VoxelBody::new(0.5, &Balls(vec![ball(0.0, 0.9, 1)])),
+        VoxelBody::new(0.5, Surface::Blocks, &Balls(vec![ball(0.0, 30.0, 3)])),
         VoxelBody::new(
             0.5,
+            Surface::Blocks,
+            &Balls(vec![ball(-20.0, 11.0, 3), ball(40.0, 1.2, 4)]),
+        ),
+        VoxelBody::new(0.5, Surface::Blocks, &Balls(vec![ball(0.0, 0.9, 1)])),
+        VoxelBody::new(
+            0.5,
+            Surface::Blocks,
             &Balls(vec![
                 ball(7.0, 9.0, 3),
                 ball(-9.0, 14.0, 2),
@@ -167,7 +173,7 @@ fn a_hull_is_close_around_the_voxels() {
         }
     }
     // A dug body's follows what is left.
-    let mut half = VoxelBody::new(1.0, &Balls(vec![ball(0.0, 20.0, 3)]));
+    let mut half = VoxelBody::new(1.0, Surface::Blocks, &Balls(vec![ball(0.0, 20.0, 3)]));
     half.edit(IVec3::new(0, -40, -40), IVec3::splat(40), |_, _| 0);
     assert_eq!(half.bounds().unwrap()[1].x, 0.0);
     half.edit(IVec3::splat(-40), IVec3::splat(41), |_, _| 0);
@@ -178,7 +184,7 @@ fn a_hull_is_close_around_the_voxels() {
 /// leaves none of the old ones behind.
 #[test]
 fn trees_made_ahead_are_the_bodys() {
-    let mut body = VoxelBody::new(0.1, &Balls(vec![(DVec3::ZERO, 50.0, 3u8)]));
+    let mut body = VoxelBody::new(0.1, Surface::Blocks, &Balls(vec![(DVec3::ZERO, 50.0, 3u8)]));
     let same = |body: &VoxelBody| {
         let asked = body.clone();
         for level in 0..body.levels() {
@@ -204,11 +210,11 @@ fn trees_made_ahead_are_the_bodys() {
 #[test]
 fn a_dig_is_the_shape_without_it() {
     let ball = (DVec3::ZERO, 50.0, 3u8);
-    let body = VoxelBody::new(0.1, &Balls(vec![ball]));
+    let body = VoxelBody::new(0.1, Surface::Blocks, &Balls(vec![ball]));
     let mut dug = body.clone();
     let edit = dug.ball(DVec3::new(4.0, 0.3, 0.0), 1.55, None);
     let hole = (DVec3::new(40.0, 3.0, 0.0), 15.5, 0u8);
-    let want = VoxelBody::new(0.1, &Balls(vec![ball, hole]));
+    let want = VoxelBody::new(0.1, Surface::Blocks, &Balls(vec![ball, hole]));
     assert_eq!(dug, want);
     assert_eq!(edit.taken, [(3, body.voxels() - dug.voxels())]);
     assert!(edit.put.is_empty());
@@ -233,7 +239,10 @@ fn a_dig_is_the_shape_without_it() {
     assert_eq!(dug.material(IVec3::new(40, 3, 0)), Some(8));
     assert_eq!(dug.material(IVec3::ZERO), Some(3));
     assert!(dug.ball(DVec3::new(90.0, 0.0, 0.0), 2.0, None).is_empty());
-    assert_eq!(body, VoxelBody::new(0.1, &Balls(vec![ball])));
+    assert_eq!(
+        body,
+        VoxelBody::new(0.1, Surface::Blocks, &Balls(vec![ball]))
+    );
 }
 
 /// A ray meets the first solid voxel, on the side it comes from: checked
@@ -275,7 +284,7 @@ fn rays_meet_the_first_voxel() {
                     "ray {n}: {} {t}",
                     hit.distance
                 );
-                assert!(hit.normal.as_dvec3().dot(dir) < 0.0);
+                assert!(hit.normal.dot(dir) < 0.0);
                 assert_eq!(Some(hit.material), body.material(cell));
                 met += 1;
             }
@@ -284,7 +293,7 @@ fn rays_meet_the_first_voxel() {
     }
     assert!(met > 100, "{met}");
     let inside = body.raycast(DVec3::ZERO, DVec3::X, 1.0).unwrap();
-    assert_eq!((inside.distance, inside.normal), (0.0, IVec3::ZERO));
+    assert_eq!((inside.distance, inside.normal), (0.0, DVec3::ZERO));
     // Along an axis, on the cells' own planes.
     assert!(body
         .raycast(DVec3::new(0.0, 0.0, 9.0), -DVec3::Z, 20.0)
@@ -311,7 +320,7 @@ fn what_no_longer_touches_is_a_piece() {
             u8::from(c.cmpge(lo).all() && c.cmplt(hi).all()) * 2
         }
     }
-    let mut bar = VoxelBody::new(0.1, &Bar);
+    let mut bar = VoxelBody::new(0.1, Surface::Blocks, &Bar);
     assert_eq!(bar.split(), [bar.clone()]);
     // A cut one voxel thick, but for one voxel of it.
     let bridge = IVec3::new(30, -20, 19);
@@ -330,7 +339,11 @@ fn what_no_longer_touches_is_a_piece() {
     assert_eq!(pieces[1].material(IVec3::new(31, 0, 0)), None);
     assert_eq!(pieces[1].material(IVec3::new(29, 0, 0)), Some(2));
     // Corner to corner.
-    let mut two = VoxelBody::new(0.1, &Balls(vec![(DVec3::splat(0.5), 0.1, 1)]));
+    let mut two = VoxelBody::new(
+        0.1,
+        Surface::Blocks,
+        &Balls(vec![(DVec3::splat(0.5), 0.1, 1)]),
+    );
     two.edit(IVec3::new(1, 1, 0), IVec3::new(2, 2, 1), |_, _| 1);
     assert_eq!(two.split().len(), 2);
 }
@@ -386,7 +399,7 @@ fn a_body_weighs_what_its_voxels_do() {
             u8::from(c.cmpge(lo).all() && c.cmplt(hi).all())
         }
     }
-    let body = VoxelBody::new(0.5, &Box3);
+    let body = VoxelBody::new(0.5, Surface::Blocks, &Box3);
     let it = body.mass(|_| 2000.0).unwrap();
     let s = DVec3::new(40.0, 10.0, 5.0);
     let mass = s.x * s.y * s.z * 2000.0;
@@ -412,7 +425,7 @@ fn a_body_weighs_what_its_voxels_do() {
 #[test]
 fn a_leaf_faces_out_of_the_solid() {
     let centre = DVec3::new(3.0, -5.0, 60.0);
-    let body = VoxelBody::new(1.0, &Balls(vec![(centre, 40.0, 7)]));
+    let body = VoxelBody::new(1.0, Surface::Blocks, &Balls(vec![(centre, 40.0, 7)]));
     let (mut leaves, mut worst) = (0, 1.0f64);
     for key in body.chunks(0) {
         let tree = body.tree(0, key).unwrap();
@@ -436,7 +449,7 @@ fn a_leaf_faces_out_of_the_solid() {
 /// A dug copy keeps the chunks the dig did not touch, and only those.
 #[test]
 fn a_dug_copy_shares_the_chunks_it_kept() {
-    let body = VoxelBody::new(1.0, &Balls(vec![(DVec3::ZERO, 70.0, 7)]));
+    let body = VoxelBody::new(1.0, Surface::Blocks, &Balls(vec![(DVec3::ZERO, 70.0, 7)]));
     let mut dug = body.clone();
     let edit = dug.ball(DVec3::new(70.0, 0.0, 0.0), 6.0, None);
     for level in 0..body.levels() {

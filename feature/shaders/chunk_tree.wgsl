@@ -346,9 +346,13 @@ fn trace_chunk(slot: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, axis0: u
         if tn >= t1 { break; }
         axis = select(select(2u, 1u, tt.y <= tt.z), 0u, tt.x <= tt.y && tt.x <= tt.z);
         t = max(tn, t);
-        // A cell steps to its neighbour; a cube lands where the ray leaves it.
+        // A cell steps to its neighbour; a cube lands where the ray leaves it,
+        // never behind the cell it came by (rounded, a ray come in by the
+        // top of the layers a hair before a side landed over them: out of
+        // the chunk, and on through the rock under it).
         if size != 1 {
-            c = clamp(vec3<i32>(floor(o + d * t)), b, b + vec3<i32>(size - 1));
+            let far = b + vec3<i32>(size - 1);
+            c = clamp(vec3<i32>(floor(o + d * t)), select(b, c, positive), select(c, far, positive));
         }
         let step = select(b - vec3<i32>(1), b + vec3<i32>(size), positive);
         if axis == 0u { c.x = step.x; } else if axis == 1u { c.y = step.y; } else { c.z = step.z; }

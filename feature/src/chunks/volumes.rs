@@ -7,6 +7,7 @@
 use super::*;
 use crate::shape::BlockShapes;
 use crate::volume::VolumeTransform;
+use helio_voxel_world::dunes::DuneGround;
 
 /// A volume of a [`ChunkWorld`]: its index, the `volume` of its node keys
 /// (`NodeKey::table_key` keeps it in bits 16 and up of the chunk table's
@@ -148,8 +149,10 @@ pub(super) struct Volume {
     /// less a margin: where the sun's occlusion views end.
     pub floor: f64,
     /// What Solid nodes not added by a brush show where a ray
-    /// meets them (`Planet::rock_material`).
-    pub rock: u8,
+    /// meets them (`Planet::rock_material`). Its terrain is made at a spot
+    /// for it (seconds on a busy processor), so it is worked out off the
+    /// frame like the pipelines, and drawing waits for it with them.
+    pub rock: std::sync::Arc<helio_core::compile::Compiling<Rock>>,
     /// The world's height range in base layers (the roots' estimate).
     pub height_layers: (i32, i32),
     pub gen: std::sync::Arc<helio_core::compile::Compiling<GenPipelines>>,
@@ -157,13 +160,10 @@ pub(super) struct Volume {
     pub terrain: wgpu::Buffer,
     /// Its terrain program's tables (`terrain_tables`: its planet's maps)
     /// and regions (`terrain_regions`: its streams), kept resident for the
-    /// footprints it generates, and each footprint's region keys.
+    /// footprints it generates, and which regions a footprint reads.
     pub terrain_tables: std::sync::Arc<wgpu::Buffer>,
     pub regions: crate::engine::RegionPool,
-    pub region_key_cache: FxHashMap<Footprint, std::sync::Arc<[[u32; 2]]>>,
-    /// Its planet's volume layer (whose cave networks read ground columns
-    /// beside a footprint: `region_keys`).
-    pub volume_layer: Option<crate::volumes::VolumeLayer>,
+    pub footprint_regions: super::region_keys::FootprintRegions,
     /// The volume layer's constants (`crate::volumes::VolumeConstants`).
     pub volumes: wgpu::Buffer,
     pub materials: wgpu::Buffer,
@@ -185,6 +185,7 @@ pub(super) struct Volume {
     pub features: crate::features::CompiledFeatures,
     pub has_features: bool,
     pub pool: SlotPool<Footprint>,
+    pub pool_idle: super::idle::IdleTimer,
     pub pool_measured: Vec<Option<Quarters>>,
     /// The footprints its pool holds at most, and each one's placement
     /// bytes.
@@ -206,9 +207,14 @@ pub(super) struct Volume {
     /// Urgent nodes' distances from the eye when first ranked.
     pub urgent_distance: FxHashMap<NodeKey, f64>,
     pub stale: FxHashSet<NodeKey>,
+    /// Its dunes, and the ground they moved from under.
+    pub dunes: DuneGround,
+    pub blown: super::blown::Blown,
     /// Events for its next plan, its latest plan and what it was made for.
     pub events: Vec<residency::Event>,
     pub plan: residency::Plan,
+    /// Nodes found empty that its plan may still want.
+    pub found_empty: super::found_empty::FoundEmpty,
     pub planned_for: Option<residency::PlannedFor>,
     /// Nodes its plan wants and does not have (settling), and whether
     /// anything structural happened since it was planned.
@@ -221,53 +227,28 @@ impl Volume {
         self.transform.to_local(eye)
     }
 
-    /// Whether anything waits to be generated for it.
-    pub fn wants_generation(&self) -> bool {
-        !self.urgent.is_empty() || !self.stale.is_empty() || !self.plan.requests.is_empty()
+    /// `fp`'s columns are not kept: they are computed when it is next asked
+    /// for. False, and they stay, where something of `frame` reads them.
+    pub fn forget_columns(&mut self, fp: &Footprint, frame: u64) -> bool {
+        match self.pool.forget(fp, frame) {
+            Some(slot) => self.pool_measured[slot as usize] = None,
+            None if self.pool.slots.contains_key(fp) => return false,
+            None => {}
+        }
+        true
     }
 
-    /// The terrain regions footprint `fp`'s generation reads (near
-    /// levels' feature candidates read the ground at level 0, cave networks
-    /// their reference ground beside it), kept.
-    pub fn region_keys(&mut self, fp: Footprint) -> std::sync::Arc<[[u32; 2]]> {
-        if let Some(keys) = self.region_key_cache.get(&fp) {
-            return keys.clone();
-        }
-        if self.region_key_cache.len() >= 1 << 16 {
-            self.region_key_cache.clear();
-        }
-        let read = if self.has_features
-            && fp.level < crate::features::NEAR_LEVELS
-            && self.features.near(fp.level) > 0
-        {
-            0
-        } else {
-            fp.level
-        };
-        let up = fp.level - read;
-        let mut keys = self.regions.keys(
-            &self.grid,
-            fp.face,
-            read,
-            [fp.cx * CHUNK << up, ((fp.cx * CHUNK + CHUNK) << up) - 1],
-            [fp.cy * CHUNK << up, ((fp.cy * CHUNK + CHUNK) << up) - 1],
-        );
-        // Its cave networks' reference ground (`tile_caves_main`).
-        let base = |c: i32| [c * CHUNK << fp.level, ((c * CHUNK + CHUNK) << fp.level) - 1];
-        let ground = self.volume_layer.as_ref().and_then(|v| {
-            let (i, j) = v.ground_columns(fp.level, base(fp.cx), base(fp.cy))?;
-            Some((v.reference_level(), i, j))
-        });
-        if let Some((reference, i, j)) = ground {
-            keys.extend(self.regions.keys(&self.grid, fp.face, reference, i, j));
-            keys.sort_unstable();
-            keys.dedup();
-        }
-        let keys: std::sync::Arc<[[u32; 2]]> = keys.into();
-        self.region_key_cache.insert(fp, keys.clone());
-        keys
+    /// Whether anything waits to be generated for it.
+    pub fn wants_generation(&self) -> bool {
+        !self.urgent.is_empty()
+            || !self.stale.is_empty()
+            || !self.plan.requests.is_empty()
+            || !self.blown.is_empty()
     }
 }
+
+/// A world's rock material ([`Volume::rock`]).
+pub struct Rock(pub u8);
 
 /// Drawing's bind group layouts, the same for every world form.
 #[derive(Clone)]
@@ -1137,6 +1118,16 @@ impl ChunkWorld {
             "voxel generation pipelines",
             move |device| GenPipelines::new(device, &gen_source, world_form.smooth, &gen_layout),
         );
+        // (A copy of the world shares its recipe and what it made.)
+        let rock = helio_core::compile::Compiling::shared(
+            &device,
+            planet.recipe_fingerprint(),
+            "voxel world's rock",
+            {
+                let planet = planet.clone();
+                move |_| Rock(planet.rock_material() as u8)
+            },
+        );
         let volume_constants = crate::engine::volume_constants(planet);
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1235,7 +1226,7 @@ impl ChunkWorld {
             face_cells: grid.cells() as u32,
             ceiling: planet.outer_radius() - grid.radius() + CEILING_MARGIN,
             floor: planet.inner_radius() - grid.radius() - CEILING_MARGIN,
-            rock: planet.rock_material() as u8,
+            rock,
             height_layers,
             gen,
             world: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1246,7 +1237,7 @@ impl ChunkWorld {
             terrain: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk terrain"),
                 contents: &terrain_bytes(&program),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             terrain_tables,
             regions: crate::engine::RegionPool::new(
@@ -1257,8 +1248,11 @@ impl ChunkWorld {
                     .as_ref()
                     .map_or(0, |r| REGION_BYTES / (4 * r.0.words().max(1))),
             ),
-            region_key_cache: Default::default(),
-            volume_layer: planet.volumes().cloned(),
+            footprint_regions: super::region_keys::FootprintRegions::new(
+                planet,
+                program.regions.clone(),
+                features,
+            ),
             volumes: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("chunk volumes"),
                 contents: bytemuck::bytes_of(&volume_constants),
@@ -1311,6 +1305,7 @@ impl ChunkWorld {
             features: features.clone(),
             has_features: !features.is_empty(),
             pool: SlotPool::new(pool_size),
+            pool_idle: super::idle::IdleTimer::new(std::time::Instant::now()),
             pool_measured: vec![None; pool_size],
             pool_max,
             placement_stride,
@@ -1326,8 +1321,11 @@ impl ChunkWorld {
             urgent: FxHashSet::default(),
             urgent_distance: FxHashMap::default(),
             stale: FxHashSet::default(),
+            dunes: planet.dunes(),
+            blown: Default::default(),
             events: Vec::new(),
             plan: Default::default(),
+            found_empty: Default::default(),
             planned_for: None,
             last_requests: 1,
         });

@@ -22,6 +22,8 @@ const NONE: u32 = u32::MAX;
 /// Leaves of a page, and pages a chunk's leaves may take (`LEAF_PAGES`).
 const PAGE: usize = 64;
 const PAGES: usize = 64;
+/// Smooth leaves whose samples a page of details holds.
+const SMOOTH_PAGE: usize = 32;
 /// Frames a shape no body shows keeps its chunks.
 const KEPT_FRAMES: u64 = 120;
 /// How long a frame spends on chunks coming up, at least one batch.
@@ -52,7 +54,7 @@ enum Unit {
     Slot,
     /// 64 leaves.
     Page,
-    /// 64 leaves' cells, where they differ.
+    /// 64 leaves' cells, where they differ, or 32 smooth leaves' samples.
     Detail,
 }
 
@@ -551,14 +553,16 @@ impl Storage {
             .chunks(PAGE)
             .map(|_| self.pages.take())
             .collect();
-        // Each page's cells, where any of its leaves' differ.
-        let own_cells = |leaves: &[helio_voxel_world::body::tree::Leaf]| {
-            leaves.iter().any(|l| l.cells.is_some())
-        };
-        let details: Vec<Option<u32>> = tree
+        // Each page's cells, where any of its leaves' differ, or its samples.
+        let details: Vec<[Option<u32>; 2]> = tree
             .leaves
             .chunks(PAGE)
-            .map(|leaves| own_cells(leaves).then(|| self.details.take()))
+            .map(|leaves| {
+                let smooth = leaves.iter().any(|l| l.samples.is_some());
+                let cells = leaves.iter().any(|l| l.cells.is_some());
+                [smooth || cells, smooth && leaves.len() > SMOOTH_PAGE]
+                    .map(|wanted| wanted.then(|| self.details.take()))
+            })
             .collect();
         self.grow(device, queue);
         let put = |array: usize, item: u32, bytes: &[u8]| {
@@ -594,7 +598,8 @@ impl Storage {
         let mut listed = [NONE; PAGES];
         listed[..pages.len()].copy_from_slice(&pages);
         put(4, slot, bytemuck::cast_slice(&listed));
-        let any = u32::from(details.iter().any(Option::is_some));
+        let smooth = tree.leaves.iter().any(|l| l.samples.is_some());
+        let any = u32::from(!smooth && details.iter().any(|d| d[0].is_some()));
         put(5, slot, bytemuck::bytes_of(&any));
         for ((leaves, page), detail) in tree.leaves.chunks(PAGE).zip(&pages).zip(&details) {
             let mut masks = [[0u32; 2]; PAGE];
@@ -611,9 +616,23 @@ impl Storage {
             put(
                 9,
                 *page,
-                bytemuck::cast_slice(&[detail.unwrap_or(NONE), NONE]),
+                bytemuck::cast_slice(&detail.map(|detail| detail.unwrap_or(NONE))),
             );
-            let Some(detail) = detail else {
+            if smooth {
+                for (leaves, detail) in leaves.chunks(SMOOTH_PAGE).zip(detail) {
+                    let mut samples = [0u8; 4096];
+                    for (leaf, to) in leaves.iter().zip(samples.chunks_mut(128)) {
+                        if let Some(from) = &leaf.samples {
+                            to.copy_from_slice(&from[..]);
+                        }
+                    }
+                    if let Some(detail) = detail {
+                        put(10, *detail, &samples);
+                    }
+                }
+                continue;
+            }
+            let Some(detail) = detail[0] else {
                 continue;
             };
             // A leaf's 16 columns, a byte a cell up each.
@@ -624,12 +643,12 @@ impl Storage {
                     cells[i * 64 + (bit & 15) * 4 + (bit >> 4)] = m;
                 }
             }
-            put(10, *detail, &cells);
+            put(10, detail, &cells);
         }
         Held {
             slot,
             pages,
-            details: details.into_iter().flatten().collect(),
+            details: details.into_iter().flatten().flatten().collect(),
             users: 1,
         }
     }

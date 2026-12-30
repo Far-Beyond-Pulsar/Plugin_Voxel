@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use engine_backend::scene::level_streaming::sources::StreamingSource;
 use glam::DVec3;
 use helio_pass_voxel_planet::{Cell, Planet};
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
@@ -202,7 +203,8 @@ fn a_hundred_thousand_edits_save_and_load() {
 }
 
 /// A level whose edits' file is not there (a shared project's, on its way)
-/// says so, and is built once it is.
+/// says so, and is built once it is. Until then its ground is on its way, for
+/// who waits to go there and for the bodies that are there.
 #[test]
 fn a_level_waits_for_its_edits_file() {
     let id = ComponentInstanceId::new();
@@ -222,6 +224,18 @@ fn a_level_waits_for_its_edits_file() {
     let error = runtime.error().expect("no file");
     assert!(error.contains("voxel edits' file"), "{error}");
     assert!(runtime.world().is_none(), "not a world without its edits");
+    let place = StreamingSource::at(ground.to_array());
+    assert!(
+        !voxel_component::area_ready::is_ready(&level, &place),
+        "its ground is still to come"
+    );
+    let sources = pulsar_solids::sources(&level);
+    assert!(
+        sources
+            .iter()
+            .any(|(_, placed)| placed.source.coming().is_some()),
+        "bodies are held until then"
+    );
     engine_fs::virtual_fs::rename(&aside, &file).unwrap();
     let mut worlds = VoxelWorlds::default();
     let deadline = Instant::now() + Duration::from_secs(60);

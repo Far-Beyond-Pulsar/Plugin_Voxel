@@ -301,12 +301,38 @@ pub struct Column {
     pub level: u32,
 }
 
+impl Column {
+    /// The `wide` by `wide` columns from this one on, along `i` first.
+    pub fn square(self, wide: i32) -> impl Iterator<Item = Self> {
+        (0..wide).flat_map(move |j| {
+            (0..wide).map(move |i| Self {
+                i: self.i + i,
+                j: self.j + j,
+                ..self
+            })
+        })
+    }
+}
+
 /// Surface height and ground material of every column of one world grid.
 pub trait TerrainField: Send + Sync + 'static {
     /// Surface height ([`HEIGHT_ONE`] units above the datum) of `column`.
     /// A field may share work between neighbouring columns of a level
     /// (the two-rate field's nodes): it is a column's, not a point's.
     fn height(&self, column: Column) -> i32;
+    /// Adds [`Self::height`] of each column of [`Column::square`]: a field that
+    /// shares work between neighbours answers many at a fraction of their cost.
+    fn heights(&self, first: Column, wide: i32, out: &mut Vec<i32>) {
+        out.extend(first.square(wide).map(|column| self.height(column)));
+    }
+
+    /// The height and the surface word of `column` for a map of the land, near
+    /// to what the ground there is close by: a coarse column's own height may
+    /// be tens of metres off, for the valleys it has no room for.
+    fn on_map(&self, column: Column) -> (i32, u32) {
+        let height = self.height(column);
+        (height, self.surface(column, height))
+    }
     /// Whether [`Self::height`] of `column` answers at once. False where the
     /// field first has to make something that takes a frame or more (the
     /// tile of worn ground a column lies on, [`crate::relief`]): who must not
@@ -375,6 +401,38 @@ pub trait TerrainField: Send + Sync + 'static {
     /// (`terrain_cave_gate` in WGSL).
     fn cave_gate(&self, _surface: u32, _height: i32) -> i32 {
         256
+    }
+    /// [`Self::height`] and [`Self::surface`] of `column` as caves are dug by
+    /// them: without what moves over the ground (`terrain_still` in WGSL).
+    fn still(&self, column: Column) -> (i32, u32) {
+        let height = self.height(column);
+        (height, self.surface(column, height))
+    }
+    /// How far the wind has carried its dunes ([`crate::dunes::carry`]).
+    fn carry(&self) -> i32 {
+        0
+    }
+    /// Where [`Self::carry`] lies in the program's constants (bytes). None
+    /// without dunes.
+    fn carry_at(&self) -> Option<u64> {
+        None
+    }
+    /// The field with its dunes carried `drift` 65536ths of a wave
+    /// ([`Self::dune_wave`]) from where they first lay. None without dunes.
+    fn carried(&self, _drift: u32) -> Option<Arc<dyn TerrainField>> {
+        None
+    }
+    /// Metres from one of its largest dunes to the next (0: it has none).
+    fn dune_wave(&self) -> f64 {
+        0.0
+    }
+    /// The way the wind that heaped its dunes goes at domain point `p`.
+    fn dune_wind(&self, _p: IVec3) -> glam::DVec3 {
+        glam::DVec3::ZERO
+    }
+    /// Whether dunes may lie at domain point `p`: false is certain.
+    fn has_dunes(&self, _p: IVec3) -> bool {
+        false
     }
     /// The generator's own material table and detail (the renderer's
     /// appearance unless the world overrides it).

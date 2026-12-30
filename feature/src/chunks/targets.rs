@@ -36,6 +36,10 @@ pub(super) struct SunOcclusion {
     /// been settled (`ChunkWorld::settled`).
     pub(super) drawn_frame: u64,
     pub(super) settled_since: Option<u64>,
+    /// The first frame of the round of requests a settled view waits for:
+    /// the residency settled and the rays that ask compiled (none: the last
+    /// frame drew no pages).
+    pub(super) round_from: Option<u64>,
 }
 
 impl SunOcclusion {
@@ -68,6 +72,7 @@ impl SunOcclusion {
             pages: slot.for_terrain(device, voxel),
             drawn_frame: 0,
             settled_since: None,
+            round_from: None,
         }
     }
 }

@@ -85,7 +85,9 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   (`page_width`), and finer again once it has stood for 120 frames; a view is
   not settled before then.
   Every volume is traced into them, so one that moves over it is traced again
-  where it was and is.
+  where it was and is, in each level once it has moved a quarter of that
+  level's texel: a far body that never stands still leaves the coarse pages
+  alone.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see
@@ -239,13 +241,17 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   whole cut and every volume alike. Each plan counts the chunks wanted by
   their error and takes the least scale whose chunks fit what the pools
   hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
-  rises at once and falls 2% a plan. Requests past the budget are not made,
+  rises at once and falls 2% a plan, or at once when the roots take fewer
+  chunks (a world just come counts every layer its roots' ground may be in
+  until they are measured). Requests past the budget are not made,
   so the pools never overflow while the scale moves.
 - **A large switch goes over some plans.** A plan refines `MAX_SWITCHES`
   (2048) nodes and coarsens as many, at most; footprints past that stay as
   they are drawn. A fast climb coarsens tens of thousands: drawn anew in one
   frame they cost its CPU 2 microseconds each. What stays open has its
   children looked at, so a large coarsening goes on from below.
+- **The roots alone can pass it.** They are drawn whatever the scale, so then
+  nothing is refined; after 20 s of it a warning says so (`RootsOver`).
 - **A footprint switches as one.** All its nodes change level together: a
   coarse cell's ground, rounded, may lie in the node above or below.
 - **Readiness.** A footprint is drawn as its children once every Mixed
@@ -253,9 +259,45 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   missing. What an edit makes a surface shows the rock or air it was until
   its chunk comes, and rock an edit uncovers stays until the surface under
   it has come. As its children come together, they are asked for together:
-  all count as in view while their parent is, first those of the ground
-  most too coarse. (Each by its own place, ground beside the eye with a
-  quarter behind it stayed a level 2 block until all else was fine.)
+  all count as in view while their parent is. (Each by its own place, ground
+  beside the eye with a quarter behind it stayed a level 2 block until all
+  else was fine.)
+- **What shows most comes first** (`Want`). Requests go by the share of the
+  view their footprint will cover from where the eye goes, times how much too
+  coarse it is; then what is out of view, by its error. Which footprints show
+  at all is counted on the GPU from the hits of a frame that still wants
+  ground (`shown.rs`, `chunk_shown.wgsl`: one pixel of every 16x16, 8100 at
+  1080p) and read back without waiting. It is some frames old, so only that is
+  taken from it, not how much of the view each had: a landing eye may be half
+  as high by then, and the ground under it covers four times as much. Ground
+  refined since shows if the coarser one did. Hidden ground counts as if a
+  little of it showed (`UNCOVERED`), by how far the eye moves for its
+  distance: none for an eye that stays, where it comes last in view. The count
+  only orders the requests, never what is refined: hidden ground still gets as
+  fine as the rest (see *One rule*). Before, the coarsest in the view cone
+  went first, whatever hid it: with ridges about, most of what was generated
+  after a turn or a jump did not show.
+
+  `coarse_view_of_every_flight` flies a planner over analytic ground: levels
+  missing over the view, summed over time, at 100 chunks a plan, with the
+  coarsest first and with this order:
+
+  | Flight | 60 plans a second, counts 3 late | 30 a second, 5 late |
+  |---|---|---|
+  | Somewhere else at once | 0.97, 0.42 | 2.18, 1.22 |
+  | 130 km down in 3 s | 1.02, 0.52 | 2.18, 1.66 |
+  | 90 km along in 3 s | 6.91, 4.85 | 8.74, 6.42 |
+  | Half a turn in 0.5 s | 0.10, 0.02 | 0.21, 0.05 |
+- **A falling eye ends up over the ground** (`Planner::travel`). Where the eye
+  will be in `prefetch_seconds` is taken half way down to the ground at most:
+  at its present speed one that lands would be deep under it, from where no
+  ground has the size or distance it is about to have (1.19 and 2.38 levels
+  s in the fall above without this, the coarsest first).
+- **The planner's thread says which terrain each request reads**
+  (`region_keys.rs`): its regions are a function of the volume's terrain
+  alone, found with the plan and kept for the next, so the frame only looks
+  up whether they are resident. It works them out itself only for the few
+  footprints an edit makes urgent.
 - **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
   `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
   for `IDLE_FRAMES` (32).
@@ -272,7 +314,11 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
 - **Settled.** A plan counts only for the eye and view it was made for,
   with nothing requested, no event unplanned, the scale at rest and the
   last fade ended. Nor does one whose nodes found no room count: chunks out
-  of the cut make it, once they are idle for `IDLE_FRAMES`. Hosts render until then.
+  of the cut make it, once they are idle for `IDLE_FRAMES`. The sun's pages
+  settle after it: once a whole round of the pixels' requests was heard
+  (`ASK_ROUND` frames: one ray in four asks a frame, a narrow one for one of
+  its four stretches, and a page is read by many) and no page asked for is
+  left to trace. Hosts render until then.
 
 ## Generation
 
@@ -335,7 +381,8 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
 
 Results come back a frame later without waiting (a readback ring):
 measured footprint ranges reclassify their nodes, empty chunks free their
-slot, and each chunk's occupied layers and mean top give its raster box.
+slot (`FoundEmpty` keeps the plan in use, which still wants them, from
+generating them again), and each chunk's occupied layers and mean top give its raster box.
 
 ## Edits
 
@@ -362,7 +409,9 @@ stand-ins:
   polygons hundreds of metres across for seconds after a big stroke).
   Rock a ray meets (Solid nodes) draws the brush that filled
   it or the volume's rock (`Planet::rock_material`, in the table entry):
-  it drew material 0, magenta, where an edit uncovered it.
+  it drew material 0, magenta, where an edit uncovered it. Which rock that
+  is takes terrain made at a spot (seconds on a busy processor): it is found
+  off the frame, and the volume is drawn once it is, as with its pipelines.
 - Changed baked columns regenerate the nodes over them within the budget.
 - Sync is incremental: the large layer's faces live in shared runs
   (`Faces`) and their index in runs merged like a binary counter
@@ -397,7 +446,10 @@ same inputs (its climate from the planet maps, [`planet-maps.md`](../../world/do
   the gradient's length (an exact integer root on both sides), block
   slopes interpolated in 32nds, one scale at whatever level draws it.
   For levels 0 to 3 a column reads the base column at its centre; coarser
-  cells span many base columns and keep the gradient over 64 base cells.
+  cells span many base columns and keep the gradient over 64 base cells (two
+  of their own where those are more), of the heights themselves: between tops
+  in whole cells one step reads as a slope of a half, and rock was strewn over
+  gentle hills far off.
   (The larger of the two differences measured diagonal slopes short:
   slope thresholds traced squares on the face's grid, the Moon's rock
   specks ending at straight edges on crater walls.)
@@ -499,9 +551,14 @@ not evicted before it is gone.
    where the ray enters. Past a
    chunk, `place_at` finds the drawn node over the point (coarser while
    none, finer through refined ancestors and switches this pixel does not
-   show): a shown chunk; Solid, a hit where the ray enters; Empty, or outside an ancestor's content box,
-   air grown to the largest slab of the coarsest ancestor whose content the
-   point is outside of, so open air and dug halls cross in a few steps.
+   show): a shown chunk; Solid, a hit where the ray enters; Empty, or
+   outside an ancestor's content box, air grown to the largest slab of the
+   coarsest ancestor whose content the point is outside of, so open air and
+   dug halls cross in a few steps (`open_air`: an ancestor's content holds
+   its descendants', so that ancestor is found by halving the levels, 4 or 5
+   lookups on an Earth however high the ray is). To the walk, a chunk over or
+   under its occupied layers is air too: a ray over the ground crosses it with
+   the air above, not chunk by chunk.
    Under the ground (a drawn chunk over the eye's column reaches above
    it: a cave, a dig, an overhang) the first round walks from the eye
    itself (`DrawParams::cut.z`): in a large chamber the chunks around the
@@ -515,7 +572,9 @@ not evicted before it is gone.
    it (`clear_from`): twelve rings about the eye's vertical, each twice as
    wide as the last, say how high the cut stands in them (`tops.rs`, from
    the table's content boxes; found again when the eye has moved a little,
-   raised by the nodes drawn since). It is the same answer sooner: a ray
+   raised by the nodes drawn since; heights along that vertical, so that the
+   far side of a planet, about the same vertical, is a diameter under the
+   eye). It is the same answer sooner: a ray
    toward a sun 50 degrees up climbed 6 to 8 boxes of air to a ceiling the
    planet's highest mountain sets, and now ends after 2 or 3. A ray ends a thousandth past its
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit
