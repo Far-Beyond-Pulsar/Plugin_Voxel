@@ -96,8 +96,8 @@ fn batches_bake_as_their_edits_do() {
 }
 
 /// However edits came (one long batch, or many of a frame's), at least the
-/// latest [`UNDO_KEPT`] sealed ones undo, fewer than twice as many are kept,
-/// and an undo leaves no more brushes recent than an edit does.
+/// latest [`UNDO_KEPT`] sealed ones undo, not many more are kept, and an undo
+/// leaves no more brushes recent than an edit does.
 #[test]
 fn the_latest_edits_undo_whatever_batches_they_came_in() {
     let (base, at) = site();
@@ -112,7 +112,8 @@ fn the_latest_edits_undo_whatever_batches_they_came_in() {
         }
         let edits = planet.edits();
         let kept = edits.undoable() - (edits.len() - edits.sealed_len());
-        assert!((UNDO_KEPT..2 * UNDO_KEPT).contains(&kept), "{size}: {kept}");
+        let most = UNDO_KEPT + RECENT_BRUSHES;
+        assert!((UNDO_KEPT..most).contains(&kept), "{size}: {kept}");
         for brush in brushes[last..].iter().rev() {
             let shown = planet.edits().baked_state();
             assert_eq!(planet.undo(), Some(*brush), "{size}");

@@ -136,8 +136,7 @@ pub fn bake_level(fb: &FaceBrush) -> u32 {
         .unwrap_or(31)
 }
 /// Sealed brushes that undo without rebuilding the world: at least the
-/// latest this many. Seals are kept whole, so there are fewer than twice as
-/// many.
+/// latest this many (seals are kept whole, so it can be some more).
 const UNDO_KEPT: usize = 2048;
 /// Baked column changes kept for renderers to catch up with.
 const CHANGES_KEPT: usize = 8192;
@@ -978,8 +977,8 @@ impl Planet {
 
     /// Apply `brushes` in order, or none of them when one cannot be. All but
     /// the latest [`RECENT_BRUSHES`] of a long list (a level's edits, a large
-    /// stamp) are sealed at once, so each brick they reach is written once.
-    /// The latest [`UNDO_KEPT`] of those still undo.
+    /// stamp) are sealed without being recent first, in one go but for the
+    /// latest [`UNDO_KEPT`] of them, which still undo.
     pub fn apply_all(&mut self, brushes: &[Brush]) -> Result<(), String> {
         for brush in brushes {
             brush.resolve(&self.grid)?;
@@ -995,10 +994,13 @@ impl Planet {
             self.seal_new(past)?;
             self.edits.undo_seals = Default::default();
         }
-        // A felled piece is a seal of its own (see [`Edits`]).
+        // A felled piece is a seal of its own (see [`Edits`]). No seal is
+        // longer than the recent brushes: undone, its brushes are recent.
         let shape = |brush: &Brush| brush.op != BrushOp::Fell;
         for run in undoable.chunk_by(|a, b| shape(a) && shape(b)) {
-            self.seal_new(run)?;
+            for seal in run.chunks(RECENT_BRUSHES) {
+                self.seal_new(seal)?;
+            }
         }
         for brush in recent {
             self.apply(*brush)?;
@@ -1157,11 +1159,6 @@ impl Planet {
     pub fn undo(&mut self) -> Option<Brush> {
         if self.edits.recent.is_empty() {
             self.unseal()?;
-            // Of a long seal only the latest stay recent.
-            let n = self.edits.recent.len();
-            if n > RECENT_BRUSHES {
-                self.seal(n - RECENT_BRUSHES).ok()?;
-            }
         }
         let brush = self.edits.recent.pop(&self.grid)?;
         self.edits.recent_hash.pop();
