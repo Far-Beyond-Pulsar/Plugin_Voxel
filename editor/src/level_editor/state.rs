@@ -30,6 +30,9 @@ pub struct VoxelSculptDomain {
     pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block per click.
     pub single_block: bool,
+    /// Whether Shift was held when the pointer last moved over the view: the
+    /// brush outline shows what a click would then do.
+    pub shift_held: bool,
     /// Material palette favorites, retained across mode switches in this editor.
     favorite_materials: u128,
 }
@@ -43,6 +46,7 @@ impl Default for VoxelSculptDomain {
             material: 15,
             form: None,
             single_block: false,
+            shift_held: false,
             favorite_materials: 0,
         }
     }

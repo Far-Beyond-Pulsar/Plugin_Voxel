@@ -132,6 +132,8 @@ The renderer and the cameras know no voxel: they meet it through that payload an
   a form; Shift swaps dig and build. Stamps fill the gaps between pointer samples (`stroke_fill`). A stroke is one undo
   step, closed 150 ms after its last stamp. While its stamps land within 40 m of the eye it stamps at once; farther, it asks the renderer
   what is drawn under the pointer, and without an answer walks the exact ground up to 500 m.
+  Before a click the brush is outlined under the pointer (`sculpt::hover`, `sculpt::preview`), from the same
+  renderer pick and `brush_commit` the stamp uses.
 - **Focus** (F) frames a terrain from over the ground below the camera.
 - **Picking** a terrain by its ground works from any distance: the ray is cast in f64.
 

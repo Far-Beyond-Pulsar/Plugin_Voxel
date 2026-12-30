@@ -117,12 +117,30 @@ pub struct Strokes {
     last: Option<(u64, VoxelBrushCommit)>,
     level: Option<(u64, f64)>,
     pending: VecDeque<Sample>,
+    hover: Hover,
+}
+
+/// The ray under the pointer, for the brush's outline ([`hover`],
+/// [`preview`]).
+#[derive(Default)]
+struct Hover {
+    /// The pick asked for and not yet answered, when, and its ray.
+    asked: Option<(u64, Instant, DVec3, DVec3)>,
+    /// The latest ray, asked once `asked` is answered.
+    next: Option<(DVec3, DVec3)>,
+    /// The last answered ray and the renderer's hit under it.
+    hit: Option<(DVec3, DVec3, PickHit)>,
 }
 
 impl Strokes {
     /// Whether samples wait for picks.
     pub fn waiting(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Whether the scene step has picks to look for.
+    pub(crate) fn due(&self) -> bool {
+        self.waiting() || self.hover.asked.is_some()
     }
 }
 
@@ -184,10 +202,170 @@ pub fn sculpt(
     Ok(())
 }
 
+/// Follow the pointer over terrain `entity`, along the ray from `origin` (a
+/// camera's eye) along `direction`: asks the renderer for the surface drawn
+/// under it, which [`preview`] outlines the brush at once answered. One pick
+/// is out at a time; the latest ray waits for it.
+pub fn hover(world: &World, entity: Entity, origin: DVec3, direction: DVec3) -> Result<(), String> {
+    let direction = direction
+        .try_normalize()
+        .filter(|_| origin.is_finite())
+        .ok_or("a sculpt ray needs a finite origin and a direction")?;
+    let runtime =
+        VoxelTerrainRuntime::of(world, entity).ok_or("the voxel world is not built yet")?;
+    let mut strokes = runtime.strokes();
+    if strokes.hover.asked.is_some() {
+        strokes.hover.next = Some((origin, direction));
+    } else {
+        let pick = runtime.request_pick(origin, direction);
+        strokes.hover.asked = Some((pick, Instant::now(), origin, direction));
+    }
+    Ok(())
+}
+
+/// The hover pick's answer, if it came, and the next pick.
+fn resolve_hover(runtime: &TerrainWorld) {
+    let mut strokes = runtime.strokes();
+    let Some((pick, requested, origin, direction)) = strokes.hover.asked else {
+        return;
+    };
+    match runtime.pick_answer(pick) {
+        Some(answer) => strokes.hover.hit = answer.map(|hit| (origin, direction, hit)),
+        None if requested.elapsed() >= PICK_TIMEOUT => {
+            runtime.forget_pick(pick);
+            strokes.hover.hit = None;
+        }
+        None => return,
+    }
+    strokes.hover.asked = strokes.hover.next.take().map(|(origin, direction)| {
+        let pick = runtime.request_pick(origin, direction);
+        (pick, Instant::now(), origin, direction)
+    });
+}
+
+/// The outline of what `brush` would stamp on terrain `entity` under the
+/// pointer ([`hover`]), as world space line segments; none while the pointer
+/// is over the sky or another terrain. `stroking` keeps a flatten stroke's
+/// level.
+pub fn preview(
+    world: &World,
+    entity: Entity,
+    brush: VoxelBrushRequest,
+    stroking: bool,
+) -> Option<Vec<[DVec3; 2]>> {
+    let runtime = VoxelTerrainRuntime::of(world, entity)?;
+    let (origin, direction, pick, level) = {
+        let strokes = runtime.strokes();
+        let (origin, direction, pick) = strokes.hover.hit?;
+        let level = strokes
+            .level
+            .filter(|(s, _)| stroking && *s == strokes.stroke)
+            .map(|(_, level)| level);
+        (origin, direction, pick, level)
+    };
+    if pick.volume != 0 && pick.volume != entity.bits() {
+        return None;
+    }
+    let planet = runtime.world()?;
+    let transform = crate::world::terrain_transform(world, entity).ok()?;
+    let commit = brush_commit(
+        &planet,
+        &runtime,
+        transform.to_local(origin),
+        transform.dir_to_local(direction),
+        VoxelRayHint::Drawn(pick),
+        brush,
+        level.filter(|_| brush.tool == VoxelBrushTool::Flatten),
+    )
+    .ok()??;
+    Some(
+        std::iter::once(&commit.edit)
+            .chain(&commit.then)
+            .flat_map(|edit| outline(planet.grid(), edit))
+            .map(|line| line.map(|p| transform.to_world(p)))
+            .collect(),
+    )
+}
+
+/// The edges of what `edit` covers, in the terrain's frame: three circles of
+/// a ball, or the twelve edges of a box, which follow the voxel grid as the
+/// stamp does. A box reaching past a quarter turn or the planet's centre is
+/// cut there.
+pub fn outline(grid: &Grid, edit: &VoxelBrushEdit) -> Vec<[DVec3; 2]> {
+    /// Segments per box edge and per circle.
+    const EDGE: u32 = 16;
+    const CIRCLE: u32 = 64;
+    let center = DVec3::from_array(edit.center);
+    if edit.shape == VoxelBrushShape::Sphere {
+        let up = grid.up(center);
+        let side = up.any_orthonormal_vector();
+        let ahead = up.cross(side);
+        return [(side, ahead), (side, up), (ahead, up)]
+            .into_iter()
+            .flat_map(|(a, b)| {
+                let at = move |n: u32| {
+                    let turn = f64::from(n) / f64::from(CIRCLE) * std::f64::consts::TAU;
+                    center + (a * turn.cos() + b * turn.sin()) * edit.radius
+                };
+                (0..CIRCLE).map(move |n| [at(n), at(n + 1)])
+            })
+            .collect();
+    }
+    let voxel = grid.voxel_size();
+    let cell = grid.locate(center).0;
+    let Some(middle) = grid.face_coords(cell.face, center) else {
+        return Vec::new();
+    };
+    // Whole half cells, as the stamp resolves them.
+    let half_cells = |metres: f64| (2.0 * metres / voxel).round().max(1.0) / 2.0;
+    let across = half_cells(edit.radius);
+    let tall = if edit.height > 0.0 {
+        half_cells(edit.height)
+    } else {
+        across
+    };
+    let n = f64::from(grid.cells());
+    let corner = |signs: [f64; 3]| {
+        let mut at = [
+            middle[0] + signs[0] * across,
+            middle[1] + signs[1] * across,
+            middle[2] + signs[2] * tall,
+        ];
+        if !grid.is_plane() {
+            at[0] = at[0].clamp(1.0 - n / 2.0, 1.5 * n - 1.0);
+            at[1] = at[1].clamp(1.0 - n / 2.0, 1.5 * n - 1.0);
+            at[2] = at[2].max(-grid.radius() / voxel);
+        }
+        at
+    };
+    let mut lines = Vec::new();
+    for axis in 0..3 {
+        for (u, v) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            let mut signs = [0.0; 3];
+            signs[(axis + 1) % 3] = u;
+            signs[(axis + 2) % 3] = v;
+            signs[axis] = -1.0;
+            let from = corner(signs);
+            signs[axis] = 1.0;
+            let to = corner(signs);
+            let at = |k: u32| {
+                let t = f64::from(k) / f64::from(EDGE);
+                grid.position(
+                    cell.face,
+                    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t),
+                )
+            };
+            lines.extend((0..EDGE).map(|k| [at(k), at(k + 1)]));
+        }
+    }
+    lines
+}
+
 /// Stamp the samples whose picks were answered (or timed out), in order:
 /// where the renderer drew the surface under them. A sample over the sky
 /// stamps nothing. The terrains' scene step runs it.
 pub(crate) fn resolve_strokes(world: &mut World, entity: Entity, runtime: &TerrainWorld) {
+    resolve_hover(runtime);
     loop {
         let (hint, sample) = {
             let mut strokes = runtime.strokes();
