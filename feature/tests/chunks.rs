@@ -3465,6 +3465,14 @@ fn read_sky_samples(gpu: &Gpu, world: &World) -> Vec<f32> {
 
 /// Channel `channel` of a 32-bit float target of `channels`, row by row.
 fn read_f32(gpu: &Gpu, texture: &wgpu::Texture, channels: u32, channel: u32) -> Vec<f32> {
+    read_u32(gpu, texture, channels, channel)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect()
+}
+
+/// One channel of a texture of 32-bit words.
+fn read_u32(gpu: &Gpu, texture: &wgpu::Texture, channels: u32, channel: u32) -> Vec<u32> {
     let [w, h] = [texture.width(), texture.height()];
     let row = (w * 4 * channels).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3502,7 +3510,7 @@ fn read_f32(gpu: &Gpu, texture: &wgpu::Texture, channels: u32, channel: u32) -> 
         .flat_map(|y| (0..w).map(move |x| (y, x)))
         .map(|(y, x)| {
             let at = (y * row + (x * channels + channel) * 4) as usize;
-            f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
         })
         .collect()
 }
@@ -6720,9 +6728,10 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
     gpu.queue.submit([encoder.finish()]);
     let albedo = read_rgba8(gpu, &gbuffer[0]);
     let orm = read_rgba8(gpu, &gbuffer[2]);
-    let halves =
-        |t: usize| -> [Vec<f32>; 4] { std::array::from_fn(|c| read_rgba16(gpu, &gbuffer[t], c)) };
-    let [normal, emissive, sss, extra] = [halves(1), halves(3), halves(5), halves(6)];
+    let normal = read_u32(gpu, &gbuffer[1], 1, 0);
+    let emissive = read_u32(gpu, &gbuffer[3], 1, 0);
+    let subsurface = read_u32(gpu, &gbuffer[5], 2, 0);
+    let specular = read_u32(gpu, &gbuffer[6], 1, 0);
     let view_proj = view.view_proj(&planet);
     let mut pixels = Vec::new();
     let mut rays = Vec::new();
@@ -6764,19 +6773,19 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
             bad.push("roughness");
         }
         let f0 = s.specular_f0();
-        let texel_f0 = [normal[3][at], unorm(orm[at][3]), emissive[3][at]];
+        let texel_f0 = [0, 10, 20].map(|bit| ((specular[at] >> bit) & 1023) as f32 / 1023.0);
         if (0..3).any(|c| !near(f0[c], texel_f0[c], 1.5 / 255.0)) {
             bad.push("reflectance");
         }
-        let glow = unpack_radiance(s.emissive);
-        if (0..3).any(|c| !near(glow[c], emissive[c][at], emissive[c][at] / 128.0 + 1e-3)) {
+        let [glow, texel_glow] = [s.emissive, emissive[at]].map(unpack_radiance);
+        if (0..3).any(|c| !near(glow[c], texel_glow[c], texel_glow[c] / 128.0 + 1e-3)) {
             bad.push("emission");
         }
-        if s.flags() != extra[3][at].round() as u32 {
+        if s.flags() != u32::from(orm[at][3]) {
             bad.push("flags");
         }
-        let through = unpack_radiance(s.subsurface);
-        if (0..3).any(|c| !near(through[c], sss[c][at], sss[c][at] / 128.0 + 2e-3)) {
+        let [through, sss] = [s.subsurface, subsurface[at]].map(unpack_radiance);
+        if (0..3).any(|c| !near(through[c], sss[c], sss[c] / 128.0 + 2e-3)) {
             bad.push("let through");
         }
         // A two-sided cell lets through its share of its colour, the
@@ -6786,14 +6795,13 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
             .clamp(0.0, 1.0);
         if share > 0.0
             && (s.flags() == 0
-                || (0..3).any(|c| !near(sss[c][at], share * unorm(albedo[at][c]), 2.0 / 255.0)))
+                || (0..3).any(|c| !near(sss[c], share * unorm(albedo[at][c]), 2.0 / 255.0)))
         {
             bad.push("share let through");
         }
         leaves += usize::from(m == material::LEAVES);
-        let n = unpack_unit(s.normal);
-        let texel_n = glam::Vec3::new(normal[0][at], normal[1][at], normal[2][at]).normalize();
-        let cos = glam::Vec3::from_array(n).dot(texel_n);
+        let [n, texel_n] = [s.normal, normal[at]].map(|w| glam::Vec3::from_array(unpack_unit(w)));
+        let cos = n.dot(texel_n);
         worst_normal = worst_normal.min(cos);
         if cos < 0.999 {
             bad.push("normal");

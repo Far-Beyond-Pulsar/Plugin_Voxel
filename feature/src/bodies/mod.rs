@@ -72,8 +72,7 @@ pub(crate) fn draw_source(early: bool, smooth: bool) -> String {
         helio_core::depth::NEARER_EQUAL,
         wgpu::CompareFunction::GreaterEqual
     );
-    [
-        helio_core::shader::PRELUDE.to_owned(),
+    let text = [
         format!(
             "const DOMAIN_UNIT: f32 = {};\n{} SMOOTH: bool = false;\nconst SHAPES: bool = false;\n",
             crate::grid::DOMAIN_UNIT,
@@ -107,25 +106,27 @@ pub(crate) fn draw_source(early: bool, smooth: bool) -> String {
             include_str!("../../shaders/bodies.wgsl"),
         ),
     ]
-    .join("\n")
-    .replace("WCOUNT(1)", "")
-    .replace("SCENE_MATERIALS", scene::STUB)
-    .replace(
-        "OF_BODY(body)",
-        if smooth {
-            "SMOOTH = (body.levels & BODY_SMOOTH) != 0u;"
-        } else {
-            ""
-        },
-    )
-    .replace(
-        "BODY_EARLY",
-        if early {
-            "@early_depth_test(less_equal)"
-        } else {
-            ""
-        },
-    )
+    .join("\n");
+    // The frame's prelude, which the snippets ask for.
+    helio_core::shader::resolve(&text)
+        .replace("WCOUNT(1)", "")
+        .replace("SCENE_MATERIALS", scene::STUB)
+        .replace(
+            "OF_BODY(body)",
+            if smooth {
+                "SMOOTH = (body.levels & BODY_SMOOTH) != 0u;"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "BODY_EARLY",
+            if early {
+                "@early_depth_test(less_equal)"
+            } else {
+                ""
+            },
+        )
 }
 
 /// `BODY_SMOOTH` of bodies.wgsl.
