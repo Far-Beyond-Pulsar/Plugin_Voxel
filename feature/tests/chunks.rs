@@ -6,7 +6,7 @@ mod common;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{
-    pass, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+    pass, residency, Capacity, ChunkWorld, ResidencyConfig, UpdateStats, VolumeId,
 };
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
@@ -144,6 +144,52 @@ struct World {
     spent: [f64; 4],
 }
 
+/// How long a wait for a world goes on: while the world does something. How
+/// many frames that is depends on the machine (a frame on a fast card is
+/// short beside a plan on a busy processor), so frames are not counted.
+struct Patience {
+    started: std::time::Instant,
+    /// When the world last did something.
+    moved: std::time::Instant,
+}
+
+impl Patience {
+    /// Without a plan, a chunk or a footprint made, evicted or shown, or a
+    /// fade.
+    const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
+    /// In all: a world that makes the same chunks again and again is busy
+    /// without getting anywhere.
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
+
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            moved: now,
+        }
+    }
+
+    /// After a frame that did `stats`: fails when the wait is over.
+    fn wait(&mut self, chunks: &ChunkWorld, stats: &UpdateStats) {
+        let did = stats.generated_footprints
+            + stats.cached_footprints
+            + stats.blown_footprints
+            + stats.generated_chunks
+            + stats.evicted_chunks
+            + stats.shown_chunks
+            + stats.fading_nodes;
+        if stats.planned || did > 0 {
+            self.moved = std::time::Instant::now();
+        }
+        let (still, all) = (self.moved.elapsed(), self.started.elapsed());
+        assert!(
+            still < Self::STALLED && all < Self::LONGEST,
+            "did not settle in {all:.0?}, nothing done for {still:.0?}: {}; {stats:?}",
+            chunks.settle_report()
+        );
+    }
+}
+
 impl World {
     fn new(gpu: &Gpu, planet: &Planet) -> Self {
         let capacity = if planet.grid().is_smooth() {
@@ -182,7 +228,7 @@ impl World {
         planet: &Planet,
         view: &View,
         picks: Option<&mut Picks>,
-    ) -> helio_pass_voxel_planet::chunks::UpdateStats {
+    ) -> UpdateStats {
         self.frame_picked(gpu, planet, view, &view.config(), picks)
     }
 
@@ -193,7 +239,7 @@ impl World {
         planet: &Planet,
         view: &View,
         config: &ResidencyConfig,
-    ) -> helio_pass_voxel_planet::chunks::UpdateStats {
+    ) -> UpdateStats {
         self.frame_picked(gpu, planet, view, config, None)
     }
 
@@ -204,7 +250,7 @@ impl World {
         view: &View,
         config: &ResidencyConfig,
         picks: Option<&mut Picks>,
-    ) -> helio_pass_voxel_planet::chunks::UpdateStats {
+    ) -> UpdateStats {
         let mut view_proj = view.view_proj(planet);
         let mut jitter = glam::Vec2::ZERO;
         if let Some(n) = self.jitter.as_mut() {
@@ -295,6 +341,7 @@ impl World {
     fn settle(&mut self, gpu: &Gpu, planet: &Planet, view: &View) -> Vec<Option<PickHit>> {
         let started = self.frame;
         let clock = std::time::Instant::now();
+        let mut patience = Patience::new();
         let stats = loop {
             let stats = self.frame(gpu, planet, view, None);
             if self.chunks.settled() {
@@ -307,10 +354,7 @@ impl World {
                     clock.elapsed().as_secs_f64()
                 );
             }
-            assert!(
-                self.frame - started < 4000,
-                "residency did not settle: {stats:?}"
-            );
+            patience.wait(&self.chunks, &stats);
         };
         eprintln!(
             "settled in {} frames: {} chunks drawn; {stats:?}",
@@ -1134,6 +1178,8 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
 /// 2% a plan.
 #[test]
 fn worlds_that_just_came_get_fine_soon() {
+    /// To be set from the real card's numbers.
+    const PLANS: usize = 100;
     let Some(gpu) = gpu() else { return };
     let recipe = |radius_m, height_m, scale_km, seed| {
         let mut terrain = TerrainLayers::flat().heightfield();
@@ -1168,16 +1214,19 @@ fn worlds_that_just_came_get_fine_soon() {
     world.chunks.wait_for_pipelines().unwrap();
     let eye = planet.surface_point(DVec3::new(-0.6, 0.35, -0.7), 400.0);
     let view = View::new(eye, -eye.as_vec3(), [640, 360]);
-    let (mut coarsest, mut scale) = (1.0f64, 0.0);
-    for _ in 0..400 {
-        scale = world.frame(gpu, &planet, &view, None).scale;
+    // Counted in plans, not frames: only a plan changes the scale, and how
+    // many frames one takes is the machine's speed.
+    let (mut coarsest, mut scale, mut plans) = (1.0f64, 0.0, 0);
+    let mut patience = Patience::new();
+    while !world.chunks.settled() && plans < PLANS {
+        let stats = world.frame(gpu, &planet, &view, None);
+        scale = stats.scale;
         coarsest = coarsest.max(scale);
-        if world.chunks.settled() {
-            break;
-        }
+        plans += usize::from(stats.planned);
+        patience.wait(&world.chunks, &stats);
     }
     eprintln!(
-        "scale {coarsest:.0}, then {scale:.2} after {} frames",
+        "scale {coarsest:.0}, then {scale:.2} after {plans} plans, {} frames",
         world.frame
     );
     assert!(
@@ -1186,7 +1235,7 @@ fn worlds_that_just_came_get_fine_soon() {
     );
     assert!(
         world.chunks.settled() && scale == 1.0,
-        "scale {scale:.2} after {} frames",
+        "scale {scale:.2} after {plans} plans, {} frames",
         world.frame
     );
 }
@@ -1229,6 +1278,7 @@ fn a_plan_is_generated_once() {
     let view = View::new(eye, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
     let mut world = World::new(gpu, &planet);
     let (mut since_plan, mut emptied) = (0, 0);
+    let mut patience = Patience::new();
     loop {
         let stats = world.frame(gpu, &planet, &view, None);
         if stats.planned {
@@ -1245,7 +1295,7 @@ fn a_plan_is_generated_once() {
         if world.chunks.settled() {
             break;
         }
-        assert!(world.frame < 4000, "residency did not settle: {stats:?}");
+        patience.wait(&world.chunks, &stats);
     }
     eprintln!("settled in {} frames, {emptied} found empty", world.frame);
     // About 4200; 5659 when those a plan still wanted were generated again
@@ -2312,7 +2362,7 @@ fn edited_chunks_released_by_age_come_back_the_same() {
                   view: &View,
                   config: &ResidencyConfig|
      -> (Vec<Option<PickHit>>, usize) {
-        let started = world.frame;
+        let mut patience = Patience::new();
         let mut generated = 0;
         loop {
             let stats = world.frame_with(&gpu, &planet, view, config);
@@ -2320,10 +2370,7 @@ fn edited_chunks_released_by_age_come_back_the_same() {
             if world.chunks.settled() {
                 return (world.chunks.read_hits(), generated);
             }
-            assert!(
-                world.frame - started < 4000,
-                "residency did not settle: {stats:?}"
-            );
+            patience.wait(&world.chunks, &stats);
         }
     };
     let (first, _) = settle(&mut world, &here, &config);
@@ -5127,14 +5174,11 @@ fn moon_pole_rays_end_on_chunks() {
         },
         ..ResidencyConfig::default()
     };
-    let started = world.frame;
+    let mut patience = Patience::new();
     while !world.chunks.settled() {
         let stats = world.frame_with(&gpu, &planet, &view, &config);
         world.chunks.take_counts();
-        assert!(
-            world.frame - started < 4000,
-            "residency did not settle: {stats:?}"
-        );
+        patience.wait(&world.chunks, &stats);
     }
     let mut ends = 0;
     for frame in 0..31 {

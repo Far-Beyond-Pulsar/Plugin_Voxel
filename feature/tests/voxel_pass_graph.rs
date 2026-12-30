@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use glam::Vec3;
 use helio::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
-    RendererBuilder, RendererConfig,
+    required_experimental_features, required_experimental_features_with, required_wgpu_features,
+    required_wgpu_features_with, required_wgpu_limits, Camera, RendererBuilder, RendererConfig,
 };
 use helio_core::RenderPass;
 use helio_feature_api::{Feature, FeatureRegistrar, NodeDescriptor};
@@ -512,18 +512,10 @@ fn editor_on(
         eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: editor overlays");
         return None;
     };
-    let mut wanted = required_wgpu_features(adapter.features());
-    if !ray_queries {
-        wanted = wanted - wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wanted,
+        required_features: required_wgpu_features_with(adapter.features(), ray_queries),
         required_limits: required_wgpu_limits(adapter.limits()),
-        experimental_features: if ray_queries {
-            required_experimental_features(adapter.features())
-        } else {
-            wgpu::ExperimentalFeatures::disabled()
-        },
+        experimental_features: required_experimental_features_with(adapter.features(), ray_queries),
         ..Default::default()
     }))
     .unwrap();

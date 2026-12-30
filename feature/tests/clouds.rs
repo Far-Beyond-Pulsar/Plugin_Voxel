@@ -266,6 +266,15 @@ fn camera(eye: Vec3, forward: Vec3, fov_deg: f32, aspect: f32) -> Camera {
     )
 }
 
+/// Calm, with small cells: no region (a clear high, a hole between cells)
+/// wider than the views.
+fn calm_small_cells() -> PlanetWeather {
+    PlanetWeather {
+        mesoscale_km: 8.0,
+        ..PlanetWeather::calm()
+    }
+}
+
 fn band() -> CloudLayer {
     CloudLayer {
         bottom_km: 1.5,
@@ -273,12 +282,7 @@ fn band() -> CloudLayer {
         coverage: 0.8,
         kind: 0.6,
         wind: [0.0; 3],
-        // Calm, with small cells: no region (a clear high, a hole between
-        // cells) wider than the views.
-        weather: PlanetWeather {
-            mesoscale_km: 8.0,
-            ..PlanetWeather::calm()
-        },
+        weather: calm_small_cells(),
         ..CloudLayer::cumulus()
     }
 }
@@ -454,6 +458,7 @@ fn a_clouds_shadow_darkens_the_ground_under_it_along_the_sun() {
         shape_km: 1.2,
         detail_km: 0.3,
         wind: [0.0; 3],
+        weather: calm_small_cells(),
         ..CloudLayer::cumulus()
     };
     // The down view's eye: along the sun from the ground point, below the
