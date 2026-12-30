@@ -18,7 +18,7 @@ use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, TerrainSource,
+    Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
 use rayon::prelude::*;
 
@@ -358,25 +358,39 @@ fn compare(gpu: &Gpu, world: &mut World, planet: &Planet, view: &View) -> (usize
             let drawn = hits[(y * view.size[0] + x) as usize];
             // A ray along the edge between two solid cells meets both at
             // once: either is exact.
-            let tie = |c: Cell| {
-                c.face == cpu.cell.face
-                    && (c.i - cpu.cell.i).abs()
-                        + (c.j - cpu.cell.j).abs()
-                        + (c.k - cpu.cell.k).abs()
-                        == 1
+            let tie = |cpu: Cell, c: Cell| {
+                c.face == cpu.face
+                    && (c.i - cpu.i).abs() + (c.j - cpu.j).abs() + (c.k - cpu.k).abs() == 1
                     && planet.solid(c)
             };
-            let exact = drawn.is_some_and(|h| {
-                let off = (h.distance - cpu.distance).abs();
-                if planet.grid().is_smooth() {
-                    let facing = cpu.normal.dot(view.pixel_dir(view_proj, x, y)).abs();
-                    return h.level == 0
-                        && off * facing <= voxel / 16.0 + cpu.distance * 1e-5 + frame;
+            let dir = view.pixel_dir(view_proj, x, y);
+            let meets = |cpu: &RayHit| {
+                drawn.is_some_and(|h| {
+                    let off = (h.distance - cpu.distance).abs();
+                    if planet.grid().is_smooth() {
+                        let facing = cpu.normal.dot(dir).abs();
+                        return h.level == 0
+                            && off * facing <= voxel / 16.0 + cpu.distance * 1e-5 + frame;
+                    }
+                    h.level == 0
+                        && (h.cell == cpu.cell || tie(cpu.cell, h.cell))
+                        && off <= 2e-3 + cpu.distance * 1e-5 + frame
+                })
+            };
+            // A ray through a corner of a cell for less than the walk's
+            // positions round by (f32, about the eye) may miss it, and then
+            // meets what the CPU's ray meets past it.
+            let past = cpu.distance * (1.0 + 4.0 * f64::from(f32::EPSILON));
+            let beyond = || {
+                let from = view.eye + dir * past;
+                if planet.grid().is_smooth() || planet.grid().locate(from).0 == cpu.cell {
+                    return None;
                 }
-                h.level == 0
-                    && (h.cell == cpu.cell || tie(h.cell))
-                    && off <= 2e-3 + cpu.distance * 1e-5 + frame
-            });
+                let mut next = planet.raycast(from, dir, near)?;
+                next.distance += past;
+                Some(next)
+            };
+            let exact = meets(&cpu) || beyond().is_some_and(|next| meets(&next));
             if !exact {
                 mismatched += 1;
                 if mismatched < 8 {
