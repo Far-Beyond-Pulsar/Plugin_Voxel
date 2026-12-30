@@ -85,7 +85,9 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   (`page_width`), and finer again once it has stood for 120 frames; a view is
   not settled before then.
   Every volume is traced into them, so one that moves over it is traced again
-  where it was and is.
+  where it was and is, in each level once it has moved a quarter of that
+  level's texel: a far body that never stands still leaves the coarse pages
+  alone.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see

@@ -23,6 +23,7 @@ mod roots_over;
 mod shown;
 mod targets;
 mod tops;
+mod view_bounds;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
 use helio_light_api::sun_pages;
@@ -5795,13 +5796,7 @@ impl ChunkWorld {
         drawn_in: &FxHashSet<u16>,
         space: Option<u32>,
     ) -> Vec<u16> {
-        let rows = [
-            view_proj.row(3) + view_proj.row(0),
-            view_proj.row(3) - view_proj.row(0),
-            view_proj.row(3) + view_proj.row(1),
-            view_proj.row(3) - view_proj.row(1),
-            view_proj.row(3),
-        ];
+        let planes = helio_core::depth::frustum_planes(view_proj.to_cols_array());
         let mut out: Vec<(f64, u16)> = self
             .volumes
             .iter()
@@ -5820,10 +5815,7 @@ impl ChunkWorld {
                     return true;
                 };
                 let centre = (vol.transform.position - eye).as_vec3();
-                rows.iter().all(|p| {
-                    let n = p.truncate().length();
-                    n <= 0.0 || (p.truncate().dot(centre) + p.w) / n >= -(radius as f32) * 1.01
-                })
+                view_bounds::sees_ball(&planes, centre, radius as f32)
             })
             .map(|vol| {
                 let gap = vol.bounds.map_or(0.0, |r| {
@@ -6494,8 +6486,8 @@ impl ChunkWorld {
     }
 
     /// Traces the terrain's pages of `draw` as an orthographic view along
-    /// epoch `e`'s sun from the draw's near plane, through each volume it
-    /// sees a pass (their parameters from the ring's pass `at` on), and
+    /// epoch `e`'s sun from the draw's near plane, through each volume over
+    /// those pages a pass (their parameters from the ring's pass `at` on), and
     /// copies them into their physical pages of the terrain's atlas. The
     /// other pages of the view are another filler's: left as they are.
     #[allow(clippy::too_many_arguments)]
@@ -6617,7 +6609,10 @@ impl ChunkWorld {
             .fold([u32::MAX, u32::MAX, 0, 0], |r, &[x, y, w, h]| {
                 [r[0].min(x), r[1].min(y), r[2].max(x + w), r[3].max(y + h)]
             });
-        let order = self.traced_volumes(eye, view_proj, drawn_in, None);
+        // And only the volumes over it: each is a set of passes, and a view is
+        // much wider than the pages a frame asks of it.
+        let traced = view_bounds::narrowed(view_proj, rect, OCCLUSION_VIEW);
+        let order = self.traced_volumes(eye, traced, drawn_in, None);
         for (pass, &index) in order.iter().enumerate() {
             let vol = self.volumes[usize::from(index)].as_ref().unwrap();
             let mut params = self.draw_params(
