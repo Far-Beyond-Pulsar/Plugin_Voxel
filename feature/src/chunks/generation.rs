@@ -161,8 +161,8 @@ mod tests {
     use super::*;
 
     /// Every kernel finds the buffers it uses in its stage's layout, as it
-    /// uses them, and no stage has a buffer that none of its kernels uses
-    /// (no GPU needed).
+    /// uses them, no stage has a buffer that none of its kernels uses, and
+    /// each fits a Metal shader stage (no GPU needed).
     #[test]
     fn a_stage_has_what_its_kernels_use() {
         let program = crate::Planet::new(crate::PlanetRecipe::default())
@@ -213,6 +213,7 @@ mod tests {
             }
         }
         for (stage, used) in Stage::ALL.into_iter().zip(used) {
+            assert!(stage.bindings().len() as u32 <= helio_core::METAL_STAGE_BUFFERS);
             let idle: Vec<_> = stage
                 .bindings()
                 .iter()
