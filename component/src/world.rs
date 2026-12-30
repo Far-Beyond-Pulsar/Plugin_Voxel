@@ -295,14 +295,15 @@ pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<
     Ok(planet)
 }
 
-/// Append edits to a terrain's journal after checking that each applies
-/// to its grid: how scripts, gameplay and the editor's sculpt tool edit a
-/// terrain. The terrain's runtime applies them to its world off the game
-/// thread ([`crate::runtime`]); once that world is shown, the blocks each
-/// edit broke, placed and recoloured become the terrain's block events (on a
-/// server that has a part of the world, those of its own edits), counted from what it baked (`Planet::edit_yield`): cell by cell for a
-/// small edit, by region past `edit_yield::EXACT_CELLS` cells, so a
-/// planet-scale blast costs what a small one does.
+/// Append edits to a terrain's journal after checking that each applies to its
+/// grid: how scripts, gameplay and the editor's sculpt tool edit a terrain. The
+/// terrain's runtime applies them to its world off the game thread
+/// ([`crate::runtime`]); once that world is shown, the blocks each edit broke,
+/// placed and recoloured become the terrain's block events (on a server that
+/// has a part of the world, those of its own edits), counted from what it baked
+/// (`Planet::edit_yield`): cell by cell for a small edit, by region past
+/// `edit_yield::EXACT_CELLS` cells, so a planet-scale blast costs what a small
+/// one does.
 ///
 /// In a multiplayer game the server edits, and its players are told
 /// ([`crate::online`]): on a player's machine this is an error.
