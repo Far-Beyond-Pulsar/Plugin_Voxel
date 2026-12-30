@@ -1404,6 +1404,8 @@ pub struct Plans {
     /// scale is, and every plan [`Plan::at_rest`]).
     pub scale: f64,
     pub steady: bool,
+    /// Chunks the volumes' roots take: in the cut whatever the scale.
+    pub roots: usize,
 }
 
 /// What a volume's plan was made for: the eye and the view (in the
@@ -1558,6 +1560,7 @@ impl Worker {
                         });
                     }
                     let made_at = scale.value;
+                    let roots = scale.base as usize;
                     scale.settle(job.budget);
                     fit(&mut planning, &mut volumes, job.budget, job.frame);
                     let at_rest = volumes.iter().all(|v: &Planned| v.plan.at_rest());
@@ -1568,6 +1571,7 @@ impl Worker {
                         ms: started.elapsed().as_secs_f64() * 1e3,
                         scale: made_at,
                         steady: scale.value == made_at && at_rest,
+                        roots,
                     };
                     if outbox.send(plans).is_err() {
                         break;

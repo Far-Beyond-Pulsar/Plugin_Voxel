@@ -18,6 +18,7 @@ mod cut;
 mod drawn;
 mod kernels;
 mod region_keys;
+mod roots_over;
 mod shown;
 mod targets;
 mod tops;
@@ -1462,6 +1463,10 @@ pub struct UpdateStats {
     /// How many times `lod_pixels` the chunk budget lets cells cover
     /// (`residency::Plans::scale`; 1: everything wanted fits).
     pub scale: f64,
+    /// The chunks the volumes may hold in all, and those their roots take
+    /// whatever the scale (`residency::Plans::roots`).
+    pub chunk_budget: usize,
+    pub root_chunks: usize,
     /// [`residency::Plan::worst_px`] of the latest plan, and its footprint.
     pub worst_px: f64,
     pub worst: Option<Footprint>,
@@ -1929,6 +1934,9 @@ pub struct ChunkWorld {
     /// worker's milliseconds on them and their scale.
     planned: Option<u64>,
     plan_made: (u64, f64, f64),
+    /// The chunks its volumes' roots take, and whether that is too many.
+    root_chunks: usize,
+    roots_over: roots_over::RootsOver,
     /// Whether that scale is where the budget leaves it.
     steady: bool,
     /// Footprints whose columns are on the GPU, and this update's frame.
@@ -2862,6 +2870,8 @@ impl ChunkWorld {
             footprint_epoch: 0,
             planned: None,
             plan_made: (0, 0.0, 1.0),
+            root_chunks: 0,
+            roots_over: Default::default(),
             steady: true,
             frame_now: 0,
             fade_clock: 0,
@@ -3749,6 +3759,7 @@ impl ChunkWorld {
         self.worker = residency::Worker::spawn();
         self.planned = None;
         self.plan_made = (0, 0.0, 1.0);
+        self.root_chunks = 0;
         let volumes: Vec<u16> = self.volumes.iter().flatten().map(|v| v.index).collect();
         for index in volumes {
             let keys: Vec<NodeKey> = self
@@ -4009,6 +4020,7 @@ impl ChunkWorld {
         if let Some(plans) = self.worker.poll() {
             self.planned = Some(plans.events_seen);
             self.plan_made = (plans.frame, plans.ms, plans.scale);
+            self.root_chunks = plans.roots;
             self.steady = plans.steady;
             stats.planned = true;
             for planned in plans.volumes {
@@ -4101,9 +4113,11 @@ impl ChunkWorld {
             let most = self.detail_max as f64 * 0.9 / LEAF_DETAILS as f64;
             budget = budget.min((most / self.chunk_pages) as usize);
         }
+        let now = std::time::Instant::now();
+        (stats.chunk_budget, stats.root_chunks) = (budget, self.root_chunks);
+        self.roots_over.check(self.root_chunks, budget, now);
         // The eye in each volume's frame, its view and its motion relative
         // to it.
-        let now = std::time::Instant::now();
         let mut unseen = self.volumes.iter().flatten().any(|v| !v.events.is_empty())
             || self.planned != Some(self.worker.events_sent())
             || !self.steady;
