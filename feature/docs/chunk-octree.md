@@ -239,13 +239,17 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   whole cut and every volume alike. Each plan counts the chunks wanted by
   their error and takes the least scale whose chunks fit what the pools
   hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
-  rises at once and falls 2% a plan. Requests past the budget are not made,
+  rises at once and falls 2% a plan, or at once when the roots take fewer
+  chunks (a world just come counts every layer its roots' ground may be in
+  until they are measured). Requests past the budget are not made,
   so the pools never overflow while the scale moves.
 - **A large switch goes over some plans.** A plan refines `MAX_SWITCHES`
   (2048) nodes and coarsens as many, at most; footprints past that stay as
   they are drawn. A fast climb coarsens tens of thousands: drawn anew in one
   frame they cost its CPU 2 microseconds each. What stays open has its
   children looked at, so a large coarsening goes on from below.
+- **The roots alone can pass it.** They are drawn whatever the scale, so then
+  nothing is refined; after 20 s of it a warning says so (`RootsOver`).
 - **A footprint switches as one.** All its nodes change level together: a
   coarse cell's ground, rounded, may lie in the node above or below.
 - **Readiness.** A footprint is drawn as its children once every Mixed
@@ -375,7 +379,8 @@ Kernels, a timed pass each (`FrameTimings::stages`, `tile_stages`):
 
 Results come back a frame later without waiting (a readback ring):
 measured footprint ranges reclassify their nodes, empty chunks free their
-slot, and each chunk's occupied layers and mean top give its raster box.
+slot (`FoundEmpty` keeps the plan in use, which still wants them, from
+generating them again), and each chunk's occupied layers and mean top give its raster box.
 
 ## Edits
 
@@ -439,7 +444,10 @@ same inputs (its climate from the planet maps, [`planet-maps.md`](../../world/do
   the gradient's length (an exact integer root on both sides), block
   slopes interpolated in 32nds, one scale at whatever level draws it.
   For levels 0 to 3 a column reads the base column at its centre; coarser
-  cells span many base columns and keep the gradient over 64 base cells.
+  cells span many base columns and keep the gradient over 64 base cells (two
+  of their own where those are more), of the heights themselves: between tops
+  in whole cells one step reads as a slope of a half, and rock was strewn over
+  gentle hills far off.
   (The larger of the two differences measured diagonal slopes short:
   slope thresholds traced squares on the face's grid, the Moon's rock
   specks ending at straight edges on crater walls.)

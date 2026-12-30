@@ -11,7 +11,9 @@ use helio_pass_voxel_planet::chunks::{
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
-use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+use helio_pass_voxel_planet::layers::{
+    Layer, LayerKind, MaterialRule, MaterialStyle, TerrainLayers,
+};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
@@ -608,6 +610,59 @@ fn relief_is_bit_identical_to_cpu() {
     }
 }
 
+/// A smooth, flat world is lit by its up everywhere, over a cube face's edge
+/// too: the cells across it are the next face's (they were read as air, and
+/// the row along every edge was lit as the side of a cliff).
+#[test]
+fn a_smooth_flat_world_is_lit_flat_across_a_face_edge() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        radius_m: 1_000.0,
+        voxel_size_m: 1.0,
+        surface: Surface::Smooth,
+        terrain: TerrainLayers::flat_at(20.0).source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let cells = planet.grid().cells();
+    // Over an edge, a little beside it: rays in the plane of the edge and
+    // the centre run between the two faces.
+    for toward in [
+        DVec3::new(1.0, 1.02, 0.3),
+        DVec3::new(0.2, -1.02, 1.0),
+        DVec3::new(-1.0, 0.1, -1.02),
+    ] {
+        let eye = toward.normalize() * 1_170.0;
+        let view = View::new(eye, -eye.as_vec3(), [320, 180]);
+        let mut world = World::new(gpu, &planet);
+        let hits = world.settle(gpu, &planet, &view);
+        let normals = &world.chunks.targets().expect("drawn").normal;
+        let [nx, ny, nz] = [0, 1, 2].map(|c| read_rgba16(gpu, normals, c));
+        let view_proj = view.view_proj(&planet);
+        let (mut beside, mut leaning) = (0, Vec::new());
+        for (k, hit) in hits.iter().enumerate() {
+            let hit = hit.as_ref().expect("the ground fills the view");
+            let (x, y) = (k as u32 % view.size[0], k as u32 / view.size[0]);
+            let up = (eye + view.pixel_dir(view_proj, x, y) * f64::from(hit.distance)).normalize();
+            let last = (cells >> hit.level) - 1;
+            let edge = [hit.cell.i, hit.cell.j]
+                .iter()
+                .any(|&c| c == 0 || c == last);
+            beside += usize::from(edge);
+            if Vec3::new(nx[k], ny[k], nz[k]).as_dvec3().dot(up) < 0.99 {
+                leaning.push((hit.cell, edge));
+            }
+        }
+        assert!(beside > 100, "{beside} pixels beside the edge");
+        assert!(
+            leaning.is_empty(),
+            "{toward}: {} pixels lean, the first {:?}",
+            leaning.len(),
+            &leaning[..leaning.len().min(8)]
+        );
+    }
+}
+
 /// A smooth world's ground, a hole dug and a ball built in it are where the
 /// CPU's rays meet them.
 #[test]
@@ -1059,6 +1114,69 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
     }
 }
 
+/// A planet and its asteroids get as fine as wanted soon after they come. The
+/// roots of smooth worlds, not measured yet, can pass the chunk budget alone,
+/// which makes the cut the coarsest there is; that goes with their count, not
+/// 2% a plan.
+#[test]
+fn worlds_that_just_came_get_fine_soon() {
+    let Some(gpu) = gpu() else { return };
+    let recipe = |radius_m, height_m, scale_km, seed| {
+        let mut terrain = TerrainLayers::flat().heightfield();
+        terrain.layers = vec![Layer {
+            height_m,
+            scale_km,
+            octaves: 5,
+            persistence: 0.4,
+            ..Layer::new(LayerKind::Hills)
+        }];
+        PlanetRecipe {
+            radius_m,
+            voxel_size_m: 0.25,
+            surface: Surface::Smooth,
+            terrain: terrain.source(seed),
+            ..Default::default()
+        }
+    };
+    let planet = Planet::new(recipe(20_000.0, 44.0, 0.48, 1)).unwrap();
+    let mut world = World::with_capacity(gpu, &planet, Capacity::default());
+    for n in 0..6u32 {
+        let rock = Planet::new(recipe(1_000.0, 110.0, 0.9, 11 + u64::from(n))).unwrap();
+        world.chunks.add_volume(
+            u64::from(n) + 1,
+            &rock,
+            helio_pass_voxel_planet::volume::VolumeTransform {
+                position: DVec3::new(f64::from(n) * 4_000.0, 0.0, -60_000.0),
+                ..Default::default()
+            },
+        );
+    }
+    world.chunks.wait_for_pipelines().unwrap();
+    let eye = planet.surface_point(DVec3::new(-0.6, 0.35, -0.7), 400.0);
+    let view = View::new(eye, -eye.as_vec3(), [640, 360]);
+    let (mut coarsest, mut scale) = (1.0f64, 0.0);
+    for _ in 0..400 {
+        scale = world.frame(gpu, &planet, &view, None).scale;
+        coarsest = coarsest.max(scale);
+        if world.chunks.settled() {
+            break;
+        }
+    }
+    eprintln!(
+        "scale {coarsest:.0}, then {scale:.2} after {} frames",
+        world.frame
+    );
+    assert!(
+        coarsest > 1000.0,
+        "the roots alone pass the budget: {coarsest}"
+    );
+    assert!(
+        world.chunks.settled() && scale == 1.0,
+        "scale {scale:.2} after {} frames",
+        world.frame
+    );
+}
+
 /// Finite and infinite planes, from the ground and from above.
 #[test]
 fn plane_views_match_canonical_cpu_ray_casts() {
@@ -1079,6 +1197,49 @@ fn plane_views_match_canonical_cpu_ray_casts() {
             );
         }
     }
+}
+
+/// A plan's nodes are generated once: those found empty (a plane's estimated
+/// layers are mostly air) not again each frame until the next plan, which
+/// kept the planner reading their events for seconds.
+#[test]
+fn a_plan_is_generated_once() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 3_000.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let eye = planet.surface_point(DVec3::new(12.3, 0.0, -45.6), 1.7);
+    let view = View::new(eye, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
+    let mut world = World::new(gpu, &planet);
+    let (mut since_plan, mut emptied) = (0, 0);
+    loop {
+        let stats = world.frame(gpu, &planet, &view, None);
+        if stats.planned {
+            since_plan = 0;
+        }
+        since_plan += stats.generated_chunks;
+        emptied += stats.emptied_chunks;
+        assert!(
+            since_plan <= stats.requests,
+            "frame {}: {since_plan} chunks generated for a plan of {}",
+            world.frame,
+            stats.requests
+        );
+        if world.chunks.settled() {
+            break;
+        }
+        assert!(world.frame < 4000, "residency did not settle: {stats:?}");
+    }
+    eprintln!("settled in {} frames, {emptied} found empty", world.frame);
+    // About 4200; 5659 when those a plan still wanted were generated again
+    // each frame until the next.
+    assert!(
+        (100..4_900).contains(&emptied),
+        "{emptied} chunks found empty"
+    );
 }
 
 /// A dug sphere and a raised cube.
@@ -2626,6 +2787,91 @@ fn orbital_view_has_complete_coverage() {
     }
     assert!(ground > hits.len() / 3, "{ground} ground pixels");
     assert_eq!(wrong, 0);
+}
+
+/// Hills seen from kilometres up show the rock their rules keep for steep
+/// ground where the ground is steep, and nowhere else: a coarse cell's slope
+/// is that of its heights, not of whole cells stepping (one step across two
+/// columns read as a slope of a half, and gentle hills far off were strewn
+/// with rock).
+#[test]
+fn far_ground_is_rock_where_it_is_steep() {
+    let Some(gpu) = gpu() else { return };
+    let rule = |name: &str, min_slope, max_depth_m| MaterialRule {
+        min_slope,
+        max_depth_m,
+        ..MaterialRule::new(name)
+    };
+    // Hills this far apart (km), the voxel, the height seen from (m).
+    for (scale_km, voxel, height) in [
+        (0.48, 0.25, 2_200.0),
+        (0.48, 0.25, 8_000.0),
+        (0.48, 1.0, 12_000.0),
+        (0.12, 0.25, 2_200.0),
+        (0.12, 0.25, 4_000.0),
+        (0.12, 1.0, 8_000.0),
+    ] {
+        let mut terrain = TerrainLayers::flat().heightfield();
+        terrain.layers = vec![Layer {
+            height_m: 44.0,
+            scale_km,
+            octaves: 5,
+            persistence: 0.35,
+            ..Layer::new(LayerKind::Hills)
+        }];
+        terrain.materials = MaterialStyle::Rules;
+        terrain.rules = vec![
+            rule("Stone", 0.6, 4.0),
+            rule("Grass", 0.0, 0.9),
+            rule("Dirt", 0.0, 3.9),
+        ];
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: 20_000.0,
+            voxel_size_m: voxel,
+            terrain: terrain.source(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let up = DVec3::new(0.35, 0.62, 0.7).normalize();
+        let view = View::new(
+            up * (grid.radius() + height),
+            (up.any_orthonormal_vector() - up * 0.8)
+                .normalize()
+                .as_vec3(),
+            [640, 360],
+        );
+        let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
+        // Coarse pixels by level: all, drawn as rock, rock by the CPU at
+        // the cell's middle.
+        let mut levels = std::collections::BTreeMap::<u32, [usize; 3]>::new();
+        for h in hits.iter().flatten().filter(|h| h.level >= 4) {
+            let half = (1 << h.level) >> 1;
+            let (i, j) = ((h.cell.i << h.level) + half, (h.cell.j << h.level) + half);
+            if i >= grid.cells() || j >= grid.cells() {
+                continue;
+            }
+            let top = planet.generated_top(h.cell.face, i, j, 0);
+            let own = planet.material(Cell::new(h.cell.face, i, j, top - 1));
+            let n = levels.entry(h.level).or_default();
+            n[0] += 1;
+            n[1] += usize::from(h.material == material::STONE);
+            n[2] += usize::from(own == material::STONE);
+        }
+        let name = format!("hills {scale_km} km apart, {voxel} m cells from {height} m");
+        eprintln!("{name}: {levels:?}");
+        let [all, drawn, own] = levels
+            .values()
+            .fold([0; 3], |a, n| [a[0] + n[0], a[1] + n[1], a[2] + n[2]]);
+        assert!(all > 20_000, "{name}: {all} coarse pixels");
+        // Drawn from the middles of 16 columns, asked at one: alike in
+        // number, not pixel by pixel.
+        let slack = all / 20 + own / 10;
+        assert!(
+            drawn.abs_diff(own) <= slack,
+            "{name}: {drawn} of {all} pixels are rock, {own} by the CPU"
+        );
+    }
 }
 
 /// Terrain shades the meshes in front of it through the scene occlusion ray

@@ -111,6 +111,9 @@ fn cell_owner(slot: u32, key: vec4<i32>, c: vec3<i32>) -> vec4<i32> {
     return vec4<i32>(select(i32(beside), -1, beside == NONE), at & vec3<i32>(63));
 }
 
+// A body's grid has no edge its cells go past.
+fn past_face(key: vec4<i32>, c: vec3<i32>) -> bool { return false; }
+
 fn body_level_count(body: Body) -> u32 {
     return body.levels & ~BODY_SMOOTH;
 }
