@@ -137,7 +137,7 @@ fn a_ball_on_a_cube_corner_digs_all_three_faces() {
 #[test]
 fn a_ball_on_a_chunk_boundary_digs_both_chunks() {
     let (world, entity) = planet_scene();
-    let grid = shown(&world, entity).grid().clone();
+    let grid = *shown(&world, entity).grid();
     let (cell, _) = grid.locate(DVec3::new(0.2, 1.0, 0.3).normalize() * grid.radius());
     // The first column of the chunk, at its boundary with the one before.
     let i = f64::from(cell.i / CHUNK * CHUNK);
