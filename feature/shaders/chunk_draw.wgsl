@@ -1575,8 +1575,16 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
 // let the hits through over every mesh in front (the meadow became the turf
 // behind it with `shadow`'s zero normal: black grass) and left the depth
 // garbage (runs of eight equal texels, the sky's too).
-@fragment
-fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
+// The surface the trace hit at a pixel, its point relative to the eye, and
+// the velocity of a point that moves by itself (zero otherwise). Discards a
+// pixel with no hit of the drawn volume.
+struct Published {
+    surface: SurfaceData,
+    position: vec3<f32>,
+    velocity: vec2<f32>,
+}
+
+fn published(pixel: vec4<f32>) -> Published {
     let p = vec2<i32>(pixel.xy);
     let v = textureLoad(hit_visibility, p, 0).xy;
     let shading = textureLoad(hit_normal, p, 0);
@@ -1628,9 +1636,67 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
         let ndc = previous.xy / previous.w;
         velocity = pixel.xy - (vec2<f32>(ndc.x, -ndc.y) * 0.5 + 0.5) * vec2<f32>(size);
     }
+    return Published(surface, position, velocity);
+}
+
+@fragment
+fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
+    let hit = published(pixel);
+    let clip = params.view_proj * vec4<f32>(hit.position, 1.0);
     // Terrain tag consumed by deferred lighting (skips screen-space AO).
-    return gbuffer_depth_output(surface, GBUFFER_TAG_TRACED,
-        vec4<f32>(velocity, 0.0, select(0.0, 1.0, (params.volume.w & 2u) != 0u)), clip.z / clip.w);
+    return gbuffer_depth_output(hit.surface, GBUFFER_TAG_TRACED,
+        vec4<f32>(hit.velocity, 0.0, select(0.0, 1.0, (params.volume.w & 2u) != 0u)), clip.z / clip.w);
+}
+
+// ---- Publish through a portal chain ----
+//
+// A chain's content is traced as a view of its own world: the eye and the
+// projections are the camera's carried there by the chain's map (rigid, so
+// the depth of a point is the depth it is drawn at), and the trace starts
+// beyond the deepest opening (`params.clip_plane`). This publishes what that
+// view hit where the chain shows it, into the frame's G-buffer.
+
+@group(1) @binding(50) var<storage, read> portal_chains: array<GpuPortalChain>;
+@group(1) @binding(51) var<storage, read> portal_stages: array<GpuPortalStage>;
+@group(1) @binding(52) var portal_mask: texture_2d<u32>;
+
+struct PortalPixel {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) chain: u32,
+}
+
+@vertex
+fn portal_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) chain: u32) -> PortalPixel {
+    let p = vec2<f32>(f32((v << 1u) & 2u), f32(v & 2u));
+    return PortalPixel(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), chain);
+}
+
+@fragment
+fn publish_portal(in: PortalPixel) -> GBufferDepthOutput {
+    let chain = portal_chains[in.chain];
+    let mask = textureLoad(portal_mask, vec2<i32>(in.position.xy), 0).r;
+    if mask != chain.opening + 1u { discard; }
+    var hit = published(in.position);
+    // The hit in the content's world: each stage holds the eye in its
+    // opening's frame, so the outermost gives the eye there.
+    let outer = portal_stages[chain.first_stage];
+    let turn = mat3x3<f32>(outer.content_to_local[0].xyz, outer.content_to_local[1].xyz, outer.content_to_local[2].xyz);
+    let eye = transpose(turn) * (outer.eye.xyz - outer.content_to_local[3].xyz);
+    let p = eye + hit.position;
+    if !portal_outer_shows(chain, outer, p, mask) { discard; }
+    for (var i = 1u; i < chain.stage_count; i += 1u) {
+        if !portal_stage_shows(portal_stages[chain.first_stage + i], p) { discard; }
+    }
+    for (var i = 0u; i < chain.hole_count; i += 1u) {
+        if portal_hole_covers(portal_stages[chain.first_hole + i], p) { discard; }
+    }
+    let clip = params.view_proj * vec4<f32>(hit.position, 1.0);
+    // Drawn space: the G-buffer's normals, and the remap the lighting finds
+    // the content's point and lights by.
+    hit.surface.normal = portal_chain_rotation(chain) * hit.surface.normal;
+    let moves = (params.volume.w & 2u) != 0u || portal_chain_moved(chain);
+    return gbuffer_depth_output(hit.surface, gbuffer_remap_tag(chain.remap, GBUFFER_TAG_TRACED),
+        vec4<f32>(hit.velocity, 0.0, select(0.0, 1.0, moves)), clip.z / clip.w);
 }
 
 // The texture demand of the hits the frame shows (`ChunkWorld::record_scene_demand`,
