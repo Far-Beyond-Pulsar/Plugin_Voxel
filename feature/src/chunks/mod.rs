@@ -17,6 +17,7 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod found_empty;
+mod idle;
 mod kernels;
 mod region_keys;
 mod roots_over;
@@ -156,7 +157,8 @@ struct TileJob {
 /// used in the last `FOOTPRINT_RECENT` frames (`Volume::grow_footprints`).
 const FOOTPRINT_POOL_START: usize = 128;
 const FOOTPRINT_RECENT: u64 = 120;
-const FOOTPRINT_IDLE_SHRINK: u64 = 600;
+/// How long a pool that grew goes unused before it is its first size again.
+const FOOTPRINT_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(3);
 /// A footprint's cave primitives' bytes.
 const CAVE_SLOT_BYTES: u64 = crate::volumes::CAVE_SLOT_WORDS as u64 * 4;
 /// Material slope words a footprint (`SLOPE_STRIDE` of chunk_generate.wgsl:
@@ -382,10 +384,6 @@ impl<K: Copy + Eq + std::hash::Hash> SlotPool<K> {
         self.keys[slot as usize] = None;
         self.referenced[slot as usize] = false;
         Some(slot)
-    }
-
-    fn idle_for(&self, frame: u64, threshold: u64) -> bool {
-        frame.saturating_sub(self.last_used) >= threshold
     }
 
     /// `size` slots (no fewer than before), the new ones free.
@@ -4084,7 +4082,6 @@ impl ChunkWorld {
         {
             self.grow_leaves();
         }
-        let frame_now = self.frame_now;
         let mut changed_footprint_pool = false;
         for vol in self.volumes.iter_mut().flatten() {
             if vol.pool.pressed && vol.pool.len() < vol.pool_max {
@@ -4093,7 +4090,7 @@ impl ChunkWorld {
             } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
                 && !vol.wants_generation()
                 && vol.urgent.is_empty()
-                && vol.pool.idle_for(frame_now, FOOTPRINT_IDLE_SHRINK)
+                && vol.pool_idle.idle_for(vol.pool.last_used, grow_clock) >= FOOTPRINT_IDLE_SHRINK
             {
                 vol.shrink_footprints(&self.device);
                 changed_footprint_pool = true;
@@ -8720,15 +8717,5 @@ mod tests {
             assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
         }
         assert_eq!(super::local_clip_plane([0.0; 4], eye_frame, rot), [0.0; 4]);
-    }
-
-    #[test]
-    fn slot_pool_tracks_idle_frames_for_shrinking() {
-        let mut pool = super::SlotPool::new(4);
-        assert!(pool.idle_for(100, 100));
-        assert!(!pool.idle_for(99, 100));
-        let _ = pool.take(42u32, 150);
-        assert!(!pool.idle_for(150 + 599, 600));
-        assert!(pool.idle_for(150 + 600, 600));
     }
 }

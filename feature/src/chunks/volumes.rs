@@ -185,6 +185,7 @@ pub(super) struct Volume {
     pub features: crate::features::CompiledFeatures,
     pub has_features: bool,
     pub pool: SlotPool<Footprint>,
+    pub pool_idle: super::idle::IdleTimer,
     pub pool_measured: Vec<Option<Quarters>>,
     /// The footprints its pool holds at most, and each one's placement
     /// bytes.
@@ -1304,6 +1305,7 @@ impl ChunkWorld {
             features: features.clone(),
             has_features: !features.is_empty(),
             pool: SlotPool::new(pool_size),
+            pool_idle: super::idle::IdleTimer::new(std::time::Instant::now()),
             pool_measured: vec![None; pool_size],
             pool_max,
             placement_stride,
