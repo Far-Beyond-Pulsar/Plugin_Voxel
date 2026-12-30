@@ -17,6 +17,7 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod found_empty;
+mod generation;
 mod idle;
 mod kernels;
 mod region_keys;
@@ -1709,9 +1710,7 @@ pub struct ChunkWorld {
     capacity: Capacity,
     /// The device has 64-bit integers (generation's wide products).
     wide64: bool,
-    /// Generation's layouts, shared by every volume's pipelines.
-    gen_layout: wgpu::BindGroupLayout,
-    gen_pipeline_layout: wgpu::PipelineLayout,
+    gen_layouts: generation::Layouts,
     layouts: volumes::DrawLayouts,
     /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
     /// from when a volume of that form comes. These and the ones below are
@@ -2475,57 +2474,7 @@ impl ChunkWorld {
     pub fn with_capacity(device: &wgpu::Device, queue: &wgpu::Queue, capacity: Capacity) -> Self {
         let wide64 = device.features().contains(wgpu::Features::SHADER_INT64);
         let c = wgpu::ShaderStages::COMPUTE;
-        let gen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("chunk generation"),
-            entries: &[
-                uniform(1, c),
-                uniform(16, c),
-                uniform(18, c),
-                storage(2, true, c),
-                storage(3, false, c),
-                storage(4, false, c),
-                storage(5, true, c),
-                storage(6, false, c),
-                storage(7, true, c),
-                storage(8, true, c),
-                storage(9, false, c),
-                storage(10, false, c),
-                storage(11, false, c),
-                storage(12, false, c),
-                storage(13, false, c),
-                storage(14, false, c),
-                storage(15, false, c),
-                storage(17, false, c),
-                storage(19, false, c),
-                storage(20, false, c),
-                storage(21, true, c),
-                storage(22, true, c),
-                storage(23, true, c),
-                storage(24, false, c),
-                storage(25, false, c),
-                storage(26, false, c),
-                storage(27, false, c),
-                storage(28, false, c),
-                storage(29, false, c),
-                storage(30, false, c),
-                storage(31, false, c),
-                storage(32, false, c),
-                storage(33, false, c),
-                storage(34, false, c),
-                storage(35, false, c),
-                storage(36, true, c),
-                storage(37, false, c),
-                storage(38, false, c),
-                storage(39, false, c),
-                storage(40, true, c),
-                storage(41, true, c),
-            ],
-        });
-        let gen_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&gen_layout)],
-            immediate_size: 0,
-        });
+        let gen_layouts = generation::Layouts::new(device);
         let table_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk table"),
             entries: &[storage(0, true, c), storage(1, false, c)],
@@ -2662,8 +2611,7 @@ impl ChunkWorld {
             queue: queue.clone(),
             capacity,
             wide64,
-            gen_layout,
-            gen_pipeline_layout,
+            gen_layouts,
             layouts,
             pipelines: [const { None }; Form::COUNT],
             cross: [const { None }; Form::COUNT],
@@ -3137,59 +3085,6 @@ impl ChunkWorld {
                 self.upload_chunk_table();
             }
         }
-    }
-
-    fn gen_group(&self, vol: &volumes::Volume) -> wgpu::BindGroup {
-        self.gpu_cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk generation"),
-                layout: &self.gen_layout,
-                entries: &[
-                    entry(1, &vol.world),
-                    entry(16, &vol.terrain),
-                    entry(18, &vol.volumes),
-                    entry(40, &vol.terrain_tables),
-                    entry(41, vol.regions.buffer()),
-                    entry(2, &self.tile_jobs),
-                    entry(3, &vol.tile_data),
-                    entry(25, &self.tile_node_data),
-                    entry(26, &vol.tile_cave_data),
-                    entry(34, &vol.tile_slope_data),
-                    entry(35, &self.slope_lattice),
-                    entry(36, &vol.feature_set),
-                    entry(37, &vol.tile_placements),
-                    entry(38, &self.job_features),
-                    entry(39, &vol.feature_blocks),
-                    entry(4, &self.tile_ranges),
-                    entry(5, &self.chunk_jobs),
-                    entry(6, &self.column_masks),
-                    entry(7, &vol.brushes),
-                    entry(8, &self.refs_buffer),
-                    entry(9, &self.chunk_meta),
-                    entry(10, &self.mids),
-                    entry(11, &self.mid_leaves),
-                    entry(12, &self.leaves),
-                    entry(13, &self.leaf_alloc),
-                    entry(14, &self.column_materials),
-                    entry(15, &self.leaf_materials),
-                    entry(27, &self.leaf_normals),
-                    entry(17, &self.mid_materials),
-                    entry(19, &self.job_results),
-                    entry(20, &self.free_pages),
-                    entry(21, &self.evictions_buffer),
-                    entry(24, &self.leaf_pages),
-                    entry(22, &self.baked_refs_buffer),
-                    entry(23, &vol.brick_cache.buffer),
-                    entry(28, &self.cell_materials),
-                    entry(29, &self.detail_pages),
-                    entry(30, &self.detail_cells),
-                    entry(31, &self.detail_alloc),
-                    entry(32, &self.detail_free),
-                    entry(33, &self.slot_details),
-                ],
-            },
-        )
     }
 
     /// A generated node's chunk is resident in `slot`.
@@ -4456,7 +4351,8 @@ impl ChunkWorld {
             vol.regions.flush(&self.queue);
             vol.regions.send_asks();
         }
-        let group = self.gen_group(&vol);
+        let [footprints, columns, build] =
+            generation::Stage::ALL.map(|stage| self.gen_group(&vol, stage));
         if !tile_jobs.is_empty() {
             self.uploads.write(
                 encoder,
@@ -4555,12 +4451,13 @@ impl ChunkWorld {
                 label: Some("chunk tile nodes"),
                 timestamp_writes: stamp(Some(0), 8),
             });
-            pass.set_bind_group(0, &group, &[]);
             if !evicted.is_empty() {
+                pass.set_bind_group(0, &build, &[]);
                 pass.set_pipeline(&gen.evict);
                 pass.dispatch_workgroups((evicted.len() / EVICT_GROUP) as u32, 1, 1);
             }
             if computed_count > 0 {
+                pass.set_bind_group(0, &footprints, &[]);
                 pass.set_pipeline(&gen.tile_nodes);
                 pass.dispatch_workgroups(computed_count as u32, 1, 1);
                 pass.set_pipeline(&gen.tile_slope_nodes);
@@ -4572,7 +4469,7 @@ impl ChunkWorld {
                 label: Some("chunk tile columns"),
                 timestamp_writes: stamp(None, 9),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_columns);
                 pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
@@ -4595,7 +4492,7 @@ impl ChunkWorld {
                 label: Some("chunk tile volumes"),
                 timestamp_writes: stamp(None, 1),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if computed_count > 0 {
                 // The footprints' cave primitives, then each column's
                 // volume extent (`docs/volumes.md`).
@@ -4614,7 +4511,7 @@ impl ChunkWorld {
                 label: Some("chunk tile features"),
                 timestamp_writes: stamp(None, 10),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if block_jobs > 0 {
                 pass.set_pipeline(&gen.feature_block_quads);
                 pass.dispatch_workgroups(block_jobs, 1, 1);
@@ -4643,7 +4540,7 @@ impl ChunkWorld {
                 label: Some("chunk columns"),
                 timestamp_writes: stamp(None, 5),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &columns, &[]);
             if !chunk_jobs.is_empty() {
                 pass.set_pipeline(&gen.chunk_columns);
                 pass.dispatch_workgroups(brick_columns, chunk_jobs.len() as u32, 1);
@@ -4654,17 +4551,18 @@ impl ChunkWorld {
                 label: Some("chunk build"),
                 timestamp_writes: stamp(None, 6),
             });
-            pass.set_bind_group(0, &group, &[]);
             // Detail jobs' leaf cells first (`chunk_cells_main`).
             if let Some(cells) = gen
                 .chunk_cells
                 .as_ref()
                 .filter(|_| chunk_jobs.iter().any(|j| j.detail != u32::MAX))
             {
+                pass.set_bind_group(0, &columns, &[]);
                 pass.set_pipeline(cells);
                 pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
             }
             if !chunk_jobs.is_empty() {
+                pass.set_bind_group(0, &build, &[]);
                 pass.set_pipeline(&gen.chunk_build);
                 pass.dispatch_workgroups(chunk_jobs.len() as u32, 1, 1);
             }
