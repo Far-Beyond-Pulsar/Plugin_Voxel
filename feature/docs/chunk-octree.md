@@ -442,7 +442,10 @@ same inputs (its climate from the planet maps, [`planet-maps.md`](../../world/do
   the gradient's length (an exact integer root on both sides), block
   slopes interpolated in 32nds, one scale at whatever level draws it.
   For levels 0 to 3 a column reads the base column at its centre; coarser
-  cells span many base columns and keep the gradient over 64 base cells.
+  cells span many base columns and keep the gradient over 64 base cells (two
+  of their own where those are more), of the heights themselves: between tops
+  in whole cells one step reads as a slope of a half, and rock was strewn over
+  gentle hills far off.
   (The larger of the two differences measured diagonal slopes short:
   slope thresholds traced squares on the face's grid, the Moon's rock
   specks ending at straight edges on crater walls.)

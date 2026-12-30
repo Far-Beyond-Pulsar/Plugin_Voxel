@@ -994,27 +994,37 @@ fn chunk_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
 // The materials' slope of column (x, y) of footprint `tile`:
 // `Planet::material_slope` (one scale, level-4 relief, whatever level draws
 // it) below MATERIAL_SLOPE_LEVEL. A coarser column spans many base columns:
-// the gradient's length over 64 base cells (in the tile; eighths of a cell
-// per cell).
+// the gradient's length over 64 base cells, or two of its own where those are
+// more (in the tile and on the face; eighths of a cell per cell, rounded down
+// as `material_slope`'s). It is that of the heights: between tops in whole
+// cells one step across two columns is a slope of a half, however gentle the
+// ground.
 fn column_slope(tile: TileJob, x: u32, y: u32) -> i32 {
     if tile.level < MATERIAL_SLOPE_LEVEL {
         return material_slope(tile, tile.cx * 64 + i32(x), tile.cy * 64 + i32(y));
     }
-    let level = tile.level;
-    let n = max(32 >> level, 1);
-    let xa = min(i32(x) + n, SAMPLES - 1);
-    let xb = max(i32(x) - n, 0);
-    let ya = min(i32(y) + n, SAMPLES - 1);
-    let yb = max(i32(y) - n, 0);
-    let gx = f32(tile_top(tile.slot, xa, i32(y), level) - tile_top(tile.slot, xb, i32(y), level)) / f32(max(xa - xb, 1));
-    let gy = f32(tile_top(tile.slot, i32(x), ya, level) - tile_top(tile.slot, i32(x), yb, level)) / f32(max(ya - yb, 1));
-    return i32(round(length(vec2<f32>(gx, gy)) * 8.0));
+    let reach = max(32 >> tile.level, 1);
+    // The tile's last columns on the face: those past them hold no height.
+    let last = min(vec2<i32>(SAMPLES - 1), (world.grid.z >> tile.level) + SAMPLES - 65 - 64 * vec2<i32>(tile.cx, tile.cy));
+    let c = vec2<i32>(vec2<u32>(x, y));
+    let hi = min(c + reach, last);
+    let lo = max(c - reach, vec2<i32>(0));
+    let rise = vec2<f32>(
+        f32(tile_height(tile.slot, hi.x, c.y) - tile_height(tile.slot, lo.x, c.y)),
+        f32(tile_height(tile.slot, c.x, hi.y) - tile_height(tile.slot, c.x, lo.y)));
+    let run = vec2<f32>(max(hi - lo, vec2<i32>(1))) * f32(world.grid.y << tile.level);
+    return i32(length(rise / run) * 8.0);
+}
+
+// The height (mm) of column (x, y) of the footprint in pool slot `slot`.
+fn tile_height(slot: u32, x: i32, y: i32) -> i32 {
+    let h = tile_columns[tile_at(slot, x, y)].x;
+    return select(h, 0, h == OUTSIDE);
 }
 
 // The top (level cells) of column (x, y) of the footprint in pool slot `slot`.
 fn tile_top(slot: u32, x: i32, y: i32, level: u32) -> i32 {
-    let h = tile_columns[tile_at(slot, x, y)].x;
-    return top_cells(select(h, 0, h == OUTSIDE), level);
+    return top_cells(tile_height(slot, x, y), level);
 }
 
 // A leaf's two material bytes from its columns' materials

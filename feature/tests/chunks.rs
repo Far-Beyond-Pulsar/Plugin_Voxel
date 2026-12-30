@@ -11,7 +11,9 @@ use helio_pass_voxel_planet::chunks::{
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
 use helio_pass_voxel_planet::grid::{Shape, Surface};
-use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+use helio_pass_voxel_planet::layers::{
+    Layer, LayerKind, MaterialRule, MaterialStyle, TerrainLayers,
+};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
@@ -2669,6 +2671,91 @@ fn orbital_view_has_complete_coverage() {
     }
     assert!(ground > hits.len() / 3, "{ground} ground pixels");
     assert_eq!(wrong, 0);
+}
+
+/// Hills seen from kilometres up show the rock their rules keep for steep
+/// ground where the ground is steep, and nowhere else: a coarse cell's slope
+/// is that of its heights, not of whole cells stepping (one step across two
+/// columns read as a slope of a half, and gentle hills far off were strewn
+/// with rock).
+#[test]
+fn far_ground_is_rock_where_it_is_steep() {
+    let Some(gpu) = gpu() else { return };
+    let rule = |name: &str, min_slope, max_depth_m| MaterialRule {
+        min_slope,
+        max_depth_m,
+        ..MaterialRule::new(name)
+    };
+    // Hills this far apart (km), the voxel, the height seen from (m).
+    for (scale_km, voxel, height) in [
+        (0.48, 0.25, 2_200.0),
+        (0.48, 0.25, 8_000.0),
+        (0.48, 1.0, 12_000.0),
+        (0.12, 0.25, 2_200.0),
+        (0.12, 0.25, 4_000.0),
+        (0.12, 1.0, 8_000.0),
+    ] {
+        let mut terrain = TerrainLayers::flat().heightfield();
+        terrain.layers = vec![Layer {
+            height_m: 44.0,
+            scale_km,
+            octaves: 5,
+            persistence: 0.35,
+            ..Layer::new(LayerKind::Hills)
+        }];
+        terrain.materials = MaterialStyle::Rules;
+        terrain.rules = vec![
+            rule("Stone", 0.6, 4.0),
+            rule("Grass", 0.0, 0.9),
+            rule("Dirt", 0.0, 3.9),
+        ];
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: 20_000.0,
+            voxel_size_m: voxel,
+            terrain: terrain.source(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let up = DVec3::new(0.35, 0.62, 0.7).normalize();
+        let view = View::new(
+            up * (grid.radius() + height),
+            (up.any_orthonormal_vector() - up * 0.8)
+                .normalize()
+                .as_vec3(),
+            [640, 360],
+        );
+        let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
+        // Coarse pixels by level: all, drawn as rock, rock by the CPU at
+        // the cell's middle.
+        let mut levels = std::collections::BTreeMap::<u32, [usize; 3]>::new();
+        for h in hits.iter().flatten().filter(|h| h.level >= 4) {
+            let half = (1 << h.level) >> 1;
+            let (i, j) = ((h.cell.i << h.level) + half, (h.cell.j << h.level) + half);
+            if i >= grid.cells() || j >= grid.cells() {
+                continue;
+            }
+            let top = planet.generated_top(h.cell.face, i, j, 0);
+            let own = planet.material(Cell::new(h.cell.face, i, j, top - 1));
+            let n = levels.entry(h.level).or_default();
+            n[0] += 1;
+            n[1] += usize::from(h.material == material::STONE);
+            n[2] += usize::from(own == material::STONE);
+        }
+        let name = format!("hills {scale_km} km apart, {voxel} m cells from {height} m");
+        eprintln!("{name}: {levels:?}");
+        let [all, drawn, own] = levels
+            .values()
+            .fold([0; 3], |a, n| [a[0] + n[0], a[1] + n[1], a[2] + n[2]]);
+        assert!(all > 20_000, "{name}: {all} coarse pixels");
+        // Drawn from the middles of 16 columns, asked at one: alike in
+        // number, not pixel by pixel.
+        let slack = all / 20 + own / 10;
+        assert!(
+            drawn.abs_diff(own) <= slack,
+            "{name}: {drawn} of {all} pixels are rock, {own} by the CPU"
+        );
+    }
 }
 
 /// Terrain shades the meshes in front of it through the scene occlusion ray
