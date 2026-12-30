@@ -1486,8 +1486,12 @@ fn flat_world(wall: Option<(glam::DVec3, f64)>) -> Arc<Planet> {
 impl Editor {
     /// Renders `camera` until the terrain settles, then `frames` more (the
     /// probes' updates); `each` runs before every frame (a host's per-frame
-    /// work: publishing the TLAS).
+    /// work: publishing the TLAS). A frame stands for the time GI's budgets
+    /// are given for, whatever it takes here: they are rates
+    /// (`helio_gi_api::BUDGET_RATE`), so by a fast card's own clock `frames`
+    /// hold only a part of the probes' updates.
     fn settle_gi(&mut self, camera: &Camera, frames: usize, mut each: impl FnMut(&mut Self)) {
+        self.renderer.set_frame_delta_override(Some(1.0 / 60.0));
         let started = std::time::Instant::now();
         loop {
             each(self);
