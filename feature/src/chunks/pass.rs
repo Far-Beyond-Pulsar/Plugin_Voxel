@@ -888,6 +888,9 @@ impl RenderPass for ChunkNode {
     fn publish(&self, io: &mut PassIo<'_>) {
         self.pass.lock().publish(io);
     }
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.pass.lock().is_member(scene)
+    }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.pass.lock().prepare(ctx)
     }
