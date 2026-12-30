@@ -18,6 +18,7 @@ use helio_frame_api::lighting::indirect_occlusion;
 use helio_frame_api::rays::stream::{RegisterRayTracer, Tracer};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
+use crate::chunks::portals::{PortalPorts, VoxelPortalPass};
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
 use crate::chunks::{
     pass::{
@@ -182,6 +183,36 @@ impl Feature for VoxelFeature {
             .with_ports::<CapturePorts>()
             // After the chunk node, which makes the world it reads.
             .drawer(Phase::GBuffer, 41),
+        );
+        registrar.node(
+            NodeDescriptor::new(
+                "helio.pass.voxel_portals",
+                "Voxel: Terrain through Portals",
+                "Passes: Geometry",
+                "The voxel terrain through the frame's portal chains, traced from the chunk \
+                 node's world where each chain shows it. A member only while the frame has \
+                 portal chains; builds nothing in secondary views or without VoxelSettings.",
+                |build| {
+                    let view = helio_frame_api::view::view_of(build.env);
+                    if !view.is_primary() || build.env.setting::<VoxelSettings>().is_none() {
+                        return Ok(());
+                    }
+                    let pass = VoxelPortalPass::new(
+                        build.env.device,
+                        [
+                            build.env.frame.internal_width,
+                            build.env.frame.internal_height,
+                        ],
+                    );
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .with_param(ParamDesc::boolean("enabled", "Enabled", true))
+            .with_ports::<PortalPorts>()
+            // After the portals' aperture mask, with the other drawers'
+            // occurrences.
+            .drawer(Phase::GBuffer, helio_portal_api::OCCURRENCE_ORDER),
         );
         // The terrain's texture feedback (`helio_mats::feedback`): which mip of
         // each scene texture the terrain on screen is read at, noted from the
