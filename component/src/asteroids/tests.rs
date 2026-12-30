@@ -298,7 +298,9 @@ fn a_dug_rock_is_where_it_is_whenever_it_was_dug() {
         "its middle is another"
     );
     for _ in 0..40 {
-        [&mut early, &mut late].map(|scene| field_runs(scene, 1.0));
+        for scene in [&mut early, &mut late] {
+            field_runs(scene, 1.0);
+        }
     }
     write(&mut late, vec![half(3)]);
     let (one, other) = (of(&early, 3), of(&late, 3));
