@@ -1182,15 +1182,24 @@ fn lerp4(v: [i32; 4], w: [i32; 4]) -> i32 {
     hi.wrapping_add(lo >> 8)
 }
 
-/// The four nodes around `column` (reference level `level`), interpolated
-/// bilinearly at it.
-fn macro_at(k: &LandformConstants, grid: &Grid, column: Column, level: u32, erosion: bool) -> Node {
-    let (a, b) = (
+/// The first node of those around `column`.
+fn first_node(column: Column) -> (i32, i32) {
+    (
         column.i & !(NODE_COLUMNS - 1),
         column.j & !(NODE_COLUMNS - 1),
-    );
-    let w = node_weights(column.i - a, column.j - b);
-    let nodes: [Node; 4] = std::array::from_fn(|c| {
+    )
+}
+
+/// The four nodes around `column`, `None` where its level has none. They are
+/// the same for all columns between them, and most of what one costs.
+fn macro_nodes(k: &LandformConstants, grid: &Grid, column: Column) -> Option<[Node; 4]> {
+    let level = column.level + grid.level_offset();
+    if !has_macro(k, level) {
+        return None;
+    }
+    let erosion = k.materials[2] >= (level + RESOLVED_SHIFT) as i32;
+    let (a, b) = first_node(column);
+    Some(std::array::from_fn(|c| {
         let (i, j) = (
             a + NODE_COLUMNS * (c & 1) as i32,
             b + NODE_COLUMNS * (c >> 1) as i32,
@@ -1201,7 +1210,13 @@ fn macro_at(k: &LandformConstants, grid: &Grid, column: Column, level: u32, eros
             level,
             erosion,
         )
-    });
+    }))
+}
+
+/// `nodes`, those around `column`, interpolated bilinearly at it.
+fn macro_at(nodes: &[Node; 4], column: Column) -> Node {
+    let (a, b) = first_node(column);
+    let w = node_weights(column.i - a, column.j - b);
     let bi = |v: [i32; 4]| lerp4(v, w);
     let bi3 =
         |v: [IVec3; 4]| IVec3::new(bi(v.map(|x| x.x)), bi(v.map(|x| x.y)), bi(v.map(|x| x.z)));
@@ -1235,21 +1250,23 @@ pub fn column_parts(
     grid: &Grid,
     column: Column,
 ) -> (i32, u32) {
+    let nodes = macro_nodes(k, grid, column);
+    column_between(k, maps, plan, grid, column, nodes.as_ref())
+}
+
+/// [`column_parts`] of a column between `nodes` ([`macro_nodes`]).
+fn column_between(
+    k: &LandformConstants,
+    maps: Option<MapView>,
+    plan: &LandformPlan,
+    grid: &Grid,
+    column: Column,
+    nodes: Option<&[Node; 4]>,
+) -> (i32, u32) {
     let level = column.level + grid.level_offset();
     let p = grid.domain_point(column.face, column.i, column.j, column.level);
-    if has_macro(k, level) {
-        let erosion = k.materials[2] >= (level + RESOLVED_SHIFT) as i32;
-        parts(
-            k,
-            maps,
-            p,
-            level,
-            Some(&macro_at(k, grid, column, level, erosion)),
-            plan.ops(level),
-        )
-    } else {
-        parts(k, maps, p, level, None, plan.ops(level))
-    }
+    let node = nodes.map(|nodes| macro_at(nodes, column));
+    parts(k, maps, p, level, node.as_ref(), plan.ops(level))
 }
 
 /// One ridge octave of noise `n` and gradient `d` into layer `l`'s chain.
@@ -2083,6 +2100,26 @@ impl TerrainField for LandformField {
         )
         .0
     }
+    fn heights(&self, first: Column, wide: i32, out: &mut Vec<i32>) {
+        let mut around = None;
+        for column in first.square(wide) {
+            let at = first_node(column);
+            if around.as_ref().is_none_or(|(known, _)| *known != at) {
+                around = Some((at, macro_nodes(&self.constants, &self.grid, column)));
+            }
+            let nodes = around.as_ref().and_then(|(_, nodes)| nodes.as_ref());
+            let (height, _) = column_between(
+                &self.constants,
+                Some(self.map_view()),
+                &self.plan,
+                &self.grid,
+                column,
+                nodes,
+            );
+            out.push(height);
+        }
+    }
+
     fn on_map(&self, column: Column) -> (i32, u32) {
         let mut header = self.constants.maps;
         header[0][2] += crate::relief::MAP_FINER;
@@ -2359,6 +2396,26 @@ mod tests {
             "{lo_m} {hi_m}"
         );
         assert!(range_lo <= lo && hi <= range_hi);
+    }
+
+    /// Many heights at once are the ones they are one by one, wherever the
+    /// square lies on the nodes.
+    #[test]
+    fn a_square_of_heights_is_its_columns() {
+        let grid = Grid::new(6_371_000.0, 0.1).unwrap();
+        let field = TerrainLayers::earth().field(&grid, 7).unwrap();
+        for (i, j, level, wide) in [(4096, 8192, 0, 16), (4099, 8185, 0, 20), (77, 513, 4, 18)] {
+            let first = Column {
+                face: 2,
+                i,
+                j,
+                level,
+            };
+            let mut heights = Vec::new();
+            field.heights(first, wide, &mut heights);
+            let one_by_one: Vec<_> = first.square(wide).map(|c| field.height(c)).collect();
+            assert_eq!(heights, one_by_one);
+        }
     }
 
     /// The steep mountains of a planet of 60 km, their longest waves a few

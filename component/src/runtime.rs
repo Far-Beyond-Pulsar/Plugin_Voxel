@@ -54,8 +54,11 @@ use crate::sync::VoxelWorldSync;
 use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
 
-/// Worker threads answering a world's brick queries.
-const QUERY_THREADS: usize = 2;
+/// Worker threads answering a world's brick queries. They sleep until somebody
+/// asks; what goes fast over the ground needs a new stretch of it at once.
+fn query_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |cores| (cores.get() / 2).max(2))
+}
 /// Block events a terrain keeps for listeners that have not run yet (an
 /// editor scene never ticks its components): past it the oldest go.
 const MAX_PENDING_EVENTS: usize = 10_000;
@@ -573,7 +576,7 @@ impl TerrainWorld {
                     match self.queries.get() {
                         Some(queries) => queries.publish(world.planet.clone()),
                         None => {
-                            let queries = WorldQueries::new(world.planet.clone(), QUERY_THREADS);
+                            let queries = WorldQueries::new(world.planet.clone(), query_threads());
                             let _ = self.queries.set(Arc::new(queries));
                         }
                     }

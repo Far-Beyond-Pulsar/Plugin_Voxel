@@ -301,12 +301,31 @@ pub struct Column {
     pub level: u32,
 }
 
+impl Column {
+    /// The `wide` by `wide` columns from this one on, along `i` first.
+    pub fn square(self, wide: i32) -> impl Iterator<Item = Self> {
+        (0..wide).flat_map(move |j| {
+            (0..wide).map(move |i| Self {
+                i: self.i + i,
+                j: self.j + j,
+                ..self
+            })
+        })
+    }
+}
+
 /// Surface height and ground material of every column of one world grid.
 pub trait TerrainField: Send + Sync + 'static {
     /// Surface height ([`HEIGHT_ONE`] units above the datum) of `column`.
     /// A field may share work between neighbouring columns of a level
     /// (the two-rate field's nodes): it is a column's, not a point's.
     fn height(&self, column: Column) -> i32;
+    /// Adds [`Self::height`] of each column of [`Column::square`]: a field that
+    /// shares work between neighbours answers many at a fraction of their cost.
+    fn heights(&self, first: Column, wide: i32, out: &mut Vec<i32>) {
+        out.extend(first.square(wide).map(|column| self.height(column)));
+    }
+
     /// The height and the surface word of `column` for a map of the land, near
     /// to what the ground there is close by: a coarse column's own height may
     /// be tens of metres off, for the valleys it has no room for.

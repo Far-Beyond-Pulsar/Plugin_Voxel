@@ -1436,6 +1436,25 @@ impl Planet {
         self.heights.insert(key, h, 1 << 20);
         h
     }
+    /// Has the heights of the `n` by `n` base columns from `(i, j)` on at hand:
+    /// together they cost a fraction of one by one.
+    fn have_heights(&self, face: u8, i: i32, j: i32, n: i32) {
+        let first = crate::terrain::Column {
+            face,
+            i,
+            j,
+            level: 0,
+        };
+        let known = |c: crate::terrain::Column| self.heights.get(&(face, c.i, c.j, 0)).is_some();
+        if first.square(n).all(known) {
+            return;
+        }
+        let mut heights = Vec::with_capacity((n * n) as usize);
+        self.field.heights(first, n, &mut heights);
+        for (c, height) in first.square(n).zip(heights) {
+            self.heights.insert((face, c.i, c.j, 0), height, 1 << 20);
+        }
+    }
     /// First air layer above the column (level cells).
     pub fn column_top(&self, face: u8, i: i32, j: i32, level: u32) -> i32 {
         terrain::top_cells(&self.grid, self.column_height(face, i, j, level), level)
@@ -1628,6 +1647,7 @@ impl Planet {
     ) -> Vec<BrickCell> {
         let [i0, j0, k0] = origin;
         let cells = (n * n * n) as usize;
+        self.have_heights(face, i0, j0, n);
         let mut features = vec![None; cells];
         let with_features = with_features && !self.features.is_empty();
         if with_features {

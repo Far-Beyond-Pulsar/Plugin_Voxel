@@ -385,9 +385,10 @@ impl SolidSource for TerrainSolids {
             return;
         };
         let grid = planet.grid();
-        let half = (region.max - region.min) * 0.5;
-        let centre = region.min + half;
-        for key in helio_voxel_world::queries::region(&planet, centre, half.length()) {
+        for key in helio_voxel_world::queries::boxed(&planet, region.min, region.max) {
+            if !may_reach(grid, key, region) {
+                continue;
+            }
             let bounds = brick_bounds(grid, key);
             if bounds.meets(region) {
                 out.push((BlockId([key.face.into(), key.i, key.j, key.k]), bounds));
@@ -451,6 +452,24 @@ pub(crate) fn first_met(
         return hit;
     }
     planet.long_ray(from, way, reach, Matter::All)
+}
+
+/// Whether brick `key` may reach into `region`, told by its middle alone: false
+/// only where [`brick_bounds`] does not meet it.
+fn may_reach(grid: &Grid, key: BrickKey, region: &Region) -> bool {
+    let half = f64::from(QUERY_BRICK) * 0.5;
+    let first = key.origin().map(f64::from);
+    let middle = grid.position(key.face, first.map(|first| first + half));
+    // A planet's cells are wider the higher they are.
+    let wide = if grid.is_plane() {
+        1.0
+    } else {
+        (middle.length() / grid.radius()).max(1.0)
+    };
+    // With the cell around it, and one for how a planet bends them.
+    let reach = (half + 2.0) * grid.voxel_size() * wide * 3.0_f64.sqrt();
+    let away = middle - middle.clamp(region.min, region.max);
+    away.length_squared() <= reach * reach
 }
 
 /// A box around brick `key`'s surface, in the terrain's frame: a smooth one's

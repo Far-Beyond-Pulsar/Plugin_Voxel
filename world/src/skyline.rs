@@ -177,9 +177,9 @@ impl Planet {
             .map(|(i, j)| self.column_top_bound(face, i, j, level))
             .max()
             .unwrap_or(i32::MAX);
-        let rise = self.volumes().map_or(0, |v| v.rise_cells(level));
+        // With what hangs over the ground.
         let margin = self.field().bound_margins()[level as usize];
-        (i64::from(top) + i64::from(margin) + i64::from(rise) + i64::from(beside)) << level
+        (i64::from(top) + i64::from(margin) + i64::from(beside)) << level
     }
 
     /// A layer from which level column `(i, j)` of `face` holds no solid cell
