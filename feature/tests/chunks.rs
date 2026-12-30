@@ -1178,8 +1178,8 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
 /// 2% a plan.
 #[test]
 fn worlds_that_just_came_get_fine_soon() {
-    /// To be set from the real card's numbers.
-    const PLANS: usize = 100;
+    /// At 2% a plan the scale alone takes 550 from the coarsest.
+    const PLANS: usize = 300;
     let Some(gpu) = gpu() else { return };
     let recipe = |radius_m, height_m, scale_km, seed| {
         let mut terrain = TerrainLayers::flat().heightfield();
@@ -1218,7 +1218,7 @@ fn worlds_that_just_came_get_fine_soon() {
     // many frames one takes is the machine's speed.
     let (mut coarsest, mut scale, mut plans) = (1.0f64, 0.0, 0);
     let mut patience = Patience::new();
-    while !world.chunks.settled() && plans < PLANS {
+    while !world.chunks.settled() {
         let stats = world.frame(gpu, &planet, &view, None);
         scale = stats.scale;
         coarsest = coarsest.max(scale);
@@ -1234,7 +1234,7 @@ fn worlds_that_just_came_get_fine_soon() {
         "the roots alone pass the budget: {coarsest}"
     );
     assert!(
-        world.chunks.settled() && scale == 1.0,
+        plans <= PLANS && scale == 1.0,
         "scale {scale:.2} after {plans} plans, {} frames",
         world.frame
     );
