@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use glam::Vec3;
 use helio::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
-    RendererBuilder, RendererConfig,
+    required_experimental_features, required_experimental_features_with, required_wgpu_features,
+    required_wgpu_features_with, required_wgpu_limits, Camera, RendererBuilder, RendererConfig,
 };
 use helio_core::RenderPass;
 use helio_feature_api::{Feature, FeatureRegistrar, NodeDescriptor};
@@ -512,18 +512,10 @@ fn editor_on(
         eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: editor overlays");
         return None;
     };
-    let mut wanted = required_wgpu_features(adapter.features());
-    if !ray_queries {
-        wanted = wanted - wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wanted,
+        required_features: required_wgpu_features_with(adapter.features(), ray_queries),
         required_limits: required_wgpu_limits(adapter.limits()),
-        experimental_features: if ray_queries {
-            required_experimental_features(adapter.features())
-        } else {
-            wgpu::ExperimentalFeatures::disabled()
-        },
+        experimental_features: required_experimental_features_with(adapter.features(), ray_queries),
         ..Default::default()
     }))
     .unwrap();
@@ -1486,8 +1478,12 @@ fn flat_world(wall: Option<(glam::DVec3, f64)>) -> Arc<Planet> {
 impl Editor {
     /// Renders `camera` until the terrain settles, then `frames` more (the
     /// probes' updates); `each` runs before every frame (a host's per-frame
-    /// work: publishing the TLAS).
+    /// work: publishing the TLAS). A frame stands for the time GI's budgets
+    /// are given for, whatever it takes here: they are rates
+    /// (`helio_gi_api::BUDGET_RATE`), so by a fast card's own clock `frames`
+    /// hold only a part of the probes' updates.
     fn settle_gi(&mut self, camera: &Camera, frames: usize, mut each: impl FnMut(&mut Self)) {
+        self.renderer.set_frame_delta_override(Some(1.0 / 60.0));
         let started = std::time::Instant::now();
         loop {
             each(self);
@@ -1536,12 +1532,13 @@ impl Editor {
     }
 
     /// The frame's indirect diffuse (`INDIRECT_DIFFUSE`): a pixel's rgb
-    /// irradiance / pi and the weight it holds the pixel with.
+    /// irradiance / pi and the weight it holds the pixel with. The pixels'
+    /// fronts: the buffer's second half is their backs, unlit on open ground.
     fn indirect_diffuse(&self) -> Option<Vec<[f32; 4]>> {
         let irradiance = self.renderer.buffer_of(helio_pass_gi::GI_IRRADIANCE)?;
         let words = self.read_words(irradiance);
         Some(
-            words
+            words[..words.len() / 2]
                 .chunks(2)
                 .map(|w| {
                     [
