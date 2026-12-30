@@ -106,18 +106,26 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // ── Multiplayer ─────────────────────────────────────────────────────────
 
-    // What the server dug and built, for its players.
+    // What the servers dug and built, for each other and the players.
     p.add(ReplicatedLogRegistration {
         origin: p.origin(),
         class: "VoxelTerrainComponent",
-        news: online::terrain::news,
+        each: online::terrain::each,
+        base: online::terrain::base,
+        heads: online::terrain::heads,
+        since: online::terrain::since,
         hear: online::terrain::hear,
+        digest: online::terrain::digest,
     });
     p.add(ReplicatedLogRegistration {
         origin: p.origin(),
         class: "AsteroidFieldComponent",
-        news: online::rocks::news,
+        each: online::rocks::each,
+        base: online::rocks::base,
+        heads: online::rocks::heads,
+        since: online::rocks::since,
         hear: online::rocks::hear,
+        digest: online::rocks::digest,
     });
     // How far the wind moved its dunes.
     p.add(ReplicatedStateRegistration {
