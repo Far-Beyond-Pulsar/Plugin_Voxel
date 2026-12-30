@@ -1532,12 +1532,13 @@ impl Editor {
     }
 
     /// The frame's indirect diffuse (`INDIRECT_DIFFUSE`): a pixel's rgb
-    /// irradiance / pi and the weight it holds the pixel with.
+    /// irradiance / pi and the weight it holds the pixel with. The pixels'
+    /// fronts: the buffer's second half is their backs, unlit on open ground.
     fn indirect_diffuse(&self) -> Option<Vec<[f32; 4]>> {
         let irradiance = self.renderer.buffer_of(helio_pass_gi::GI_IRRADIANCE)?;
         let words = self.read_words(irradiance);
         Some(
-            words
+            words[..words.len() / 2]
                 .chunks(2)
                 .map(|w| {
                     [
