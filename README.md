@@ -71,14 +71,19 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 ## Digging in a multiplayer game
 
 The server digs and builds, and every player sees it, whoever joins late too: a terrain's edits and an asteroid field's
-are logs `pulsar_game::net` sends piece by piece (`component/src/online.rs`). On a player's machine `set_block`,
+are logs `pulsar_game` sends piece by piece (`component/src/online.rs`). On a player's machine `set_block`,
 `fill_sphere`, `dig_rocks` and the like return an error. To let a player dig, give their character an event that runs on
 the server and dig in it. The server takes that event only from the player whose character it is, at most 60 calls a
 second, but what is in it is theirs to say, so check it there: how far the point is from the character, how large the
 hole is, and how long ago the last one was. Block events fire on every machine; give drops on the server.
 
-Not built: guessing a player's own dig before the server answers (it shows after the way there and back), worlds in
-zones (the server says so once in its log), and rocks that physics pushed (each machine moves its own).
+In a world in zones, which several servers share, each server digs in its terrain at once and tells the others. All of
+them, and all players, put the edits in the same order, so they get the same ground, also after a server was away. A
+zone's server fires block events for the edits it made itself and not for those of the others, so a drop given there is
+given once. Dunes stand still in such a world, because each server has a wind of its own.
+
+Not built: guessing a player's own dig before the server answers (it shows after the way there and back), digging in
+asteroid fields in a world in zones, and rocks that physics pushed (each machine moves its own).
 
 ## Building and testing
 
