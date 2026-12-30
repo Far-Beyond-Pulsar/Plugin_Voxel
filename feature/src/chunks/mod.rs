@@ -17,12 +17,14 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod found_empty;
+mod idle;
 mod kernels;
 mod region_keys;
 mod roots_over;
 mod shown;
 mod targets;
 mod tops;
+mod view_bounds;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
 use helio_light_api::sun_pages;
@@ -155,7 +157,8 @@ struct TileJob {
 /// used in the last `FOOTPRINT_RECENT` frames (`Volume::grow_footprints`).
 const FOOTPRINT_POOL_START: usize = 128;
 const FOOTPRINT_RECENT: u64 = 120;
-const FOOTPRINT_IDLE_SHRINK: u64 = 600;
+/// How long a pool that grew goes unused before it is its first size again.
+const FOOTPRINT_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(3);
 /// A footprint's cave primitives' bytes.
 const CAVE_SLOT_BYTES: u64 = crate::volumes::CAVE_SLOT_WORDS as u64 * 4;
 /// Material slope words a footprint (`SLOPE_STRIDE` of chunk_generate.wgsl:
@@ -381,10 +384,6 @@ impl<K: Copy + Eq + std::hash::Hash> SlotPool<K> {
         self.keys[slot as usize] = None;
         self.referenced[slot as usize] = false;
         Some(slot)
-    }
-
-    fn idle_for(&self, frame: u64, threshold: u64) -> bool {
-        frame.saturating_sub(self.last_used) >= threshold
     }
 
     /// `size` slots (no fewer than before), the new ones free.
@@ -4083,7 +4082,6 @@ impl ChunkWorld {
         {
             self.grow_leaves();
         }
-        let frame_now = self.frame_now;
         let mut changed_footprint_pool = false;
         for vol in self.volumes.iter_mut().flatten() {
             if vol.pool.pressed && vol.pool.len() < vol.pool_max {
@@ -4092,7 +4090,7 @@ impl ChunkWorld {
             } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
                 && !vol.wants_generation()
                 && vol.urgent.is_empty()
-                && vol.pool.idle_for(frame_now, FOOTPRINT_IDLE_SHRINK)
+                && vol.pool_idle.idle_for(vol.pool.last_used, grow_clock) >= FOOTPRINT_IDLE_SHRINK
             {
                 vol.shrink_footprints(&self.device);
                 changed_footprint_pool = true;
@@ -5795,13 +5793,7 @@ impl ChunkWorld {
         drawn_in: &FxHashSet<u16>,
         space: Option<u32>,
     ) -> Vec<u16> {
-        let rows = [
-            view_proj.row(3) + view_proj.row(0),
-            view_proj.row(3) - view_proj.row(0),
-            view_proj.row(3) + view_proj.row(1),
-            view_proj.row(3) - view_proj.row(1),
-            view_proj.row(3),
-        ];
+        let planes = helio_core::depth::frustum_planes(view_proj.to_cols_array());
         let mut out: Vec<(f64, u16)> = self
             .volumes
             .iter()
@@ -5820,10 +5812,7 @@ impl ChunkWorld {
                     return true;
                 };
                 let centre = (vol.transform.position - eye).as_vec3();
-                rows.iter().all(|p| {
-                    let n = p.truncate().length();
-                    n <= 0.0 || (p.truncate().dot(centre) + p.w) / n >= -(radius as f32) * 1.01
-                })
+                view_bounds::sees_ball(&planes, centre, radius as f32)
             })
             .map(|vol| {
                 let gap = vol.bounds.map_or(0.0, |r| {
@@ -6494,8 +6483,8 @@ impl ChunkWorld {
     }
 
     /// Traces the terrain's pages of `draw` as an orthographic view along
-    /// epoch `e`'s sun from the draw's near plane, through each volume it
-    /// sees a pass (their parameters from the ring's pass `at` on), and
+    /// epoch `e`'s sun from the draw's near plane, through each volume over
+    /// those pages a pass (their parameters from the ring's pass `at` on), and
     /// copies them into their physical pages of the terrain's atlas. The
     /// other pages of the view are another filler's: left as they are.
     #[allow(clippy::too_many_arguments)]
@@ -6617,7 +6606,10 @@ impl ChunkWorld {
             .fold([u32::MAX, u32::MAX, 0, 0], |r, &[x, y, w, h]| {
                 [r[0].min(x), r[1].min(y), r[2].max(x + w), r[3].max(y + h)]
             });
-        let order = self.traced_volumes(eye, view_proj, drawn_in, None);
+        // And only the volumes over it: each is a set of passes, and a view is
+        // much wider than the pages a frame asks of it.
+        let traced = view_bounds::narrowed(view_proj, rect, OCCLUSION_VIEW);
+        let order = self.traced_volumes(eye, traced, drawn_in, None);
         for (pass, &index) in order.iter().enumerate() {
             let vol = self.volumes[usize::from(index)].as_ref().unwrap();
             let mut params = self.draw_params(
@@ -8725,15 +8717,5 @@ mod tests {
             assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
         }
         assert_eq!(super::local_clip_plane([0.0; 4], eye_frame, rot), [0.0; 4]);
-    }
-
-    #[test]
-    fn slot_pool_tracks_idle_frames_for_shrinking() {
-        let mut pool = super::SlotPool::new(4);
-        assert!(pool.idle_for(100, 100));
-        assert!(!pool.idle_for(99, 100));
-        let _ = pool.take(42u32, 150);
-        assert!(!pool.idle_for(150 + 599, 600));
-        assert!(pool.idle_for(150 + 600, 600));
     }
 }
