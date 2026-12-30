@@ -660,7 +660,7 @@ impl BodyWorld {
         &self,
         pass: &mut helio_core::RenderCmds<'_>,
         pipelines: [&wgpu::RenderPipeline; 2],
-        materials: Option<&(wgpu::BindGroup, wgpu::BindGroup)>,
+        materials: Option<&wgpu::BindGroup>,
     ) {
         for draw in &self.draws {
             let Some(group) = &self.looks[draw.look as usize].group else {
@@ -668,9 +668,8 @@ impl BodyWorld {
             };
             pass.set_pipeline(pipelines[usize::from(draw.inside)]);
             pass.set_bind_group(0, group, &[]);
-            if let Some((textures, shore)) = materials {
+            if let Some(textures) = materials {
                 pass.set_bind_group(2, textures, &[]);
-                pass.set_bind_group(3, shore, &[]);
             }
             pass.draw(0..self.storage.most_corners, draw.first..draw.end);
         }
@@ -700,11 +699,11 @@ impl Programs {
         let scene = self.scene.as_ref().filter(|_| program.textured());
         let module = self.modules[usize::from(smooth)][usize::from(scene.is_some())].clone();
         let layouts = self.layouts.clone();
-        let scene = scene.map(|s| (s.layout.clone(), s.shore_params_layout.clone(), s.capacity));
+        let scene = scene.map(|s| (s.layout.clone(), s.capacity));
         let view = self.view;
         let label = format!("voxel bodies {program:?}");
         // All that a program's pipelines are built from (`Compiling::shared`).
-        let tables = scene.as_ref().map(|(_, _, capacity)| *capacity);
+        let tables = scene.as_ref().map(|(_, capacity)| *capacity);
         let key = (program, smooth, tables, format!("{view:?}"));
         self.compiled.insert(
             (program, smooth),
@@ -714,7 +713,7 @@ impl Programs {
                         .features()
                         .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
                     let mut source = draw_source(early, smooth);
-                    if let Some((_, _, capacity)) = &scene {
+                    if let Some((_, capacity)) = &scene {
                         source = scene::scene_source(&source, *capacity);
                     }
                     helio_core::shader::module(device, "voxel bodies", source.as_str())
@@ -732,11 +731,11 @@ impl Programs {
     }
 }
 
-/// The scene materials' layouts (groups 2 and 3) and table capacity.
-type SceneLayouts = (wgpu::BindGroupLayout, wgpu::BindGroupLayout, u32);
+/// The scene materials' layout (group 2) and table capacity.
+type SceneLayouts = (wgpu::BindGroupLayout, u32);
 
 impl Program {
-    /// Whether it shows the scene materials' textures (groups 2 and 3).
+    /// Whether it shows the scene materials' textures (group 2).
     fn textured(self) -> bool {
         matches!(self, Self::Draw | Self::SurfaceFull)
     }
@@ -752,12 +751,8 @@ impl Program {
         let layout = |stream: Option<&wgpu::BindGroupLayout>| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("voxel bodies"),
-                bind_group_layouts: &[
-                    Some(&layouts.bodies),
-                    stream,
-                    scene.map(|s| &s.0),
-                    scene.map(|s| &s.1),
-                ][..if scene.is_some() { 4 } else { 2 }],
+                bind_group_layouts: &[Some(&layouts.bodies), stream, scene.map(|s| &s.0)]
+                    [..if scene.is_some() { 3 } else { 2 }],
                 immediate_size: 0,
             })
         };

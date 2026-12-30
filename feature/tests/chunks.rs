@@ -9068,8 +9068,6 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
         sampler: &sampler,
         entries: &entries,
         graph_textures: &graph_textures,
-        water_shore_fields: None,
-        water_shore_params: None,
         version: (1, 1),
     };
 
@@ -9281,8 +9279,6 @@ fn scene_demand_cost() {
             sampler: &sampler,
             entries: &entries,
             graph_textures: &graph_textures,
-            water_shore_fields: None,
-            water_shore_params: None,
             version: (1, 1),
         };
         let empty = time(&|encoder| {
