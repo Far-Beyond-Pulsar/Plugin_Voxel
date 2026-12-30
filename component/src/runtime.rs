@@ -1364,7 +1364,12 @@ mod tests {
         let expected: Vec<EditYield> = dug
             .edits
             .iter_from(0)
-            .map(|edit| replay.apply_counted(planet_brush(edit)).unwrap().1)
+            .map(|edit| {
+                replay
+                    .apply_counted(crate::world::planet_brush(edit))
+                    .unwrap()
+                    .1
+            })
             .collect();
         assert_eq!(counted, expected);
 

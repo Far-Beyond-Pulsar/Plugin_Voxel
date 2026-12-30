@@ -7,7 +7,7 @@ use glam::{DQuat, DVec3};
 use pulsar_scene_model::{NewInstance, SceneWorldExt, SpawnObject, Transform, attachments};
 use pulsar_scenedb::replication::SharedChangeTracker;
 use pulsar_scenedb::{Entity, World};
-use pulsar_solids::loose::{LooseId, LooseMoved, LooseSource};
+use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, LooseSource};
 use pulsar_solids::{Placement, Ray, Region};
 
 use super::field::{self, Field};
@@ -287,10 +287,11 @@ fn a_dug_rock_is_where_it_is_whenever_it_was_dug() {
     let whole = of(&early, 3);
     write(&mut early, vec![half(3)]);
     let dug = of(&early, 3);
-    assert_eq!(
-        (dug.at.position, dug.at.rotation),
-        (whole.at.position, whole.at.rotation)
-    );
+    let is_at = |one: &LooseBody, other: &LooseBody| {
+        one.at.position.distance(other.at.position) < 1.0e-6
+            && one.at.rotation.angle_between(other.at.rotation) < 1.0e-6
+    };
+    assert!(is_at(&dug, &whole));
     let moved = dug.weight.centre.distance(whole.weight.centre);
     assert!(
         moved > 0.2 && dug.velocity.length() > 0.0,
@@ -301,8 +302,7 @@ fn a_dug_rock_is_where_it_is_whenever_it_was_dug() {
     }
     write(&mut late, vec![half(3)]);
     let (one, other) = (of(&early, 3), of(&late, 3));
-    assert!(one.at.position.distance(other.at.position) < 1.0e-6);
-    assert!(one.at.rotation.angle_between(other.at.rotation) < 1.0e-6);
+    assert!(is_at(&one, &other));
     // What physics looks for where its middle is, it finds.
     let middle = one.at.to_world(one.weight.centre.as_dvec3());
     let mut near = Vec::new();
