@@ -269,6 +269,8 @@ pub struct Plan {
     pub held_back: bool,
     /// Footprints the plan visited.
     pub visits: usize,
+    /// The cut has the chunks of all its ground: nowhere is it still to come.
+    pub whole: bool,
     /// Drawn footprints in view whose cells project larger than wanted, as
     /// a share of them (the refinement still to come).
     pub coarse_share: f64,
@@ -830,12 +832,14 @@ impl Planner {
             coarse: 0,
             worst: None,
         };
+        let mut whole = true;
         for root in self.roots.clone() {
             self.classify(root);
             v.scale.base += self.branches[root as usize].chunks();
-            self.visit(root, &mut v);
+            whole &= !self.visit(root, &mut v);
         }
         let mut plan = Plan {
+            whole,
             waiting: v.wanted.len(),
             held_back: v.held_back,
             visits: v.visits,

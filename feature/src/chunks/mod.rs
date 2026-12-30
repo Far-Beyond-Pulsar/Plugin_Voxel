@@ -5326,10 +5326,13 @@ impl ChunkWorld {
             && self.ground_later.is_empty()
     }
 
-    /// Whether the last draw had ground of volume `id`, if only its coarsest,
-    /// or nothing is left to come of it.
+    /// Whether the last draw had all the ground of volume `id`, if only at its
+    /// coarsest.
     pub fn has_ground(&self, id: VolumeId) -> bool {
-        self.drawable && (self.drawn_set.roots(id.0).next().is_some() || self.residency_settled())
+        self.drawable
+            && self.volumes[usize::from(id.0)]
+                .as_ref()
+                .is_some_and(|v| v.plan.whole)
     }
 
     /// What keeps the world from settling ([`Self::settled`]'s terms), for

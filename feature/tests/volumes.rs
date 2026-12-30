@@ -1725,8 +1725,8 @@ fn a_volume_added_as_another_goes_takes_nothing_of_it() {
     }
 }
 
-/// A volume has ground from the frame that first shows it, not before: what
-/// lies on it waits for that (`VolumeAnswers::set_drawn`).
+/// A volume has ground once it fills the view, not before: what lies on it
+/// waits for that (`VolumeAnswers::set_drawn`).
 #[test]
 fn a_volume_has_ground_once_it_shows() {
     let Some(gpu) = gpu() else { return };
@@ -1744,15 +1744,19 @@ fn a_volume_has_ground_once_it_shows() {
     };
     let mut scene = Scene::new(gpu, &volumes);
     let ground = scene.ids[0];
-    assert!(!scene.world.has_ground(ground), "nothing was drawn yet");
-    for _ in 0..4000 {
+    let shown = |scene: &Scene| scene.world.read_hits().iter().flatten().count();
+    let mut frames = 0;
+    while !scene.world.has_ground(ground) {
         scene.frame(gpu, &camera, None);
-        let shown = scene.world.read_hits().iter().flatten().count();
-        if scene.world.has_ground(ground) {
-            assert!(shown > 1000, "only {shown} pixels show it");
-            return;
-        }
-        assert_eq!(shown, 0, "it shows, and has no ground");
+        frames += 1;
+        assert!(frames < 4000, "the volume never had ground");
     }
-    panic!("the volume never had ground");
+    let at_first = shown(&scene);
+    scene.settle(gpu, &camera);
+    let at_last = shown(&scene);
+    eprintln!("ground after {frames} frames: {at_first} of {at_last} pixels");
+    assert!(
+        at_last > 1000 && at_first * 10 > at_last * 9,
+        "{at_first} of {at_last} pixels show it"
+    );
 }
