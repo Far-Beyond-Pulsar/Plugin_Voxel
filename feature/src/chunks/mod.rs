@@ -5234,12 +5234,13 @@ impl ChunkWorld {
             .flatten()
             .map(|v| {
                 format!(
-                    "volume {}: current {} requests {} urgent {} stale {}",
+                    "volume {}: current {} requests {} urgent {} stale {} blown {}",
                     v.tag,
                     v.planned_for.is_some_and(|p| p.edits == v.edits.version),
                     v.last_requests,
                     v.urgent.len(),
                     v.stale.len(),
+                    !v.blown.is_empty(),
                 )
             })
             .collect();
@@ -5255,7 +5256,8 @@ impl ChunkWorld {
             },
         );
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            "drawable {}; {}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            self.drawable,
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
