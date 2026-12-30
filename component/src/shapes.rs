@@ -362,7 +362,9 @@ impl Blocks {
     fn listed(&self, block: BlockName) -> Option<u32> {
         let shape = block.form.placed(block.quarters, block.upside_down);
         let same = |entry: &&VoxelBlockShape| {
-            entry.holds() && entry.material.0 == block.material && entry.shape() == shape
+            entry_of(&self.entries, entry.block.0) == Some(*entry)
+                && entry.material.0 == block.material
+                && entry.shape() == shape
         };
         self.entries.iter().find(same).map(|entry| entry.block.0)
     }

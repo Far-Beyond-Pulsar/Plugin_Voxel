@@ -454,7 +454,8 @@ pub fn form_material(
 /// The shaped blocks of the world shown, whose numbers its cells have. Before
 /// there is one, those that `terrain` lists.
 fn shown_blocks(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Arc<Blocks> {
-    let shown = VoxelTerrainRuntime::of(world, entity).and_then(|runtime| runtime.shown());
+    let runtime = crate::runtime::VoxelTerrainRuntime::of(world, entity);
+    let shown = runtime.and_then(|runtime| runtime.shown());
     shown.map_or_else(
         || {
             let listed = Listed::new(&terrain.materials, &terrain.block_shapes);
