@@ -265,11 +265,12 @@ impl VoxelStroke {
                 continue;
             };
             // Its own edits: someone else's may have come in between.
-            let (keys, edits): (Vec<_>, Vec<_>) = terrain
-                .edits
-                .since_by(terrain_before.newest, voxel_component::author())
-                .into_iter()
-                .unzip();
+            let since = terrain.edits.since(terrain_before.newest);
+            let mut own: Vec<_> = since
+                .filter(|(key, _)| voxel_component::is_made_here(*key))
+                .collect();
+            own.reverse();
+            let (keys, edits): (Vec<_>, Vec<_>) = own.into_iter().unzip();
             if edits.is_empty() {
                 continue;
             }
@@ -382,17 +383,15 @@ mod tests {
             >(&world, owner)[0]
                 .0;
             let mut terrain = world.get_mut::<VoxelTerrainComponent>(entity).unwrap();
-            terrain.edits.push(
-                voxel_component::author(),
-                voxel_component::data::VoxelBrushEdit {
-                    center: [x, 0.0, 0.0],
-                    radius: 1.0,
-                    shape: VoxelBrushShape::Sphere,
-                    op: VoxelBrushOp::Remove,
-                    material: 0,
-                    height: Default::default(),
-                },
-            );
+            let edit = voxel_component::data::VoxelBrushEdit {
+                center: [x, 0.0, 0.0],
+                radius: 1.0,
+                shape: VoxelBrushShape::Sphere,
+                op: VoxelBrushOp::Remove,
+                material: 0,
+                height: Default::default(),
+            };
+            voxel_component::write_edits(&mut terrain.edits, [edit]);
             terrain.source_revision += 1;
         }
         VoxelStroke::end(&mut state);

@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::brush::VoxelBrushEdit;
 use crate::edit_file::{self, Filed};
 
-mod pieces;
+mod entries;
 
-pub use pieces::MAX_PIECE_BYTES;
+pub use entries::{Entries, MAX_ENTRIES_BYTES};
 
 /// Edits per shared chunk of a [`VoxelEditJournal`].
 const JOURNAL_CHUNK: usize = 1024;
@@ -30,6 +30,10 @@ pub struct EditKey {
 }
 
 impl EditKey {
+    /// Who made the edit; 0: not known.
+    pub fn author(self) -> u32 {
+        self.author
+    }
     fn after(last: Option<Self>, unread: usize, author: u32) -> Self {
         Self {
             order: last.map_or(unread as u32, |k| k.order.saturating_add(1)),
@@ -42,6 +46,20 @@ impl EditKey {
             order: u32::from_str_radix(order, 16).ok()?,
             author: u32::from_str_radix(author, 16).ok()?,
         })
+    }
+}
+
+impl Serialize for EditKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for EditKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("not a voxel edit's name: {text}")))
     }
 }
 
@@ -93,6 +111,15 @@ pub struct VoxelEditJournal {
     /// The edits of the other grids the terrain had (each with some, none
     /// with edits set aside of its own).
     aside: Arc<Vec<VoxelEditJournal>>,
+    /// How many edits of each author no file has, on every grid
+    /// ([`Self::counts`]). Says nothing in a journal set aside.
+    counts: Arc<BTreeMap<u32, u32>>,
+    /// The sum of the hashes of the edits on this grid that no file has and
+    /// nobody is known to have made ([`Self::brought`]).
+    unnamed: u64,
+    /// Who writes here ([`Self::write`]), on this grid. Never saved: whoever
+    /// loads the journal is somebody else.
+    writer: Option<u32>,
 }
 
 /// FNV-1a over an edit, continuing `seed`.
@@ -165,16 +192,29 @@ impl VoxelEditJournal {
     pub fn last_key(&self) -> Option<EditKey> {
         self.chunks.last()?.last().map(|e| e.key)
     }
-    /// The edits `author` made after the one named `since`, with their names.
-    pub fn since_by(&self, since: Option<EditKey>, author: u32) -> Vec<(EditKey, VoxelBrushEdit)> {
+    /// The edits after the one named `since`, with their names, the newest
+    /// first.
+    pub fn since(
+        &self,
+        since: Option<EditKey>,
+    ) -> impl Iterator<Item = (EditKey, VoxelBrushEdit)> + '_ {
         let newest = self.chunks.iter().rev().flat_map(|c| c.iter().rev());
-        let mut own: Vec<_> = newest
-            .take_while(|e| Some(e.key) > since)
-            .filter(|e| e.key.author == author)
+        newest
+            .take_while(move |e| Some(e.key) > since)
             .map(|e| (e.key, e.edit))
-            .collect();
-        own.reverse();
-        own
+    }
+    /// Whether the journal has `edit` under the name `key`.
+    pub fn has(&self, key: EditKey, edit: &VoxelBrushEdit) -> bool {
+        self.find(key).and_then(|at| self.get(at)) == Some(edit)
+    }
+    /// The edits that `before`, an earlier state of the journal, does not have,
+    /// in order, wherever they came in.
+    pub fn new_since(&self, before: &Self) -> Vec<(EditKey, VoxelBrushEdit)> {
+        let alike = self.common(before).unwrap_or(self.len);
+        let after = self.entries(alike).map(|e| (e.key, e.edit));
+        after
+            .filter(|(key, edit)| !before.has(*key, edit))
+            .collect()
     }
     /// The names of the edits from `start` on ([`Self::remove`]).
     pub fn keys_from(&self, start: usize) -> Vec<EditKey> {
@@ -193,6 +233,15 @@ impl VoxelEditJournal {
             }
         }
         None
+    }
+    /// Which edit is named `key`, also when it is not read yet.
+    pub fn place(&self, key: EditKey) -> Option<usize> {
+        // As [`Self::read`] names them.
+        let unread = key.author == 0 && (key.order as usize) < self.unread;
+        match unread {
+            true => Some(key.order as usize),
+            false => self.find(key),
+        }
     }
     /// The name of edit `index`, when it is listed.
     pub fn key(&self, index: usize) -> Option<EditKey> {
@@ -221,6 +270,7 @@ impl VoxelEditJournal {
         let chunk = Arc::make_mut(self.chunks.last_mut().expect("pushed above"));
         chunk.push(Entry { key, edit, hash });
         self.len += 1;
+        self.tally(key, &edit, true);
     }
     /// Add `author`'s edit after all others.
     pub fn push(&mut self, author: u32, edit: VoxelBrushEdit) {
@@ -241,7 +291,9 @@ impl VoxelEditJournal {
         }
         self.len -= 1;
         // The file has the edits before it, too.
-        if self.filed().is_some_and(|f| f.edits > self.len) {
+        if self.filed().is_none_or(|f| f.edits <= self.len) {
+            self.tally(entry.key, &entry.edit, false);
+        } else {
             let file = self.filed().expect("just seen").file.clone();
             let (edits, hash) = (self.len, self.hash());
             self.filed = (edits > 0).then(|| Arc::new(Filed { file, edits, hash }));
@@ -385,12 +437,14 @@ impl VoxelEditJournal {
             let done = part.is_some_and(|part| part.file(grid, filed));
             if done {
                 self.aside = aside.into();
+                self.count();
             }
             return done;
         }
         let ours = self.unread <= filed.edits && self.prefix_hash(filed.edits) == Some(filed.hash);
         if ours && self.filed() != Some(&filed) {
             self.filed = Some(Arc::new(filed));
+            self.count();
         }
         ours
     }
@@ -428,6 +482,8 @@ impl VoxelEditJournal {
             }),
         );
         let changed = !left.is_empty() || !self.is_empty();
+        // They are of all grids.
+        self.counts = Arc::clone(&left.counts);
         if !left.is_empty() {
             aside.push(left);
         }
@@ -523,7 +579,6 @@ impl<'de> Deserialize<'de> for VoxelEditJournal {
             unread,
             len: unread,
             grid: saved.grid,
-            aside: saved.aside.into(),
             ..Self::default()
         };
         match saved.edits {
@@ -538,6 +593,10 @@ impl<'de> Deserialize<'de> for VoxelEditJournal {
                     journal.put(key, edit);
                 }
             }
+        }
+        if !saved.aside.is_empty() {
+            journal.aside = saved.aside.into();
+            journal.count();
         }
         Ok(journal)
     }
@@ -712,7 +771,12 @@ mod tests {
         let xs: Vec<_> = j.iter_from(10).copied().collect();
         assert_eq!(xs[..2], [edit(100.0), edit(200.0)]);
         // The first person's stroke is undone, the other's stays.
-        let (first, _): (Vec<EditKey>, Vec<_>) = j.since_by(base.last_key(), 1).into_iter().unzip();
+        let (first, _): (Vec<EditKey>, Vec<_>) = {
+            let mut own: Vec<_> = j.since(base.last_key()).collect();
+            own.retain(|(key, _)| key.author() == 1);
+            own.reverse();
+            own.into_iter().unzip()
+        };
         assert!(j.keys_from(10).into_iter().step_by(2).eq(first.clone()));
         assert!(j.remove(&first));
         assert!(j.iter_from(10).eq(&[edit(200.0), edit(201.0), edit(202.0)]));

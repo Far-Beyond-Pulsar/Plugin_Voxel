@@ -5,9 +5,10 @@
 //! terrain, which every reader shares (block methods, the camera's ground,
 //! the renderer). The world is built on the runtime's own worker thread,
 //! never on the game or render thread: a journal that only grew extends a
-//! copy of the world shown (its new edits counted for block events), one
-//! that parts from the one shown undoes back to where they part and goes on
-//! from there, anything else (a new recipe, a loaded level) rebuilds it. A
+//! copy of the world shown, one that parts from the one shown goes on from
+//! where they part, got to by undoing or, where that takes longer, by building
+//! that much anew. Either way the edits that are new are counted for block
+//! events. Anything else (a new recipe, a loaded level) rebuilds it. A
 //! loaded level's edits are read from their file first
 //! ([`crate::edit_files`]). Until a build lands, readers see the last world built; a
 //! source that does not build keeps it, and says why.
@@ -34,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, Vec3};
-use helio_voxel_data::VoxelEditJournal;
+use helio_voxel_data::{EditKey, VoxelEditJournal};
 use helio_voxel_world::edit_yield::EditYield;
 use helio_voxel_world::fingerprint::grid_fingerprint;
 use helio_voxel_world::frame::{
@@ -88,9 +89,9 @@ struct Request {
     base: Option<Arc<BuiltWorld>>,
 }
 
-/// A build's outcome: the world and the edits it applied to its base, or
+/// A build's outcome: the world and how it came from its base, or
 /// why it has none.
-type Built = Result<(BuiltWorld, Applied), Failed>;
+type Built = Result<(BuiltWorld, Option<Applied>), Failed>;
 
 /// Why a target has no world.
 #[derive(Debug)]
@@ -113,10 +114,29 @@ impl From<String> for Failed {
 /// How long a build that may do later waits.
 const AGAIN: Duration = Duration::from_secs(1);
 
-/// The edits a build applied, in order, and the world they were applied to:
-/// what they changed is counted from it once the world is shown
-/// ([`TerrainWorld::count`]).
-type Applied = Option<(Arc<Planet>, Vec<Brush>)>;
+/// How a world came from the one shown before.
+pub(crate) struct Applied {
+    /// The world with the edits that both have at the beginning.
+    pub base: Arc<Planet>,
+    /// The edits after those, in order.
+    pub edits: Vec<AppliedEdit>,
+}
+
+pub(crate) struct AppliedEdit {
+    pub key: EditKey,
+    pub brush: Brush,
+    /// The world shown before did not have it anywhere.
+    pub new: bool,
+}
+
+/// Of which new edits block events tell ([`TerrainWorld::count`]).
+#[derive(Clone, Copy)]
+enum Counted {
+    None,
+    /// Those made here.
+    Own,
+    All,
+}
 
 struct Landed {
     target: WorldTarget,
@@ -539,9 +559,9 @@ impl TerrainWorld {
         state.rejected = Some((None, error));
     }
 
-    /// Take the builds that landed, and with `count_edits` start counting
-    /// what their edits changed. Returns whether any did.
-    fn receive(&self, count_edits: bool) -> bool {
+    /// Take the builds that landed, and start counting what those of their new
+    /// edits changed that `counted` says. Returns whether any landed.
+    fn receive(&self, counted: Counted) -> bool {
         let (landed, stopped) = {
             let results = lock(&self.results);
             let mut landed = Vec::new();
@@ -581,13 +601,15 @@ impl TerrainWorld {
                             let _ = self.queries.set(Arc::new(queries));
                         }
                     }
-                    let since = applied.as_ref();
-                    self.fallen
-                        .landed(&world, since.map(|(base, brushes)| (base, &brushes[..])));
-                    state.shown = Some(Arc::new(world));
-                    if let Some((base, brushes)) = applied.filter(|_| count_edits) {
-                        self.count(base, brushes);
+                    self.fallen.landed(&world, applied.as_ref());
+                    if let Some(applied) = applied {
+                        self.count(applied, |key| match counted {
+                            Counted::None => false,
+                            Counted::Own => world.target.edits.is_own(key),
+                            Counted::All => true,
+                        });
                     }
+                    state.shown = Some(Arc::new(world));
                 }
                 Err(failed) => {
                     state.again = failed.again.then(|| Instant::now() + AGAIN);
@@ -612,21 +634,36 @@ impl TerrainWorld {
         due
     }
 
-    /// Count what `brushes` change, applied to `base` in order, off this
-    /// thread and the builder's: a world is shown, and the next one built,
-    /// without waiting for it.
-    fn count(&self, base: Arc<Planet>, brushes: Vec<Brush>) {
+    /// Count what those of the new edits change that `counts` says, each where
+    /// it is among the others, off this thread and the builder's: a world is
+    /// shown, and the next one built, without waiting for it.
+    fn count(&self, applied: Applied, counts: impl Fn(EditKey) -> bool) {
+        let Applied { base, edits } = applied;
+        let counts = |edit: &AppliedEdit| edit.new && counts(edit.key);
+        let Some(last) = edits.iter().rposition(counts) else {
+            return;
+        };
+        let edits: Vec<(Brush, bool)> = edits[..=last]
+            .iter()
+            .map(|edit| (edit.brush, counts(edit)))
+            .collect();
         let (reply, counted) = mpsc::channel();
         lock(&self.counts).push_back(counted);
         let job = helio_tasks::JobSpec::new("Voxel edits counted").owner("voxel");
         helio_tasks::submit(job, move |_| {
             let mut planet = (*base).clone();
             // The build applied these: they apply.
-            let counted = brushes
-                .into_iter()
-                .map_while(|brush| planet.apply_counted(brush).ok())
-                .map(|(_, counted)| counted);
-            let _ = reply.send(counted.collect());
+            let mut yields = Vec::new();
+            for run in edits.chunk_by(|(_, a), (_, b)| a == b) {
+                let brushes = run.iter().map(|(brush, _)| *brush);
+                if run[0].1 {
+                    let counted = brushes.map_while(|brush| planet.apply_counted(brush).ok());
+                    yields.extend(counted.map(|(_, counted)| counted));
+                } else if planet.apply_all(&brushes.collect::<Vec<_>>()).is_err() {
+                    break;
+                }
+            }
+            let _ = reply.send(yields);
         });
     }
 
@@ -668,8 +705,14 @@ fn guarded<T>(build: impl FnOnce() -> Result<T, Failed>) -> Result<T, Failed> {
     })
 }
 
-/// The world `target` describes: `base` with its edits undone back to where
-/// the two part and the target's applied from there, or built anew.
+/// As many edits are undone whatever it costs.
+const UNDO_ANYWAY: usize = 64;
+/// Undoing an edit takes as long as building with so many (measured: 3.8 ms
+/// and 0.1 ms).
+const UNDO_COST: usize = 32;
+
+/// The world `target` describes: `base` as it was where the edits of the two
+/// part, with the target's applied from there, or one built anew.
 fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
     let started = Instant::now();
     let mut target = target.clone();
@@ -684,27 +727,44 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
         .filter(|base| base.target.source == target.source)
         .and_then(|base| {
             let alike = edits.common(&base.target.edits)?;
-            let undone = base.target.edits.len() - alike;
-            (undone <= base.planet.edits().undoable()).then_some((base, alike, undone))
+            Some((base, alike))
         });
     let (mut planet, how, applied) = match shared {
-        Some((base, alike, undone)) => {
-            let mut planet = (*base.planet).clone();
-            for _ in 0..undone {
-                planet.undo().ok_or_else(|| {
-                    "the voxel world's latest edits could not be undone".to_owned()
-                })?;
-            }
-            let brushes: Vec<Brush> = edits.iter_from(alike).map(planet_brush).collect();
+        Some((base, alike)) => {
+            let undone = base.target.edits.len() - alike;
+            let cheap = undone <= UNDO_ANYWAY || undone.saturating_mul(UNDO_COST) <= edits.len();
+            let (mut planet, how) = if cheap && undone <= base.planet.edits().undoable() {
+                let mut planet = (*base.planet).clone();
+                for _ in 0..undone {
+                    planet.undo().ok_or_else(|| {
+                        "the voxel world's latest edits could not be undone".to_owned()
+                    })?;
+                }
+                (planet, "changed")
+            } else {
+                let mut planet = Planet::new(target.source.grown())?;
+                let before: Vec<Brush> = edits.iter_from(0).take(alike).map(planet_brush).collect();
+                planet.apply_all(&before)?;
+                (planet, "rebuilt")
+            };
+            // Edits that others' came before are new only once.
+            let applied = |n: usize| {
+                let (key, edit) = (edits.key(n)?, edits.get(n)?);
+                Some(AppliedEdit {
+                    key,
+                    brush: planet_brush(edit),
+                    new: !base.target.edits.has(key, edit),
+                })
+            };
+            let applied: Vec<_> = (alike..edits.len()).filter_map(applied).collect();
+            let from = Arc::new(planet.clone());
+            let brushes: Vec<Brush> = applied.iter().map(|edit| edit.brush).collect();
             planet.apply_all(&brushes)?;
-            // What new edits change is counted; edits that others' came
-            // before were counted when they were new.
-            let new = undone == 0 && !brushes.is_empty();
-            (
-                planet,
-                "changed",
-                new.then(|| (base.planet.clone(), brushes)),
-            )
+            let applied = (!applied.is_empty()).then_some(Applied {
+                base: from,
+                edits: applied,
+            });
+            (planet, how, applied)
         }
         None => (
             journal_planet(target.source.grown(), edits)?,
@@ -857,11 +917,17 @@ impl VoxelWorlds {
             .get_or_insert_with(|| VoxelWorldSync::new(world))
             .poll(world);
         let runtimes = runtimes(world);
+        let shared_out = pulsar_class::replication::is_shared_out(world);
         let mut landed = false;
         for (entity, runtime) in &runtimes {
             let terrain = world.get::<VoxelTerrainComponent>(*entity);
-            let block_events = terrain.is_some_and(|terrain| terrain.block_events);
-            landed |= runtime.receive(block_events) | runtime.again();
+            let counted = match terrain.is_some_and(|terrain| terrain.block_events) {
+                false => Counted::None,
+                // Else every server would do what the game does for a block.
+                true if shared_out => Counted::Own,
+                true => Counted::All,
+            };
+            landed |= runtime.receive(counted) | runtime.again();
             runtime.fallen.receive();
             queue_events(world, *entity, runtime.counted());
         }
@@ -1102,10 +1168,10 @@ mod tests {
     }
 
     /// Take what lands until nothing is building ([`TerrainWorld::receive`]).
-    fn land(world: &TerrainWorld, count_edits: bool) {
+    fn land(world: &TerrainWorld, counted: Counted) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while world.building() {
-            world.receive(count_edits);
+            world.receive(counted);
             assert!(Instant::now() < deadline, "the build never landed");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1118,7 +1184,7 @@ mod tests {
         let mut target = target(3);
         target.source.recipe.terrain = TerrainLayers::desert().source(3);
         target.edits.extend(
-            crate::author(),
+            1,
             vec![VoxelBrushEdit {
                 center: [0.0, 6_371_000.0, 0.0],
                 radius: 1.0,
@@ -1159,7 +1225,7 @@ mod tests {
         });
         world.want(target(1));
         assert!(world.building());
-        land(&world, true);
+        land(&world, Counted::All);
         let error = world.error().expect("the panic is the terrain's error");
         assert!(error.contains("the ground gave way"), "{error}");
         assert!(!world.settling() && world.world().is_none());
@@ -1168,7 +1234,7 @@ mod tests {
         assert!(!world.building());
         // Another is, by the same builder.
         world.want(target(2));
-        land(&world, true);
+        land(&world, Counted::All);
         assert_eq!(world.error().as_deref(), Some("seed 2 refused"));
         assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
@@ -1184,14 +1250,14 @@ mod tests {
             })
         });
         world.want(target(1));
-        land(&world, true);
+        land(&world, Counted::All);
         let first = lock(&world.state).late_since;
         assert!(first.is_some() && world.error().is_some() && !world.has_failed());
         // The next try fails too: it is as late as before.
         lock(&world.state).rejected = None;
         world.want(target(1));
         assert!(world.building() && !world.has_failed());
-        land(&world, true);
+        land(&world, Counted::All);
         assert_eq!(lock(&world.state).late_since, first);
         let long_ago = Instant::now().checked_sub(crate::area_ready::LONGEST);
         lock(&world.state).late_since = Some(long_ago.expect("the clock runs for longer"));
@@ -1209,17 +1275,17 @@ mod tests {
             });
         world.want(target(1));
         assert!(!world.is_replacing(), "there is no ground to replace");
-        land(&world, true);
+        land(&world, Counted::All);
         world.want(target(1));
         assert!(!world.is_replacing());
         world.want(target(2));
         assert!(world.is_replacing());
-        land(&world, true);
+        land(&world, Counted::All);
         world.want(target(2));
         assert!(!world.is_replacing(), "it is there");
         world.want(target(3));
         assert!(world.is_replacing());
-        land(&world, true);
+        land(&world, Counted::All);
         assert!(!world.is_replacing(), "it does not come");
         world.want(target(4));
         assert!(world.is_replacing(), "the next one may");
@@ -1233,11 +1299,11 @@ mod tests {
         let (outbox, results) = mpsc::channel::<Landed>();
         let world = TerrainWorld::over(requests, results);
         world.want(target(1));
-        assert!(world.building() && !world.receive(true));
+        assert!(world.building() && !world.receive(Counted::All));
         assert!(world.building(), "nothing landed yet, the builder lives");
         // The builder ends without landing the build.
         drop(outbox);
-        assert!(!world.receive(true));
+        assert!(!world.receive(Counted::All));
         assert!(!world.building() && !world.settling());
         assert_eq!(world.error().as_deref(), Some(BUILDER_STOPPED));
         // Asked again with the builder's inbox gone too: the same answer.
@@ -1254,7 +1320,7 @@ mod tests {
     fn a_world_shows_before_its_edits_are_counted() {
         let world = TerrainWorld::built_by(build);
         world.want(target(1));
-        land(&world, true);
+        land(&world, Counted::All);
         let first = world.world().expect("built");
         let ground = first.surface_point(DVec3::Y, 0.0);
         let mut dug = target(1);
@@ -1272,7 +1338,7 @@ mod tests {
             }),
         );
         world.want(dug.clone());
-        land(&world, true);
+        land(&world, Counted::All);
         assert!(world.shown().is_some_and(|shown| shown.target == dug));
         let mut counted = world.counted();
         assert!(counted.is_empty() && world.settling(), "still counted");
@@ -1303,8 +1369,70 @@ mod tests {
             }],
         );
         world.want(dug.clone());
-        land(&world, false);
+        land(&world, Counted::None);
         assert!(world.shown().is_some_and(|shown| shown.target == dug));
         assert!(!world.settling());
+    }
+
+    /// Edits that others' come before are counted once, where they are; those
+    /// of others only where that is asked. Undoing is not how a long way back
+    /// is gone.
+    #[test]
+    fn own_edits_are_counted_wherever_others_come_between() {
+        let world = TerrainWorld::built_by(build);
+        let mut ours = target(1);
+        ours.edits.on_grid(7);
+        world.want(ours.clone());
+        land(&world, Counted::Own);
+        let ground = world.world().expect("built").surface_point(DVec3::Y, 0.0);
+        let dig = |x: f64| VoxelBrushEdit {
+            center: (ground + DVec3::X * x).to_array(),
+            radius: 1.6,
+            shape: VoxelBrushShape::Sphere,
+            op: VoxelBrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        };
+        let count = |target: &WorldTarget| {
+            world.want(target.clone());
+            land(&world, Counted::Own);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut counted = world.counted();
+            while world.settling() {
+                assert!(Instant::now() < deadline, "never counted");
+                std::thread::sleep(Duration::from_millis(1));
+                counted.extend(world.counted());
+            }
+            counted.len()
+        };
+        let mut theirs = ours.clone();
+        // Of two edits made at once, the one with the lower name comes first.
+        theirs.edits.write([dig(0.0), dig(4.0)], || 5);
+        ours.edits
+            .write((0..100).map(|n| dig(f64::from(n) * 4.0 + 8.0)), || 9);
+        assert_eq!(count(&ours), 100);
+        let mut pieces = Vec::new();
+        theirs
+            .edits
+            .entries_since(|_| 0, |piece| pieces.push(piece));
+        let pieces = pieces.iter().map(|piece| helio_voxel_data::Entries {
+            author: piece.author,
+            first: piece.first,
+            count: piece.count,
+            bytes: &piece.bytes[..],
+        });
+        // One of ours is new with them, and their first comes before all.
+        ours.edits.write([dig(-4.0)], || unreachable!());
+        assert_eq!(ours.edits.merge(pieces).unwrap(), 0);
+        assert_eq!(count(&ours), 1, "the one that was not counted yet");
+        let shown = world.shown().unwrap();
+        assert!(shown.target == ours);
+        let anew = journal_planet(ours.source.grown(), &ours.edits).unwrap();
+        assert_eq!(shown.planet.edits().hash(), anew.edits().hash());
+        for n in -1..102 {
+            let at = ground + DVec3::X * f64::from(n) * 4.0 - DVec3::Y;
+            let solid = |planet: &Planet| planet.solid_point(at, helio_voxel_world::Matter::All);
+            assert_eq!(solid(&shown.planet), solid(&anew), "{n}");
+        }
     }
 }

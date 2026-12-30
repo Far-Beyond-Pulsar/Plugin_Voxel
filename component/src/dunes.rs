@@ -107,6 +107,14 @@ pub fn run(ctx: &mut SystemContext<'_>) {
     let moving: Vec<(Entity, f64)> = moving
         .map(|(entity, terrain)| (entity, f64::from(terrain.dune_speed) / 60.0))
         .collect();
+    if !moving.is_empty() && pulsar_class::replication::is_shared_out(world) {
+        // Each server has a wind of its own, and the ground must be the same.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!("Dunes stand still in a world in zones");
+        });
+        return;
+    }
     for (entity, storm) in moving {
         step(world, entity, storm, ctx.delta_seconds.into());
     }
