@@ -399,7 +399,8 @@ fn fells(scene: &Scene) -> usize {
 fn a_piece_falls_whatever_comes_before_the_edit_that_took_it_out() {
     let mut there = Scene::new(block());
     let mut here = Scene::new(block());
-    (there.play(), here.play());
+    there.play();
+    here.play();
     // Both go on at once: one far off, for longer, the other at the stem.
     let far = |n: i32| cube([60.0 + f64::from(n), 0.0, 0.0], 0.5, VoxelBrushOp::Remove);
     let far = others(&here, (0..3).map(far).collect());
@@ -461,14 +462,16 @@ fn one_of_two_servers_finds_what_both_cut_loose() {
     let of = [&*a, &*b].map(|scene| scene.terrain().edits.clone());
     hear(a, &of[1]);
     hear(b, &of[0]);
-    (a.play(), b.play());
+    a.play();
+    b.play();
     let found = [fells(a), fells(b)];
     let later = usize::from(of[1].last_key() > of[0].last_key());
     assert_eq!((found[later], found[1 - later]), (1, 0));
     let of = [&*a, &*b].map(|scene| scene.terrain().edits.clone());
     hear(a, &of[1]);
     hear(b, &of[0]);
-    (a.play(), b.play());
+    a.play();
+    b.play();
     assert_eq!(a.terrain().edits, b.terrain().edits);
     assert_eq!((a.voxels().len(), a.voxels()), (1, b.voxels()));
 }
