@@ -177,7 +177,8 @@ struct Branch {
 /// How coarse a budget makes the cut: cells may cover this many times
 /// `lod_pixels` (1 or more), so that the chunks wanted fit. Every plan
 /// counts what each footprint would add by how coarse it is; the scale is
-/// the least at which the sum fits, and falls back slowly.
+/// the least at which the sum fits, and falls back slowly; at once when the
+/// roots take fewer.
 #[derive(Clone, Debug)]
 struct Scale {
     value: f64,
@@ -186,6 +187,10 @@ struct Scale {
     wanted: [u32; Self::BUCKETS],
     /// Chunks in the cut whatever the scale: the roots'.
     base: u32,
+    /// The last plan's `base`. It falls while a world comes: its roots count
+    /// every layer their ground may be in until they are measured, which
+    /// alone can pass the budget.
+    last_base: u32,
 }
 
 impl Scale {
@@ -197,6 +202,7 @@ impl Scale {
             value: 1.0,
             wanted: [0; Self::BUCKETS],
             base: 0,
+            last_base: 0,
         }
     }
 
@@ -221,8 +227,16 @@ impl Scale {
             }
         }
         let least = 2f64.powf(fits as f64 / Self::STEPS);
-        self.value = least.max(self.value * 0.98).max(1.0);
+        // What the roots' chunks made of the scale goes with them: it can be
+        // the coarsest there is, from which 2% a plan takes 550 plans.
+        let slowly = if self.base < self.last_base {
+            1.0
+        } else {
+            self.value * 0.98
+        };
+        self.value = least.max(slowly).max(1.0);
         self.wanted = [0; Self::BUCKETS];
+        self.last_base = self.base;
         self.base = 0;
     }
 }
@@ -2075,6 +2089,30 @@ mod tests {
             assert!(most <= 2 * MAX_SWITCHES + MAX_SWITCHES / 8, "{most}");
             assert!(plans > 2, "{plans} plans: nothing to spread");
         }
+    }
+
+    /// Roots that alone pass the budget (a world just come, none of them
+    /// measured) make the cut as coarse as it gets, and only while they do:
+    /// as they are measured, a part a plan, the scale is what is left wants.
+    #[test]
+    fn the_scale_falls_with_the_roots_chunks() {
+        let mut scale = Scale::new();
+        let mut settle = |base, wanted| {
+            scale.base = base;
+            scale.count(400.0, wanted);
+            scale.settle(1000);
+            scale.value
+        };
+        assert_eq!(settle(1500, 400), 65536.0);
+        assert_eq!(settle(1200, 400), 65536.0);
+        // They fit, but not with all the view wants beside them.
+        let coarse = settle(890, 400);
+        assert!(coarse > 400.0 && coarse < 450.0, "{coarse}");
+        assert_eq!(settle(600, 400), 1.0);
+        // It falls slowly from what the view made it.
+        let coarse = settle(600, 500);
+        assert!(coarse > 400.0 && coarse < 450.0, "{coarse}");
+        assert_eq!(settle(600, 0), coarse * 0.98);
     }
 
     /// The chunks never pass the budget, whatever is asked (`step` checks

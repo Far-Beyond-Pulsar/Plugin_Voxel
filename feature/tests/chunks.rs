@@ -1061,6 +1061,69 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
     }
 }
 
+/// A planet and its asteroids get as fine as wanted soon after they come. The
+/// roots of smooth worlds, not measured yet, can pass the chunk budget alone,
+/// which makes the cut the coarsest there is; that goes with their count, not
+/// 2% a plan.
+#[test]
+fn worlds_that_just_came_get_fine_soon() {
+    let Some(gpu) = gpu() else { return };
+    let recipe = |radius_m, height_m, scale_km, seed| {
+        let mut terrain = TerrainLayers::flat().heightfield();
+        terrain.layers = vec![Layer {
+            height_m,
+            scale_km,
+            octaves: 5,
+            persistence: 0.4,
+            ..Layer::new(LayerKind::Hills)
+        }];
+        PlanetRecipe {
+            radius_m,
+            voxel_size_m: 0.25,
+            surface: Surface::Smooth,
+            terrain: terrain.source(seed),
+            ..Default::default()
+        }
+    };
+    let planet = Planet::new(recipe(20_000.0, 44.0, 0.48, 1)).unwrap();
+    let mut world = World::with_capacity(gpu, &planet, Capacity::default());
+    for n in 0..6u32 {
+        let rock = Planet::new(recipe(1_000.0, 110.0, 0.9, 11 + u64::from(n))).unwrap();
+        world.chunks.add_volume(
+            u64::from(n) + 1,
+            &rock,
+            helio_pass_voxel_planet::volume::VolumeTransform {
+                position: DVec3::new(f64::from(n) * 4_000.0, 0.0, -60_000.0),
+                ..Default::default()
+            },
+        );
+    }
+    world.chunks.wait_for_pipelines().unwrap();
+    let eye = planet.surface_point(DVec3::new(-0.6, 0.35, -0.7), 400.0);
+    let view = View::new(eye, -eye.as_vec3(), [640, 360]);
+    let (mut coarsest, mut scale) = (1.0f64, 0.0);
+    for _ in 0..400 {
+        scale = world.frame(gpu, &planet, &view, None).scale;
+        coarsest = coarsest.max(scale);
+        if world.chunks.settled() {
+            break;
+        }
+    }
+    eprintln!(
+        "scale {coarsest:.0}, then {scale:.2} after {} frames",
+        world.frame
+    );
+    assert!(
+        coarsest > 1000.0,
+        "the roots alone pass the budget: {coarsest}"
+    );
+    assert!(
+        world.chunks.settled() && scale == 1.0,
+        "scale {scale:.2} after {} frames",
+        world.frame
+    );
+}
+
 /// Finite and infinite planes, from the ground and from above.
 #[test]
 fn plane_views_match_canonical_cpu_ray_casts() {

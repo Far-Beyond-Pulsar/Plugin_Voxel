@@ -239,7 +239,9 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   whole cut and every volume alike. Each plan counts the chunks wanted by
   their error and takes the least scale whose chunks fit what the pools
   hold ([`Capacity::of_memory`](../src/chunks/mod.rs), one setting); it
-  rises at once and falls 2% a plan. Requests past the budget are not made,
+  rises at once and falls 2% a plan, or at once when the roots take fewer
+  chunks (a world just come counts every layer its roots' ground may be in
+  until they are measured). Requests past the budget are not made,
   so the pools never overflow while the scale moves.
 - **A large switch goes over some plans.** A plan refines `MAX_SWITCHES`
   (2048) nodes and coarsens as many, at most; footprints past that stay as
