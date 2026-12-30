@@ -1760,3 +1760,45 @@ fn a_volume_has_ground_once_it_shows() {
         "{at_first} of {at_last} pixels show it"
     );
 }
+
+/// So has a small planet, whose heights are a guess at first by which every
+/// tile is as near as any other.
+#[test]
+fn a_small_planet_has_the_ground_in_view() {
+    let Some(gpu) = gpu() else { return };
+    let recipe = PlanetRecipe {
+        radius_m: 1000.0,
+        ..PlanetRecipe::default()
+    };
+    let planet = Arc::new(Planet::new(recipe).unwrap());
+    let eye = planet.surface_point(DVec3::new(0.3, 0.8, 0.5).normalize(), 200.0);
+    let down = -eye.normalize();
+    let volumes = Volumes::new(vec![VoxelVolume::new(1, planet, VolumeTransform::IDENTITY)]);
+    let camera = Camera {
+        eye,
+        forward: down.as_vec3(),
+        up: down.any_orthonormal_vector().as_vec3(),
+        size: [128, 80],
+    };
+    let mut scene = Scene::new(gpu, &volumes);
+    let distances = |scene: &Scene| -> Vec<Option<f64>> {
+        let hits = scene.world.read_hits();
+        hits.iter()
+            .map(|h| h.as_ref().map(|h| h.distance))
+            .collect()
+    };
+    while !scene.world.has_ground(scene.ids[0]) {
+        scene.frame(gpu, &camera, None);
+        assert!(scene.frame < 4000, "the volume never had ground");
+    }
+    let at_first = distances(&scene);
+    scene.settle(gpu, &camera);
+    let at_last = distances(&scene);
+    let same = |(a, b): &(&Option<f64>, &Option<f64>)| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() < 0.05 * b,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let right = at_first.iter().zip(&at_last).filter(same).count();
+    let all = at_last.len();
+    assert!(right * 100 > all * 97, "{right} of {all} pixels are right");
+}
