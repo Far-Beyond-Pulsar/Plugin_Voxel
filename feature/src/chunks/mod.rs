@@ -4958,7 +4958,8 @@ impl ChunkWorld {
                         buffer: &slot.buffer,
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 256 * n as u64 + at,
-                            bytes_per_row: None,
+                            // Metal copies nothing without one.
+                            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
                             rows_per_image: None,
                         },
                     },

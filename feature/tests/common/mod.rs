@@ -23,7 +23,7 @@ pub fn gpu() -> Option<&'static Gpu> {
             required_features: adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::SHADER_INT64),
             // Every layout also fits a Mac's shader stages.
-            required_limits: helio::with_metal_stage_buffers(helio::required_wgpu_limits(
+            required_limits: helio::with_metal_stage_limits(helio::required_wgpu_limits(
                 adapter.limits(),
             )),
             ..Default::default()
