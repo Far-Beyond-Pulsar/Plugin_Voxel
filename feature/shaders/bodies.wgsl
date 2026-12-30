@@ -423,7 +423,7 @@ fn body_pixel(in: BodyVertex, start: vec3<f32>, dir: vec3<f32>) -> GBufferDepthO
     let before = body.prev_place.xyz + turned(body.prev_turn, at * body.prev_place.w);
     let prev_clip = cameras[0].prev_view_proj * vec4<f32>(before, 1.0);
     let depth = clip.z / clip.w;
-    let motion = gbuffer_motion(cameras[0].proj, cameras[0].view, in.clip.xy, depth, position, prev_clip, body_look.screen, 1u);
+    let motion = gbuffer_motion(cameras[0].proj, in.clip.xy, depth, prev_clip, body_look.screen, 1u);
     return gbuffer_depth_output(shown.surface, GBUFFER_TAG_TRACED, motion, depth);
 }
 

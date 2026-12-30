@@ -1573,6 +1573,16 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     return voxel_surface_data(albedo, to_world(normal), roughness, metallic, emissive, transmitted, detail.ao * look.occlusion);
 }
 
+// The view depth of `clip`, a clip position by this frame's or the last one's
+// projection of the volume's points, up to a constant: an orthographic view's
+// clip w is 1, and its z falls by the length of the projection's third row a
+// metre.
+fn clip_depth(clip: vec4<f32>) -> f32 {
+    if all(params.ortho.xyz == vec3<f32>(0.0)) { return clip.w; }
+    let m = params.view_proj;
+    return -clip.z / length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+}
+
 // `GBufferDepthOutput`: the frame's G-buffer targets and the depth
 // (`//!use gbuffer_output`).
 
@@ -1627,21 +1637,18 @@ fn publish(@builtin(position) pixel: vec4<f32>) -> GBufferDepthOutput {
         surface.albedo = vec4<f32>(debug_albedo, 1.0);
         surface.subsurface_color = select(surface.subsurface_color, debug_albedo * share, (surface.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
     }
-    // A still volume: w 0 (helio-pass-tsr MOTION_VECTORS) leaves its
-    // motion, the camera's, to TSR, which derives it from depth at full
+    // A still volume leaves its motion, the camera's, to the readers, which
+    // derive it from depth at full
     // precision. These eye-relative matrices are f32 products that cancel
     // the camera's position: near points move by up to 0.05 px of rounding.
-    // A volume that moved moves by itself (w 1): the last frame's projection
+    // A volume that moved moves by itself: the last frame's projection
     // takes its points from where its transform had them.
     let previous = params.prev_view_proj * vec4<f32>(position, 1.0);
-    var velocity = vec2<f32>(0.0);
-    if previous.w > 0.0 {
-        let ndc = previous.xy / previous.w;
-        velocity = pixel.xy - (vec2<f32>(ndc.x, -ndc.y) * 0.5 + 0.5) * vec2<f32>(size);
-    }
+    let motion = gbuffer_motion_from(pixel.xy, clip_depth(clip), previous, clip_depth(previous), vec2<f32>(size),
+        (params.volume.w >> 1u) & 1u);
     // Terrain tag consumed by deferred lighting (skips screen-space AO).
     return gbuffer_depth_output(surface, GBUFFER_TAG_TRACED,
-        vec4<f32>(velocity, 0.0, select(0.0, 1.0, (params.volume.w & 2u) != 0u)), clip.z / clip.w);
+        motion, clip.z / clip.w);
 }
 
 // The texture demand of the hits the frame shows (`ChunkWorld::record_scene_demand`,
