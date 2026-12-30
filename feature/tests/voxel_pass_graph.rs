@@ -2354,3 +2354,291 @@ fn earth_scale_zero_width_origin_rays_leave_cleanly() {
         "ORIGIN_SURFACE zero-width Occlusion rays self-occluded on departure"
     );
 }
+
+// ---- Terrain through portals and in secondary views ----
+
+/// A camera looking over flat ground, `pitch` above the horizon.
+fn pitched(eye: glam::DVec3, up: glam::DVec3, pitch: f32) -> (Camera, Vec3, Vec3) {
+    let (up, side) = (up.as_vec3(), up.any_orthonormal_vector().as_vec3());
+    let forward = side * pitch.cos() + up * pitch.sin();
+    let camera_up = up * pitch.cos() - side * pitch.sin();
+    let camera = Camera::perspective_look_to(
+        eye,
+        forward,
+        camera_up,
+        std::f32::consts::FRAC_PI_4,
+        16.0 / 9.0,
+        0.05,
+        10_000.0,
+    );
+    (camera, forward, camera_up)
+}
+
+/// The mean colour of the pixels of the middle of a 320x180 picture, within
+/// the opening of [`terrain_is_drawn_through_a_portal`].
+fn middle(pixels: &[[u8; 4]]) -> [f64; 3] {
+    let inside: Vec<[u8; 4]> = (75..105)
+        .flat_map(|y| (130..190).map(move |x| pixels[y * 320 + x]))
+        .collect();
+    mean_rgb(&inside)
+}
+
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f64::max)
+}
+
+/// A portal set against the sky shows the ground its partner looks at: the
+/// opening's pixels are what a camera sees looking there directly, and the
+/// sky stays around it.
+#[test]
+fn terrain_is_drawn_through_a_portal() {
+    use helio_portal_api::{PortalChainSet, PortalOpening, PortalRoute, PORTAL_CHAIN_SET};
+    let _gpu = gpu_serial();
+    let features = voxel_features().with(helio_pass_portal_instances::PortalFeature);
+    let Some(mut editor) = editor_on(320, 180, features, None, &[], false) else {
+        return;
+    };
+    editor.renderer.set_editor_mode(false);
+    let open = flat_world(None);
+    let ground = open.surface_point(glam::DVec3::Y, 0.0);
+    let up = open.grid().up(ground);
+    let eye = ground + up * 4.0;
+    let sun = up.as_vec3();
+    editor.set_sky(sun, None);
+    editor.show(Some(PlanetFrame::single(open, sun)));
+
+    let (down, down_forward, _) = pitched(eye, up, -0.9);
+    let (sky, sky_forward, sky_up) = pitched(eye, up, 0.9);
+    editor.settle_gi(&down, 60, |_| {});
+    let direct = middle(&editor.rgba());
+    editor.settle_gi(&sky, 60, |_| {});
+    let without = editor.rgba();
+    assert!(
+        apart(middle(&without), direct) > 20.0,
+        "the sky and the ground look alike: {:?} {direct:?}",
+        middle(&without)
+    );
+
+    // An opening 3 m ahead, showing the view pitched down about the eye.
+    let eye_in_frame = eye - editor.renderer.world_origin();
+    let ahead = sky_forward.as_dvec3();
+    let right = sky_up.as_dvec3().cross(ahead);
+    let transform = glam::DMat4::from_cols(
+        right.extend(0.0),
+        sky_up.as_dvec3().extend(0.0),
+        ahead.extend(0.0),
+        (eye_in_frame + ahead * 3.0).extend(1.0),
+    );
+    let turn = glam::DQuat::from_rotation_arc(down_forward.as_dvec3(), ahead);
+    let content_to_drawn = glam::DMat4::from_translation(eye_in_frame)
+        * glam::DMat4::from_quat(turn)
+        * glam::DMat4::from_translation(-eye_in_frame);
+    let chains = Arc::new(PortalChainSet {
+        openings: vec![PortalOpening {
+            transform,
+            half_extent: glam::Vec2::new(0.8, 0.45),
+            content_to_drawn,
+            source_space: 0,
+            destination_space: 0,
+        }],
+        chains: vec![PortalRoute {
+            key: 1,
+            openings: vec![0],
+        }],
+    });
+    editor.renderer.set_scene_payload(&PORTAL_CHAIN_SET, chains);
+    let validation = editor
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
+    for _ in 0..90 {
+        editor.render(&sky);
+    }
+    let error = pollster::block_on(validation.pop());
+    assert!(error.is_none(), "{error:?}");
+    let with = editor.rgba();
+    let shown = middle(&with);
+    eprintln!(
+        "PORTAL direct {direct:?} through {shown:?} sky {:?}",
+        middle(&without)
+    );
+    assert!(
+        apart(shown, direct) < 12.0,
+        "through the portal {shown:?}, directly {direct:?}"
+    );
+    // A corner stays sky.
+    assert_eq!(with[10 * 320 + 10], without[10 * 320 + 10]);
+}
+
+/// Renders one capture view of the frame's own camera into targets of its
+/// own, and copies its depth out.
+struct CaptureProbe {
+    target: Option<(wgpu::Texture, wgpu::TextureView)>,
+    depth: Option<(wgpu::Texture, wgpu::TextureView)>,
+    out: Arc<Mutex<Option<wgpu::Buffer>>>,
+}
+
+const PROBE_SIZE: u32 = 128;
+
+impl helio_core::RenderPass for CaptureProbe {
+    fn name(&self) -> &'static str {
+        "CaptureProbe"
+    }
+    fn renders_views(&self) -> bool {
+        true
+    }
+    fn render_views(&mut self, views: &mut helio_core::ViewContext<'_>) -> helio_core::Result<()> {
+        if !views.can_render() {
+            return Ok(());
+        }
+        let make = |format, usage| {
+            let texture = views.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("capture probe"),
+                size: wgpu::Extent3d {
+                    width: PROBE_SIZE,
+                    height: PROBE_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&Default::default());
+            (texture, view)
+        };
+        let target = self.target.get_or_insert_with(|| {
+            make(
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+        });
+        let depth = self.depth.get_or_insert_with(|| {
+            make(
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+            )
+        });
+        let camera = *views.camera_data;
+        let rendered = views.render_view(&helio_core::ViewRequest {
+            key: 0,
+            mirrored: false,
+            camera,
+            width: PROBE_SIZE,
+            height: PROBE_SIZE,
+            target: &target.1,
+            depth: &depth.1,
+            depth_texture: &depth.0,
+            seeds: &[(helio_frame_api::color::SCENE_COLOR, &target.0, &target.1)],
+        })?;
+        if rendered {
+            let buffer = views.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("capture probe depth"),
+                size: u64::from(PROBE_SIZE * PROBE_SIZE * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            views.encoder().copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &depth.0,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(PROBE_SIZE * 4),
+                        rows_per_image: None,
+                    },
+                },
+                depth.0.size(),
+            );
+            *self.out.lock().unwrap() = Some(buffer);
+        }
+        Ok(())
+    }
+    fn execute(&mut self, _ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        Ok(())
+    }
+}
+
+struct CaptureProbeFeature(Arc<Mutex<Option<wgpu::Buffer>>>);
+
+impl Feature for CaptureProbeFeature {
+    fn id(&self) -> &'static str {
+        "test.capture_probe"
+    }
+
+    fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+        let out = self.0.clone();
+        registrar.node(
+            NodeDescriptor::new(
+                "test.capture_probe",
+                "Capture probe",
+                "Test",
+                "Renders one capture view in the primary view.",
+                move |build| {
+                    if helio_frame_api::view::view_of(build.env).is_primary() {
+                        build.graph.add_pass(Box::new(CaptureProbe {
+                            target: None,
+                            depth: None,
+                            out: out.clone(),
+                        }));
+                    }
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::LightingInputs, 40),
+        );
+    }
+}
+
+/// A secondary view (a water's reflection, a camera capture) draws the
+/// terrain: its depth holds the ground where the camera looks down at it,
+/// and nothing without volumes.
+#[test]
+fn a_capture_view_draws_the_terrain() {
+    let _gpu = gpu_serial();
+    let out = Arc::new(Mutex::new(None));
+    let features = voxel_features().with(CaptureProbeFeature(out.clone()));
+    let Some(mut editor) = editor_on(320, 180, features, None, &[], false) else {
+        return;
+    };
+    editor.renderer.set_editor_mode(false);
+    let open = flat_world(None);
+    let ground = open.surface_point(glam::DVec3::Y, 0.0);
+    let up = open.grid().up(ground);
+    let sun = up.as_vec3();
+    editor.set_sky(sun, None);
+    editor.show(Some(PlanetFrame::single(open, sun)));
+    let (camera, _, _) = pitched(ground + up * 1.7, up, -0.9);
+    editor.settle_gi(&camera, 4, |_| {});
+    let covered = |editor: &Editor| {
+        let buffer = out.lock().unwrap().take().expect("a capture rendered");
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        editor
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = buffer.slice(..).get_mapped_range().unwrap();
+        let ground = bytemuck::cast_slice::<u8, f32>(&data)
+            .iter()
+            .filter(|&&d| d > 0.0)
+            .count();
+        ground as f64 / f64::from(PROBE_SIZE * PROBE_SIZE)
+    };
+    let drawn = covered(&editor);
+    assert!(drawn > 0.9, "the capture holds ground at {drawn} of it");
+    editor.show(None);
+    editor.render(&camera);
+    editor.render(&camera);
+    assert_eq!(covered(&editor), 0.0);
+}
