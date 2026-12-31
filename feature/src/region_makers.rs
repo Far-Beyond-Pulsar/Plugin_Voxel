@@ -18,8 +18,9 @@
 //! usual priority, and takes over what one that stands back has held for
 //! [`LATE`] frames.
 use crate::terrain::Regions;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Frames a region stays wanted without being asked for again: who waits for
@@ -53,6 +54,8 @@ struct Queue {
     /// Begun: the frame it was.
     begun: FxHashMap<[u32; 2], u64>,
     making: FxHashMap<[u32; 2], Holder>,
+    /// Those whose making panicked: not made again.
+    lost: FxHashSet<[u32; 2]>,
     made: Made,
 }
 
@@ -80,6 +83,7 @@ impl Queue {
             asks: VecDeque::new(),
             begun: FxHashMap::default(),
             making: FxHashMap::default(),
+            lost: FxHashSet::default(),
             made: Vec::new(),
         }
     }
@@ -103,6 +107,7 @@ impl Queue {
         while let Some(ask) = self.asks.back_mut() {
             // (One begun since that frame, for a later one or for its own.)
             let key = ask.keys.find(|k| match self.making.get(k) {
+                _ if self.lost.contains(k) => false,
                 None => self.begun.get(k).is_none_or(|&b| b < ask.frame),
                 Some(by) => !stands_back && by.stands_back && by.since + LATE <= frame,
             });
@@ -284,11 +289,23 @@ fn spawn() {
                     let job = ctx.wait(|| MAKERS.job(stands_back));
                     let mut words = vec![0u32; job.words];
                     let source = &job.source.0;
-                    source.region(job.key, &mut words[..source.words()]);
+                    // A panic costs the region, not the thread.
+                    let is_made = catch_unwind(AssertUnwindSafe(|| {
+                        source.region(job.key, &mut words[..source.words()]);
+                    }))
+                    .is_ok();
                     // Its pool may be gone.
                     if let Some(queue) = MAKERS.queues().of(job.queue) {
                         queue.making.remove(&job.key);
-                        queue.made.push((job.key, words));
+                        if is_made {
+                            queue.made.push((job.key, words));
+                        } else if queue.lost.insert(job.key) {
+                            // Its ground stays unmade: there are no right words to stand in.
+                            log::error!(
+                                "voxel: terrain region {:?} could not be made and is given up",
+                                job.key
+                            );
+                        }
                     }
                 }
             },
@@ -360,6 +377,56 @@ mod tests {
         for ([key, _], words) in made {
             assert_eq!(words, [key, key + 1, key + 2, 0]);
         }
+    }
+
+    /// Makes every region but the first, which panics.
+    #[derive(Default)]
+    struct Broken(std::sync::atomic::AtomicUsize);
+
+    impl crate::terrain::TerrainRegions for Broken {
+        fn words(&self) -> usize {
+            1
+        }
+        fn identity(&self) -> u64 {
+            1
+        }
+        fn keys(
+            &self,
+            _: &crate::grid::Grid,
+            _: u8,
+            _: u32,
+            _: [i32; 2],
+            _: [i32; 2],
+            _: &mut Vec<[u32; 2]>,
+        ) {
+        }
+        fn region(&self, key: [u32; 2], out: &mut [u32]) {
+            if key[0] == 0 {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("expected by the test");
+            }
+            out[0] = key[0];
+        }
+    }
+
+    #[test]
+    fn a_region_whose_making_panics_is_given_up() {
+        let source = Arc::new(Broken::default());
+        let wanted = Wanted::new(Regions(source.clone()), 1);
+        let tries = || source.0.load(std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        let mut made = FxHashMap::default();
+        // Asked for every frame, far past the time another maker may take one over.
+        let mut frames = 0;
+        while made.len() < 99 || tries() == 0 || frames < 4 * KEEP {
+            assert!(started.elapsed() < Duration::from_secs(30), "still waiting");
+            let missing = keys(0..100).into_iter().filter(|k| !made.contains_key(k));
+            wanted.ask(missing.collect());
+            std::thread::sleep(Duration::from_millis(1));
+            made.extend(wanted.made());
+            frames += 1;
+        }
+        assert_eq!(tries(), 1, "not made again");
     }
 
     /// A maker that got the queues and then no turn on a full processor does
