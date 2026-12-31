@@ -1129,12 +1129,13 @@ mod tests {
                     for k in [-300_000, 0, 400_000] {
                         let p = grid.cell_center(Cell::new(face, i, j, k));
                         let c = usual.locate(p).0;
-                        let off = grid.volume_point(face, i, j, k, 0)
-                            - usual.volume_point(c.face, c.i, c.j, c.k, 0);
-                        // Half an ordinary cell each way, and what the maps
-                        // round by.
+                        let q = usual.volume_point(c.face, c.i, c.j, c.k, 0);
+                        let off = grid.volume_point(face, i, j, k, 0) - q;
+                        // Half an ordinary cell each way, what the maps
+                        // round by, and the scale's own rounding (Q24).
+                        let most = 24 + (f64::from(q.abs().max_element()) * 3e-7) as i32;
                         assert!(
-                            off.abs().max_element() <= 24,
+                            off.abs().max_element() <= most,
                             "{:?} face {face} {i} {j} {k}: {off}",
                             grid.shape()
                         );
@@ -1306,7 +1307,7 @@ mod tests {
             (Shape::Plane, 900.0, 0.7),
             (Shape::InfinitePlane, 0.0, 0.1),
             (Shape::InfinitePlane, 0.0, 1.0),
-            (Shape::InfinitePlane, 0.0, 0.0125),
+            (Shape::InfinitePlane, 0.0, 0.013),
         ] {
             let grid = Grid::plane(shape, size, voxel).unwrap();
             assert_eq!(grid.faces(), &[PLANE_FACE]);

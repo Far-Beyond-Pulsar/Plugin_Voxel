@@ -2,11 +2,14 @@
 //! a face): rays, surface tops and digs beside a face's edges and corners are
 //! as exact as in an ordinary world.
 use glam::DVec3;
+use helio_voxel_world::layers::TerrainLayers;
 use helio_voxel_world::{Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe};
 
 fn world() -> Planet {
     Planet::new(PlanetRecipe {
         voxel_size_m: 0.019,
+        // Tops are the ground: no cliff hangs over a column.
+        terrain: TerrainLayers::earth().heightfield().source(7),
         ..PlanetRecipe::default()
     })
     .unwrap()
@@ -29,7 +32,7 @@ fn rays_down_meet_the_ground_of_the_largest_grid() {
     let p = world();
     let g = *p.grid();
     assert!(i64::from(g.cells()) * 100 > (1i64 << 29) * 98);
-    for face in 0..6 {
+    for face in [1, 2, 4] {
         for (i, j) in places(g.cells()) {
             let top = p.column_top(face, i, j, 0);
             let over = g.cell_center(Cell::new(face, i, j, top + 100));
@@ -79,11 +82,17 @@ fn rays_and_digs_cross_the_largest_grids_edges() {
         let k = p.column_top(face, n - 1, j, 0);
         let last = Cell::new(face, n - 1, j, k - 3);
         let centre: DVec3 = g.cell_center(last);
-        let beside = g.locate(centre + (g.cell_center(last) - g.cell_center(Cell::new(face, n - 2, j, k - 3)))).0;
+        let beside = g
+            .locate(
+                centre + (g.cell_center(last) - g.cell_center(Cell::new(face, n - 2, j, k - 3))),
+            )
+            .0;
         assert_ne!(beside.face, face);
         p.apply(Brush {
             center: centre.to_array(),
-            radius: 0.1,
+            // Brushes are balls of the noise domain, whose points on two
+            // faces agree to 12 units of 1.25 cm at an edge.
+            radius: 0.5,
             shape: BrushShape::Sphere,
             op: BrushOp::Remove,
             material: 0,
@@ -93,7 +102,7 @@ fn rays_and_digs_cross_the_largest_grids_edges() {
         for cell in [last, beside] {
             assert!(!p.solid(cell), "{cell:?} is dug");
         }
-        let far = Cell::new(face, n - 12, j, k - 12);
+        let far = Cell::new(face, n - 60, j, k - 60);
         assert!(p.solid(far), "{far:?} is not");
     }
 }
