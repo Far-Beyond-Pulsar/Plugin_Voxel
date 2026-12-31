@@ -25,6 +25,10 @@ impl Packed {
             listed.into()
         })
     }
+    /// Bytes its words take.
+    pub fn bytes(&self) -> u64 {
+        std::mem::size_of_val(&*self.0) as u64
+    }
     /// The words of a brick that lists its edits: how many, the edits, and
     /// each cell's place among them.
     fn listed(brick: &Brick) -> Vec<u32> {

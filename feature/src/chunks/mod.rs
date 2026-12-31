@@ -19,6 +19,7 @@ mod drawn;
 mod found_empty;
 mod idle;
 mod kernels;
+mod memory;
 mod region_keys;
 mod roots_over;
 mod shown;
@@ -30,6 +31,7 @@ mod volumes;
 mod world_tests;
 use brick_cache::{BrickCache, BRICK_BYTES};
 use helio_light_api::sun_pages;
+pub use memory::{MemoryStats, MemoryUse};
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
@@ -2043,6 +2045,8 @@ pub struct ChunkWorld {
     shown_unsent: Option<shown::Shares>,
     /// This frame's drawn nodes.
     drawn_set: drawn::DrawnSet,
+    /// What the pools take now, and the most they took.
+    memory: memory::MemoryStats,
     /// Nodes whose chunks changed since the drawn set last saw them.
     changed_nodes: FxHashSet<NodeKey>,
     /// The drawn set's version whose slots `drawn_slots` holds.
@@ -2399,6 +2403,7 @@ fn draw_source(form: Form, counting: bool) -> String {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
     helio_core::shader::resolve(&(format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + helio_portal_api::PORTAL_CHAIN_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+        .replace("PROBES_VALUE", &format!("{}u", drawn::PROBES))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
         .replace("ASK_SHARE_VALUE", &format!("{ASK_SHARE}u"))
         .replace("SUN_BANDS_VALUE", &format!("{SUN_BANDS}u"))
@@ -2964,6 +2969,7 @@ impl ChunkWorld {
             shown,
             shown_unsent: None,
             drawn_set,
+            memory: Default::default(),
             changed_nodes: Default::default(),
             slots_version: None,
             volume_slot_ranges: Vec::new(),
@@ -5024,6 +5030,7 @@ impl ChunkWorld {
         stats.chunk_slots = self.slot_capacity;
         stats.leaf_pages = (pages.saturating_sub(self.free_pages_seen), pages);
         stats.resident_chunks = self.nodes.len();
+        self.memory.saw(self.measure_memory());
         self.flush_records(encoder);
         self.uploads.flush();
         stats
