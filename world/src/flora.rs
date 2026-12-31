@@ -15,6 +15,7 @@ mod rng;
 
 pub use rng::Rng;
 
+use crate::exact;
 use crate::stamp::{Part, Shape, Stamp};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -146,9 +147,9 @@ impl Builder {
 /// horizontal (radians).
 fn direction(azimuth: f64, elevation: f64) -> DVec3 {
     DVec3::new(
-        azimuth.cos() * elevation.cos(),
-        elevation.sin(),
-        azimuth.sin() * elevation.cos(),
+        exact::cos(azimuth) * exact::cos(elevation),
+        exact::sin(elevation),
+        exact::sin(azimuth) * exact::cos(elevation),
     )
 }
 

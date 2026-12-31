@@ -132,6 +132,8 @@ The renderer and the cameras know no voxel: they meet it through that payload an
   a form; Shift swaps dig and build. Stamps fill the gaps between pointer samples (`stroke_fill`). A stroke is one undo
   step, closed 150 ms after its last stamp. While its stamps land within 40 m of the eye it stamps at once; farther, it asks the renderer
   what is drawn under the pointer, and without an answer walks the exact ground up to 500 m.
+  Before a click the brush is outlined under the pointer (`sculpt::hover`, `sculpt::preview`), from the same
+  renderer pick and `brush_commit` the stamp uses.
 - **Focus** (F) frames a terrain from over the ground below the camera.
 - **Picking** a terrain by its ground works from any distance: the ray is cast in f64.
 
@@ -207,7 +209,10 @@ it comes from.
 
 - `PULSAR_VOXEL_STATS=1` writes `VOXEL_STATS` lines to `engine.log` twice a second: altitude, eye, viewport and the chunk
   pass's line (`ChunkPass::stats_line`). `waiting` that stays above 0 with a still camera, or `coarse` near 1 while
-  moving, means generation does not keep up.
+  moving, means generation does not keep up. The fields that end in `_mib` are the memory in MiB, now and at the most since
+  the world was made: `gpu_mib` in all, then the chunk pools, the per-voxel materials, the footprints, the planet's maps and
+  regions, and the edits, on the graphics card and in main memory (`edit_cpu_mib`). Batch buffers and the screen's targets
+  are not counted.
 - The profiler shows the pass as `VoxelChunks: ...` scopes (on the GPU: generate, sun occlusion, trace, shade, denoise, foliage ground, publish).
 - The editor's own renderer without a window: `cargo run --release -p voxel_plugin --example voxel_editor_harness`
   (views, flights, strokes, per-pass GPU times; its module docs list the steps).

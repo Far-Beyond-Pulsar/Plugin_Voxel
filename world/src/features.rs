@@ -16,7 +16,9 @@
 //! the rain, tree lines the cold) and relief (across its footprint, on that
 //! slope) suit it, and its
 //! footprint (its stamp's reach each way) lies on the face: a raw
-//! candidate. It is placed unless its
+//! candidate. Beside a face's edge the square of ground it reads is moved in
+//! to lie on the face; only a stamp's own reach keeps it from the edge, and
+//! no stamp crosses one. It is placed unless its
 //! footprint meets what an earlier spawn's raw candidate stands on
 //! ([`CompiledStamp::stand`]: a trunk, all of a hut; young trees and bushes
 //! grow under crowns). Exclusion reads raw candidates, never placements, so
@@ -55,6 +57,7 @@
 //! horizon. Near spawns' cells stand over the far forms
 //! ([`CompiledFeatures::far_cover`]).
 
+use crate::exact;
 use crate::grid::Grid;
 use crate::noise::{hash3, noise, scale, ONE};
 use crate::stamp::{cell_of, coarse_of, CompiledPart, Stamp, MAX_STAMP_REACH, UNIT};
@@ -580,8 +583,7 @@ impl CompiledFeatures {
             };
             // The field's scale as the layer stack's noise takes it.
             let field_shift = if s.field_scale_m > 0.0 {
-                (s.field_scale_m / crate::grid::DOMAIN_UNIT)
-                    .log2()
+                exact::log2(s.field_scale_m / crate::grid::DOMAIN_UNIT)
                     .round()
                     .clamp(1.0, 30.0) as u32
             } else {
@@ -601,8 +603,7 @@ impl CompiledFeatures {
                 wet(s.moisture[0]) | wet(s.moisture[1]) << 16,
             ];
             let wander_shift = if s.height_wander_m[0] > 0.0 && s.height_wander_m[1] > 0.0 {
-                (s.height_wander_m[1] / crate::grid::DOMAIN_UNIT)
-                    .log2()
+                exact::log2(s.height_wander_m[1] / crate::grid::DOMAIN_UNIT)
                     .round()
                     .clamp(1.0, 30.0) as u32
             } else {
@@ -637,7 +638,7 @@ impl CompiledFeatures {
                 far_material: s.far_material,
                 far_height,
                 field_level: if s.field_scale_m > 0.0 {
-                    (s.field_scale_m / voxel).log2().ceil().clamp(0.0, 31.0) as u32
+                    exact::log2(s.field_scale_m / voxel).ceil().clamp(0.0, 31.0) as u32
                 } else {
                     0
                 },
@@ -1003,10 +1004,14 @@ impl CompiledFeatures {
             gx * sp.spacing + jitter(0x9e37_79b9),
             gy * sp.spacing + jitter(0x85eb_ca6b),
         );
-        // Its footprint, and the ground it reads, on the face.
+        let v = hash3(gx, gy, i32::from(face), sp.seed ^ 0xc2b2_ae35);
+        let stamp = sp.stamps[(v % sp.stamps.len() as u32) as usize];
+        // Its own footprint on the face, which holds the square of ground
+        // it reads (moved in from an edge nearer than half its side).
         let n = grid.cells();
-        let edge = sp.reach.max(SLOPE_REACH);
-        if i < edge || j < edge || i >= n - edge || j >= n - edge {
+        let edge = self.stamps[stamp as usize].reach;
+        let d = edge.max(SLOPE_REACH);
+        if i < edge || j < edge || i >= n - edge || j >= n - edge || n <= 2 * d {
             return None;
         }
         if sp.field_shift > 0
@@ -1023,8 +1028,6 @@ impl CompiledFeatures {
         if !sp.grows_at(grid, field, face, i, j, ground) {
             return None;
         }
-        let v = hash3(gx, gy, i32::from(face), sp.seed ^ 0xc2b2_ae35);
-        let stamp = sp.stamps[(v % sp.stamps.len() as u32) as usize];
         let placement = Placement {
             spawn: s as u32,
             stamp,
@@ -1038,10 +1041,10 @@ impl CompiledFeatures {
         if sp.reads_around() {
             // The ground at the corners of the square around it: its slope
             // there, and how far it rises across the stamp.
-            let reach = self.stamps[stamp as usize].reach.max(1);
-            let d = reach.max(SLOPE_REACH);
+            let reach = edge.max(1);
+            let (mi, mj) = (i.clamp(d, n - 1 - d), j.clamp(d, n - 1 - d));
             let corner = [(-d, -d), (d, -d), (-d, d), (d, d)]
-                .map(|(a, b)| top_cells(grid, heights(face, i + a, j + b, 0), 0));
+                .map(|(a, b)| top_cells(grid, heights(face, mi + a, mj + b, 0), 0));
             let [a, b, c, e] = corner;
             let slope = 2 * gradient_length(b + e - a - c, c + e - a - b) / d;
             let column = Column {
@@ -1608,6 +1611,64 @@ mod tests {
             }
         }
         assert!(overlapping > 0, "no crowns interlock");
+    }
+
+    /// Features grow up to a face's edges: as many trees a column in the
+    /// strip along each edge that only a tree's own reach keeps clear as in
+    /// the face's middle, though a wide stamp shares their spawn, each whole
+    /// on its face; and what the strip was asked for before stays the same
+    /// further in, where the ground a candidate reads lies around it.
+    #[test]
+    fn features_grow_up_to_face_edges() {
+        let mut wide = Stamp::new();
+        wide.fill([-60, 0, -60], [60, 1, 60], 12);
+        let mut features = set();
+        features.stamps.push(wide);
+        features.spawns = vec![Spawn {
+            name: "trees".into(),
+            stamps: vec![0, 0, 0, 2],
+            spacing: 8,
+            density: 1.0,
+            // Reads the ground around it, and allows any.
+            max_relief: 1 << 20,
+            ..Spawn::default()
+        }];
+        let p = world(features);
+        let (fc, n) = (p.features(), p.grid().cells());
+        let heights = |f: u8, i: i32, j: i32, level: u32| p.column_height(f, i, j, level);
+        let mut cache = PlacementCache::default();
+        let mut eval = FeatureEval::new(fc, p.grid(), p.field(), &heights, &mut cache);
+        let mut trees = |face: u8, i: [i32; 2], j: [i32; 2]| {
+            let all = eval.placements_near(0, face, i, j);
+            for t in &all {
+                let (fi, fj) = t.footprint(fc);
+                assert!(
+                    fi[0] >= 0 && fj[0] >= 0 && fi[1] <= n && fj[1] <= n,
+                    "{t:?} leaves its face"
+                );
+            }
+            let held = |t: &&Placement| {
+                t.stamp == 0 && (i[0]..i[1]).contains(&t.i) && (j[0]..j[1]).contains(&t.j)
+            };
+            all.iter().filter(held).count()
+        };
+        let (at, long) = (n / 2 - 4000, 480);
+        let along = [at, at + long];
+        for face in [0, 3, 4] {
+            let middle = trees(face, [at, at + 32], along);
+            for (edge, i, j) in [
+                ("low i", [0, 32], along),
+                ("high i", [n - 32, n], along),
+                ("low j", along, [0, 32]),
+                ("high j", along, [n - 32, n]),
+            ] {
+                let strip = trees(face, i, j);
+                assert!(
+                    4 * strip > 3 * middle,
+                    "face {face}, {edge}: {strip} trees, {middle} in the middle"
+                );
+            }
+        }
     }
 
     /// A coarse cell is what the last near placement whose stamp holds its
