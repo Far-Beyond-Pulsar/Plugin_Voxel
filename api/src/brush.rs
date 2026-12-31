@@ -10,6 +10,11 @@ pub enum VoxelBrushShape {
     Sphere,
     /// An axis-aligned cube in the world's own cell axes.
     Cube,
+    /// A cube turned so that its top faces `up`, a direction in the
+    /// terrain's axes as `helio_voxel_world::edits::encode_up` holds it.
+    Tilted {
+        up: [i16; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,6 +30,9 @@ pub enum VoxelBrushOp {
     Fell,
 }
 
+/// The largest number a cell's material has.
+pub const MAX_MATERIAL: u32 = 255;
+
 /// One journal entry.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VoxelBrushEdit {
@@ -33,10 +41,11 @@ pub struct VoxelBrushEdit {
     pub shape: VoxelBrushShape,
     pub op: VoxelBrushOp,
     /// Terrain material for `Add` and `Paint` (the generator's material
-    /// table); ignored by `Remove`.
+    /// table), or past [`MAX_MATERIAL`] a name that says what the block is, for
+    /// which each world has a number of its own; ignored by `Remove`.
     #[serde(default)]
     pub material: u32,
-    /// Cube only: half height along the vertical, metres; 0 is a cube of
+    /// Cubes, level or tilted: half height along the vertical, metres; 0 is a cube of
     /// `radius`. A flat-topped box (flatten, smooth).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub height: f64,
@@ -47,6 +56,12 @@ fn is_zero(v: &f64) -> bool {
 }
 
 impl VoxelBrushEdit {
+    /// The name of the blocks it puts, if it does not give a material's number.
+    pub fn block_name(&self) -> Option<u32> {
+        let puts = matches!(self.op, VoxelBrushOp::Add | VoxelBrushOp::Paint);
+        (puts && self.material > MAX_MATERIAL).then_some(self.material)
+    }
+
     /// Finite centre, positive finite radius.
     pub fn validate(&self) -> Result<(), String> {
         if !(self.height.is_finite() && self.height >= 0.0) {

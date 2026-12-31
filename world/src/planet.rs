@@ -1,5 +1,6 @@
 //! Canonical editable voxel world (a planet or a plane): recipe, exact cell
 //! queries and ray casts.
+use crate::ground_stamps::Stamps;
 use crate::edit_store::{BrickKey, ColumnKey, EditStore, StoreUndo};
 use crate::edits::{apply, apply_depths, Brush, BrushOp, EditLog, FaceBrush, ALL_LAYERS};
 use crate::exact;
@@ -41,6 +42,9 @@ pub struct PlanetRecipe {
     pub terrain: TerrainSource,
     /// Procedural content standing on the terrain (`crate::features`).
     pub features: FeatureSet,
+    /// Level ground laid over the terrain (`crate::ground_stamps`).
+    #[serde(default, skip_serializing_if = "Stamps::is_empty")]
+    pub stamps: Stamps,
 }
 
 impl Default for PlanetRecipe {
@@ -54,6 +58,7 @@ impl Default for PlanetRecipe {
             voxel_size_m: 0.1,
             terrain: TerrainSource::default(),
             features: FeatureSet::default(),
+            stamps: Stamps::default(),
         }
     }
 }
@@ -69,7 +74,7 @@ impl PlanetRecipe {
             Shape::Sphere => (self.radius_m, 0.0),
             _ => (0.0, self.plane_size_m),
         };
-        let key = serde_json::json!([
+        let mut key = serde_json::json!([
             self.version,
             self.shape,
             self.surface,
@@ -82,6 +87,10 @@ impl PlanetRecipe {
             settings,
             self.features
         ]);
+        // Appended only when there are some: a world without keeps its mark.
+        if let (false, Some(key)) = (self.stamps.is_empty(), key.as_array_mut()) {
+            key.push(serde_json::json!(self.stamps));
+        }
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for byte in key.to_string().bytes() {
             h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
@@ -765,6 +774,7 @@ impl Planet {
         }
         let grid = recipe.grid()?;
         let field = terrain::build(&recipe.terrain, &grid)?;
+        let field = crate::ground_stamps::stamped(field, &grid, &recipe.stamps);
         let features = Arc::new(CompiledFeatures::new(
             &recipe.features,
             &grid,
@@ -2876,7 +2886,7 @@ impl Planet {
                 // A box's farthest corner bounds it whatever its frame.
                 let extent = match brush.shape {
                     crate::edits::BrushShape::Sphere => brush.radius,
-                    crate::edits::BrushShape::Cube => {
+                    crate::edits::BrushShape::Cube | crate::edits::BrushShape::Tilted { .. } => {
                         let half_height = if brush.height > 0.0 {
                             brush.height
                         } else {

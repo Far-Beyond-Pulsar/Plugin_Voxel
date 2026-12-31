@@ -441,6 +441,11 @@ pub trait TerrainField: Send + Sync + 'static {
     fn has_dunes(&self, _p: IVec3) -> bool {
         false
     }
+    /// Whether a ground stamp keeps spawns off domain point `p`
+    /// (`stamps_keep_off` in WGSL; [`crate::ground_stamps`]).
+    fn keeps_spawns_off(&self, _p: IVec3) -> bool {
+        false
+    }
     /// The generator's own material table and detail (the renderer's
     /// appearance unless the world overrides it).
     fn appearance(&self) -> TerrainAppearance {

@@ -20,6 +20,8 @@
 //!   grows natural ones (trees, shrubs, boulders, craters), and a
 //!   [`feature_recipe`] describes a world's (what grows where, in metres)
 //!   for any voxel size and seed.
+//! * [`ground_stamps`] — level ground with a place, laid over any
+//!   generator's.
 //! * [`volumes`] — the terrain's volumetric shapes: cave networks and
 //!   cliff overhangs (docs/volumes.md).
 //! * [`frame`] — the volumes a scene shows and what their owners ask of the
@@ -46,6 +48,7 @@ pub mod fingerprint;
 pub mod flora;
 pub mod frame;
 pub mod grid;
+pub mod ground_stamps;
 pub mod landform;
 pub mod layers;
 pub mod noise;
@@ -65,6 +68,7 @@ pub mod volumes;
 
 pub use edits::{Brush, BrushOp, BrushShape};
 pub use grid::{Cell, Grid, Surface};
+pub use ground_stamps::{GroundStamp, Outline, Stamps};
 pub use planet::{
     BrickCell, ColumnSolids, Matter, Planet, PlanetRecipe, RayHit, Seen, Standing, Walked,
 };
@@ -76,7 +80,12 @@ pub use volume::{VolumeTransform, Volumes, VoxelVolume};
 /// hot reloading (`HELIO_SHADER_FROM_DISK`).
 pub mod wgsl {
     /// This crate's directory (the mirrors' paths are relative to it).
-    pub const DIR: &str = env!("CARGO_MANIFEST_DIR");
+    /// Empty in a build that must name no folder of its machine
+    /// (`helio_core::source_dir!`, which this crate has no dependency for).
+    pub const DIR: &str = match option_env!("PULSAR_NO_SOURCE_PATHS") {
+        Some(_) => "",
+        None => env!("CARGO_MANIFEST_DIR"),
+    };
     /// Integer noise ([`crate::noise`]).
     pub const NOISE: &str = include_str!("../shaders/noise.wgsl");
     pub const NOISE_PATH: &str = "shaders/noise.wgsl";

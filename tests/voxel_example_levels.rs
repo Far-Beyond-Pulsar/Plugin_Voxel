@@ -53,6 +53,16 @@ fn level(name: &str) -> (World, EditorCamera) {
     (world, extras.editor_camera.expect("a camera"))
 }
 
+/// The layers that a level's `settings` say, with the one difference to a new
+/// world taken out: the levels were saved when caves were laid out in blocks,
+/// and they keep their caves where they were.
+fn layers(settings: &str) -> TerrainLayers {
+    let mut layers: TerrainLayers = serde_json::from_str(settings).unwrap();
+    assert!(!layers.volumes.caves.regions_in_metres);
+    layers.volumes.caves.regions_in_metres = true;
+    layers
+}
+
 /// The level's only `$class` component, if any.
 macro_rules! one {
     ($world:expr, $class:ty) => {{
@@ -94,7 +104,7 @@ fn check(name: &str, world: Preset, flat: bool) {
         );
     }
     let settings = voxel_component::world::generator_settings(&level, *instance, terrain);
-    let layers: TerrainLayers = serde_json::from_str(&settings).unwrap();
+    let layers = layers(&settings);
     assert_eq!(
         layers,
         if flat {
@@ -244,7 +254,7 @@ fn check_preset(name: &str, preset: &str, water: bool) {
         .expect("a terrain");
     let settings = voxel_component::world::generator_settings(&level, instance, terrain);
     assert_eq!(
-        Some(serde_json::from_str::<TerrainLayers>(&settings).unwrap()),
+        Some(layers(&settings)),
         TerrainLayers::preset(preset),
         "{name}"
     );

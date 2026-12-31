@@ -8,6 +8,8 @@
 //! probes' rays cross from one into another as CPU rays over every volume
 //! do.
 mod common;
+#[path = "common/patience.rs"]
+mod patience;
 use common::{gpu, Gpu};
 use glam::{DQuat, DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{Capacity, ChunkWorld, ResidencyConfig, VolumeId};
@@ -19,6 +21,7 @@ use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, VolumeTransform, Volumes, VoxelVolume,
 };
+use patience::Patience;
 use std::sync::Arc;
 
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
@@ -226,6 +229,7 @@ impl Scene {
     /// Frames until residency settles; every pixel's hit then.
     fn settle(&mut self, gpu: &Gpu, camera: &Camera) -> Vec<Option<PickHit>> {
         let started = self.frame;
+        let mut patience = Patience::new();
         loop {
             let stats = self.frame(gpu, camera, None);
             if self.world.settled() {
@@ -238,10 +242,7 @@ impl Scene {
                     self.world.volume_stats()
                 );
             }
-            assert!(
-                self.frame - started < 4000,
-                "residency did not settle: {stats:?}"
-            );
+            patience.wait(&self.world, &stats);
         }
         eprintln!(
             "settled in {} frames: {} chunks drawn",
@@ -1871,10 +1872,11 @@ fn a_volume_has_ground_once_it_shows() {
     let ground = scene.ids[0];
     let shown = |scene: &Scene| scene.world.read_hits().iter().flatten().count();
     let mut frames = 0;
+    let mut patience = Patience::new();
     while !scene.world.has_ground(ground) {
-        scene.frame(gpu, &camera, None);
+        let stats = scene.frame(gpu, &camera, None);
         frames += 1;
-        assert!(frames < 4000, "the volume never had ground");
+        patience.wait(&scene.world, &stats);
     }
     let at_first = shown(&scene);
     scene.settle(gpu, &camera);
@@ -1912,9 +1914,10 @@ fn a_small_planet_has_the_ground_in_view() {
             .map(|h| h.as_ref().map(|h| h.distance))
             .collect()
     };
+    let mut patience = Patience::new();
     while !scene.world.has_ground(scene.ids[0]) {
-        scene.frame(gpu, &camera, None);
-        assert!(scene.frame < 4000, "the volume never had ground");
+        let stats = scene.frame(gpu, &camera, None);
+        patience.wait(&scene.world, &stats);
     }
     let at_first = distances(&scene);
     scene.settle(gpu, &camera);

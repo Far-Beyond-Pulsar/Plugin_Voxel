@@ -583,6 +583,7 @@ impl Climate {
 pub struct TerrainLayers {
     pub layers: Vec<Layer>,
     /// Caves and cliff shapes (`docs/volumes.md`).
+    #[serde(default = "Volumes::before_metres")]
     pub volumes: Volumes,
     pub materials: MaterialStyle,
     /// Temperature and moisture: the Earthlike snow and dry lands, rules'
@@ -1939,7 +1940,11 @@ impl TerrainGenerator for LayersGenerator {
         settings: &str,
     ) -> Result<Arc<dyn TerrainField>, String> {
         let layers: TerrainLayers = if settings.trim().is_empty() {
-            TerrainLayers::default()
+            // A world that saved none keeps its caves, as `{}` does.
+            TerrainLayers {
+                volumes: Volumes::before_metres(),
+                ..TerrainLayers::default()
+            }
         } else {
             serde_json::from_str(settings).map_err(|e| format!("invalid terrain layers: {e}"))?
         };

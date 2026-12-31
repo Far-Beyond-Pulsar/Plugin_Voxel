@@ -287,6 +287,7 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
         material: 0,
         form: None,
         single_block: false,
+        align: Default::default(),
         tool: VoxelBrushTool::Stamp,
         strength: 1.0,
         falloff: 0.0,
@@ -343,6 +344,98 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
     );
 }
 
+/// Before a click, the brush is outlined where the renderer drew the surface
+/// under the pointer, and it is where and as large as what the click stamps.
+#[test]
+fn the_brush_outline_is_where_and_as_large_as_the_stamp() {
+    use voxel_component::sculpt::{
+        VoxelBrushRequest, VoxelBrushTool, hover, outline, preview, sculpt,
+    };
+    let (mut world, entity) = scene_with(planet_terrain());
+    settle(&mut world);
+    let runtime = VoxelTerrainRuntime::of(&world, entity).unwrap();
+    runtime.set_wait_for_bricks(true);
+    let planet = shown(&world, entity);
+    let eye = planet.surface_point(DVec3::new(0.2, 1.0, 0.3), 3.0);
+    let down = -eye.normalize();
+    let exact = planet.raycast(eye, down, 100.0).unwrap();
+    let ball = VoxelBrushRequest {
+        op: VoxelBrushOp::Remove,
+        shape: VoxelBrushShape::Sphere,
+        radius: 1.5,
+        material: 0,
+        form: None,
+        single_block: false,
+        align: Default::default(),
+        tool: VoxelBrushTool::Stamp,
+        strength: 1.0,
+        falloff: 0.0,
+    };
+    hover(&world, entity, eye, down).unwrap();
+    assert!(
+        preview(&world, entity, ball, false).is_none(),
+        "no answer yet"
+    );
+    let answer = |world: &mut World, hit: Option<PickHit>| {
+        let requests = runtime.volume_requests();
+        let pick = requests.picks.last().expect("a pick asked");
+        requests
+            .answers
+            .as_ref()
+            .expect("the runtime's inbox")
+            .push(PickResult { id: pick.id, hit });
+        VoxelWorlds::default().step(world);
+    };
+    let hit = PickHit {
+        volume: entity.bits(),
+        distance: exact.distance,
+        cell: exact.cell,
+        level: 0,
+        entered: Some(4),
+        material: 0,
+    };
+    answer(&mut world, Some(hit));
+    let lines = preview(&world, entity, ball, false).expect("an outline");
+    let center = planet.grid().cell_center(exact.cell);
+    for p in lines.iter().flatten() {
+        assert!((p.distance(center) - 1.5).abs() < 1e-6, "{p}");
+    }
+
+    // A cube of one block: its corners are the hit cell's.
+    let block = VoxelBrushRequest {
+        shape: VoxelBrushShape::Cube,
+        single_block: true,
+        ..ball
+    };
+    let lines = preview(&world, entity, block, false).expect("an outline");
+    let voxel = planet.grid().voxel_size();
+    let far = lines
+        .iter()
+        .flatten()
+        .map(|p| p.distance(center))
+        .fold(0.0, f64::max);
+    assert!((voxel * 0.6..voxel * 0.9).contains(&far), "{far}");
+
+    // The stamp the click makes is what was outlined.
+    sculpt(&mut world, entity, eye, down, ball, true).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    VoxelWorlds::default().step(&mut world);
+    let edit = *world
+        .get::<VoxelTerrainComponent>(entity)
+        .unwrap()
+        .edits
+        .get(0)
+        .unwrap();
+    assert!(DVec3::from_array(edit.center).distance(center) < voxel);
+    assert_eq!(edit.radius, 1.5);
+    assert!(!outline(planet.grid(), &edit).is_empty());
+
+    // Over the sky there is none.
+    hover(&world, entity, eye, -down).unwrap();
+    answer(&mut world, None);
+    assert!(preview(&world, entity, ball, false).is_none());
+}
+
 /// Blocks the sculpt tool builds in a form: the way the eye looks is their
 /// high side, on the ground upright and under a ceiling upside down.
 #[test]
@@ -365,6 +458,7 @@ fn sculpted_stairs_face_away_from_the_eye() {
         material: material::STONE,
         form: Some(VoxelBlockForm::Stairs),
         single_block: true,
+        align: Default::default(),
         tool: VoxelBrushTool::Stamp,
         strength: 1.0,
         falloff: 0.0,
@@ -506,6 +600,7 @@ fn level_brush(
         material: material::STONE,
         form: None,
         single_block: false,
+        align: Default::default(),
         tool,
         strength: 1.0,
         falloff: 0.0,
@@ -655,6 +750,8 @@ fn an_edit_at_a_position_is_reproducible() {
             op: VoxelBrushOp::Remove,
             shape: VoxelBrushShape::Sphere,
             tool: VoxelBrushTool::Stamp,
+            strength: 1.0,
+            falloff: 0.0,
             ..level_brush(VoxelBrushTool::Stamp)
         };
         sculpt_at(&mut world, entity, DVec3::new(12.3, -0.4, -7.7), brush).unwrap();
