@@ -174,11 +174,26 @@ struct TileJob {
 /// used in the last `FOOTPRINT_RECENT` frames (`Volume::grow_footprints`).
 const FOOTPRINT_POOL_START: usize = 128;
 const FOOTPRINT_RECENT: u64 = 120;
-/// How long a pool that grew goes unused before it is its first size again.
-/// Long, because shrinking drops every cached column: the next move doubles the
-/// pool back a frame at a time, copying it each time, and generates its columns
-/// again. A camera that stops to look around must not pay that.
+/// How long a footprint pool that grew goes unused before it is its first size
+/// again. Long for a pool up to [`FOOTPRINT_KEEP_BYTES`], because shrinking
+/// drops every cached column: the next move doubles the pool back a frame at a
+/// time, copying it each time, and generates its columns again. A camera that
+/// stops to look around must not pay that.
 const FOOTPRINT_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(300);
+/// The same for a pool over [`FOOTPRINT_KEEP_BYTES`].
+const FOOTPRINT_IDLE_SHRINK_LARGE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most a volume's idle footprint pool may hold for the long wait: all of
+/// it at the default 2 GiB of voxel memory (192 MiB), not at 4 GiB and above.
+const FOOTPRINT_KEEP_BYTES: u64 = 256 << 20;
+
+/// How long a footprint pool of `bytes` goes unused before it shrinks.
+fn idle_shrink_after(bytes: u64) -> std::time::Duration {
+    if bytes <= FOOTPRINT_KEEP_BYTES {
+        FOOTPRINT_IDLE_SHRINK
+    } else {
+        FOOTPRINT_IDLE_SHRINK_LARGE
+    }
+}
 /// A footprint's cave primitives' bytes.
 const CAVE_SLOT_BYTES: u64 = crate::volumes::CAVE_SLOT_WORDS as u64 * 4;
 /// Material slope words a footprint (`SLOPE_STRIDE` of chunk_generate.wgsl:
@@ -4074,7 +4089,8 @@ impl ChunkWorld {
             } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
                 && !vol.wants_generation()
                 && vol.urgent.is_empty()
-                && vol.pool_idle.idle_for(vol.pool.last_used, grow_clock) >= FOOTPRINT_IDLE_SHRINK
+                && vol.pool_idle.idle_for(vol.pool.last_used, grow_clock)
+                    >= idle_shrink_after(vol.pool_bytes())
             {
                 vol.shrink_footprints(&self.device);
                 changed_footprint_pool = true;
@@ -8851,16 +8867,25 @@ mod tests {
 
 #[cfg(test)]
 mod idle_shrink_tests {
-    use super::{idle::IdleTimer, FOOTPRINT_IDLE_SHRINK};
+    use super::{idle::IdleTimer, idle_shrink_after, FOOTPRINT_KEEP_BYTES};
     use std::time::{Duration, Instant};
 
-    #[test]
-    fn a_camera_that_stops_and_moves_on_keeps_its_footprints() {
+    /// How long a minute spent looking around, nothing new generated, is
+    /// seen as.
+    fn a_minute_looking() -> Duration {
         let start = Instant::now();
         let mut timer = IdleTimer::new(start);
         assert_eq!(timer.idle_for(1, start), Duration::ZERO);
-        // A minute spent looking around, nothing new generated.
-        let idle = timer.idle_for(1, start + Duration::from_secs(60));
-        assert!(idle < FOOTPRINT_IDLE_SHRINK);
+        timer.idle_for(1, start + Duration::from_secs(60))
+    }
+
+    #[test]
+    fn a_camera_that_stops_and_moves_on_keeps_its_footprints() {
+        assert!(a_minute_looking() < idle_shrink_after(192 << 20));
+    }
+
+    #[test]
+    fn a_large_idle_pool_is_given_back_soon() {
+        assert!(a_minute_looking() >= idle_shrink_after(FOOTPRINT_KEEP_BYTES + 1));
     }
 }
