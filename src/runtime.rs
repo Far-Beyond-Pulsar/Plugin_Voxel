@@ -6,7 +6,8 @@ use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
 use pulsar_class::replication::{
-    ReplicatedLogRegistration, ReplicatedStateRegistration, SharedStateRegistration,
+    ReplicatedLogRegistration, ReplicatedStateRegistration, SavedLogRegistration,
+    SharedStateRegistration,
 };
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
@@ -129,6 +130,29 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         since: online::rocks::since,
         hear: online::rocks::hear,
         digest: online::rocks::digest,
+    });
+    // The same in a save: only what is new is written.
+    p.add(SavedLogRegistration {
+        origin: p.origin(),
+        class: "VoxelTerrainComponent",
+        field: "edits",
+        heads: online::terrain::saved::heads,
+        digest: online::terrain::saved::digest,
+        rest: online::terrain::saved::rest,
+        since: online::terrain::saved::since,
+        check: online::terrain::saved::check,
+        join: online::terrain::saved::join,
+    });
+    p.add(SavedLogRegistration {
+        origin: p.origin(),
+        class: "AsteroidFieldComponent",
+        field: "edits",
+        heads: online::rocks::saved::heads,
+        digest: online::rocks::saved::digest,
+        rest: online::rocks::saved::rest,
+        since: online::rocks::saved::since,
+        check: online::rocks::saved::check,
+        join: online::rocks::saved::join,
     });
     // How long the rocks have been turning, for the other servers and, by the
     // same name, for the players of each.

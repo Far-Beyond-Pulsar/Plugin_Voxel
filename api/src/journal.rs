@@ -117,6 +117,8 @@ pub struct VoxelEditJournal {
     /// The sum of the hashes of the edits on this grid that no file has and
     /// nobody is known to have made ([`Self::brought`]).
     unnamed: u64,
+    /// How many those are.
+    nameless: usize,
     /// The block names the listed edits use ([`VoxelBrushEdit::block_name`]),
     /// each with the first edit that does, in the order of those.
     names: Arc<Vec<(EditKey, u32)>>,
