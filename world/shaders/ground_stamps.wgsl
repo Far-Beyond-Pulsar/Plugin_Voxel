@@ -3,12 +3,12 @@
 // The index is at the end of `terrain_tables`: the last vec4 is the footer
 // (start, magic, lists' start, primitives' start).
 
-const STAMP_CELLS: array<u32, 5> = array<u32, 5>(12u, 16u, 20u, 24u, 30u);
+const STAMP_CELLS: array<u32, 8> = array<u32, 8>(10u, 12u, 14u, 16u, 18u, 20u, 24u, 30u);
 const STAMP_KEEPS_OFF: u32 = 1u;
 const STAMP_RECTANGLE: u32 = 2u;
 const STAMP_FLAT: u32 = 4u;
 
-struct StampCursor { at: array<u32, 5>, end: array<u32, 5> }
+struct StampCursor { at: array<u32, 8>, end: array<u32, 8> }
 
 fn stamp_footer() -> vec4<u32> {
     return terrain_tables[arrayLength(&terrain_tables) - 1u];
@@ -19,7 +19,7 @@ fn stamp_around(p: vec3<i32>) -> StampCursor {
     var cursor: StampCursor;
     let base = stamp_footer().x;
     let head = terrain_tables[base];
-    for (var g = 0u; g < 5u; g++) {
+    for (var g = 0u; g < 8u; g++) {
         if (head.y & (1u << g)) == 0u { continue; }
         let cell = p >> vec3<u32>(STAMP_CELLS[g]);
         var slot = hash3(cell.x, cell.y, cell.z, g * 0x9e3779b9u) & head.x;
@@ -43,7 +43,7 @@ fn stamp_next(cursor: ptr<function, StampCursor>) -> u32 {
     let footer = stamp_footer();
     var best = 0xffffffffu;
     var source = 0u;
-    for (var g = 0u; g < 5u; g++) {
+    for (var g = 0u; g < 8u; g++) {
         let at = (*cursor).at[g];
         if at >= (*cursor).end[g] { continue; }
         let prim = terrain_tables[footer.x + footer.z + (at >> 2u)][at & 3u];

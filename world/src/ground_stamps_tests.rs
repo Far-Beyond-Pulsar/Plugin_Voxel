@@ -180,3 +180,42 @@ fn digging_lies_on_a_stamp_and_a_recipe_keeps_its_stamps() {
         .unwrap();
     assert!(!planet.solid_point(up - DVec3::Y, crate::planet::Matter::Ground));
 }
+
+/// The CPU cost of a chunk's columns with 0, 10 and 1,000 stamps in the
+/// world: `cargo test --release -p helio-voxel-world stamp_cost -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn stamp_cost() {
+    let r = 6_371_000.0;
+    for (count, spacing) in [(0, 0.0), (10, 60.0), (1_000, 60.0), (1_000, 6.0)] {
+        // A square of stamps around the chunks measured.
+        let side = f64::from(count).sqrt().ceil().max(1.0) as i32;
+        let stamps = (0..count)
+            .map(|n| {
+                let at = |i: i32| f64::from(i - side / 2) * spacing;
+                let mut s = stamp(pad(), r);
+                s.place = [centimetres(at(n % side)), centimetres(r), centimetres(at(n / side))];
+                s
+            })
+            .collect();
+        let planet = Planet::new(flat_ground(r, stamps)).unwrap();
+        let (cell, _) = planet.grid().locate(DVec3::Y * r);
+        let mut heights = Vec::new();
+        let chunks = 2_000;
+        let started = std::time::Instant::now();
+        for n in 0..chunks {
+            heights.clear();
+            let first = Column {
+                face: cell.face,
+                i: cell.i + (n % 40) * 32,
+                j: cell.j + (n / 40) * 32,
+                level: 0,
+            };
+            planet.field().heights(first, 32, &mut heights);
+            std::hint::black_box(&heights);
+        }
+        let us = started.elapsed().as_secs_f64() * 1e6 / f64::from(chunks);
+        println!("{count} stamps {spacing} m apart: {us:.1} us a chunk of 32 x 32 columns");
+    }
+}

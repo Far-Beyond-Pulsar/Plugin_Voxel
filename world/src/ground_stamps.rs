@@ -37,9 +37,10 @@ const MAX_PIECES: usize = 4_096;
 /// A primitive reaches fewer local units than this from its centre, which
 /// keeps its distances within 32 bits.
 const LOCAL: i32 = 8_192;
-/// Cell sizes of the index, as shifts of domain units (51 m to 13 km, then
-/// the whole planet).
-const CELLS: [u32; 5] = [12, 16, 20, 24, 30];
+/// Cell sizes of the index, as shifts of domain units (13 m to 13 km, then
+/// the whole planet). A primitive is in the finest cells wider than it, so it
+/// is in at most eight and a cell lists only what lies near it.
+const CELLS: [u32; 8] = [10, 12, 14, 16, 18, 20, 24, 30];
 const PRIM_WORDS: usize = 28;
 const MAGIC: u32 = 0x5354_4d50;
 const KEEPS_OFF: u32 = 1;
