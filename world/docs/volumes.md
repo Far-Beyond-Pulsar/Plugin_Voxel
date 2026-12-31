@@ -89,7 +89,8 @@ from the field), with **noise only for detail** (walls, ledges).
   omitted, never replaced by something else.
 - Cheap per column; free where there is nothing (most of the planet).
 - Tight per-column bounds for classification.
-- Planet scale: any radius, planes, 2^27-cell faces, 1 cm to 1 m voxels.
+- Planet scale: any radius, planes, up to 2^29 cells a face
+  (an Earth from 19 mm voxels), 1 cm to 1 m voxels.
 - Generic: Earth, Moon, desert, flat block worlds; settings are data.
 - Reads planet context later (baked drainage and climate maps): karst
   where rock and water allow it, lava tubes on volcanic worlds.
@@ -128,14 +129,25 @@ from the field), with **noise only for detail** (walls, ledges).
 ## Scaling
 
 - **Planet size.** Networks are per face region and per-cell work is
-  local, so cost does not depend on the radius. Faces up to 2^27 cells
-  (Earth at 1 cm voxels: 2^30 cells, kept relative) fit because
+  local, so cost does not depend on the radius. A face has fewer than 2^29
+  cells a side (`grid::MAX_FACE_CELLS`), so that half-cell coordinates fit
+  31 bits. An Earth of 0.1 m voxels has 2^26.6 and the smallest voxels it may
+  have are 19 mm; an Earth of 1 cm voxels would need 2^29.9 and is refused.
+  1 cm voxels fit planets up to 3400 km in radius, such as Mars, and planes
+  up to 10 700 km across. Networks fit such faces because
   generation keeps coordinates relative to the footprint and the CPU
   uses 64 bits. The reference ground is one coarse column per site.
 - **Voxel size.** Settings are in metres; regions are a power of two
-  cells (2^10 to 2^13), so a 1 m voxel world gets 1-8 km regions and a
-  1 cm world 10-80 m ones. Spacing is held so that segment products fit
-  32 bits.
+  cells (2^8 to 2^13). Voxel sizes a power of two apart (0.1, 0.2, 0.4 and
+  0.8 m) therefore have regions of the same size in metres, and the same
+  networks at the same places. Another size, such as 0.25 or 1 m, rounds to
+  regions up to 1.41 times larger or smaller, and so has other networks of
+  the same density. The upper bound holds segment products within 32 bits: a
+  spacing over 8192 cells (819 m at 0.1 m voxels) is cut to that. Until
+  2026-12-30 regions were 2^10 cells at least, over 1 km at 1 m voxels.
+  `regions_in_metres` says which a world has. A world saved before lacks the
+  field, reads it as `false` and keeps its caves where they were; a new world
+  saves `true`.
 - **Cave density.** A region has at most 13 primitives, and a footprint
   meets at most 39 at the levels that resolve them (8 owners at tunnel
   levels, chambers only at two regions per footprint), within
@@ -175,7 +187,7 @@ through `TerrainField::volumes`. Two parts:
 
 **Regions.** Each face is divided into square regions of `S = 2^R` base
 cells (`spacing_m`, 200 m by default, rounded to a power of two cells and
-held to `2^8..2^13`). A region's network is a function of its face, its
+held to `2^8..2^13`; `Caves::region_shift`). A region's network is a function of its face, its
 indices and the world seed:
 
 - **active** by hash against `share`, times the generator's gate at its

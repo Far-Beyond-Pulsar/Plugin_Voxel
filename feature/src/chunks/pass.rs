@@ -416,7 +416,12 @@ impl RenderPass for ChunkPass {
     }
     fn diagnostics(&self) -> Option<String> {
         self.shown.as_ref()?;
-        Some(self.stats_line())
+        let mut line = self.stats_line();
+        if let Some(world) = self.world.as_ref().filter(|_| !self.settled()) {
+            let rays = self.rays.wanted().is_empty() || self.rays.complete(self.rays.wanted());
+            line += &format!(" settling: {}; rays {rays}", world.settle_report());
+        }
+        Some(line)
     }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let started = std::time::Instant::now();

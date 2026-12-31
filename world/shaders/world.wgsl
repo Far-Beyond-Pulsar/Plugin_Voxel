@@ -84,15 +84,21 @@ fn plane_scaled(x: i32, level: u32) -> i32 {
     return select(m, -m, v < 0);
 }
 
+// A sample's half cells in half reference cells, by magnitude: columns before
+// a face's first lie as far past its edge as those after its last.
+fn cube_scaled(x: i32, level: u32) -> i32 {
+    let v = sample_half(x, level);
+    let m = i32(mul_q24(u32(abs(v)), world.scale.x));
+    return select(m, -m, v < 0);
+}
+
 fn domain_point(face: u32, i: i32, j: i32, level: u32) -> vec3<i32> {
     if is_plane() {
         return vec3<i32>(plane_scaled(i, level), 0, -plane_scaled(j, level));
     }
     let reference = world.grid.x;
-    let scale = world.scale.x;
-    let half = u32(sample_offset(level));
-    let u = i32(mul_q24((bitcast<u32>(i) << (level + 1u)) + half, scale)) - reference;
-    let v = i32(mul_q24((bitcast<u32>(j) << (level + 1u)) + half, scale)) - reference;
+    let u = cube_scaled(i, level) - reference;
+    let v = cube_scaled(j, level) - reference;
     return sphere_point(face_axis(face, 0u) * reference + face_axis(face, 1u) * u + face_axis(face, 2u) * v);
 }
 
