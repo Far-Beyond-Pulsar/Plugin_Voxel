@@ -1694,10 +1694,20 @@ fn listed(shared: &Shared, id: u64, keys: FxHashSet<BrickKey>) {
     shared.notify_all();
 }
 
+/// The most bricks [`boxed`] lists for a box deeper than halfway to a planet's
+/// middle.
+const DEEP_BRICKS: f64 = 16384.0;
+
 /// The bricks that may reach into the box from `min` to `max` of the planet's
 /// frame, those over its highest top left out. Some may lie a little beside it.
+/// None for a box so deep in a planet that it would take more than
+/// [`DEEP_BRICKS`]: the columns meet in the middle, where nobody can tell them
+/// apart.
 pub fn boxed(planet: &Planet, min: DVec3, max: DVec3) -> Vec<BrickKey> {
     let grid = planet.grid();
+    if !grid.is_plane() && too_deep(grid, min, max) {
+        return Vec::new();
+    }
     let corners = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| {
         let pick = |axis: usize| if n >> axis & 1 == 1 { max } else { min }[axis];
         grid.locate(DVec3::new(pick(0), pick(1), pick(2)))
@@ -1740,6 +1750,26 @@ pub fn boxed(planet: &Planet, min: DVec3, max: DVec3) -> Vec<BrickKey> {
         }
     }
     keys
+}
+
+/// Whether the box from `min` to `max` comes nearer a planet's middle than half
+/// its radius and crosses more than [`DEEP_BRICKS`] bricks there, told without
+/// listing them.
+fn too_deep(grid: &Grid, min: DVec3, max: DVec3) -> bool {
+    let closest = DVec3::ZERO.clamp(min, max).length();
+    if closest >= grid.radius() * 0.5 {
+        // A column is at least half as wide as at the surface.
+        return false;
+    }
+    let brick = f64::from(QUERY_BRICK) * grid.voxel_size();
+    let across = (max - min).length();
+    // A column is as much narrower as it is nearer the middle, and a face has
+    // only so many.
+    let width = brick * closest / grid.radius();
+    let on_face = f64::from(grid.cells() / QUERY_BRICK) + 1.0;
+    let columns = (across / width + 2.0).min(on_face);
+    let layers = across / brick + 2.0;
+    columns * columns * layers > DEEP_BRICKS
 }
 
 /// The bricks whose cells come within `radius` of `center`: those of a
@@ -3164,6 +3194,23 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A box at a planet's middle, or a few metres beside it, where its columns
+    /// meet, lists a limited number of bricks.
+    #[test]
+    fn a_box_near_the_middle_of_a_planet_is_bounded() {
+        let planet = earth();
+        let half = DVec3::splat(3.0);
+        for at in [DVec3::ZERO, DVec3::new(5.0, 2.0, 1.0), DVec3::Y * 1000.0] {
+            let keys = boxed(&planet, at - half, at + half);
+            assert!(keys.len() <= DEEP_BRICKS as usize, "{} at {at}", keys.len());
+        }
+        // Halfway down and at the ground it is listed as ever.
+        let ground = planet.surface_point(DVec3::Y, 0.0);
+        for at in [ground, ground * 0.6] {
+            assert!(!boxed(&planet, at - half, at + half).is_empty(), "{at}");
         }
     }
 }
