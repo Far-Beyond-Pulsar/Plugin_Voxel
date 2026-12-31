@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{EditKey, Entry, VoxelEditJournal, edit_hash};
+use super::{edit_hash, EditKey, Entry, VoxelEditJournal};
 use crate::brush::VoxelBrushEdit;
 use crate::edit_file::{self, RECORD_BYTES};
 

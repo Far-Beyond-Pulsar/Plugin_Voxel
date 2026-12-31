@@ -776,6 +776,9 @@ impl ChunkPass {
             let Some(answers) = &v.requests.answers else {
                 continue;
             };
+            if !answers.is_drawn() && world.has_ground(h.volume) {
+                answers.set_drawn();
+            }
             let fresh: Vec<_> = v
                 .requests
                 .picks
