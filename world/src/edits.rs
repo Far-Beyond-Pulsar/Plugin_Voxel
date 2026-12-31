@@ -12,7 +12,7 @@
 use crate::grid::{face_axes, Grid, VolumeMap, VOLUME_MAP_ERROR};
 use crate::smooth;
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, IVec3};
+use glam::{DMat3, DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -25,7 +25,56 @@ pub const MAX_RADIUS_HALF: u32 = 1 << 29;
 pub enum BrushShape {
     Sphere,
     Cube,
+    /// A cube turned so that its top faces `up` ([`encode_up`]).
+    Tilted {
+        up: [i16; 2],
+    },
 }
+
+/// A direction in the terrain's axes as a tilted cube holds it: its place on
+/// an octahedron, so the brush is the same numbers on every machine. None for
+/// a zero or non-finite direction.
+pub fn encode_up(direction: DVec3) -> Option<[i16; 2]> {
+    let sum = direction.x.abs() + direction.y.abs() + direction.z.abs();
+    if !(sum.is_finite() && sum > 0.0) {
+        return None;
+    }
+    let p = direction / sum;
+    let fold = |a: f64, b: f64| (1.0 - b.abs()) * if a >= 0.0 { 1.0 } else { -1.0 };
+    let (x, y) = if p.z >= 0.0 {
+        (p.x, p.y)
+    } else {
+        (fold(p.x, p.y), fold(p.y, p.x))
+    };
+    Some([x, y].map(|v| (v.clamp(-1.0, 1.0) * f64::from(i16::MAX)).round() as i16))
+}
+
+/// The unit direction [`encode_up`] made `up` from.
+pub fn decode_up(up: [i16; 2]) -> DVec3 {
+    let [x, y] = up.map(|v| f64::from(v.max(-i16::MAX)) / f64::from(i16::MAX));
+    let z = 1.0 - x.abs() - y.abs();
+    let fold = |a: f64, b: f64| (1.0 - b.abs()) * if a >= 0.0 { 1.0 } else { -1.0 };
+    let (x, y) = if z >= 0.0 {
+        (x, y)
+    } else {
+        (fold(x, y), fold(y, x))
+    };
+    DVec3::new(x, y, z).normalize()
+}
+
+/// The axes of a cube whose top faces `up`: across, across and up. Level on
+/// the world's +Y it lies along the world's axes.
+pub fn tilted_axes(up: DVec3) -> [DVec3; 3] {
+    let other = if up.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
+    let right = up.cross(other).normalize();
+    [right, right.cross(up), up]
+}
+
+/// The widest tilted cube, in half base cells: its integer test stays within
+/// 32 bits.
+pub const MAX_TILTED_RADIUS_HALF: u32 = 1 << 14;
+/// Fraction bits of [`FaceBrush::axes`].
+const AXIS_BITS: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrushOp {
@@ -78,11 +127,21 @@ pub struct FaceBrush {
     pub center: [i32; 4],
     /// Ball: volume-space centre and radius ([`Grid::volume_point`] units).
     pub ball: [i32; 4],
+    /// Tilted cube: for each of its axes, the fixed-point row that takes an
+    /// offset from `center` (half cells) to half cells along that axis, and
+    /// the half extent along it in the same fixed point.
+    pub axes: [[i32; 4]; 3],
 }
 
 /// Shape codes of [`FaceBrush::flags`].
 pub const SHAPE_BALL: u32 = 0;
 pub const SHAPE_CUBE: u32 = 1;
+pub const SHAPE_TILTED: u32 = 2;
+
+/// `a / b` rounded down (`floor_div` in chunk_generate.wgsl).
+fn floor_div(a: i32, b: i32) -> i32 {
+    a.div_euclid(b) - i32::from(b < 0 && a.rem_euclid(b) != 0)
+}
 
 impl FaceBrush {
     pub fn face(&self) -> u8 {
@@ -105,6 +164,61 @@ impl FaceBrush {
     pub fn extent_cells(&self) -> i64 {
         i64::from(self.center[3]) / 2 + 1
     }
+    /// How far inside the tilted cube the offset `d` (half cells from
+    /// `center`) is, in half cells; negative outside (`tilted_inside` in
+    /// chunk_smooth.wgsl).
+    fn tilted_inside(&self, d: [i32; 3]) -> i32 {
+        let across = i64::from(self.center[3]);
+        let d = d.map(i64::from);
+        let mut inside = (across - d[0].abs())
+            .min(across - d[1].abs())
+            .min(d[2] - i64::from(self.k_lo.wrapping_sub(self.center[2])))
+            .min(i64::from(self.k_hi.wrapping_sub(self.center[2])) - d[2]);
+        for a in &self.axes {
+            let along: i64 = (0..3).map(|n| i64::from(a[n]) * d[n]).sum();
+            inside = inside.min((i64::from(a[3]) - along.abs()) >> AXIS_BITS);
+        }
+        inside.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
+    /// The heights (half cells) of a tilted cube in the column at `(i, j)`,
+    /// ends included; None where it misses the column.
+    pub fn tilted_column(&self, i: i32, j: i32) -> Option<[i32; 2]> {
+        let d = [
+            i.wrapping_sub(self.center[0]),
+            j.wrapping_sub(self.center[1]),
+        ];
+        if d.iter().any(|v| v.saturating_abs() > self.center[3]) {
+            return None;
+        }
+        let mut lo = self.k_lo.wrapping_sub(self.center[2]);
+        let mut hi = self.k_hi.wrapping_sub(self.center[2]);
+        for a in &self.axes {
+            let s = a[0] * d[0] + a[1] * d[1];
+            if a[2] == 0 {
+                if s.abs() > a[3] {
+                    return None;
+                }
+                continue;
+            }
+            // |s + a2 dk| <= limit, with the slope made positive.
+            let (s, slope) = if a[2] > 0 { (s, a[2]) } else { (-s, -a[2]) };
+            lo = lo.max(-floor_div(a[3] + s, slope));
+            hi = hi.min(floor_div(a[3] - s, slope));
+        }
+        (lo <= hi).then(|| {
+            [
+                self.center[2].wrapping_add(lo),
+                self.center[2].wrapping_add(hi),
+            ]
+        })
+    }
+
+    /// The offset of a sample from the brush's centre.
+    fn offset(&self, sample_half: [i32; 3]) -> [i32; 3] {
+        std::array::from_fn(|a| sample_half[a].wrapping_sub(self.center[a]))
+    }
+
     /// Exact containment of a level cell's sample: `sample_half` in half cells
     /// (cubes), `point` its volume point (balls, computed on demand); exact
     /// 64-bit squares (`brush_holds` in chunk_generate.wgsl).
@@ -117,6 +231,9 @@ impl FaceBrush {
                     .unsigned_abs()
                     <= self.radius_half
             }) && (self.k_lo..=self.k_hi).contains(&sample_half[2]);
+        }
+        if self.shape() == SHAPE_TILTED {
+            return self.tilted_inside(self.offset(sample_half)) >= 0;
         }
         let q = point();
         let r = self.ball[3].unsigned_abs();
@@ -155,6 +272,11 @@ impl FaceBrush {
             let cells = inside as f32 / (2u32 << level) as f32;
             return smooth::signed(cells * smooth::CELL as f32, inside >= 0, smooth::EDIT_FAR);
         }
+        if self.shape() == SHAPE_TILTED {
+            let inside = self.tilted_inside(self.offset(sample_half));
+            let cells = inside as f32 / (2u32 << level) as f32;
+            return smooth::signed(cells * smooth::CELL as f32, inside >= 0, smooth::EDIT_FAR);
+        }
         let q = point();
         let d = [q.x, q.y, q.z]
             .into_iter()
@@ -170,6 +292,57 @@ impl FaceBrush {
             over >= 0,
             smooth::EDIT_FAR,
         )
+    }
+}
+
+impl FaceBrush {
+    /// Turn this cube to `tilt` (its axes in the terrain's), `half` half
+    /// cells along each: the rows of [`Self::axes`] and the box around it.
+    /// The grid's cells are taken as they are at the centre.
+    fn tilt(&mut self, grid: &Grid, center: DVec3, tilt: [DVec3; 3], half: [i32; 3]) -> bool {
+        let step = grid.voxel_size();
+        // Half cells the grid coordinates go for one cell's length along
+        // each of the terrain's axes.
+        let mut columns = [DVec3::ZERO; 3];
+        for (axis, column) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().zip(&mut columns) {
+            let ahead = grid.face_coords(self.face(), center + axis * step * 0.5);
+            let behind = grid.face_coords(self.face(), center - axis * step * 0.5);
+            let (Some(ahead), Some(behind)) = (ahead, behind) else {
+                return false;
+            };
+            *column = (DVec3::from_array(ahead) - DVec3::from_array(behind)) * 2.0;
+        }
+        let jacobian = DMat3::from_cols(columns[0], columns[1], columns[2]);
+        if jacobian.determinant().abs() < 1.0e-6 {
+            return false;
+        }
+        let turn = DMat3::from_cols(tilt[0], tilt[1], tilt[2]);
+        let rows = (turn.transpose() * jacobian.inverse() * 2.0).transpose();
+        let one = f64::from(1u32 << AXIS_BITS);
+        for (n, row) in [rows.x_axis, rows.y_axis, rows.z_axis]
+            .into_iter()
+            .enumerate()
+        {
+            let fixed = (row * one)
+                .round()
+                .clamp(DVec3::splat(-2.0 * one), DVec3::splat(2.0 * one));
+            self.axes[n] = [
+                fixed.x as i32,
+                fixed.y as i32,
+                fixed.z as i32,
+                half[n] << AXIS_BITS,
+            ];
+        }
+        // The cube's corners in grid offsets.
+        let spread = jacobian * turn * 0.5;
+        let reach = spread.x_axis.abs() * f64::from(half[0])
+            + spread.y_axis.abs() * f64::from(half[1])
+            + spread.z_axis.abs() * f64::from(half[2]);
+        let reach = (reach.ceil() + DVec3::ONE).as_ivec3();
+        self.center[3] = reach.x.max(reach.y);
+        self.k_lo = self.center[2].saturating_sub(reach.z);
+        self.k_hi = self.center[2].saturating_add(reach.z);
+        true
     }
 }
 
@@ -198,9 +371,23 @@ impl Brush {
         if self.shape == BrushShape::Sphere {
             return self.resolve_ball(grid, radius_half);
         }
+        let tilt = match self.shape {
+            BrushShape::Tilted { up } => Some(tilted_axes(decode_up(up))),
+            _ => None,
+        };
+        if tilt.is_some() && radius_half > MAX_TILTED_RADIUS_HALF {
+            return Err(format!(
+                "a tilted brush reaches {:.0} m at most on this grid",
+                f64::from(MAX_TILTED_RADIUS_HALF) * grid.voxel_size() / 2.0
+            ));
+        }
         let n = f64::from(grid.cells());
         let margin = f64::from(radius_half) / 2.0 + 2.0;
-        let flags = self.op_flags(SHAPE_CUBE);
+        let flags = self.op_flags(if tilt.is_some() {
+            SHAPE_TILTED
+        } else {
+            SHAPE_CUBE
+        });
         let mut out = Vec::new();
         for &face in grid.faces() {
             let [nrm, _, _] = face_axes(face);
@@ -227,14 +414,22 @@ impl Brush {
             } else {
                 r
             };
-            out.push(FaceBrush {
+            let mut brush = FaceBrush {
                 flags: flags | u32::from(face),
                 radius_half,
                 k_lo: (half[2] as i32).saturating_sub(h),
                 k_hi: (half[2] as i32).saturating_add(h),
                 center: [half[0] as i32, half[1] as i32, half[2] as i32, r],
                 ball: [0; 4],
-            });
+                axes: [[0; 4]; 3],
+            };
+            if let Some(tilt) = tilt {
+                let h = h.min(MAX_TILTED_RADIUS_HALF as i32);
+                if !brush.tilt(grid, center, tilt, [r, r, h]) {
+                    continue;
+                }
+            }
+            out.push(brush);
         }
         if out.is_empty() {
             return Err("brush does not intersect the voxel grid".into());
@@ -299,6 +494,7 @@ impl Brush {
             k_hi,
             center: [n, n, 0, n + 16],
             ball,
+            axes: [[0; 4]; 3],
         };
         if grid.is_plane() {
             let (cell, _) = grid.locate(center);
@@ -310,6 +506,7 @@ impl Brush {
                 k_hi,
                 center: [cell.i * 2 + 1, cell.j * 2 + 1, cell.k * 2 + 1, extent],
                 ball,
+                axes: [[0; 4]; 3],
             }]);
         }
         // Angular radius of the ball seen from the planet's centre (all
@@ -352,6 +549,7 @@ impl Brush {
                             (cells * 2.0).min(f64::from(n) * 2.0 + 32.0) as i32,
                         ],
                         ball,
+                        axes: [[0; 4]; 3],
                     });
                 }
                 _ => out.push(whole(face)),
@@ -477,6 +675,33 @@ pub(crate) fn meets(fb: &FaceBrush, cube: Cube, grid: &Grid, map: &VolumeMap) ->
         let inside = (0..2).all(|a| lo[a] >= c[a] - r && hi[a] <= c[a] + r)
             && lo[2] >= k_lo
             && hi[2] <= k_hi;
+        return if inside {
+            Meets::Contains
+        } else {
+            Meets::Crosses
+        };
+    }
+    if fb.shape() == SHAPE_TILTED {
+        // The range of each axis over the cube's samples: all beyond one
+        // face is outside, all within every face (and the box) is inside.
+        let mut inside = (0..2).all(|a| lo[a] >= i64::from(fb.center[a]) - extent)
+            && (0..2).all(|a| hi[a] <= i64::from(fb.center[a]) + extent)
+            && lo[2] >= k_lo
+            && hi[2] <= k_hi;
+        for row in &fb.axes {
+            let (mut least, mut most) = (0i64, 0i64);
+            for axis in 0..3 {
+                let c = i64::from(fb.center[axis]);
+                let ends = [lo[axis] - c, hi[axis] - c].map(|d| d * i64::from(row[axis]));
+                least += ends[0].min(ends[1]);
+                most += ends[0].max(ends[1]);
+            }
+            let limit = i64::from(row[3]);
+            if least > limit || most < -limit {
+                return Meets::Outside;
+            }
+            inside &= least >= -limit && most <= limit;
+        }
         return if inside {
             Meets::Contains
         } else {
@@ -753,7 +978,14 @@ pub(crate) fn brush_hash(seed: u64, brush: &Brush) -> u64 {
         eat(c.to_bits());
     }
     eat(brush.radius.to_bits());
-    eat(brush.shape as u64);
+    eat(match brush.shape {
+        BrushShape::Sphere => 0,
+        BrushShape::Cube => 1,
+        BrushShape::Tilted { up } => {
+            // The turn is part of the shape.
+            2 | u64::from(up[0] as u16) << 8 | u64::from(up[1] as u16) << 24
+        }
+    });
     eat(brush.op as u64);
     eat(u64::from(brush.material));
     // Boxes only: cubes and balls keep the hashes they always had.
@@ -1190,5 +1422,137 @@ mod tree {
                 "level {level}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tilted_tests {
+    use super::*;
+
+    fn planet() -> Grid {
+        Grid::new(100_000.0, 0.1).expect("a planet")
+    }
+
+    fn cube(center: DVec3, radius: f64, shape: BrushShape) -> Brush {
+        Brush {
+            center: center.to_array(),
+            radius,
+            shape,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        }
+    }
+
+    /// Whether the brush takes the cell holding `p`.
+    fn holds(grid: &Grid, brush: &Brush, p: DVec3) -> bool {
+        let (cell, _) = grid.locate(p);
+        brush
+            .resolve(grid)
+            .expect("resolves")
+            .iter()
+            .filter(|fb| fb.face() == cell.face)
+            .any(|fb| {
+                fb.contains([cell.i * 2 + 1, cell.j * 2 + 1, cell.k * 2 + 1], || {
+                    unreachable!("a cube reads no volume point")
+                })
+            })
+    }
+
+    #[test]
+    fn a_direction_survives_the_brush_encoding() {
+        for direction in [
+            DVec3::Y,
+            DVec3::NEG_Y,
+            DVec3::Z,
+            DVec3::NEG_Z,
+            DVec3::new(1.0, 2.0, -3.0).normalize(),
+            DVec3::new(-0.7, 0.1, 0.7).normalize(),
+        ] {
+            let back = decode_up(encode_up(direction).expect("a direction"));
+            assert!(back.distance(direction) < 1.0e-4, "{direction} {back}");
+        }
+        assert_eq!(encode_up(DVec3::ZERO), None);
+    }
+
+    /// On a planet, the plain cube is level with the ground under it, and a
+    /// tilted one turns the way it is told, wherever it is.
+    #[test]
+    fn a_cube_on_a_curved_world_is_level_or_turned_as_asked() {
+        let grid = planet();
+        // Far from every axis, so the ground is at a slant to all of them.
+        let up = DVec3::new(0.3, 0.9, 0.25).normalize();
+        let center = up * grid.radius();
+        let [across, _, _] = tilted_axes(up);
+        let level = cube(center, 2.0, BrushShape::Cube);
+        // Level: two metres along the ground's own up and no further.
+        assert!(holds(&grid, &level, center + up * 1.8));
+        assert!(!holds(&grid, &level, center + up * 2.3));
+
+        // Tilted 45 degrees against the ground: its top face is a slope.
+        let slope = (up + across).normalize();
+        let tilted = cube(
+            center,
+            2.0,
+            BrushShape::Tilted {
+                up: encode_up(slope).expect("a direction"),
+            },
+        );
+        assert!(holds(&grid, &tilted, center + slope * 1.8));
+        assert!(!holds(&grid, &tilted, center + slope * 2.3));
+        // The corner of its top edge reaches higher than the level cube,
+        assert!(holds(&grid, &tilted, center + up * 2.4));
+        // and the level cube's upper corner is outside it.
+        let corner = center + across * 1.8 + up * 1.8;
+        assert!(holds(&grid, &level, corner));
+        assert!(!holds(&grid, &tilted, corner));
+    }
+
+    #[test]
+    fn a_world_aligned_cube_follows_the_worlds_axes_not_the_ground() {
+        let grid = planet();
+        let center = DVec3::new(1.0, 1.0, 1.0).normalize() * grid.radius();
+        let world = cube(
+            center,
+            2.0,
+            BrushShape::Tilted {
+                up: encode_up(DVec3::Y).expect("a direction"),
+            },
+        );
+        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
+            assert!(holds(&grid, &world, center + axis * 1.8), "{axis}");
+            assert!(holds(&grid, &world, center - axis * 1.8), "{axis}");
+            assert!(!holds(&grid, &world, center + axis * 2.4), "{axis}");
+        }
+    }
+
+    /// The column solver and the per-sample test are the same set of cells.
+    #[test]
+    fn a_tilted_column_holds_exactly_the_samples_the_cube_contains() {
+        let grid = planet();
+        let up = DVec3::new(-0.4, 0.5, 0.77).normalize();
+        let brush = cube(
+            up * grid.radius(),
+            1.3,
+            BrushShape::Tilted {
+                up: encode_up(DVec3::new(0.2, 0.9, -0.3)).expect("a direction"),
+            },
+        );
+        let mut some = 0;
+        for fb in brush.resolve(&grid).expect("resolves") {
+            let across = fb.center[3] + 3;
+            for i in fb.center[0] - across..=fb.center[0] + across {
+                for j in fb.center[1] - across..=fb.center[1] + across {
+                    let column = fb.tilted_column(i, j);
+                    for k in fb.k_lo - 3..=fb.k_hi + 3 {
+                        let inside = fb.contains([i, j, k], || unreachable!());
+                        let solved = column.is_some_and(|[lo, hi]| (lo..=hi).contains(&k));
+                        assert_eq!(inside, solved, "{i} {j} {k}");
+                        some += usize::from(inside);
+                    }
+                }
+            }
+        }
+        assert!(some > 1000, "{some}");
     }
 }

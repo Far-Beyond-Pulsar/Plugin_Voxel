@@ -158,8 +158,10 @@ impl VoxelSculptPanel {
             .filter(|value| value.is_finite())
             .collect();
         self.point_error = match typed[..] {
-            [x, y, z] => super::super::state::apply_at(&mut self.state.write(), glam::DVec3::new(x, y, z))
-                .err(),
+            [x, y, z] => {
+                super::super::state::apply_at(&mut self.state.write(), glam::DVec3::new(x, y, z))
+                    .err()
+            }
             _ => Some(t!("LevelEditor.VoxelPanel.InvalidPosition").to_string()),
         };
         cx.notify();

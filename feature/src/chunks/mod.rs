@@ -117,6 +117,9 @@ const LEAF_DETAILS: u64 = 2;
 /// `Cull` of chunk_draw.wgsl: two counts, then 65 bins' counts and cursors.
 const CULL_BYTES: u64 = 4 * (2 + 2 * 65);
 
+/// A brush's bytes as words, the key it is counted by.
+type BrushWords = [u32; std::mem::size_of::<FaceBrush>() / 4];
+
 /// Metres over the highest possible solid cell where rays may end: far
 /// above the f32 error of the ceiling test.
 const CEILING_MARGIN: f64 = 16.0;
@@ -133,6 +136,7 @@ const NO_BRUSH: [FaceBrush; 1] = [FaceBrush {
     k_hi: 0,
     center: [0; 4],
     ball: [0; 4],
+    axes: [[0; 4]; 3],
 }];
 
 /// Chunk table entries a slot: the drawn nodes (Solid ones
@@ -3511,7 +3515,7 @@ impl ChunkWorld {
                 .zip(view.faces.iter_from(start))
                 .take_while(|(a, b)| a == b)
                 .count();
-        let mut count: FxHashMap<[u32; 12], i32> = FxHashMap::default();
+        let mut count: FxHashMap<BrushWords, i32> = FxHashMap::default();
         for fb in vol.edits.faces.iter_from(same) {
             *count.entry(bytemuck::cast(*fb)).or_default() -= 1;
         }
@@ -3527,7 +3531,7 @@ impl ChunkWorld {
         let sealed_faces: usize = vol.edits.recent_counts.iter().take(sealed).sum();
         let large = vol.edits.large_faces;
         for fb in vol.edits.faces.iter_from(large).take(sealed_faces) {
-            if let Some(n) = count.get_mut(&bytemuck::cast::<FaceBrush, [u32; 12]>(*fb)) {
+            if let Some(n) = count.get_mut(&bytemuck::cast::<FaceBrush, BrushWords>(*fb)) {
                 if *n < 0 {
                     *n += 1;
                 }

@@ -35,18 +35,29 @@ pub struct Filed {
 }
 
 /// `edit` as the record of place `at` in its list, little-endian: shape,
-/// operation, material, centre, radius, height, place, checksum.
+/// operation, material, centre, radius, height, place, checksum. A tilted
+/// cube's height is 32 bits, and its turn takes the other 32.
 pub fn encode(at: u32, edit: &VoxelBrushEdit) -> [u8; RECORD_BYTES] {
     let mut out = [0u8; RECORD_BYTES];
     out[0] = 1;
-    out[1] = edit.shape as u8;
+    out[1] = match edit.shape {
+        VoxelBrushShape::Sphere => 0,
+        VoxelBrushShape::Cube => 1,
+        VoxelBrushShape::Tilted { .. } => 2,
+    };
     out[2] = edit.op as u8;
     out[4..8].copy_from_slice(&edit.material.to_le_bytes());
     for (axis, v) in edit.center.iter().enumerate() {
         out[8 + axis * 8..16 + axis * 8].copy_from_slice(&v.to_le_bytes());
     }
     out[32..40].copy_from_slice(&edit.radius.to_le_bytes());
-    out[40..48].copy_from_slice(&edit.height.to_le_bytes());
+    if let VoxelBrushShape::Tilted { up } = edit.shape {
+        out[40..44].copy_from_slice(&(edit.height as f32).to_le_bytes());
+        out[44..46].copy_from_slice(&up[0].to_le_bytes());
+        out[46..48].copy_from_slice(&up[1].to_le_bytes());
+    } else {
+        out[40..48].copy_from_slice(&edit.height.to_le_bytes());
+    }
     out[48..52].copy_from_slice(&at.to_le_bytes());
     let sum = checksum(&out[..52]);
     out[52..].copy_from_slice(&sum.to_le_bytes());
@@ -69,6 +80,9 @@ pub fn decode(record: &[u8]) -> Option<(u32, VoxelBrushEdit)> {
         shape: match record[1] {
             0 => VoxelBrushShape::Sphere,
             1 => VoxelBrushShape::Cube,
+            2 => VoxelBrushShape::Tilted {
+                up: [44, 46].map(|at| i16::from_le_bytes([record[at], record[at + 1]])),
+            },
             _ => return None,
         },
         op: match record[2] {
@@ -79,7 +93,11 @@ pub fn decode(record: &[u8]) -> Option<(u32, VoxelBrushEdit)> {
             _ => return None,
         },
         material: u32_at(4),
-        height: f64_at(40),
+        height: if record[1] == 2 {
+            f64::from(f32::from_le_bytes(record[40..44].try_into().unwrap()))
+        } else {
+            f64_at(40)
+        },
     };
     edit.validate().ok()?;
     Some((u32_at(48), edit))
@@ -170,4 +188,31 @@ pub(crate) fn append<'a>(
         out.extend(encode(at as u32, edit));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tilted_tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_cube_is_read_back_as_it_was_written() {
+        let edit = VoxelBrushEdit {
+            center: [1.5, -2.0, 6_371_000.25],
+            radius: 3.0,
+            shape: VoxelBrushShape::Tilted {
+                up: [-32767, 12345],
+            },
+            op: VoxelBrushOp::Add,
+            material: 7,
+            height: 0.5,
+        };
+        assert_eq!(decode(&encode(4, &edit)), Some((4, edit)));
+        let level = VoxelBrushEdit {
+            shape: VoxelBrushShape::Cube,
+            height: 0.1,
+            ..edit
+        };
+        assert_eq!(decode(&encode(5, &level)), Some((5, level)));
+        assert_ne!(edit_hash(0, &edit), edit_hash(0, &level));
+    }
 }

@@ -2875,7 +2875,7 @@ impl Planet {
                 // A box's farthest corner bounds it whatever its frame.
                 let extent = match brush.shape {
                     crate::edits::BrushShape::Sphere => brush.radius,
-                    crate::edits::BrushShape::Cube => {
+                    crate::edits::BrushShape::Cube | crate::edits::BrushShape::Tilted { .. } => {
                         let half_height = if brush.height > 0.0 {
                             brush.height
                         } else {
