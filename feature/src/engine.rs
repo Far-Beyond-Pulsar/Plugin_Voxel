@@ -220,6 +220,11 @@ pub(crate) fn tables_buffer(device: &wgpu::Device, program: &TerrainProgram) -> 
 /// most half full.
 const REGION_PROBES: usize = 64;
 
+/// Region bytes a frame admits at most: what [`RegionPool::flush`] uploads.
+/// A flight can finish tens of megabytes of regions at once, and writing them
+/// in one frame held it for tens of milliseconds.
+const REGION_UPLOAD_BYTES: usize = 4 << 20;
+
 /// A region key's hash (`terrain_region_hash` in WGSL).
 fn region_hash(key: [u32; 2]) -> u32 {
     let h = key[0].wrapping_mul(0x9e37_79b1) ^ key[1].wrapping_mul(0x85eb_ca77);
@@ -479,7 +484,8 @@ impl RegionPool {
     }
 
     /// Regions made off the frame into the pool, as many as fit besides
-    /// those `frame` keeps (the rest wait). Each frame admits before it
+    /// those `frame` keeps and in one frame's upload (the rest wait). Each
+    /// frame admits before it
     /// asks which footprints' regions are resident: a footprint waiting on
     /// its regions is not reserved, so `reserve` alone would never admit
     /// the first ones.
@@ -490,10 +496,16 @@ impl RegionPool {
         self.roomless.extend(wanted.made());
         // One made on the frame meanwhile ([`Self::reserve_now`]).
         self.roomless.retain(|k, _| !self.resident.contains_key(k));
-        if self.roomless.is_empty() {
+        // What this frame's upload still takes (`pending` empties at each
+        // flush); the rest wait for a later frame.
+        let left = (REGION_UPLOAD_BYTES / (4 * self.words))
+            .max(1)
+            .saturating_sub(self.pending.len());
+        let due = self.roomless.len().min(left);
+        if due == 0 {
             return;
         }
-        let fit = self.room(self.roomless.len(), frame);
+        let fit = self.room(due, frame);
         let mut done: Vec<_> = self.roomless.drain().collect();
         self.roomless.extend(done.split_off(fit));
         for (k, w) in done {
