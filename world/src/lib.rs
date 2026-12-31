@@ -7,6 +7,8 @@
 //! * [`terrain`] — pluggable terrain generators, evaluated bit-for-bit
 //!   identically on CPU and GPU, built from [`noise`]; [`layers`] is the
 //!   built-in one (ordered layer stacks, interpreted by [`landform`]).
+//! * [`biomes`] — a terrain's optional table of places in the climate, each
+//!   with its own ground and shape (docs/biomes.md).
 //! * [`edits`] — ordered brushes with exact integer containment;
 //!   [`edit_store`] bakes them into cells, [`edit_yield`] counts what one
 //!   changes (gameplay's blocks broken and placed).
@@ -29,6 +31,7 @@
 //! * [`fall`] — what a dig leaves hanging on nothing, found and made a body.
 //! * [`body`] — free-form bodies: asteroids and broken-off pieces, a box of
 //!   voxels with no ground under it and no up.
+pub mod biomes;
 pub mod body;
 pub mod dunes;
 pub mod edit_store;

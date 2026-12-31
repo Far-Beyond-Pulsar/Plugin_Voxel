@@ -5,6 +5,7 @@
 //! renderer-independent data API. No persistence behavior is implied by the
 //! runtime data fields.
 
+use helio_component::components::reflected_list::ReflectedListItem;
 use crate::VoxelFeatureSpawn;
 use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
 use crate::shapes::VoxelBlockShape;
@@ -997,6 +998,204 @@ fn deserialize_terrain_layer_json(
 #[allow(dead_code)]
 type RegisteredVoxelTerrainLayer = VoxelTerrainLayer;
 
+/// How strong one layer of the stack is in a biome.
+#[engine_class(no_register, clone, debug, serialize, deserialize)]
+#[serde(default)]
+pub struct VoxelLayerStrength {
+    /// The layer's place in the stack, from 0.
+    #[property(min = 0.0, max = 63.0, step = 1.0)]
+    pub layer: u32,
+    /// 1 as authored, 0 none; Warp, Continents and Rivers ignore it.
+    #[property(min = 0.0, max = 4.0, step = 0.05)]
+    pub strength: f64,
+}
+
+impl Default for VoxelLayerStrength {
+    fn default() -> Self {
+        Self {
+            layer: 0,
+            strength: 1.0,
+        }
+    }
+}
+
+impl PartialEq for VoxelLayerStrength {
+    fn eq(&self, other: &Self) -> bool {
+        self.layer == other.layer && self.strength == other.strength
+    }
+}
+
+impl ReflectedListItem for VoxelLayerStrength {
+    const CLASS_NAME: &'static str = "VoxelLayerStrength";
+    const NOUN: &'static str = "layer strength";
+    const MAX_ITEMS: usize = 16;
+
+    fn title(&self, _index: usize) -> String {
+        format!("Layer {}: {}", self.layer, self.strength)
+    }
+
+    fn added(items: &[Self]) -> Self {
+        let layer = (0..).find(|n| items.iter().all(|i| i.layer != *n));
+        Self {
+            layer: layer.unwrap_or(0),
+            ..Self::default()
+        }
+    }
+}
+
+impl ReflectedListItem for VoxelBiome {
+    const CLASS_NAME: &'static str = "VoxelBiome";
+    const NOUN: &'static str = "biome";
+    const MAX_ITEMS: usize = helio_voxel_world::biomes::BIOMES;
+
+    fn title(&self, index: usize) -> String {
+        format!("{}. {}", index + 1, self.name)
+    }
+
+    fn added(items: &[Self]) -> Self {
+        let name = (items.len() + 1..)
+            .map(|n| format!("Biome {n}"))
+            .find(|name| items.iter().all(|i| &i.name != name));
+        Self {
+            name: name.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+}
+
+impl ReflectedListItem for VoxelMaterialRule {
+    const CLASS_NAME: &'static str = "VoxelMaterialRule";
+    const NOUN: &'static str = "material rule";
+    // A biome's own: the terrain's rules are the stack editor's list.
+    const MAX_ITEMS: usize = helio_voxel_world::biomes::BIOME_RULES;
+
+    fn title(&self, index: usize) -> String {
+        format!("Rule {}", index + 1)
+    }
+}
+
+/// One biome of a terrain's table: a place in the climate with its own
+/// ground and shape.
+#[engine_class(no_register, clone, debug, serialize, deserialize)]
+#[serde(default)]
+pub struct VoxelBiome {
+    #[property]
+    pub name: String,
+    /// Moisture at its centre, 0 (dry) to 1 (wet).
+    #[property(min = 0.0, max = 1.0, step = 0.01)]
+    pub moisture: f64,
+    /// Annual mean temperature at sea level at its centre.
+    #[property(min = -100.0, max = 100.0, step = 0.5, label = "Temperature (C)")]
+    pub temperature_c: f64,
+    /// Its ground, tried before the terrain's own materials; at most 4.
+    #[property(label = "Material rules")]
+    pub rules: Vec<VoxelMaterialRule>,
+    /// The layers that are stronger or weaker here.
+    #[property(label = "Layer strengths")]
+    pub strengths: Vec<VoxelLayerStrength>,
+}
+
+impl Default for VoxelBiome {
+    fn default() -> Self {
+        Self {
+            name: "Biome".into(),
+            moisture: 0.5,
+            temperature_c: 15.0,
+            rules: Vec::new(),
+            strengths: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for VoxelBiome {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+
+fn serialize_biome_json(value: &VoxelBiome) -> pulsar_reflection::ReflectResult<serde_json::Value> {
+    serde_json::to_value(value)
+        .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
+}
+
+fn deserialize_biome_json(value: serde_json::Value) -> pulsar_reflection::ReflectResult<VoxelBiome> {
+    serde_json::from_value(value)
+        .map_err(|e| pulsar_reflection::ReflectError::DeserializationFailed(e.to_string()))
+}
+
+#[pulsar_reflection::pulsar_type(
+    serialize_json_with = serialize_biome_json,
+    deserialize_json_with = deserialize_biome_json
+)]
+#[allow(dead_code)]
+type RegisteredVoxelBiome = VoxelBiome;
+
+/// A terrain's biome table (`helio_voxel_world::biomes`); empty: none.
+#[engine_class(no_register, clone, debug, serialize, deserialize)]
+#[category("Biomes", category_color = "#B08A4A")]
+#[derive(pulsar_reflection::Reflectable)]
+#[serde(default)]
+pub struct VoxelBiomes {
+    /// At most 32.
+    #[property(category = "Biomes", label = "Biomes")]
+    pub list: Vec<VoxelBiome>,
+    /// How far materials of neighbouring biomes mingle (1: the whole range
+    /// of moisture, or 50 C).
+    #[property(category = "Biomes", min = 0.0, max = 1.0, step = 0.005, label = "Material blend")]
+    pub material_blend: f64,
+    /// How far the shape passes from one biome to the next.
+    #[property(category = "Biomes", min = 0.0, max = 1.0, step = 0.005, label = "Shape blend")]
+    pub shape_blend: f64,
+    /// How far noise moves the borders.
+    #[property(category = "Biomes", min = 0.0, max = 1.0, step = 0.005, label = "Border noise")]
+    pub border_noise: f64,
+    /// The size of the border noise's bends.
+    #[property(category = "Biomes", min = 0.001, max = 10000.0, step = 0.1, label = "Noise size (km)")]
+    pub border_noise_km: f64,
+}
+
+impl Default for VoxelBiomes {
+    fn default() -> Self {
+        let generator = helio_voxel_world::biomes::Biomes::default();
+        Self {
+            list: Vec::new(),
+            material_blend: generator.material_blend,
+            shape_blend: generator.shape_blend,
+            border_noise: generator.border_noise,
+            border_noise_km: generator.border_noise_km,
+        }
+    }
+}
+
+impl VoxelBiomes {
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+}
+
+impl PartialEq for VoxelBiomes {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+
+fn serialize_biomes_json(value: &VoxelBiomes) -> pulsar_reflection::ReflectResult<serde_json::Value> {
+    serde_json::to_value(value)
+        .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
+}
+
+fn deserialize_biomes_json(value: serde_json::Value) -> pulsar_reflection::ReflectResult<VoxelBiomes> {
+    serde_json::from_value(value)
+        .map_err(|e| pulsar_reflection::ReflectError::DeserializationFailed(e.to_string()))
+}
+
+#[pulsar_reflection::pulsar_type(
+    serialize_json_with = serialize_biomes_json,
+    deserialize_json_with = deserialize_biomes_json
+)]
+#[allow(dead_code)]
+type RegisteredVoxelBiomes = VoxelBiomes;
+
 /// Cave networks (`volumes::Caves`): per region a hub, chambers joined to
 /// it, tunnels linking neighbouring regions' hubs, and entrances.
 #[engine_class(no_register, clone, debug, serialize, deserialize)]
@@ -1489,6 +1688,11 @@ pub struct VoxelTerrainStack {
     /// Rules style: tried in order, at most 16.
     #[property]
     pub rules: Vec<VoxelMaterialRule>,
+    /// Places in the climate with their own ground and shape; no biomes:
+    /// none.
+    #[property]
+    #[serde(skip_serializing_if = "VoxelBiomes::is_empty")]
+    pub biomes: VoxelBiomes,
 }
 
 impl Default for VoxelTerrainStack {
@@ -1599,6 +1803,11 @@ impl VoxelTerrainStack {
             soil: same(&layers.soil),
             rock: same(&layers.rock),
             rules: same(&layers.rules),
+            biomes: if layers.biomes.is_empty() {
+                VoxelBiomes::default()
+            } else {
+                same(&layers.biomes)
+            },
         }
     }
 

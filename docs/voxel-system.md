@@ -59,6 +59,9 @@ material style. A planet, a moon and a desert differ only in this data; `Terrain
 The inspector edits the stack as one property: a preset or a reorder is one undoable edit, and a stack that is not valid
 says why while the last good world stays on screen.
 
+**Biomes.** The stack may carry a table of up to 32 biomes, each a place in the climate with its own material rules
+and layer strengths. The inspector edits it under **Biomes**: [biomes.md](../world/docs/biomes.md).
+
 **Features.** A list of spawns: what grows (trees, bushes, shrubs, cacti, boulders, craters, arches, spires, with their
 materials and sizes) and where (spacing, density, ground materials, heights, slope). Its saved form is
 `helio_voxel_world::feature_recipe::FeatureRecipe`, so a level saves a few kilobytes for forests to the horizon.
@@ -153,6 +156,7 @@ numbers above.
 | `voxel_size()`, `world_shape()`, `is_smooth()`, `planet_radius()`, `plane_size()`, `seed()`, `gravity()`, `gravity_reach()`, `is_editable()` and their `set_*` | The world's settings |
 | `use_feature_preset(name)`, `feature_spawn_count()` | Features: "earth", "moon", "desert", "volcanic", "ice", "red_desert", "islands" or "none" |
 | `air()`, `air_density()`, `air_haze()`, `air_tint_red()` (green, blue) and their `set_*` | The air: "custom", "none", "earthlike", "thin" or "dense" |
+| `biome_at(x, y, z)` | The name of the leading biome at a place; "" without a biome table |
 | `eye_altitude`, `ground_altitude`, `ground_up_x` (y, z), `ground_lift`, `clip_near`, `clip_far` | What a camera or a placement asks of the ground at a point |
 
 Setters refuse invalid values and leave the world as it was. The layers component has `use_preset`, `add_layer`,

@@ -555,6 +555,37 @@ fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
     ]);
 }
 
+/// Biomes: their shape and ground on the GPU are the CPU's, on a planet
+/// with baked climate maps, on a plane of one uniform climate between biomes
+/// and on a full table of 32.
+#[test]
+fn biomes_are_bit_identical_to_cpu() {
+    let many = TerrainLayers::many_biomes();
+    // Between two biomes everywhere, so every cell blends.
+    let mut between = many.clone();
+    between.climate = helio_voxel_world::layers::Climate::uniform(33.0, 0.6);
+    between.biomes.material_blend = 0.3;
+    between.biomes.shape_blend = 0.4;
+    between.biomes.border_noise = 0.2;
+    between.biomes.border_noise_km = 0.2;
+    let mut full = many.clone();
+    for n in 0..12 {
+        let mut biome = full.biomes.list[n].clone();
+        biome.name = format!("{} again", biome.name);
+        biome.moisture = (biome.moisture + 0.04).min(1.0);
+        biome.temperature_c += 2.0;
+        full.biomes.list.push(biome);
+    }
+    assert_eq!(full.biomes.list.len(), 32);
+    programs_match([
+        (Shape::Sphere, 0.1, many.source(7)),
+        (Shape::Sphere, 1.0, many.source(7)),
+        (Shape::Plane, 0.1, between.source(7)),
+        (Shape::InfinitePlane, 0.3, between.source(11)),
+        (Shape::Sphere, 0.3, full.source(7)),
+    ]);
+}
+
 /// Dunes that the wind moved, at every level.
 #[test]
 fn moved_dunes_are_bit_identical_to_cpu() {
@@ -585,7 +616,7 @@ fn every_presets_program_is_bit_identical_to_cpu() {
             l.ratio2 = 0.37;
         }
     }
-    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
+    let presets = ["volcanic", "ice", "red_desert", "islands", "biomes"].map(|name| {
         let terrain = TerrainLayers::preset(name).unwrap().source(7);
         (Shape::Sphere, 0.1, terrain)
     });

@@ -513,7 +513,13 @@ impl Relief {
         // A level resolves wavelengths of four of its cells.
         let cell = (finest * self.lattice.du / 32.0).max(1.0);
         let field = SingleRate::new(k, cell.log2().ceil() as u32);
-        move |p| field.height(k, self.lattice.domain(p)) as f32 / 1000.0
+        // The maps' climate, for the biomes' strengths.
+        let maps = crate::planet_maps::MapView {
+            header: &self.maps.header,
+            tables: &self.maps.tables,
+            relief: None,
+        };
+        move |p| field.height(k, Some(maps), self.lattice.domain(p)) as f32 / 1000.0
     }
 
     /// The rock at a point where the layers' height is `ground`.

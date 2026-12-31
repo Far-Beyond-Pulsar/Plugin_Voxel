@@ -15,6 +15,9 @@ ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureSpawn);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureGrowth);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelMaterial);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelBlockShape);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelBiome);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelLayerStrength);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelMaterialRule);
 
 /// Everything the voxel plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
