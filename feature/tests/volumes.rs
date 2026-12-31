@@ -1724,3 +1724,81 @@ fn a_volume_added_as_another_goes_takes_nothing_of_it() {
         eprintln!("{frames} frames: {old:?}, then {new:?}");
     }
 }
+
+/// A volume has ground once it fills the view, not before: what lies on it
+/// waits for that (`VolumeAnswers::set_drawn`).
+#[test]
+fn a_volume_has_ground_once_it_shows() {
+    let Some(gpu) = gpu() else { return };
+    let earth = Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
+    let dir = land(&earth, 4, 0.37, 0.61);
+    let eye = earth.surface_point(dir, 3.0);
+    let up = eye.normalize();
+    let forward = (up.any_orthonormal_vector() - up * 0.2).normalize();
+    let volumes = Volumes::new(vec![VoxelVolume::new(1, earth, VolumeTransform::IDENTITY)]);
+    let camera = Camera {
+        eye,
+        forward: forward.as_vec3(),
+        up: up.as_vec3(),
+        size: [128, 80],
+    };
+    let mut scene = Scene::new(gpu, &volumes);
+    let ground = scene.ids[0];
+    let shown = |scene: &Scene| scene.world.read_hits().iter().flatten().count();
+    let mut frames = 0;
+    while !scene.world.has_ground(ground) {
+        scene.frame(gpu, &camera, None);
+        frames += 1;
+        assert!(frames < 4000, "the volume never had ground");
+    }
+    let at_first = shown(&scene);
+    scene.settle(gpu, &camera);
+    let at_last = shown(&scene);
+    eprintln!("ground after {frames} frames: {at_first} of {at_last} pixels");
+    assert!(
+        at_last > 1000 && at_first * 10 > at_last * 9,
+        "{at_first} of {at_last} pixels show it"
+    );
+}
+
+/// So has a small planet, whose heights are a guess at first by which every
+/// tile is as near as any other.
+#[test]
+fn a_small_planet_has_the_ground_in_view() {
+    let Some(gpu) = gpu() else { return };
+    let recipe = PlanetRecipe {
+        radius_m: 1000.0,
+        ..PlanetRecipe::default()
+    };
+    let planet = Arc::new(Planet::new(recipe).unwrap());
+    let eye = planet.surface_point(DVec3::new(0.3, 0.8, 0.5).normalize(), 200.0);
+    let down = -eye.normalize();
+    let volumes = Volumes::new(vec![VoxelVolume::new(1, planet, VolumeTransform::IDENTITY)]);
+    let camera = Camera {
+        eye,
+        forward: down.as_vec3(),
+        up: down.any_orthonormal_vector().as_vec3(),
+        size: [128, 80],
+    };
+    let mut scene = Scene::new(gpu, &volumes);
+    let distances = |scene: &Scene| -> Vec<Option<f64>> {
+        let hits = scene.world.read_hits();
+        hits.iter()
+            .map(|h| h.as_ref().map(|h| h.distance))
+            .collect()
+    };
+    while !scene.world.has_ground(scene.ids[0]) {
+        scene.frame(gpu, &camera, None);
+        assert!(scene.frame < 4000, "the volume never had ground");
+    }
+    let at_first = distances(&scene);
+    scene.settle(gpu, &camera);
+    let at_last = distances(&scene);
+    let same = |(a, b): &(&Option<f64>, &Option<f64>)| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() < 0.05 * b,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let right = at_first.iter().zip(&at_last).filter(same).count();
+    let all = at_last.len();
+    assert!(right * 100 > all * 97, "{right} of {all} pixels are right");
+}
