@@ -2,7 +2,7 @@
 
 use engine_backend::scene::SceneWorldExt;
 use voxel_component::data::{VoxelBrushOp, VoxelBrushShape};
-use voxel_component::sculpt::{VoxelBrushRequest, VoxelBrushTool};
+use voxel_component::sculpt::{self, MIN_STRENGTH, VoxelBrushRequest, VoxelBrushTool};
 use voxel_component::world::material;
 use voxel_component::{VoxelBlockForm, VoxelMaterial};
 
@@ -30,6 +30,10 @@ pub struct VoxelSculptDomain {
     pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block per click.
     pub single_block: bool,
+    /// How far one flatten or smooth stamp goes towards its level.
+    pub strength: f32,
+    /// The faded share of a flatten or smooth footprint's edge.
+    pub falloff: f32,
     /// Material palette favorites, retained across mode switches in this editor.
     favorite_materials: u128,
 }
@@ -43,6 +47,8 @@ impl Default for VoxelSculptDomain {
             material: 15,
             form: None,
             single_block: false,
+            strength: 1.0,
+            falloff: 0.0,
             favorite_materials: 0,
         }
     }
@@ -85,6 +91,8 @@ impl VoxelSculptDomain {
             material: self.material,
             form: self.form,
             single_block: self.single_block,
+            strength: self.strength,
+            falloff: self.falloff,
             tool: match mode {
                 VoxelSculptMode::Flatten => VoxelBrushTool::Flatten,
                 VoxelSculptMode::Smooth => VoxelBrushTool::Smooth,
@@ -95,6 +103,14 @@ impl VoxelSculptDomain {
 
     pub fn set_radius(&mut self, radius_m: f32) {
         self.radius_m = radius_m.clamp(MIN_RADIUS_M, MAX_RADIUS_M);
+    }
+
+    pub fn set_strength(&mut self, strength: f32) {
+        self.strength = strength.clamp(MIN_STRENGTH, 1.0);
+    }
+
+    pub fn set_falloff(&mut self, falloff: f32) {
+        self.falloff = falloff.clamp(0.0, 1.0);
     }
 
     pub fn set_material(&mut self, material: u32) {
@@ -238,6 +254,7 @@ impl VoxelStroke {
                 || stroke
                     .ended_at
                     .is_some_and(|at| at.elapsed() >= STROKE_SETTLE)
+                    && !stroke.samples_waiting(&state.scene.world())
         });
         if !settled {
             return false;
@@ -249,15 +266,73 @@ impl VoxelStroke {
             .0
             .take()
             .expect("checked above");
+        {
+            // Nothing of the stroke may land after its undo step.
+            let mut world = state.scene.world_mut();
+            for entity in stroke.entities(&world) {
+                sculpt::flush_stroke(&mut world, entity);
+            }
+        }
         let world = state.scene.world();
         let (_, revision) = terrains(&world);
         if revision == stroke.revision {
             return false;
         }
+        let entries = stroke.own_edits(&world);
+        drop(world);
+        if entries.is_empty() {
+            return false;
+        }
+        state
+            .scene
+            .commit_extension_edit(Box::new(super::journal::VoxelEditJournal { entries }));
+        true
+    }
+
+    /// Drop the stroke in progress: its edits leave the journal, samples of
+    /// it that arrive later do nothing, and no undo step is recorded.
+    /// Returns whether there was a stroke.
+    pub fn cancel(state: &mut ui_level_editor::LevelEditorState) -> bool {
+        let Some(stroke) = state.editor.plugins.get_mut::<StrokeSlot>().0.take() else {
+            return false;
+        };
+        let entries = {
+            let mut world = state.scene.world_mut();
+            for entity in stroke.entities(&world) {
+                sculpt::cancel_stroke(&mut world, entity);
+            }
+            stroke.own_edits(&world)
+        };
+        if !entries.is_empty() {
+            let mut journal = super::journal::VoxelEditJournal { entries };
+            ui_level_editor::extend::ExtensionUndo::undo(&mut journal, &mut state.scene);
+            state.scene.bump_revision(false);
+        }
+        true
+    }
+
+    /// The terrain component instances the stroke began with.
+    fn entities(&self, world: &pulsar_scenedb::World) -> Vec<pulsar_scenedb::Entity> {
+        self.before
+            .iter()
+            .filter_map(|terrain| {
+                engine_backend::scene::attachments::instance_by_id(world, terrain.instance)
+            })
+            .collect()
+    }
+
+    fn samples_waiting(&self, world: &pulsar_scenedb::World) -> bool {
+        self.entities(world)
+            .into_iter()
+            .any(|entity| sculpt::samples_waiting(world, entity))
+    }
+
+    /// The edits this machine made since the stroke began, by terrain.
+    fn own_edits(&self, world: &pulsar_scenedb::World) -> Vec<super::journal::VoxelEditJournalEntry> {
         let mut entries = Vec::new();
-        for terrain_before in stroke.before {
+        for terrain_before in &self.before {
             let Some(terrain) =
-                engine_backend::scene::attachments::instance_by_id(&world, terrain_before.instance)
+                engine_backend::scene::attachments::instance_by_id(world, terrain_before.instance)
                     .and_then(|instance| {
                         world.get::<voxel_component::VoxelTerrainComponent>(instance)
                     })
@@ -275,21 +350,50 @@ impl VoxelStroke {
                 continue;
             }
             entries.push(super::journal::VoxelEditJournalEntry {
-                id: terrain_before.id,
+                id: terrain_before.id.clone(),
                 instance: terrain_before.instance,
                 edits,
                 keys,
             });
         }
-        drop(world);
-        if entries.is_empty() {
-            return false;
-        }
-        state
-            .scene
-            .commit_extension_edit(Box::new(super::journal::VoxelEditJournal { entries }));
-        true
+        entries
     }
+}
+
+/// Apply the brush once at the world point `point` to every enabled, editable
+/// voxel terrain, as one undo step. No ray and no camera are involved.
+pub fn apply_at(
+    state: &mut ui_level_editor::LevelEditorState,
+    point: glam::DVec3,
+) -> Result<(), String> {
+    let request = brush(state).request(false);
+    let terrains: Vec<_> = {
+        let world = state.scene.world();
+        world
+            .query::<&voxel_component::VoxelTerrainComponent>()
+            .filter(|(entity, terrain)| {
+                terrain.enabled
+                    && terrain.editable
+                    && engine_backend::scene::attachments::is_enabled(&world, *entity)
+            })
+            .map(|(entity, _)| entity)
+            .collect()
+    };
+    if terrains.is_empty() {
+        return Err("the level has no voxel terrain to edit".into());
+    }
+    VoxelStroke::begin(state);
+    let mut outcome = Ok(());
+    {
+        let mut world = state.scene.world_mut();
+        for terrain in terrains {
+            if let Err(error) = sculpt::sculpt_at(&mut world, terrain, point, request) {
+                outcome = Err(error);
+            }
+        }
+    }
+    VoxelStroke::finish(state, true);
+    outcome
 }
 
 #[cfg(test)]
@@ -411,5 +515,76 @@ mod tests {
         VoxelStroke::begin(&mut state);
         VoxelStroke::end(&mut state);
         assert!(!VoxelStroke::finish(&mut state, true));
+    }
+
+    #[test]
+    fn a_cancelled_stroke_leaves_no_edit_and_no_undo_step() {
+        use ui_level_editor::scene_edit::{
+            ObjectType, SceneObjectData, Transform, components, objects,
+        };
+        use voxel_component::VoxelTerrainComponent;
+
+        let mut state = ui_level_editor::LevelEditorState::new();
+        let id = {
+            let mut world = state.scene.world_mut();
+            let id = objects::add_object(
+                &mut world,
+                SceneObjectData {
+                    id: String::new(),
+                    name: "Terrain".into(),
+                    object_type: ObjectType::Empty,
+                    transform: Transform::default(),
+                    visible: true,
+                    locked: false,
+                    parent: None,
+                    children: vec![],
+                    scene_path: String::new(),
+                    props: Default::default(),
+                    component_instances: None,
+                },
+                None,
+            );
+            components::add_component(
+                &mut world,
+                &id,
+                "VoxelTerrainComponent".into(),
+                serde_json::to_value(VoxelTerrainComponent::plane(512.0)).unwrap(),
+            );
+            id
+        };
+        let terrain_of = |state: &ui_level_editor::LevelEditorState| {
+            let world = state.scene.world();
+            engine_backend::scene::attachments::enabled_components_of::<VoxelTerrainComponent>(
+                &world,
+                world.entity_for(&id).unwrap(),
+            )[0]
+                .0
+        };
+        let entity = terrain_of(&state);
+
+        VoxelStroke::begin(&mut state);
+        {
+            let mut world = state.scene.world_mut();
+            let mut terrain = world.get_mut::<VoxelTerrainComponent>(entity).unwrap();
+            let edit = voxel_component::data::VoxelBrushEdit {
+                center: [1.0, 0.0, 0.0],
+                radius: 1.0,
+                shape: VoxelBrushShape::Sphere,
+                op: VoxelBrushOp::Remove,
+                material: 0,
+                height: Default::default(),
+            };
+            voxel_component::write_edits(&mut terrain.edits, [edit]);
+            terrain.source_revision += 1;
+        }
+        assert!(VoxelStroke::cancel(&mut state));
+        let world = state.scene.world();
+        assert_eq!(
+            world.get::<VoxelTerrainComponent>(entity).unwrap().edits.len(),
+            0
+        );
+        drop(world);
+        assert!(!state.scene.can_undo());
+        assert!(!VoxelStroke::cancel(&mut state), "no stroke any more");
     }
 }
