@@ -51,7 +51,7 @@
 //!   kernels are ready for every volume ([`RayLink::complete`]); until then
 //!   it is short and traces nothing.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glam::DVec3;
@@ -84,16 +84,19 @@ pub enum RayKernel {
     SurfaceDiffuse,
     /// The surfaces of a `SurfaceDetail::Full` stream's hits.
     SurfaceFull,
+    /// A lamp's shadow face, a ray a texel (`super::shadow`).
+    ShadowFace,
 }
 
 impl RayKernel {
-    pub const ALL: [RayKernel; 6] = [
+    pub const ALL: [RayKernel; 7] = [
         RayKernel::EnterNearest,
         RayKernel::Nearest,
         RayKernel::EnterRuns,
         RayKernel::Occlusion,
         RayKernel::SurfaceDiffuse,
         RayKernel::SurfaceFull,
+        RayKernel::ShadowFace,
     ];
 
     fn bit(self) -> u8 {
@@ -116,6 +119,7 @@ impl RayKernel {
             RayKernel::Occlusion => ("ray_occlusion", "voxel occlusion rays"),
             RayKernel::SurfaceDiffuse => ("ray_surface", "voxel ray surfaces (diffuse)"),
             RayKernel::SurfaceFull => ("ray_surface_full", "voxel ray surfaces (full)"),
+            RayKernel::ShadowFace => ("shadow_face", "voxel shadow faces"),
         }
     }
 
@@ -130,6 +134,7 @@ impl RayKernel {
         let second = match self {
             RayKernel::Occlusion => &layouts.ray_occlusion,
             RayKernel::SurfaceDiffuse | RayKernel::SurfaceFull => &layouts.ray_surfaces,
+            RayKernel::ShadowFace => &layouts.shadow_face,
             _ => &layouts.rays,
         };
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -159,7 +164,7 @@ pub struct RayKernels(u8);
 impl RayKernels {
     pub const NONE: RayKernels = RayKernels(0);
     /// Every kernel (tests and tools tracing streams of every kind).
-    pub const ALL: RayKernels = RayKernels(0x3f);
+    pub const ALL: RayKernels = RayKernels(0x7f);
 
     /// What a stream of `class` in runs of `run` rays, asking `detail` of
     /// its hits' surfaces, needs traced and shaded.
@@ -212,7 +217,7 @@ impl RayKernels {
 /// surface kernel when scene materials are active.
 #[derive(Clone, Default)]
 pub struct FormRayKernels {
-    kernels: [Option<Arc<Compiling<wgpu::ComputePipeline>>>; 6],
+    kernels: [Option<Arc<Compiling<wgpu::ComputePipeline>>>; 7],
     scene_full: Option<Arc<Compiling<wgpu::ComputePipeline>>>,
 }
 
@@ -343,6 +348,8 @@ pub struct RayCut {
     /// The stream's layouts: a nearest-hit stream's trace, an occlusion
     /// stream's, the surfaces'.
     pub(super) layouts: [wgpu::BindGroupLayout; 3],
+    /// The shadow faces' stream layout (`super::shadow`).
+    pub(super) shadow_layout: wgpu::BindGroupLayout,
     pub(super) eye: wgpu::Buffer,
     /// What the camera's rays met in that draw, a pixel each
     /// (`Targets::visibility`): where a pixel's own ray starts.
@@ -402,6 +409,8 @@ pub struct RayLink {
     /// with drawn chunks of them was published since they came.
     volumes: AtomicBool,
     drawn: AtomicBool,
+    /// Counts the frames the drawn ground changed in.
+    ground: AtomicU64,
 }
 
 impl RayLink {
@@ -422,6 +431,16 @@ impl RayLink {
             .cut
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cut;
+    }
+
+    /// The drawn ground changed (the chunk pass).
+    pub fn set_ground(&self, revision: u64) {
+        self.ground.store(revision, Ordering::Relaxed);
+    }
+
+    /// How often the drawn ground changed.
+    pub fn ground(&self) -> u64 {
+        self.ground.load(Ordering::Relaxed)
     }
 
     /// A stream of the graph needing `kernels` is traced by the terrain: the

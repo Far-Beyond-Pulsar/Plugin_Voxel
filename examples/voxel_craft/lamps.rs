@@ -151,7 +151,9 @@ fn bulb(at: Vec3) -> GpuLight {
         position_range: [at.x, at.y, at.z, RANGE_M],
         direction_outer: [0.0, -1.0, 0.0, 0.0],
         color_intensity: [1.0, 0.72, 0.42, INTENSITY],
-        shadow_index: u32::MAX,
+        // Asks for a shadow map (the atlas gives it its slot): analytic light
+        // shadows lamps from the maps.
+        shadow_index: 0,
         light_type: LightType::Point as u32,
         ..Default::default()
     }

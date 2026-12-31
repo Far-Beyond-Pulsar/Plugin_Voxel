@@ -3798,3 +3798,74 @@ fn ray_surface_full(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     stream_surfaces[row] = scene_surface_pack(surface, to_world(f.normal));
 }
+
+// ── 9. The lamps' shadow maps ────────────────────────────────────────────────
+// Analytic light shadows local lights from the lights' shadow atlas, where the
+// terrain draws itself as meshes do: one ray a texel of a face, from the light
+// through the drawn cut, into `shadow_depths`, which `chunk_shadow.wgsl` puts
+// into the face's tile.
+
+struct ShadowFaceJob {
+    face: u32,
+    // The bit of `face_dirty` the face waits for; 0: it is drawn whatever.
+    gate: u32,
+    size: u32,
+    pad: u32,
+}
+
+// The row of a shadow face (`helio_light_api::GpuShadowMatrix`).
+struct ShadowFaceRow {
+    mat: mat4x4<f32>,
+    atlas: vec4<f32>,
+    policy: vec4<u32>,
+}
+
+@group(1) @binding(90) var<uniform> shadow_job: ShadowFaceJob;
+// A texel each: 1 less the depth as bits, the nearest of every volume by
+// `atomicMax` (0: nothing).
+@group(1) @binding(91) var<storage, read_write> shadow_depths: array<atomic<u32>>;
+@group(1) @binding(92) var<storage, read> shadow_face_dirty: array<u32>;
+@group(1) @binding(93) var<storage, read> shadow_face_rows: array<ShadowFaceRow>;
+
+// The near plane of a local light's face (shadow_matrices.wgsl).
+const SHADOW_NEAR: f32 = 0.05;
+const SHADOW_BOXES: u32 = 128u;
+
+@compute @workgroup_size(8, 8)
+fn shadow_face(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = shadow_job.size;
+    if any(id.xy >= vec2<u32>(size)) { return; }
+    if shadow_job.gate != 0u && (shadow_face_dirty[shadow_job.face] & shadow_job.gate) == 0u { return; }
+    let m = shadow_face_rows[shadow_job.face].mat;
+    let rows = transpose(m);
+    // The light: where the face's x, y and w are all zero.
+    let n0 = rows[0].xyz;
+    let n1 = rows[1].xyz;
+    let n3 = rows[3].xyz;
+    let volume = dot(n0, cross(n1, n3));
+    if volume == 0.0 { return; }
+    let apex = -(rows[0].w * cross(n1, n3) + rows[1].w * cross(n3, n0) + rows[3].w * cross(n0, n1)) / volume;
+    // The texel's ray: along both planes through the light that hold it.
+    let uv = (vec2<f32>(id.xy) + 0.5) / f32(size);
+    let ndc = vec2<f32>(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+    var d = normalize(cross(n0 - ndc.x * n3, n1 - ndc.y * n3));
+    if dot(d, n3) < 0.0 { d = -d; }
+    let forward = dot(d, n3);
+    if forward <= 0.0 { return; }
+    let far = rows[2] - rows[3];
+    let outward = dot(far.xyz, d);
+    if outward == 0.0 { return; }
+    let t_far = -(dot(far.xyz, apex) + far.w) / outward;
+    let t_near = SHADOW_NEAR / forward;
+    let org = to_local(apex + ray_offset());
+    let dir = to_local(d);
+    var start = enter_volume(org, dir, t_far);
+    if start < 0.0 { return; }
+    start = max(start, t_near);
+    if start >= t_far { return; }
+    let end = walk(org, dir, start, t_far, fade_dither(id.xy), SHADOW_BOXES, level_near(org + dir * start), NONE, false, id.xy);
+    if !end.hit || end.t >= t_far { return; }
+    let clip = m * vec4<f32>(apex + d * max(end.t, t_near), 1.0);
+    let depth = clip.z / clip.w;
+    atomicMax(&shadow_depths[id.y * size + id.x], bitcast<u32>(clamp(1.0 - depth, 0.0, 1.0)));
+}
