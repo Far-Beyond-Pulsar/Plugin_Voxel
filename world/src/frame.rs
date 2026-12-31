@@ -7,6 +7,7 @@ use crate::planet::Planet;
 use crate::terrain::TerrainAppearance;
 use crate::volume::{VolumeTransform, VoxelVolume};
 use glam::{DQuat, DVec3, Vec3};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The voxel volumes a scene shows, as its content publishes them each frame
@@ -210,11 +211,25 @@ pub struct PickHit {
 
 /// A volume owner's inbox: the pass pushes answers, the owner takes them.
 #[derive(Default)]
-pub struct VolumeAnswers(Mutex<Vec<PickResult>>);
+pub struct VolumeAnswers {
+    picks: Mutex<Vec<PickResult>>,
+    drawn: AtomicBool,
+}
 
 impl VolumeAnswers {
+    /// A renderer has ground of the volume to draw. That stays so: another
+    /// view of it may still wait for its own.
+    pub fn set_drawn(&self) {
+        self.drawn.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the volume's ground has been on a screen.
+    pub fn is_drawn(&self) -> bool {
+        self.drawn.load(Ordering::Relaxed)
+    }
+
     pub fn push(&self, answer: PickResult) {
-        self.0
+        self.picks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(answer);
@@ -223,7 +238,7 @@ impl VolumeAnswers {
     pub fn take(&self) -> Vec<PickResult> {
         std::mem::take(
             &mut *self
-                .0
+                .picks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )

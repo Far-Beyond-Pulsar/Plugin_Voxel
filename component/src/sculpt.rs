@@ -20,7 +20,7 @@ use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
 use helio_voxel_world::frame::PickHit;
 use helio_voxel_world::queries::Resident;
 use helio_voxel_world::terrain::material;
-use helio_voxel_world::{Grid, Matter, Planet, RayHit};
+use helio_voxel_world::{Grid, Matter, Planet};
 use pulsar_scenedb::{Entity, World};
 
 use crate::VoxelTerrainComponent;
@@ -47,7 +47,20 @@ pub struct VoxelBrushRequest {
     pub single_block: bool,
     /// What a stamp does with the brush (see [`VoxelBrushTool`]).
     pub tool: VoxelBrushTool,
+    /// How far one flatten or smooth stamp moves the ground towards its
+    /// level, from [`MIN_STRENGTH`] to 1 (all the way). Digging, building and
+    /// painting set whole blocks, so they ignore it.
+    pub strength: f32,
+    /// The share of a flatten or smooth footprint, from its edge inwards,
+    /// over which the effect fades in steps: 0 for none, up to 1. Ignored
+    /// like [`Self::strength`].
+    pub falloff: f32,
 }
+
+/// The least [`VoxelBrushRequest::strength`].
+pub const MIN_STRENGTH: f32 = 0.05;
+/// The steps a falloff fades through, the middle one included.
+const FALLOFF_STEPS: u32 = 3;
 
 /// What a sculpt stamp does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +130,9 @@ pub struct Strokes {
     last: Option<(u64, VoxelBrushCommit)>,
     level: Option<(u64, f64)>,
     pending: VecDeque<Sample>,
+    /// The newest stroke that was cancelled or recorded: samples of it that
+    /// still arrive do nothing.
+    closed: Option<u64>,
 }
 
 impl Strokes {
@@ -147,12 +163,13 @@ pub fn sculpt(
         .try_normalize()
         .filter(|_| origin.is_finite())
         .ok_or("a sculpt ray needs a finite origin and a direction")?;
-    let runtime =
-        VoxelTerrainRuntime::of(world, entity).ok_or("the voxel world is not built yet")?;
+    let runtime = built_runtime(world, entity)?;
     let (stroke, near) = {
         let mut strokes = runtime.strokes();
         if start {
             strokes.stroke += 1;
+        } else if strokes.closed == Some(strokes.stroke) {
+            return Ok(());
         }
         let near = strokes
             .last
@@ -182,6 +199,113 @@ pub fn sculpt(
         brush,
     });
     Ok(())
+}
+
+/// The terrain's runtime, once it has a world to edit.
+fn built_runtime(world: &World, entity: Entity) -> Result<std::sync::Arc<TerrainWorld>, String> {
+    let runtime =
+        VoxelTerrainRuntime::of(world, entity).ok_or("the voxel world is not built yet")?;
+    if runtime.world().is_none() {
+        return Err(match runtime.error() {
+            Some(error) => format!("the voxel world could not be built: {error}"),
+            None => "the voxel world is still building".into(),
+        });
+    }
+    Ok(runtime)
+}
+
+/// Whether samples of a stroke on `entity` still wait for the renderer.
+pub fn samples_waiting(world: &World, entity: Entity) -> bool {
+    VoxelTerrainRuntime::of(world, entity).is_some_and(|runtime| runtime.strokes().waiting())
+}
+
+/// Stamp the samples that still wait, now, on the exact terrain, and close
+/// the stroke: nothing of it lands later. Call it before recording a stroke
+/// as an undo step.
+pub fn flush_stroke(world: &mut World, entity: Entity) {
+    let Some(runtime) = VoxelTerrainRuntime::of(world, entity) else {
+        return;
+    };
+    let waiting: Vec<Sample> = runtime.strokes().pending.drain(..).collect();
+    for sample in waiting {
+        runtime.forget_pick(sample.pick);
+        let hint = VoxelRayHint::Reach(UNPICKED_REACH_M);
+        let applied = stamp(
+            world,
+            entity,
+            &runtime,
+            sample.stroke,
+            sample.origin,
+            sample.direction,
+            sample.brush,
+            hint,
+        );
+        if let Err(error) = applied {
+            tracing::warn!("Voxel sculpt: {error}");
+        }
+    }
+    close_stroke(&runtime);
+}
+
+/// Drop the stroke in progress on `entity`: its waiting samples, and any
+/// sample of it that arrives later. What it already stamped stays in the
+/// journal, for the caller to take out.
+pub fn cancel_stroke(world: &mut World, entity: Entity) {
+    let Some(runtime) = VoxelTerrainRuntime::of(world, entity) else {
+        return;
+    };
+    let waiting: Vec<Sample> = runtime.strokes().pending.drain(..).collect();
+    for sample in waiting {
+        runtime.forget_pick(sample.pick);
+    }
+    close_stroke(&runtime);
+}
+
+fn close_stroke(runtime: &TerrainWorld) {
+    let mut strokes = runtime.strokes();
+    strokes.closed = Some(strokes.stroke);
+    strokes.last = None;
+}
+
+/// One stamp of `brush` at the world point `point`, with no ray and no camera,
+/// so the same request always makes the same edit. Dig, build and paint
+/// centre on the block holding the point, in whole blocks (no form). Flatten
+/// levels to the point's height, smooth to the average ground around it.
+pub fn sculpt_at(
+    world: &mut World,
+    entity: Entity,
+    point: DVec3,
+    brush: VoxelBrushRequest,
+) -> Result<(), String> {
+    let terrain = world
+        .get::<VoxelTerrainComponent>(entity)
+        .ok_or("the entity has no voxel terrain")?;
+    if !terrain.editable {
+        return Err("the voxel terrain is not editable".into());
+    }
+    if !point.is_finite() {
+        return Err("a sculpt point needs finite coordinates".into());
+    }
+    let runtime = built_runtime(world, entity)?;
+    let planet = runtime.world().ok_or("the voxel world is still building")?;
+    let transform = crate::world::terrain_transform(world, entity)?;
+    let local = transform.to_local(point);
+    let (cell, _) = planet.grid().locate(local);
+    let material = stamp_material(brush)?;
+    let commit = if brush.tool == VoxelBrushTool::Stamp {
+        cell_stamp(&planet, cell, 0.0, brush, material)?
+    } else {
+        // They start from the ground below or above the point, not from the
+        // point's own block, which may be air.
+        let grid = planet.grid();
+        let surface = planet.surface_point(local, 0.0);
+        let inside = surface - grid.up(surface) * (grid.voxel_size() * 0.5);
+        let level = (brush.tool == VoxelBrushTool::Flatten).then(|| grid.radial(local));
+        level_stamp(&planet, grid.locate(inside).0, 0.0, brush, level, material)?
+    };
+    let mut edits = vec![commit.edit];
+    edits.extend(commit.then);
+    append_edits(world, entity, edits)
 }
 
 /// Stamp the samples whose picks were answered (or timed out), in order:
@@ -382,6 +506,23 @@ fn brush_commit(
     let Some(hit) = hit else {
         return Ok(None);
     };
+    let material = stamp_material(request)?;
+    // Building fills the empty block in front of the hit face.
+    let cell = if request.op == VoxelBrushOp::Add {
+        hit.previous
+    } else {
+        hit.cell
+    };
+    let commit = if request.tool == VoxelBrushTool::Stamp {
+        cell_stamp(planet, cell, hit.distance, request, material)?
+    } else {
+        level_stamp(planet, hit.cell, hit.distance, request, level, material)?
+    };
+    Ok(Some(commit))
+}
+
+/// The material a request puts down, if it can put it down.
+fn stamp_material(request: VoxelBrushRequest) -> Result<u32, String> {
     let material = material::ID & request.material;
     if request.op != VoxelBrushOp::Remove && !material::is_solid(material) {
         return Err(format!(
@@ -389,16 +530,18 @@ fn brush_commit(
             request.material
         ));
     }
-    // Building fills the empty block in front of the hit face.
-    let cell = if request.op == VoxelBrushOp::Add {
-        hit.previous
-    } else {
-        hit.cell
-    };
+    Ok(material)
+}
+
+/// The brush itself, centred on `cell`.
+fn cell_stamp(
+    planet: &Planet,
+    cell: helio_voxel_world::grid::Cell,
+    distance: f64,
+    request: VoxelBrushRequest,
+    material: u32,
+) -> Result<VoxelBrushCommit, String> {
     let grid = planet.grid();
-    if request.tool != VoxelBrushTool::Stamp {
-        return Ok(Some(level_stamp(planet, &hit, request, level, material)?));
-    }
     let (radius, shape) = if request.single_block {
         (grid.voxel_size() * 0.5, VoxelBrushShape::Cube)
     } else {
@@ -420,34 +563,36 @@ fn brush_commit(
         height: Default::default(),
     };
     planet_brush(&edit).resolve(grid)?;
-    Ok(Some(VoxelBrushCommit {
-        distance: hit.distance,
+    Ok(VoxelBrushCommit {
+        distance,
         edit,
         then: Vec::new(),
-        level: grid.layer_radius(f64::from(hit.cell.k + 1)),
-    }))
+        level: grid.layer_radius(f64::from(cell.k + 1)),
+    })
 }
 
-/// A flatten or smooth stamp at `hit`: the ground under the brush's square
-/// footprint levels to a layer boundary, carved above it and filled below,
-/// a box each as tall as the brush. Flatten levels to `level` (the stroke's
-/// first ground, this hit's ground for the first stamp); smooth to the
-/// average ground height around the hit, filling with the ground's own
-/// material.
+/// A flatten or smooth stamp on the block `cell`: the ground under the brush's
+/// square footprint moves to a layer boundary, carved above it and filled
+/// below, a box each as tall as the brush. Flatten levels to `level` (the
+/// stroke's first ground, this block's for the first stamp); smooth to the
+/// average ground height around the block, filling with the ground's own
+/// material. A strength under 1 goes part of the way, and a falloff adds
+/// smaller, stronger boxes inside a weaker rim.
 fn level_stamp(
     planet: &Planet,
-    hit: &RayHit,
+    cell: helio_voxel_world::grid::Cell,
+    distance: f64,
     request: VoxelBrushRequest,
     level: Option<f64>,
     material: u32,
 ) -> Result<VoxelBrushCommit, String> {
     let grid = planet.grid();
     let voxel = grid.voxel_size();
-    let centre = grid.cell_center(hit.cell);
+    let centre = grid.cell_center(cell);
     // The ground's height as a layer boundary (k: layers above the datum).
     let layer_of = |radial: f64| ((radial - grid.layer_radius(0.0)) / voxel).round();
-    let hit_top = f64::from(hit.cell.k + 1);
-    let k = match request.tool {
+    let top = f64::from(cell.k + 1);
+    let target = match request.tool {
         VoxelBrushTool::Smooth => {
             let up = grid.up(centre);
             let side = up.any_orthonormal_vector();
@@ -472,41 +617,61 @@ fn level_stamp(
             }
             (sum / n).round()
         }
-        _ => level.map_or(hit_top, layer_of),
+        _ => level.map_or(top, layer_of),
     };
-    let level = grid.layer_radius(k);
     // Whole cells tall, so the boxes meet exactly on the level.
     let cells = (f64::from(request.radius) / voxel).round().max(1.0);
     let half = cells * voxel / 2.0;
     let fill_material = match request.tool {
-        VoxelBrushTool::Smooth => match planet.material(hit.cell) {
+        VoxelBrushTool::Smooth => match planet.material(cell) {
             0 => material,
             m => m,
         },
         _ => material,
     };
-    let at = |radial: f64| grid.at_radial(centre, radial).to_array();
-    let carve = VoxelBrushEdit {
-        center: at(level + half),
-        radius: f64::from(request.radius).max(voxel * 0.5),
-        shape: VoxelBrushShape::Cube,
-        op: VoxelBrushOp::Remove,
-        material: 0,
-        height: half,
-    };
-    let fill = VoxelBrushEdit {
-        center: at(level - half),
-        op: VoxelBrushOp::Add,
-        material: fill_material,
-        ..carve
-    };
-    planet_brush(&carve).resolve(grid)?;
-    planet_brush(&fill).resolve(grid)?;
+    let radius = f64::from(request.radius).max(voxel * 0.5);
+    let strength = f64::from(request.strength.clamp(MIN_STRENGTH, 1.0));
+    let falloff = f64::from(request.falloff.clamp(0.0, 1.0));
+    let steps = if falloff > 0.0 { FALLOFF_STEPS } else { 1 };
+    let mut edits = Vec::with_capacity(2 * steps as usize);
+    let mut reached = 0.0;
+    // Outside in: each smaller box overwrites the middle of the one before.
+    for step in 0..steps {
+        let inner = f64::from(step) / f64::from((steps - 1).max(1));
+        let width = (radius * (1.0 - falloff * inner)).max(voxel * 0.5);
+        let weight = f64::from(step + 1) / f64::from(steps);
+        let k = top + ((target - top) * strength * weight).round();
+        reached = grid.layer_radius(k);
+        let at = |radial: f64| grid.at_radial(centre, radial).to_array();
+        let carve = VoxelBrushEdit {
+            center: at(reached + half),
+            radius: width,
+            shape: VoxelBrushShape::Cube,
+            op: VoxelBrushOp::Remove,
+            material: 0,
+            height: half,
+        };
+        let fill = VoxelBrushEdit {
+            center: at(reached - half),
+            op: VoxelBrushOp::Add,
+            material: fill_material,
+            ..carve
+        };
+        planet_brush(&carve).resolve(grid)?;
+        planet_brush(&fill).resolve(grid)?;
+        edits.extend([carve, fill]);
+    }
+    let edit = edits.remove(0);
     Ok(VoxelBrushCommit {
-        distance: hit.distance,
-        edit: carve,
-        then: vec![fill],
-        level,
+        distance,
+        edit,
+        then: edits,
+        // A flatten stroke keeps its target, not how far one stamp got.
+        level: if request.tool == VoxelBrushTool::Flatten {
+            grid.layer_radius(target)
+        } else {
+            reached
+        },
     })
 }
 
@@ -581,6 +746,8 @@ fn script_brush(
         form: None,
         single_block: false,
         tool,
+        strength: 1.0,
+        falloff: 0.0,
     })
 }
 
