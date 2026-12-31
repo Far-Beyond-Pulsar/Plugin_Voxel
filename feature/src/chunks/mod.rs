@@ -7879,7 +7879,8 @@ impl ChunkWorld {
             .unwrap_or(0);
         let margin = planet.overhang_height() + PROBE_MARGIN_M;
         let mut waiting = false;
-        let places: Vec<[f32; 2]> = tiles
+        // Each tile's corners and centre, as base columns `(face, i, j)`.
+        let corners: Vec<[(u8, i32, i32); 5]> = tiles
             .iter()
             .take(PROBE_TILES)
             .map(|t| {
@@ -7890,23 +7891,51 @@ impl ChunkWorld {
                     axis_v: transform.dir_to_local(t.frame.axis_v),
                     up: transform.dir_to_local(t.frame.up),
                 };
-                let top = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
-                    .into_iter()
-                    .map(|(u, v)| {
-                        let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
-                        if !vol.regions.is_made(planet, cell) {
-                            waiting = true;
-                            return f64::NEG_INFINITY;
-                        }
-                        // The natural column's top, not `column_top_bound`: the probe
-                        // walks from the first drawn chunk under its start, and a
-                        // bound tens of metres over the ground (the field's cheap
-                        // estimate) starts it in air no chunk covers, where the
-                        // few steps down never reach one: no ground near the eye.
-                        // The margin over it holds the overhangs.
-                        grid.layer_radius(f64::from(
-                            planet.column_top(cell.face, cell.i, cell.j, 0),
-                        )) - grid.radius()
+                [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)].map(|(u, v)| {
+                    let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
+                    if !vol.regions.is_made(planet, cell) {
+                        waiting = true;
+                    }
+                    (cell.face, cell.i, cell.j)
+                })
+            })
+            .collect();
+        if waiting {
+            // No plan may be asking: nothing else sends these.
+            vol.regions.send_asks();
+            return false;
+        }
+        if corners.is_empty() || queries_in_all == 0 {
+            return true;
+        }
+        // A column's height is a walk of the terrain's noise, and a camera
+        // crossing new ground asks for thousands in one frame: fill the
+        // planet's height cache on the host's compute pool, each column once
+        // (neighbouring tiles share corners).
+        let mut columns: Vec<(u8, i32, i32)> = corners.iter().flatten().copied().collect();
+        columns.sort_unstable();
+        columns.dedup();
+        let lanes = helio_tasks::parallelism().min(columns.len());
+        helio_tasks::parallel(lanes, &|lane| {
+            for &(face, i, j) in columns.iter().skip(lane).step_by(lanes) {
+                planet.column_height(face, i, j, 0);
+            }
+        });
+        let places: Vec<[f32; 2]> = tiles
+            .iter()
+            .zip(&corners)
+            .map(|(t, corners)| {
+                // The natural column's top, not `column_top_bound`: the probe
+                // walks from the first drawn chunk under its start, and a
+                // bound tens of metres over the ground (the field's cheap
+                // estimate) starts it in air no chunk covers, where the
+                // few steps down never reach one: no ground near the eye.
+                // The margin over it holds the overhangs.
+                let top = corners
+                    .iter()
+                    .map(|&(face, i, j)| {
+                        grid.layer_radius(f64::from(planet.column_top(face, i, j, 0)))
+                            - grid.radius()
                     })
                     .fold(f64::NEG_INFINITY, f64::max);
                 [
@@ -7915,14 +7944,6 @@ impl ChunkWorld {
                 ]
             })
             .collect();
-        if waiting {
-            // No plan may be asking: nothing else sends these.
-            vol.regions.send_asks();
-            return false;
-        }
-        if places.is_empty() || queries_in_all == 0 {
-            return true;
-        }
         self.queue
             .write_buffer(&self.probe_tiles, 0, bytemuck::cast_slice(&places));
         let frame = ground::ProbeFrame {

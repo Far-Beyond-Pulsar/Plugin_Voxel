@@ -515,6 +515,7 @@ impl RegionPool {
     /// dispatches that read them).
     pub(crate) fn flush(&mut self, queue: &wgpu::Queue) {
         let base = 16 * (1 + self.entries as u64);
+        let regions_scope = helio_core::CpuScope::new("VoxelChunks: regions upload: regions");
         for (slot, w) in self.pending.drain(..) {
             queue.write_buffer(
                 &self.buffer,
@@ -522,6 +523,8 @@ impl RegionPool {
                 bytemuck::cast_slice(&w),
             );
         }
+        drop(regions_scope);
+        helio_core::cpu_scope!("VoxelChunks: regions upload: table");
         // Written one by one, or whole when that is less to do.
         if self.evicted || self.written.len() > self.entries / 64 {
             queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(&self.table));
