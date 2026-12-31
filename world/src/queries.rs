@@ -3212,5 +3212,12 @@ mod tests {
         for at in [ground, ground * 0.6] {
             assert!(!boxed(&planet, at - half, at + half).is_empty(), "{at}");
         }
+        // What a very large or fast body asks for near the ground is listed
+        // whole, however many bricks that is: with none it would fall through.
+        let half = DVec3::splat(40.0);
+        let keys = boxed(&planet, ground - half, ground + half);
+        assert!(keys.len() > DEEP_BRICKS as usize, "{}", keys.len());
+        let under = BrickKey::of(planet.grid().locate(ground - DVec3::Y * 0.05).0);
+        assert!(keys.contains(&under));
     }
 }
