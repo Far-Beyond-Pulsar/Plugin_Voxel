@@ -29,6 +29,7 @@
 //! edges, and within [`BLEND`] texels of an edge both faces' are mixed by
 //! weights that depend on the direction alone, so the ground is continuous
 //! across them.
+use crate::exact;
 use crate::grid::FACE_BASIS;
 use crate::landform::{recip_q30, SingleRate};
 use crate::noise::{hash3, mul_shr, mul_shr_signed, noise_fine, unit_q30, FINE_ONE, Q30};
@@ -340,7 +341,7 @@ pub(crate) fn uplift(ground: f32, highest: f32, most: f32) -> f32 {
 /// where it turns less lively, and ranges end up as high as their layers: so
 /// a small world, of fewer halvings, rises faster.
 pub(crate) fn most_uplift(highest: f32, face_m: f64) -> f32 {
-    let halvings = (face_m / LIVELY_M).log2().max(0.0) + 2.0;
+    let halvings = exact::log2(face_m / LIVELY_M).max(0.0) + 2.0;
     (UPLIFT / halvings) as f32 * highest
 }
 
@@ -512,7 +513,7 @@ impl Relief {
         let k = &self.maps.rivers().expect("maps worn by rivers").1;
         // A level resolves wavelengths of four of its cells.
         let cell = (finest * self.lattice.du / 32.0).max(1.0);
-        let field = SingleRate::new(k, cell.log2().ceil() as u32);
+        let field = SingleRate::new(k, exact::log2(cell).ceil() as u32);
         // The maps' climate, for the biomes' strengths.
         let maps = crate::planet_maps::MapView {
             header: &self.maps.header,
@@ -701,7 +702,7 @@ impl Relief {
         let texel = self.lattice.texel(self.finest);
         // The finest tiles serve columns up to half their texels.
         let cells = texel / crate::grid::REFERENCE_VOXEL;
-        h[0][2] = ((cells * 0.5).log2().floor() as i32).max(0);
+        h[0][2] = (exact::log2(cells * 0.5).floor() as i32).max(0);
         h[0][3] = (texel * self.lattice.du).round() as i32;
         let width = f64::from(HALF_WIDTH) * self.rivers.width * self.rivers.source_km2.sqrt();
         h[1] = [
@@ -880,7 +881,7 @@ impl Relief {
         // bumps.
         let mut s = Window::new(n);
         let amplitude = 0.10 * texel as f32;
-        let shift = (texel * self.lattice.du * 2.2).log2().round() as u32;
+        let shift = exact::log2(texel * self.lattice.du * 2.2).round() as u32;
         let salt = 0x9e37_79b9u32.wrapping_mul(u32::from(key.level) + 1);
         let bump = |x: i32, y: i32, rise: f32| {
             let p = self

@@ -16,6 +16,7 @@
 //! the terrain, temperature and moisture the materials and features read.
 use crate::biomes::{Biome, Biomes, LayerStrength};
 use crate::dunes;
+use crate::exact;
 use crate::grid::{Grid, DOMAIN_UNIT};
 use crate::landform::{
     noise_quantile, LandformConstants, LandformField, Octave, PackedRule, StackLayer, BASIN,
@@ -389,10 +390,9 @@ impl MaterialRule {
                 .round() as i32
         };
         let patch = if self.patch_km > 0.0 {
-            let shift = ((self.patch_km * 1_000.0 / DOMAIN_UNIT)
-                .log2()
+            let shift = exact::log2(self.patch_km * 1_000.0 / DOMAIN_UNIT)
                 .round()
-                .clamp(1.0, 30.0)) as i32;
+                .clamp(1.0, 30.0) as i32;
             (
                 shift,
                 (noise_quantile(1.0 - self.patch_share.clamp(0.0, 1.0)) * f64::from(ONE)).round()
@@ -1521,7 +1521,7 @@ impl TerrainLayers {
         let first = self.rivers_at().unwrap_or(0);
         let own = || self.layers.iter().filter(|l| l.enabled).skip(first);
         let units = |metres: f64| (metres * f64::from(HEIGHT_ONE)).round() as i32;
-        let shift = |metres: f64| ((metres / DOMAIN_UNIT).log2().round().clamp(1.0, 30.0)) as u32;
+        let shift = |metres: f64| exact::log2(metres / DOMAIN_UNIT).round().clamp(1.0, 30.0) as u32;
         let mut state = seed.wrapping_mul(0x9E37_79B9);
         let mut next_seed = || {
             state = state.wrapping_add(0x6D2B_79F5);
@@ -1683,8 +1683,9 @@ impl TerrainLayers {
                         if cell < DOMAIN_UNIT * 1024.0 {
                             break;
                         }
-                        let depth =
-                            l.ratio.max(0.0) * diameter * (15_000.0 / diameter).min(1.0).powf(0.7);
+                        let depth = l.ratio.max(0.0)
+                            * diameter
+                            * exact::pow((15_000.0 / diameter).min(1.0), 0.7);
                         let density = (l.coverage * l.persistence.powi(o as i32)).clamp(0.0, 0.95);
                         // Crater octaves carry their density in the seed's
                         // low 16 bits (the hash seed is the rest).
@@ -2387,6 +2388,218 @@ mod tests {
         assert!(many.compile(&grid, 7).is_err());
         many.rules = vec![MaterialRule::new("Cheese")];
         assert!(many.compile(&grid, 7).is_err());
+    }
+
+    /// Every range of a rule holds at both its ends and not one step past
+    /// them: the height to the millimetre, the slope to an eighth, the depth
+    /// to the cell and the climate to the smallest step it has.
+    #[test]
+    fn material_rules_end_exactly_where_they_say() {
+        use crate::landform::ground_material;
+        use crate::planet_maps::{climate, MapView, DEGREE};
+        let grid = Grid::new(1_000_000.0, 0.1).unwrap();
+        let ruled = |latitude_deg: f64, wetness: f64, rule: MaterialRule| {
+            let stack = TerrainLayers {
+                climate: Climate::uniform(latitude_deg, wetness),
+                materials: MaterialStyle::Rules,
+                rules: vec![rule],
+                rock: "Sandstone".into(),
+                ..TerrainLayers::flat()
+            };
+            stack.compile(&grid, 7).unwrap().0
+        };
+        let p = grid.domain_point(2, 1_000, 2_000, 0);
+        // Whether the rule holds at a height (mm), depth, slope and layer.
+        let holds = |k: &LandformConstants, [height, depth, slope, layer]: [i32; 4]| {
+            let maps = MapView {
+                header: &k.maps,
+                tables: &[],
+                relief: None,
+            };
+            let m = ground_material(k, maps, p, 0, height, depth, slope, layer);
+            assert!([material::SNOW, material::SANDSTONE].contains(&m));
+            m == material::SNOW
+        };
+        let snow = MaterialRule::new("Snow");
+
+        let height = MaterialRule {
+            min_height_m: -12.5,
+            max_height_m: 1_234.567,
+            ..snow.clone()
+        };
+        let k = ruled(45.0, 1.0, height);
+        for (mm, inside) in [
+            (-12_501, false),
+            (-12_500, true),
+            (1_234_567, true),
+            (1_234_568, false),
+        ] {
+            assert_eq!(holds(&k, [mm, 0, 0, 0]), inside, "{mm} mm high");
+        }
+
+        let slope = MaterialRule {
+            min_slope: 0.5,
+            max_slope: 1.0,
+            ..snow.clone()
+        };
+        let k = ruled(45.0, 1.0, slope);
+        for (eighths, inside) in [(3, false), (4, true), (8, true), (9, false)] {
+            assert_eq!(holds(&k, [0, 0, eighths, 0]), inside, "slope {eighths}/8");
+        }
+
+        let depth = MaterialRule {
+            min_depth_m: 0.2,
+            max_depth_m: 1.5,
+            ..snow.clone()
+        };
+        let k = ruled(45.0, 1.0, depth);
+        for (cells, inside) in [(1, false), (2, true), (15, true), (16, false)] {
+            assert_eq!(holds(&k, [0, cells, 0, 0]), inside, "{cells} cells deep");
+        }
+
+        // The climate at a latitude and an altitude, as rules see it.
+        let at = |latitude_deg: f64, layer: i32| {
+            let k = ruled(latitude_deg, 1.0, snow.clone());
+            let maps = MapView {
+                header: &k.maps,
+                tables: &[],
+                relief: None,
+            };
+            climate(maps, p, layer * k.header[1])
+        };
+        // Snow from an altitude up: the first layer as cold as asked, and
+        // none below.
+        let limit = at(45.0, 20_000).0;
+        let cold = |warmest: i32| MaterialRule {
+            max_temperature_c: f64::from(warmest) / f64::from(DEGREE),
+            ..snow.clone()
+        };
+        let k = ruled(45.0, 1.0, cold(limit));
+        let snowline = (0..30_000)
+            .find(|&layer| holds(&k, [0, 0, 0, layer]))
+            .expect("it is cold enough somewhere");
+        assert_eq!(at(45.0, snowline).0, limit);
+        assert_eq!(at(45.0, snowline - 1).0, limit + 1);
+        for layer in 0..30_000 {
+            assert_eq!(holds(&k, [0, 0, 0, layer]), layer >= snowline, "{layer}");
+        }
+        // Snow from a latitude to either pole.
+        let limit = at(60.0, 0).0;
+        let mut seen = [0; 2];
+        for tenths in -900i32..=900 {
+            let latitude = f64::from(tenths) / 10.0;
+            let inside = holds(&ruled(latitude, 1.0, cold(limit)), [0; 4]);
+            assert_eq!(inside, at(latitude, 0).0 <= limit, "{latitude} degrees");
+            assert!(inside || tenths.abs() < 600, "{latitude} degrees is warm");
+            assert!(!inside || tenths.abs() > 595, "{latitude} degrees is cold");
+            seen[usize::from(inside)] += 1;
+        }
+        assert!(seen[0] > 1_000 && seen[1] > 500, "{seen:?}");
+        // Snow where it is as wet as asked.
+        let wet = at(45.0, 0).1;
+        let step = 1.0 / f64::from(1 << 16);
+        for (off, inside) in [(-1.0, true), (0.0, true), (1.0, false)] {
+            let rule = MaterialRule {
+                min_moisture: f64::from(wet) * step + off * step,
+                ..snow.clone()
+            };
+            assert_eq!(holds(&ruled(45.0, 1.0, rule), [0; 4]), inside, "{off}");
+        }
+    }
+
+    /// Lunar rock shows at the slopes it should: everywhere from 12 eighths,
+    /// in specks from 6, and nowhere below.
+    #[test]
+    fn lunar_rock_begins_at_its_slopes() {
+        use crate::landform::ground_material;
+        let grid = Grid::new(1_737_400.0, 0.1).unwrap();
+        let (k, _) = TerrainLayers::moon().compile(&grid, 7).unwrap();
+        let maps = crate::planet_maps::MapView {
+            header: &k.maps,
+            tables: &[],
+            relief: None,
+        };
+        let rock = |slope: i32| {
+            let steep = |n: &i32| {
+                let p = grid.domain_point(2, 1_000 + n * 977, 2_000 + n * 131, 0);
+                let of = |slope| ground_material(&k, maps, p, 0, 0, 0, slope, 0);
+                of(slope) == of(1_000)
+            };
+            (0..1_000).filter(steep).count()
+        };
+        assert_eq!([rock(0), rock(5)], [0, 0]);
+        assert!((200..300).contains(&rock(6)), "{} of 1000", rock(6));
+        assert_eq!(rock(11), rock(6));
+        assert_eq!([rock(12), rock(13)], [1_000, 1_000]);
+    }
+
+    /// Ground seen from afar is made of what it is made of close by: a
+    /// coarser level has the climate and the surface material of the base
+    /// column in its middle, but at the edge of a patch, and as much of each
+    /// material where single cells speckle it (the moon's young ejecta).
+    #[test]
+    fn every_level_has_the_climate_and_the_materials_of_the_first() {
+        const PLACES: usize = 400;
+        for (name, stack, least) in [
+            ("earth", TerrainLayers::earth(), 0.92),
+            ("desert", TerrainLayers::desert(), 0.97),
+            ("moon", TerrainLayers::moon(), 0.0),
+        ] {
+            let planet = planet(Shape::Sphere, 1_000_000.0, &stack);
+            let (g, field) = (planet.grid(), planet.field());
+            let seen = |level: u32, face: u8, i: i32, j: i32, slope: i32| {
+                let column = crate::terrain::Column {
+                    face,
+                    i: i >> level,
+                    j: j >> level,
+                    level,
+                };
+                let height = field.height(column);
+                let surface = field.surface(column, height) & 0xff;
+                let top = crate::terrain::top_cells(g, height, level) - 1;
+                let p = g.volume_point(face, column.i, column.j, top, level);
+                let made = field.ground_material(p, surface, height, 0, slope, top << level);
+                (made & material::ID, field.climate(p, height))
+            };
+            let mut spots = crate::terrain::Spots::new(g, 8, PLACES, 7_919);
+            let places: Vec<_> = (0..PLACES)
+                .map(|_| {
+                    let (face, i, j) = spots.column();
+                    (face, i, j)
+                })
+                .collect();
+            for level in [1, 4, 8] {
+                let (mut same, mut warmer, mut wetter) = (0, 0, 0);
+                let mut made = [[0i32; 2]; 256];
+                for &(face, i, j) in &places {
+                    // The base column in the middle of the level's.
+                    let middle = |c: i32| (c >> level << level) + (1 << (level - 1));
+                    let (i, j) = (middle(i), middle(j));
+                    let slope = planet.material_slope(face, i, j);
+                    let (near, (t, wet)) = seen(0, face, i, j, slope);
+                    let (far, (far_t, far_wet)) = seen(level, face, i, j, slope);
+                    same += usize::from(near == far);
+                    made[near as usize][0] += 1;
+                    made[far as usize][1] += 1;
+                    warmer = warmer.max((t - far_t).abs());
+                    wetter = wetter.max((wet - far_wet).abs());
+                }
+                assert!(
+                    same as f64 >= PLACES as f64 * least,
+                    "{name}, level {level}: {same} of {PLACES} places have the same material"
+                );
+                let apart = made.iter().map(|[a, b]| (a - b).abs()).max().unwrap();
+                assert!(
+                    apart as usize * 20 <= PLACES,
+                    "{name}, level {level}: {apart} places more of one material"
+                );
+                // Of 1/128 degrees, and of 1/65536 of the wettest.
+                assert!(
+                    warmer <= 4 && wetter <= 16,
+                    "{name}, level {level}: {warmer} warmer, {wetter} wetter"
+                );
+            }
+        }
     }
 
     /// Turf keeps out of the sea and off what its waves wash, on any slope,

@@ -8,6 +8,7 @@
 //! Coordinates are a face's cells in quarters (`Q2`): horizontal base
 //! cells, vertical base layers. A column's cells share its horizontal
 //! position, and networks never cross a face's edge.
+use crate::exact;
 use crate::grid::{Grid, DOMAIN_UNIT};
 use crate::landform::noise_quantile;
 use crate::noise::{hash3, noise, scale, ONE};
@@ -421,8 +422,8 @@ impl VolumeLayer {
         let q16 = |share: f64| (share.clamp(0.0, 1.0) * f64::from(ONE)).round() as i32;
         let q8 = |share: f64| (share.clamp(0.0, 4.0) * 256.0).round() as i32;
         let mm = |m: f64| (m.max(0.0) * 1000.0).round().min(f64::from(1 << 28)) as i32;
-        let domain_shift = |m: f64| ((m / DOMAIN_UNIT).log2().round().clamp(1.0, 30.0)) as i32;
-        let region = ((c.spacing_m / voxel).log2().round().clamp(10.0, 13.0)) as i32;
+        let domain_shift = |m: f64| exact::log2(m / DOMAIN_UNIT).round().clamp(1.0, 30.0) as i32;
+        let region = exact::log2(c.spacing_m / voxel).round().clamp(10.0, 13.0) as i32;
         let s = 1i32 << region;
         // Radii within a region's bounds (`docs/volumes.md`, owners): S/16
         // cells for tunnels, S/8 for chambers (Q2).
@@ -440,10 +441,9 @@ impl VolumeLayer {
         let shape = |height: f64, floor: f64| {
             q8(height.clamp(0.1, 1.0)) | (q8(floor.clamp(0.0, 1.0)) << 16)
         };
-        let rough_shift = ((c.roughness_m / voxel * 4.0)
-            .log2()
+        let rough_shift = exact::log2(c.roughness_m / voxel * 4.0)
             .round()
-            .clamp(2.0, 20.0)) as i32;
+            .clamp(2.0, 20.0) as i32;
         let eighths = |slope: f64| (slope * 8.0).round().clamp(0.0, 4096.0) as i32;
         let wn = (k.noise.clamp(0.0, 1.0) * 256.0 * 4.0 / 3.0).round() as i32;
         let ws = ((1.0 - k.noise.clamp(0.0, 1.0)) * 256.0).round() as i32;

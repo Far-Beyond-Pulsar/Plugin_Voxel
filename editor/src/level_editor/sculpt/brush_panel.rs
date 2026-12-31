@@ -328,14 +328,31 @@ impl VoxelSculptPanel {
         }
         let mut point = h_flex().w_full().gap_1();
         for input in &self.point {
-            point = point.child(div().flex_1().min_w_0().child(TextInput::new(input).small()));
+            point = point.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(TextInput::new(input).small()),
+            );
         }
         settings = settings
-            .child(div().text_xs().child(t!("LevelEditor.VoxelPanel.Strength").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Strength").to_string()),
+            )
             .child(strengths)
-            .child(div().text_xs().child(t!("LevelEditor.VoxelPanel.Falloff").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Falloff").to_string()),
+            )
             .child(falloffs)
-            .child(div().text_xs().child(t!("LevelEditor.VoxelPanel.Position").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Position").to_string()),
+            )
             .child(point)
             .child(
                 Button::new("voxel_apply_at")

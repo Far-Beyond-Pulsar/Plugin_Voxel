@@ -8,6 +8,7 @@
 //! border noise. The nearest biome wins; those within a blend width of it
 //! share the ground: their layer strengths are averaged and their materials
 //! mingle cell by cell.
+use crate::exact;
 use crate::landform::{rule_material, CellGround, PackedRule, LAYERS};
 use crate::layers::{LayerKind, MaterialRule};
 use crate::noise::{hash3, noise, scale};
@@ -180,8 +181,7 @@ impl Biomes {
             return out;
         }
         let units = |v: f64| (v * f64::from(UNIT)).round() as i32;
-        let shift = (self.border_noise_km * 1_000.0 / crate::grid::DOMAIN_UNIT)
-            .log2()
+        let shift = exact::log2(self.border_noise_km * 1_000.0 / crate::grid::DOMAIN_UNIT)
             .round()
             .clamp(1.0, 30.0) as i32;
         out.head = [
@@ -255,6 +255,11 @@ fn sea_climate(
         Some(m) => planet_maps::climate(m, p, 0),
         None => (header[2][1], header[2][2]),
     }
+}
+
+/// The length of `(x, y)`: a square root, the same on every machine.
+fn length(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
 }
 
 fn isqrt(v: u32) -> u32 {
@@ -399,7 +404,7 @@ impl BiomeConstants {
                 let u = u0 + (u1 - u0) * i / STEPS;
                 let v = v0 + (v1 - v0) * j / STEPS;
                 let d =
-                    |b: &PackedBiome| f64::from(u - b.place[0]).hypot(f64::from(v - b.place[1]));
+                    |b: &PackedBiome| length(f64::from(u - b.place[0]), f64::from(v - b.place[1]));
                 let nearest = places.iter().map(d).fold(f64::MAX, f64::min);
                 let shared = places
                     .iter()
@@ -447,7 +452,7 @@ impl PlanetMaps {
                     let here = channels(face[y * side + x]);
                     for other in [face[y * side + x + 1], face[(y + 1) * side + x]] {
                         let o = channels(other);
-                        most = most.max((o.0 - here.0).hypot(o.1 - here.1));
+                        most = most.max(length(o.0 - here.0, o.1 - here.1));
                     }
                 }
             }
