@@ -306,11 +306,12 @@ pub struct VoxelTerrainComponent {
     #[serde(default)]
     #[property(category = "World")]
     pub shape: VoxelWorldShape,
-    /// Planet radius in metres (sphere worlds).
+    /// Planet radius in metres (sphere worlds). Over 26 800 km the terrain's
+    /// noise has no coordinates left, and seams show.
     #[serde(default = "default_planet_radius")]
     #[property(
         min = 1000.0,
-        max = 50000000.0,
+        max = 26800000.0,
         step = 1000.0,
         category = "World",
         label = "Planet radius (m)"
