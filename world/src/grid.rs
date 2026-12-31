@@ -7,6 +7,7 @@
 //! A plane uses the +Y face basis with axis-aligned cells and horizontal
 //! layers. Either way a straight ray crosses each boundary family in closed
 //! form, which lets the GPU traverse the exact canonical grid.
+use crate::exact;
 use crate::noise::{mul_shr, Q30};
 use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
@@ -210,7 +211,7 @@ impl Grid {
             layer_mm: layer_mm as u32,
             reference_cells: reference as i32,
             domain_scale: (ratio * 16_777_216.0).round() as u32,
-            level_offset: ratio.log2().round().max(0.0) as u32,
+            level_offset: exact::log2(ratio).round().max(0.0) as u32,
         })
     }
     /// A plane grid: `size` is the edge length for [`Shape::Plane`]
@@ -274,7 +275,7 @@ impl Grid {
             layer_mm: layer_mm as u32,
             reference_cells: (cells as f64 * ratio).round() as i32,
             domain_scale: (ratio * 16_777_216.0).round() as u32,
-            level_offset: ratio.log2().round().max(0.0) as u32,
+            level_offset: exact::log2(ratio).round().max(0.0) as u32,
         })
     }
     /// This grid with samples placed for `surface`.
@@ -448,7 +449,7 @@ impl Grid {
     /// (the planet sphere only).
     pub fn direction(&self, face: u8, i: f64, j: f64) -> DVec3 {
         let [n, a, b] = face_axes(face);
-        (n + a * self.angle(i).tan() + b * self.angle(j).tan()).normalize()
+        (n + a * exact::tan(self.angle(i)) + b * exact::tan(self.angle(j))).normalize()
     }
     /// World position of continuous index coordinates (planet-centred on a
     /// sphere, origin-centred on a plane).
@@ -487,8 +488,8 @@ impl Grid {
         if pn <= 0.0 {
             return None;
         }
-        let alpha = p.dot(a).atan2(pn);
-        let beta = p.dot(b).atan2(pn);
+        let alpha = exact::atan2(p.dot(a), pn);
+        let beta = exact::atan2(p.dot(b), pn);
         let k = (p.length() - self.radius) / self.voxel_size();
         Some([self.index_of_angle(alpha), self.index_of_angle(beta), k])
     }
@@ -988,6 +989,63 @@ mod tests {
 
     fn earth() -> Grid {
         Grid::new(6_371_000.0, 0.1).unwrap()
+    }
+
+    /// A world of a size that cannot be made is refused with the reason, and
+    /// the last sizes that can be are made.
+    #[test]
+    fn sizes_that_cannot_be_made_are_refused() {
+        let refused = |grid: Result<Grid, String>, reason: &str| {
+            let error = grid.expect_err(reason);
+            assert!(error.contains(reason), "{error:?} is not about {reason:?}");
+        };
+        for radius in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -6_371_000.0,
+            0.0,
+            999.999,
+            50_000_000.1,
+        ] {
+            refused(Grid::new(radius, 1.0), "planet radius");
+        }
+        for radius in [1_000.0, 34_000_000.0] {
+            assert_eq!(Grid::new(radius, 1.0).unwrap().radius(), radius);
+        }
+        // Within the radii, and more cells than there are numbers for.
+        refused(Grid::new(50_000_000.0, 0.1), "2^29 cells");
+
+        let largest = INFINITE_PLANE_REFERENCE_CELLS as f64 * REFERENCE_VOXEL;
+        for size in [f64::NAN, f64::INFINITY, -100.0, 0.0, 31.9, largest + 1.0] {
+            refused(Grid::plane(Shape::Plane, size, 0.5), "plane size");
+        }
+        for size in [32.0, largest] {
+            let plane = Grid::plane(Shape::Plane, size, 0.5).unwrap();
+            assert!(plane.is_plane() && plane.cells() > 0);
+        }
+        // An endless plane has no size to check.
+        assert!(Grid::plane(Shape::InfinitePlane, f64::NAN, 0.5).is_ok());
+        refused(Grid::plane(Shape::Sphere, 1_000.0, 0.5), "sphere");
+
+        for voxel in [f64::NAN, -0.1, 0.0, 0.009, 64.1] {
+            refused(Grid::new(6_371_000.0, voxel), "voxel size");
+            refused(Grid::plane(Shape::Plane, 5_000.0, voxel), "voxel size");
+        }
+        refused(
+            Grid::new(6_371_000.0, 0.0105),
+            "whole number of millimetres",
+        );
+        refused(
+            Grid::plane(Shape::Plane, 5_000.0, 0.0105),
+            "whole number of millimetres",
+        );
+        for coarse in [
+            Grid::new(6_371_000.0, 2.0),
+            Grid::plane(Shape::Plane, 5_000.0, 2.0),
+        ] {
+            refused(coarse, "too coarse");
+        }
     }
 
     /// The f64 volume map agrees with the integer volume points, moves

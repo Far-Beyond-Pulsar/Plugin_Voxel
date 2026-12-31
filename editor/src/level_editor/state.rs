@@ -332,7 +332,10 @@ impl VoxelStroke {
     }
 
     /// The edits this machine made since the stroke began, by terrain.
-    fn own_edits(&self, world: &pulsar_scenedb::World) -> Vec<super::journal::VoxelEditJournalEntry> {
+    fn own_edits(
+        &self,
+        world: &pulsar_scenedb::World,
+    ) -> Vec<super::journal::VoxelEditJournalEntry> {
         let mut entries = Vec::new();
         for terrain_before in &self.before {
             let Some(terrain) =
@@ -562,7 +565,7 @@ mod tests {
                 &world,
                 world.entity_for(&id).unwrap(),
             )[0]
-                .0
+            .0
         };
         let entity = terrain_of(&state);
 
@@ -584,7 +587,11 @@ mod tests {
         assert!(VoxelStroke::cancel(&mut state));
         let world = state.scene.world();
         assert_eq!(
-            world.get::<VoxelTerrainComponent>(entity).unwrap().edits.len(),
+            world
+                .get::<VoxelTerrainComponent>(entity)
+                .unwrap()
+                .edits
+                .len(),
             0
         );
         drop(world);
