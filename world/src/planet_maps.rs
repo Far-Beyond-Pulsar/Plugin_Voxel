@@ -991,14 +991,14 @@ fn decode(bytes: &[u8], key: u64) -> Option<PlanetMaps> {
 
 // Helio-layer crate (below Pulsar, so no `engine_fs`): the bake cache lives in
 // the machine's cache directory (see `disk_dir`), outside any project.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn load(path: &std::path::Path, key: u64) -> Option<PlanetMaps> {
     decode(&std::fs::read(path).ok()?, key)
 }
 
 // Helio-layer crate (below Pulsar, so no `engine_fs`): the bake cache lives in
 // the machine's cache directory (see `disk_dir`), outside any project.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn store(path: &std::path::Path, key: u64, maps: &PlanetMaps) -> std::io::Result<()> {
     let dir = path.parent().expect("a cache file's directory");
     std::fs::create_dir_all(dir)?;
@@ -1014,7 +1014,7 @@ fn store(path: &std::path::Path, key: u64, maps: &PlanetMaps) -> std::io::Result
         .filter(|e| e.path().extension().is_some_and(|x| x == "maps"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
     for (_, old) in files.into_iter().skip(DISK_KEEP) {
         let _ = std::fs::remove_file(old);
     }
@@ -1352,7 +1352,7 @@ fn route(
                 if filled[n] < filled[id] {
                     let slope = f64::from(filled[id] - filled[n])
                         / (centres[id] - centres[n]).length().max(1.0);
-                    if best.map_or(true, |(s, b)| slope > s || (slope == s && n < b)) {
+                    if best.is_none_or(|(s, b)| slope > s || (slope == s && n < b)) {
                         best = Some((slope, n));
                     }
                 }

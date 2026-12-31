@@ -1608,7 +1608,7 @@ fn parts(
                 if let Some(g) = &ground {
                     h = g.height;
                     (land, wet) = relief_masks(h);
-                    calm = 65_536 - (g.floor * 7 >> 3);
+                    calm = 65_536 - ((g.floor * 7) >> 3);
                     river_bed = g.channel;
                     alluvium = g.floor >= 32_768;
                 }

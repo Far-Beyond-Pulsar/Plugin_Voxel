@@ -687,7 +687,8 @@ fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let mut map: BTreeMap<String, Arc<dyn TerrainGenerator>> = BTreeMap::new();
-        for generator in [Arc::new(crate::layers::LayersGenerator) as Arc<dyn TerrainGenerator>] {
+        {
+            let generator = Arc::new(crate::layers::LayersGenerator) as Arc<dyn TerrainGenerator>;
             map.insert(generator.info().id, generator);
         }
         RwLock::new(map)
@@ -815,6 +816,10 @@ impl Spots {
     }
 
     /// A random number.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "it never ends, so it is no iterator"
+    )]
     pub fn next(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;

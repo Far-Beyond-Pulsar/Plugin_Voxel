@@ -137,7 +137,7 @@ impl Layout {
 
     /// The shapes its rocks share, small to large.
     pub fn recipes(&self) -> Vec<RockRecipe> {
-        let mut random = Random(self.seed ^ 0x5ba9_e5);
+        let mut random = Random(self.seed ^ 0x005b_a9e5);
         (0..self.shapes)
             .map(|n| {
                 let size = self.size((f64::from(n) + 0.5) / f64::from(self.shapes));

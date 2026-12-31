@@ -543,7 +543,7 @@ pub(crate) fn resolve_strokes(world: &mut World, entity: Entity, runtime: &Terra
 }
 
 /// Stamp `brush` where the ray hits; returns whether it did.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn stamp(
     world: &mut World,
     entity: Entity,
@@ -1001,7 +1001,7 @@ impl VoxelTerrainComponent {
     /// `start` begins a new stroke. The stamp lands where the ray hits the
     /// terrain as drawn, a few frames later.
     #[world_method(category = "Voxel|Sculpt")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn sculpt_stroke(
         world: &mut World,
         entity: Entity,

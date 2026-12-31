@@ -459,7 +459,7 @@ fn find_anchor(flight: &Flight, spec: &AnchorSpec, from: DVec3) -> DVec3 {
                     [1, 3, 6].into_iter().find_map(|dk| {
                         let m = feature(i, j, top + dk)?;
                         let c = grid.cell_center(Cell::new(base.face, i, j, top + 1));
-                        (spec.material.map_or(true, |want| want == m)
+                        (spec.material.is_none_or(|want| want == m)
                             && (c - from).length() >= spec.skip)
                             .then_some(c)
                     })
@@ -877,10 +877,10 @@ fn record(flight: &mut Flight, script: &Script, timeline: &Timeline, total: u32)
         let t = n as f64 * step;
         let (eye, forward) = timeline.pose(flight, t);
         flight.draw(eye, forward);
-        if n % u64::from(per_frame) == 0 {
+        if n.is_multiple_of(u64::from(per_frame)) {
             let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
             flight.capture_async(&format!("frame_{frame:04}"));
-            if frame % 24 == 0 {
+            if frame.is_multiple_of(24) {
                 eprintln!(
                     "CINEMATIC record frame {frame}/{} t {t:.2} s ({:.0} s elapsed)",
                     total - 1,
@@ -1103,7 +1103,7 @@ pub fn run(flight: &mut Flight, spec: &str, ground_point: DVec3, heading: f64) {
         let (eye, forward) = timeline.pose(flight, t);
         // A frame that does not follow the last one starts with little of it
         // streamed or lit: it settles, and its lighting converges, longer.
-        let adjacent = previous.map_or(false, |p| p + 1 == frame);
+        let adjacent = previous.is_some_and(|p| p + 1 == frame);
         let extra = if adjacent { converge } else { converge.max(48) };
         previous = Some(frame);
         let spent = settle(flight, eye, forward, settle_max, extra);

@@ -275,6 +275,8 @@ pub(super) struct DrawLayouts {
     pub rays: wgpu::BindGroupLayout,
     pub ray_occlusion: wgpu::BindGroupLayout,
     pub ray_surfaces: wgpu::BindGroupLayout,
+    /// A lamp's shadow face (`super::shadow`).
+    pub shadow_face: wgpu::BindGroupLayout,
 }
 
 impl DrawLayouts {
@@ -347,6 +349,28 @@ impl DrawLayouts {
             read(65),
             write(66),
             Self::picture_entry(),
+        ]
+    }
+
+    /// A lamp's shadow face (`chunk_draw.wgsl` 9).
+    pub(crate) fn shadow_face_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        vec![
+            uniform(71, c),
+            uniform(72, c),
+            wgpu::BindGroupLayoutEntry {
+                binding: 90,
+                visibility: c,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            storage(91, false, c),
+            storage(92, true, c),
+            storage(93, true, c),
         ]
     }
 
@@ -555,6 +579,10 @@ impl DrawLayouts {
                 label: Some("voxel occlusion rays"),
                 entries: &Self::ray_occlusion_entries(),
             }),
+            shadow_face: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel shadow face"),
+                entries: &Self::shadow_face_entries(),
+            }),
             ray_surfaces: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel ray surfaces"),
                 entries: &Self::ray_surfaces_entries(),
@@ -624,7 +652,7 @@ impl Volume {
     /// Shrinks the footprint pool back down to the initial lazy slab size once
     /// the volume has gone idle with no queued generation work.
     pub fn shrink_footprints(&mut self, device: &wgpu::Device) {
-        let size = self.pool_max.min(super::FOOTPRINT_POOL_START).max(1);
+        let size = self.pool_max.clamp(1, super::FOOTPRINT_POOL_START);
         if self.pool.len() <= size {
             return;
         }
@@ -1227,7 +1255,9 @@ impl ChunkWorld {
         };
         let s = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let limits = device.limits();
-        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let features = planet.features();
         let placement_stride = features.stride as u64 * 8;
         // A lazy pool starting small and doubling up to the capacity's limit,
@@ -1646,6 +1676,12 @@ mod ray_layout_tests {
             &source,
             "ray_occlusion",
             &[(0, &draw), (1, &occ)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "shadow_face",
+            &[(0, &draw), (1, &DrawLayouts::shadow_face_entries())],
         )
         .unwrap_or_else(|e| panic!("{e}"));
         for entry in ["ray_surface", "ray_surface_full"] {

@@ -129,7 +129,6 @@ fn deserialize_generator_ref_json(
     serialize_json_with = serialize_generator_ref_json,
     deserialize_json_with = deserialize_generator_ref_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelGeneratorRef = VoxelGeneratorRef;
 
 /// Overall form of a voxel world.
@@ -893,7 +892,6 @@ fn deserialize_material_rule_json(
     serialize_json_with = serialize_material_rule_json,
     deserialize_json_with = deserialize_material_rule_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelMaterialRule = VoxelMaterialRule;
 
 /// One layer of a terrain stack. Fields mean what the layer's kind says;
@@ -996,7 +994,6 @@ fn deserialize_terrain_layer_json(
     serialize_json_with = serialize_terrain_layer_json,
     deserialize_json_with = deserialize_terrain_layer_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelTerrainLayer = VoxelTerrainLayer;
 
 /// How strong one layer of the stack is in a biome.
@@ -1778,7 +1775,6 @@ fn deserialize_terrain_stack_json(
     serialize_json_with = serialize_terrain_stack_json,
     deserialize_json_with = deserialize_terrain_stack_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelTerrainStack = VoxelTerrainStack;
 
 /// Settings of the layered terrain generator (`helio.terrain`): an ordered

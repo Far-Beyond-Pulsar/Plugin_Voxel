@@ -77,7 +77,7 @@ fn spans(
     } else {
         0
     };
-    let first = [fp.cx * 64 << fp.level, fp.cy * 64 << fp.level];
+    let first = [(fp.cx * 64) << fp.level, (fp.cy * 64) << fp.level];
     (0..near).map(move |s| {
         let (g, side) = features.squares(fp.level, s, first);
         let lo = g.map(|g| g.div_euclid(BLOCK_SIDE));

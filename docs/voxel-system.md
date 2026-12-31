@@ -88,6 +88,24 @@ An edit that comes in before others may change the numbers of shapes first used 
 should keep its form and material. An engine from before there were names refuses such edits (the terrain does not build
 and says so).
 
+## Radius and voxel size
+
+`world/src/grid.rs` accepts these and refuses the rest, saying why:
+
+| | Planet (`Sphere`) | `Plane` |
+|---|---|---|
+| Size | radius 1 km to 34 044 km | 64 voxels to 13 421 km across |
+| Voxel size | 0.01 m to about 1.5 m, in whole millimetres | 0.01 m to 64 m, in whole millimetres |
+| Finest voxel | radius x pi/2 / 2^29 (an Earth of 6371 km: 0.019 m) | size / 2^30 |
+
+The inspector offers 0.1 m to 1 m.
+
+A cell's **radial thickness** is the voxel size exactly, everywhere. Its **width along the ground** is not: a planet is
+an equal-angle cube sphere, so each face has the same number of cells along every row. A cell is within about 0.7 % of
+the voxel size wide at the middle of a face, and narrows towards the face's edges and corners, down to about 0.71 of it
+across the middle of an edge and 0.82 at a corner. Widths also grow with height, by (radius + height) / radius. A plane's
+cells are the same everywhere.
+
 ## Edits and how they are saved
 
 `edits` (`helio_voxel_data::VoxelEditJournal`) is the ordered list of brushes: sphere or cube, remove, add or paint, a
