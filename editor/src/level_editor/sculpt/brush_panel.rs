@@ -411,6 +411,7 @@ impl VoxelSculptPanel {
                     brush.strength = defaults.strength;
                     brush.falloff = defaults.falloff;
                     brush.single_block = false;
+                    brush.align = defaults.align;
                 }
                 this.radius_error = false;
                 this.radius.update(cx, |input, cx| {

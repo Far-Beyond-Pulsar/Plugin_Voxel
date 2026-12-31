@@ -147,6 +147,8 @@ pub struct Strokes {
     last: Option<(u64, VoxelBrushCommit)>,
     level: Option<(u64, f64)>,
     pending: VecDeque<Sample>,
+    /// Why the latest sample stamped nothing, for the editor's status.
+    error: Option<String>,
     hover: Hover,
     /// The newest stroke that was cancelled or recorded: samples of it that
     /// still arrive do nothing.
@@ -436,9 +438,25 @@ pub fn flush_stroke(world: &mut World, entity: Entity) {
         );
         if let Err(error) = applied {
             tracing::warn!("Voxel sculpt: {error}");
+            runtime.strokes().error = Some(error);
         }
     }
     close_stroke(&runtime);
+}
+
+/// Keep what [`sculpt`] answered for `entity`, for [`last_error`].
+pub fn note_result(world: &World, entity: Entity, result: Result<(), String>) {
+    if let Some(runtime) = VoxelTerrainRuntime::of(world, entity) {
+        runtime.strokes().error = result.err();
+    }
+}
+
+/// Why the latest sculpt on `entity` changed nothing, if it failed.
+pub fn last_error(world: &World, entity: Entity) -> Option<String> {
+    VoxelTerrainRuntime::of(world, entity)?
+        .strokes()
+        .error
+        .clone()
 }
 
 /// Drop the stroke in progress on `entity`: its waiting samples, and any
@@ -463,7 +481,7 @@ fn close_stroke(runtime: &TerrainWorld) {
 
 /// One stamp of `brush` at the world point `point`, with no ray and no camera,
 /// so the same request always makes the same edit. Dig, build and paint
-/// centre on the block holding the point, in whole blocks (no form). Flatten
+/// centre on the block holding the point, in the request's form. Flatten
 /// levels to the point's height, smooth to the average ground around it.
 pub fn sculpt_at(
     world: &mut World,
@@ -496,6 +514,13 @@ pub fn sculpt_at(
         let inside = surface - grid.up(surface) * (grid.voxel_size() * 0.5);
         let level = (brush.tool == VoxelBrushTool::Flatten).then(|| grid.radial(local));
         level_stamp(&planet, grid.locate(inside).0, 0.0, brush, level, material)?
+    };
+    let commit = match brush.form {
+        // With no eye to face away from, the high side faces the terrain's +Z.
+        Some(form) if brush.tool == VoxelBrushTool::Stamp && brush.op != VoxelBrushOp::Remove => {
+            shaped((world, entity, planet.grid()), commit, form, DVec3::Z, false)?
+        }
+        _ => commit,
     };
     let mut edits = vec![commit.edit];
     edits.extend(commit.then);
@@ -537,6 +562,7 @@ pub(crate) fn resolve_strokes(world: &mut World, entity: Entity, runtime: &Terra
             );
             if let Err(error) = applied {
                 tracing::warn!("Voxel sculpt: {error}");
+                runtime.strokes().error = Some(error);
             }
         }
     }
@@ -807,8 +833,9 @@ fn cell_stamp(
 /// below, a box each as tall as the brush. Flatten levels to `level` (the
 /// stroke's first ground, this block's for the first stamp); smooth to the
 /// average ground height around the block, filling with the ground's own
-/// material. A strength under 1 goes part of the way, and a falloff adds
-/// smaller, stronger boxes inside a weaker rim.
+/// material. A strength under 1 goes part of the way (a flatten's first stamp
+/// leaves a band of unevenness instead), and a falloff adds smaller, stronger
+/// boxes inside a weaker rim.
 fn level_stamp(
     planet: &Planet,
     cell: helio_voxel_world::grid::Cell,
@@ -873,9 +900,16 @@ fn level_stamp(
         let weight = f64::from(step + 1) / f64::from(steps);
         let k = top + ((target - top) * strength * weight).round();
         reached = grid.layer_radius(k);
+        // A flatten with no ground of its stroke to move towards levels to the
+        // block it hit, so strength sets how much unevenness is left.
+        let slack = if request.tool == VoxelBrushTool::Flatten && level.is_none() {
+            ((1.0 - strength * weight) * cells).round() * voxel
+        } else {
+            0.0
+        };
         let at = |radial: f64| grid.at_radial(centre, radial).to_array();
         let carve = VoxelBrushEdit {
-            center: at(reached + half),
+            center: at(reached + slack + half),
             radius: width,
             shape: VoxelBrushShape::Cube,
             op: VoxelBrushOp::Remove,
@@ -883,7 +917,7 @@ fn level_stamp(
             height: half,
         };
         let fill = VoxelBrushEdit {
-            center: at(reached - half),
+            center: at(reached - slack - half),
             op: VoxelBrushOp::Add,
             material: fill_material,
             ..carve
