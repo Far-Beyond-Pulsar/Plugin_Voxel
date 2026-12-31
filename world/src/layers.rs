@@ -1149,56 +1149,191 @@ impl TerrainLayers {
         // hills, gullies, dunes and terraces are.
         type Row = (&'static str, f64, f64, &'static str, &'static str, [f64; 5]);
         const TABLE: [Row; 20] = [
-            ("Ice cap", 0.3, -20.0, "Snow", "Ice", [0.8, 0.4, 0.0, 0.0, 0.0]),
-            ("Tundra", 0.45, -9.0, "DryGrass", "Gravel", [0.7, 0.5, 0.3, 0.0, 0.0]),
-            ("Cold desert", 0.08, -3.0, "Gravel", "Stone", [0.9, 0.7, 0.8, 0.0, 0.0]),
-            ("Taiga", 0.65, -1.0, "Needles", "Dirt", [1.0, 1.0, 0.6, 0.0, 0.0]),
+            (
+                "Ice cap",
+                0.3,
+                -20.0,
+                "Snow",
+                "Ice",
+                [0.8, 0.4, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Tundra",
+                0.45,
+                -9.0,
+                "DryGrass",
+                "Gravel",
+                [0.7, 0.5, 0.3, 0.0, 0.0],
+            ),
+            (
+                "Cold desert",
+                0.08,
+                -3.0,
+                "Gravel",
+                "Stone",
+                [0.9, 0.7, 0.8, 0.0, 0.0],
+            ),
+            (
+                "Taiga",
+                0.65,
+                -1.0,
+                "Needles",
+                "Dirt",
+                [1.0, 1.0, 0.6, 0.0, 0.0],
+            ),
             ("Bog", 0.92, 2.0, "Clay", "Clay", [0.1, 0.15, 0.0, 0.0, 0.0]),
-            ("Alpine meadow", 0.38, 3.0, "Grass", "Gravel", [1.4, 1.0, 1.0, 0.0, 0.0]),
-            ("Steppe", 0.22, 8.0, "DryGrass", "Dirt", [0.3, 0.5, 0.4, 0.0, 0.0]),
-            ("Temperate rainforest", 0.95, 10.0, "Leaves", "Dirt", [1.3, 1.1, 1.2, 0.0, 0.0]),
-            ("Grassland", 0.4, 12.0, "Grass", "Dirt", [0.2, 0.6, 0.3, 0.0, 0.0]),
-            ("Deciduous forest", 0.65, 12.0, "Grass", "Dirt", [0.8, 1.0, 0.8, 0.0, 0.0]),
-            ("Salt flats", 0.02, 14.0, "Anorthosite", "Clay", [0.0, 0.0, 0.0, 0.0, 0.0]),
-            ("Badlands", 0.14, 16.0, "Sandstone", "Clay", [0.6, 0.8, 1.8, 0.0, 1.0]),
-            ("Mediterranean", 0.3, 18.0, "Sage", "Dirt", [1.0, 0.9, 0.8, 0.0, 0.0]),
-            ("Red rock", 0.1, 21.0, "Sandstone", "Sandstone", [1.1, 0.5, 1.0, 0.0, 0.7]),
-            ("Swamp", 0.85, 21.0, "Dirt", "Clay", [0.0, 0.1, 0.0, 0.0, 0.0]),
-            ("Seasonal forest", 0.62, 23.0, "Grass", "Clay", [0.9, 1.0, 0.9, 0.0, 0.0]),
-            ("Savanna", 0.4, 24.0, "DryGrass", "Clay", [0.3, 0.3, 0.2, 0.0, 0.0]),
-            ("Thorn scrub", 0.24, 25.0, "DryWood", "Gravel", [0.5, 0.7, 0.9, 0.0, 0.0]),
-            ("Rainforest", 0.9, 26.0, "Leaves", "Clay", [1.0, 1.2, 1.4, 0.0, 0.0]),
-            ("Sand desert", 0.05, 27.0, "Sand", "Sand", [0.4, 0.2, 0.0, 1.0, 0.0]),
+            (
+                "Alpine meadow",
+                0.38,
+                3.0,
+                "Grass",
+                "Gravel",
+                [1.4, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "Steppe",
+                0.22,
+                8.0,
+                "DryGrass",
+                "Dirt",
+                [0.3, 0.5, 0.4, 0.0, 0.0],
+            ),
+            (
+                "Temperate rainforest",
+                0.95,
+                10.0,
+                "Leaves",
+                "Dirt",
+                [1.3, 1.1, 1.2, 0.0, 0.0],
+            ),
+            (
+                "Grassland",
+                0.4,
+                12.0,
+                "Grass",
+                "Dirt",
+                [0.2, 0.6, 0.3, 0.0, 0.0],
+            ),
+            (
+                "Deciduous forest",
+                0.65,
+                12.0,
+                "Grass",
+                "Dirt",
+                [0.8, 1.0, 0.8, 0.0, 0.0],
+            ),
+            (
+                "Salt flats",
+                0.02,
+                14.0,
+                "Anorthosite",
+                "Clay",
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Badlands",
+                0.14,
+                16.0,
+                "Sandstone",
+                "Clay",
+                [0.6, 0.8, 1.8, 0.0, 1.0],
+            ),
+            (
+                "Mediterranean",
+                0.3,
+                18.0,
+                "Sage",
+                "Dirt",
+                [1.0, 0.9, 0.8, 0.0, 0.0],
+            ),
+            (
+                "Red rock",
+                0.1,
+                21.0,
+                "Sandstone",
+                "Sandstone",
+                [1.1, 0.5, 1.0, 0.0, 0.7],
+            ),
+            (
+                "Swamp",
+                0.85,
+                21.0,
+                "Dirt",
+                "Clay",
+                [0.0, 0.1, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Seasonal forest",
+                0.62,
+                23.0,
+                "Grass",
+                "Clay",
+                [0.9, 1.0, 0.9, 0.0, 0.0],
+            ),
+            (
+                "Savanna",
+                0.4,
+                24.0,
+                "DryGrass",
+                "Clay",
+                [0.3, 0.3, 0.2, 0.0, 0.0],
+            ),
+            (
+                "Thorn scrub",
+                0.24,
+                25.0,
+                "DryWood",
+                "Gravel",
+                [0.5, 0.7, 0.9, 0.0, 0.0],
+            ),
+            (
+                "Rainforest",
+                0.9,
+                26.0,
+                "Leaves",
+                "Clay",
+                [1.0, 1.2, 1.4, 0.0, 0.0],
+            ),
+            (
+                "Sand desert",
+                0.05,
+                27.0,
+                "Sand",
+                "Sand",
+                [0.4, 0.2, 0.0, 1.0, 0.0],
+            ),
         ];
-        let list = TABLE.map(|(name, moisture, temperature_c, surface, soil, strengths)| {
-            let ground = |material: &str, max_depth_m: f64| MaterialRule {
-                max_depth_m,
-                // Cliffs stay the stone they are.
-                max_slope: 0.9,
-                ..MaterialRule::new(material)
-            };
-            let mut rules = vec![ground(surface, 0.0), ground(soil, 1.5)];
-            if name == "Badlands" {
-                // Banded walls.
-                rules.push(MaterialRule {
-                    band_m: 6.0,
-                    max_depth_m: 30.0,
-                    ..MaterialRule::new("Clay")
-                });
-            }
-            let strengths = [mountains, hills, erosion, dunes, cliffs]
-                .into_iter()
-                .zip(strengths)
-                .map(|(layer, strength)| LayerStrength { layer, strength })
-                .collect();
-            Biome {
-                name: name.into(),
-                moisture,
-                temperature_c,
-                rules,
-                strengths,
-            }
-        });
+        let list = TABLE.map(
+            |(name, moisture, temperature_c, surface, soil, strengths)| {
+                let ground = |material: &str, max_depth_m: f64| MaterialRule {
+                    max_depth_m,
+                    // Cliffs stay the stone they are.
+                    max_slope: 0.9,
+                    ..MaterialRule::new(material)
+                };
+                let mut rules = vec![ground(surface, 0.0), ground(soil, 1.5)];
+                if name == "Badlands" {
+                    // Banded walls.
+                    rules.push(MaterialRule {
+                        band_m: 6.0,
+                        max_depth_m: 30.0,
+                        ..MaterialRule::new("Clay")
+                    });
+                }
+                let strengths = [mountains, hills, erosion, dunes, cliffs]
+                    .into_iter()
+                    .zip(strengths)
+                    .map(|(layer, strength)| LayerStrength { layer, strength })
+                    .collect();
+                Biome {
+                    name: name.into(),
+                    moisture,
+                    temperature_c,
+                    rules,
+                    strengths,
+                }
+            },
+        );
         Self {
             biomes: Biomes {
                 list: list.to_vec(),

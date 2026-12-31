@@ -1065,7 +1065,8 @@ pub fn bake(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> PlanetMaps {
         // Sine of the latitude and the eastward direction at a point.
         let frame = |p: DVec3| -> (f64, DVec3) {
             if g.half > 0.0 {
-                let s = (sin_poly(lat0) + p.dot(north) / 6_371_000.0 * cos_poly(lat0)).clamp(-1.0, 1.0);
+                let s =
+                    (sin_poly(lat0) + p.dot(north) / 6_371_000.0 * cos_poly(lat0)).clamp(-1.0, 1.0);
                 (s, DVec3::X)
             } else {
                 let east = pole.cross(p);
@@ -1176,8 +1177,7 @@ pub fn bake(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> PlanetMaps {
                             .clamp(-32_768.0, 32_767.0) as i16;
                         let w = ((moist[id] * c.wetness).clamp(0.0, 1.0) * f64::from(WET)).round()
                             as u32;
-                        tables
-                            [slot * (s * s) as usize + ((y + GHOST) * s + x + GHOST) as usize] =
+                        tables[slot * (s * s) as usize + ((y + GHOST) * s + x + GHOST) as usize] =
                             u32::from(t as u16) | w << 16;
                     }
                 }

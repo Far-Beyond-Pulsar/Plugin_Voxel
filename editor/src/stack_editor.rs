@@ -31,7 +31,9 @@ use ui::{ActiveTheme as _, IconName, Sizable as _, v_flex};
 use ui_common::reflected_list::{
     FieldRows, ListEdit, ListWake, apply_list_edit, collapsible_item_card, remap_expanded,
 };
-use voxel_component::{VoxelBiomes, VoxelLayerKind, VoxelMaterialRule, VoxelTerrainLayer, VoxelTerrainStack};
+use voxel_component::{
+    VoxelBiomes, VoxelLayerKind, VoxelMaterialRule, VoxelTerrainLayer, VoxelTerrainStack,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum List {

@@ -1542,9 +1542,8 @@ fn parts(
                 let (supply, wind) = *dune.get_or_insert_with(|| {
                     let mut supply = region_weight(s.region[l], layer.a) >> 8;
                     if supply > 0 && erosion {
-                        let g = *steer.get_or_insert_with(|| {
-                            unwarp(steering(k, &s, &strength)) + worn_slope
-                        });
+                        let g = *steer
+                            .get_or_insert_with(|| unwarp(steering(k, &s, &strength)) + worn_slope);
                         supply = mul16(supply, dunes::on_slope(level_slope(g, up).1));
                     }
                     if supply > 0 && layer.b < ONE {

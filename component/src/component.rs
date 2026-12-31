@@ -5,11 +5,11 @@
 //! renderer-independent data API. No persistence behavior is implied by the
 //! runtime data fields.
 
-use helio_component::components::reflected_list::ReflectedListItem;
 use crate::VoxelFeatureSpawn;
 use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
 use crate::shapes::VoxelBlockShape;
 use engine_class_derive::{component_events, engine_class};
+use helio_component::components::reflected_list::ReflectedListItem;
 use helio_voxel_data::{
     VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VoxelEditJournal,
 };
@@ -1025,6 +1025,27 @@ impl PartialEq for VoxelLayerStrength {
     }
 }
 
+fn serialize_layer_strength_json(
+    value: &VoxelLayerStrength,
+) -> pulsar_reflection::ReflectResult<serde_json::Value> {
+    serde_json::to_value(value)
+        .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
+}
+
+fn deserialize_layer_strength_json(
+    value: serde_json::Value,
+) -> pulsar_reflection::ReflectResult<VoxelLayerStrength> {
+    serde_json::from_value(value)
+        .map_err(|e| pulsar_reflection::ReflectError::DeserializationFailed(e.to_string()))
+}
+
+#[pulsar_reflection::pulsar_type(
+    serialize_json_with = serialize_layer_strength_json,
+    deserialize_json_with = deserialize_layer_strength_json
+)]
+#[allow(dead_code)]
+type RegisteredVoxelLayerStrength = VoxelLayerStrength;
+
 impl ReflectedListItem for VoxelLayerStrength {
     const CLASS_NAME: &'static str = "VoxelLayerStrength";
     const NOUN: &'static str = "layer strength";
@@ -1118,7 +1139,9 @@ fn serialize_biome_json(value: &VoxelBiome) -> pulsar_reflection::ReflectResult<
         .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
 }
 
-fn deserialize_biome_json(value: serde_json::Value) -> pulsar_reflection::ReflectResult<VoxelBiome> {
+fn deserialize_biome_json(
+    value: serde_json::Value,
+) -> pulsar_reflection::ReflectResult<VoxelBiome> {
     serde_json::from_value(value)
         .map_err(|e| pulsar_reflection::ReflectError::DeserializationFailed(e.to_string()))
 }
@@ -1141,16 +1164,40 @@ pub struct VoxelBiomes {
     pub list: Vec<VoxelBiome>,
     /// How far materials of neighbouring biomes mingle (1: the whole range
     /// of moisture, or 50 C).
-    #[property(category = "Biomes", min = 0.0, max = 1.0, step = 0.005, label = "Material blend")]
+    #[property(
+        category = "Biomes",
+        min = 0.0,
+        max = 1.0,
+        step = 0.005,
+        label = "Material blend"
+    )]
     pub material_blend: f64,
     /// How far the shape passes from one biome to the next.
-    #[property(category = "Biomes", min = 0.0, max = 1.0, step = 0.005, label = "Shape blend")]
+    #[property(
+        category = "Biomes",
+        min = 0.0,
+        max = 1.0,
+        step = 0.005,
+        label = "Shape blend"
+    )]
     pub shape_blend: f64,
     /// How far noise moves the borders.
-    #[property(category = "Biomes", min = 0.0, max = 1.0, step = 0.005, label = "Border noise")]
+    #[property(
+        category = "Biomes",
+        min = 0.0,
+        max = 1.0,
+        step = 0.005,
+        label = "Border noise"
+    )]
     pub border_noise: f64,
     /// The size of the border noise's bends.
-    #[property(category = "Biomes", min = 0.001, max = 10000.0, step = 0.1, label = "Noise size (km)")]
+    #[property(
+        category = "Biomes",
+        min = 0.001,
+        max = 10000.0,
+        step = 0.1,
+        label = "Noise size (km)"
+    )]
     pub border_noise_km: f64,
 }
 
@@ -1178,23 +1225,6 @@ impl PartialEq for VoxelBiomes {
         serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
     }
 }
-
-fn serialize_biomes_json(value: &VoxelBiomes) -> pulsar_reflection::ReflectResult<serde_json::Value> {
-    serde_json::to_value(value)
-        .map_err(|e| pulsar_reflection::ReflectError::SerializationFailed(e.to_string()))
-}
-
-fn deserialize_biomes_json(value: serde_json::Value) -> pulsar_reflection::ReflectResult<VoxelBiomes> {
-    serde_json::from_value(value)
-        .map_err(|e| pulsar_reflection::ReflectError::DeserializationFailed(e.to_string()))
-}
-
-#[pulsar_reflection::pulsar_type(
-    serialize_json_with = serialize_biomes_json,
-    deserialize_json_with = deserialize_biomes_json
-)]
-#[allow(dead_code)]
-type RegisteredVoxelBiomes = VoxelBiomes;
 
 /// Cave networks (`volumes::Caves`): per region a hub, chambers joined to
 /// it, tunnels linking neighbouring regions' hubs, and entrances.

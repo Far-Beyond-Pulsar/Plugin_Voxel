@@ -4355,6 +4355,84 @@ fn feature_generation_cost() {
     }
 }
 
+/// What a biome table costs to generate (`cargo test --release --test
+/// chunks biome_generation_cost -- --ignored --nocapture`): Earth with no
+/// table and with 1, 8 and 32 biomes, three views each generated again in
+/// full three times: the GPU's time a tile and a chunk, and the CPU's a
+/// column.
+#[test]
+#[ignore]
+fn biome_generation_cost() {
+    let Some(gpu) = gpu() else { return };
+    let many = TerrainLayers::many_biomes();
+    let table = |count: usize| {
+        let mut stack = many.clone();
+        stack.biomes.list = (0..count)
+            .map(|n| {
+                let mut biome = many.biomes.list[n % 20].clone();
+                biome.name = format!("{n} {}", biome.name);
+                biome.temperature_c += 2.0 * (n / 20) as f64;
+                biome
+            })
+            .collect();
+        stack
+    };
+    let dir = land(
+        &Planet::new(PlanetRecipe::default()).unwrap(),
+        2,
+        0.31,
+        0.62,
+    );
+    for count in [0, 1, 8, 32] {
+        let planet = Planet::new(PlanetRecipe {
+            terrain: table(count).source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let columns = 100_000;
+        let started = std::time::Instant::now();
+        let mut sum = 0i64;
+        for n in 0..columns {
+            let p = grid.cells() / 3 + n;
+            sum += i64::from(planet.column_height(2, p, p, 0));
+        }
+        std::hint::black_box(sum);
+        let cpu = started.elapsed().as_secs_f64() * 1e6 / f64::from(columns);
+        eprintln!("COST {count} biomes: CPU {cpu:.2} us/column");
+        for (height, down) in [(2.0, 0.3), (60.0, 0.8), (400.0, 0.35)] {
+            let eye = planet.surface_point(dir, height);
+            let up = eye.normalize();
+            let view = View::new(
+                eye,
+                (up.any_orthonormal_vector() - up * down)
+                    .normalize()
+                    .as_vec3(),
+                [480, 270],
+            );
+            let mut world = World::new(&gpu, &planet);
+            world.settle(&gpu, &planet, &view);
+            world.chunks.take_timings();
+            for _ in 0..3 {
+                world.chunks.regenerate_all();
+                world.settle(&gpu, &planet, &view);
+            }
+            let t = world.chunks.take_timings();
+            let (tiles, chunks) = (
+                t.iter().map(|f| f.tiles).sum::<usize>().max(1) as f64,
+                t.iter().map(|f| f.chunks).sum::<usize>().max(1) as f64,
+            );
+            let stage = |k: usize| t.iter().map(|f| f.stages[k]).sum::<f64>() * 1e3;
+            eprintln!(
+                "COST {count} biomes {height} m: {tiles} tiles {chunks} chunks: tiles {:.1} us/tile, chunk columns {:.2} us/chunk, builds {:.2} us/chunk",
+                stage(0) / tiles,
+                stage(1) / chunks,
+                stage(2) / chunks,
+            );
+        }
+    }
+}
+
 /// A local light behind two-sided foliage reaches its back faces through
 /// the leaf cell via `RayClass::Occlusion` (`THROUGH`), as the sun does: a
 /// slab of leaves a cell or two thick stands between the eye and a point

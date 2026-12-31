@@ -197,7 +197,10 @@ impl Biomes {
             for (slot, &(authored, kind)) in layers.iter().take(LAYERS).enumerate() {
                 use LayerKind::*;
                 if !matches!(kind, Warp | Continents | Rivers) {
-                    let own = biome.strengths.iter().find(|s| s.layer as usize == authored);
+                    let own = biome
+                        .strengths
+                        .iter()
+                        .find(|s| s.layer as usize == authored);
                     let s = own.map_or(1.0, |s| s.strength);
                     strengths[slot] = (s.clamp(0.0, STRONGEST) * f64::from(FULL)).round() as i32;
                 }
@@ -243,7 +246,11 @@ pub struct BiomeConstants {
 
 /// The sea-level climate at `p`: temperature (1/128 °C) and moisture (Q16).
 /// Without `maps` it is the terrain's uniform one (`header`).
-fn sea_climate(header: &[[i32; 4]; planet_maps::MAP_HEADER], maps: Option<MapView>, p: IVec3) -> (i32, i32) {
+fn sea_climate(
+    header: &[[i32; 4]; planet_maps::MAP_HEADER],
+    maps: Option<MapView>,
+    p: IVec3,
+) -> (i32, i32) {
     match maps {
         Some(m) => planet_maps::climate(m, p, 0),
         None => (header[2][1], header[2][2]),
@@ -338,12 +345,7 @@ impl BiomeConstants {
     /// The material the biome of the cell at `p` gives it, if one of its
     /// rules holds. Where biomes blend, each cell takes one of them by its
     /// share.
-    pub(crate) fn material(
-        &self,
-        maps: MapView,
-        p: IVec3,
-        cell: &CellGround,
-    ) -> Option<u32> {
+    pub(crate) fn material(&self, maps: MapView, p: IVec3, cell: &CellGround) -> Option<u32> {
         if self.count() == 0 {
             return None;
         }
@@ -358,7 +360,13 @@ impl BiomeConstants {
         (0..count).find_map(|r| {
             let index = biome * BIOME_RULES + r;
             // Salted past the terrain's own rules.
-            rule_material(&self.rules[index], (index + crate::landform::RULES) as u32, p, cell, maps)
+            rule_material(
+                &self.rules[index],
+                (index + crate::landform::RULES) as u32,
+                p,
+                cell,
+                maps,
+            )
         })
     }
 
@@ -390,7 +398,8 @@ impl BiomeConstants {
             for j in 0..=STEPS {
                 let u = u0 + (u1 - u0) * i / STEPS;
                 let v = v0 + (v1 - v0) * j / STEPS;
-                let d = |b: &PackedBiome| f64::from(u - b.place[0]).hypot(f64::from(v - b.place[1]));
+                let d =
+                    |b: &PackedBiome| f64::from(u - b.place[0]).hypot(f64::from(v - b.place[1]));
                 let nearest = places.iter().map(d).fold(f64::MAX, f64::min);
                 let shared = places
                     .iter()
@@ -477,7 +486,12 @@ mod tests {
     /// The preset at one biome's climate everywhere, without border noise.
     fn only(name: &str) -> TerrainLayers {
         let mut stack = TerrainLayers::many_biomes();
-        let at = stack.biomes.list.iter().position(|b| b.name == name).unwrap();
+        let at = stack
+            .biomes
+            .list
+            .iter()
+            .position(|b| b.name == name)
+            .unwrap();
         stack.biomes.list = vec![stack.biomes.list[at].clone()];
         stack.climate = Climate::uniform(45.0, 1.0);
         stack
@@ -493,7 +507,10 @@ mod tests {
                 let p = grid.domain_point(c.face, c.i, c.j, c.level);
                 let surface = field.surface(c, height);
                 let layer = height.div_euclid(grid.layer_mm() as i32) - 1;
-                (height, field.ground_material(p, surface, height, 0, 0, layer))
+                (
+                    height,
+                    field.ground_material(p, surface, height, 0, 0, layer),
+                )
             })
             .collect()
     }
@@ -554,7 +571,12 @@ mod tests {
         assert!(share(&salt, id("Anorthosite")) > 0.5);
         assert!(share(&alpine, id("Grass")) > 0.5);
         assert!(share(&desert, id("Sand")) > 0.9);
-        assert!(spread(&salt) < spread(&alpine), "{} {}", spread(&salt), spread(&alpine));
+        assert!(
+            spread(&salt) < spread(&alpine),
+            "{} {}",
+            spread(&salt),
+            spread(&alpine)
+        );
         assert_ne!(
             salt.iter().map(|c| c.0).collect::<Vec<_>>(),
             alpine.iter().map(|c| c.0).collect::<Vec<_>>()
@@ -584,7 +606,10 @@ mod tests {
                 let cell = i64::from(grid.layer_mm() as i32) << level;
                 let margin = bounds[level as usize];
                 let range = i64::from(top - margin) * cell..=i64::from(top + margin) * cell;
-                assert!(range.contains(&finest), "level {level}: {finest} outside {range:?}");
+                assert!(
+                    range.contains(&finest),
+                    "level {level}: {finest} outside {range:?}"
+                );
             }
         }
     }
