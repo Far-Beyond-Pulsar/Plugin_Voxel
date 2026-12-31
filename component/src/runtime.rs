@@ -436,6 +436,12 @@ impl TerrainWorld {
         }
     }
 
+    /// Whether the terrain's ground is still to be drawn for the first time:
+    /// its first world is being built, or no renderer has ground of it yet.
+    pub(crate) fn is_undrawn(&self) -> bool {
+        !self.answers.is_drawn() && (self.world().is_some() || !self.has_failed())
+    }
+
     /// The world shown: the last one built.
     pub fn world(&self) -> Option<Arc<Planet>> {
         lock(&self.state).shown.as_ref().map(|b| b.planet.clone())

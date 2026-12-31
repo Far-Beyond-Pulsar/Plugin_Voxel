@@ -14,4 +14,4 @@ mod journal;
 pub use brush::{MAX_MATERIAL, VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
 pub use edit_file::Filed;
 pub use ids::{VOXEL_TERRAIN_GENERATOR, VOXEL_TERRAIN_GENERATOR_VERSION, VOXEL_TERRAIN_RENDERER};
-pub use journal::{EditKey, Entries, MAX_ENTRIES_BYTES, VoxelEditJournal};
+pub use journal::{EditKey, Entries, VoxelEditJournal, MAX_ENTRIES_BYTES};
