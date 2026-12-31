@@ -66,6 +66,32 @@ struct GpuRayFrame {
     tracer: [u32; 4],
 }
 
+/// `ShadowFaceJob` of chunk_draw.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowFaceJob {
+    face: u32,
+    gate: u32,
+    size: u32,
+    pad: u32,
+}
+
+/// `ShadowFaceRow` of chunk_draw.wgsl: the lights' row of a shadow face
+/// ([`helio_light_api::GpuShadowMatrix`]) as the kernel reads it. Only its
+/// layout is used: the atlas's buffer is bound as it is.
+#[repr(C)]
+#[allow(dead_code)]
+struct ShadowFaceRow {
+    mat: [f32; 16],
+    atlas: [f32; 4],
+    policy: [u32; 4],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<ShadowFaceRow>()
+        == std::mem::size_of::<helio_light_api::GpuShadowMatrix>()
+);
+
 pub struct VoxelShadowPass {
     decls: Vec<PortDecl>,
     io: VoxelShadowPorts,
@@ -330,12 +356,13 @@ impl RenderPass for VoxelShadowPass {
             .zip(tile_bytes.chunks_exact_mut(STRIDE as usize))
         {
             let [x, y, size] = job.tile;
-            params[..16].copy_from_slice(bytemuck::cast_slice(&[
-                job.face as u32,
-                job.gate,
+            let row = ShadowFaceJob {
+                face: job.face as u32,
+                gate: job.gate,
                 size,
-                0,
-            ]));
+                pad: 0,
+            };
+            params[..16].copy_from_slice(bytemuck::bytes_of(&row));
             tile[..16].copy_from_slice(bytemuck::cast_slice(&[x, y, size, 0]));
         }
         ctx.write_buffer(&self.jobs, 0, &job_bytes);
