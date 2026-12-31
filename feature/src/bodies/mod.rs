@@ -64,7 +64,7 @@ const NEAR: f32 = 0.5;
 /// which it is: a frame of blocks alone does not pay for the question.
 pub(crate) fn draw_source(early: bool, smooth: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
-        helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded).into_owned()
+        helio_core::shader::hot::source_text(helio_core::source_dir!(), rel, embedded).into_owned()
     };
     // A hit is no nearer than the box's side it is seen through: with
     // reversed depth, less than or equal to it.
