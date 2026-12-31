@@ -155,6 +155,24 @@ fn id(rocks: &Field, n: u64) -> LooseId {
         .unwrap()
 }
 
+/// Version 1 listed the edits bare, in the order they were made.
+#[test]
+fn a_field_saved_before_shared_edits_keeps_its_edits() {
+    use pulsar_world_registry::schema::Versioned;
+    let edits = serde_json::json!([
+        { "rock": 3, "centre": [1.5, -2.0, 0.25], "radius": 2.0, "material": 0 },
+        { "rock": 0, "centre": [0.0, 4.0, 0.0], "radius": 1.5, "material": 2 },
+    ]);
+    let mut data = serde_json::json!({ "seed": 7, "edits": edits });
+    assert_eq!(
+        AsteroidFieldComponent::SCHEMA.upgrade(&mut data),
+        Ok(Some(1))
+    );
+    let loaded: AsteroidFieldComponent = serde_json::from_value(data).unwrap();
+    assert_eq!(loaded.seed, 7);
+    assert_eq!(serde_json::to_value(&loaded.edits).unwrap(), edits);
+}
+
 /// A rock cut in two is two, where it was, that weigh what it did but for
 /// the cut.
 #[test]
