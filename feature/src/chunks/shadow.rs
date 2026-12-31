@@ -83,6 +83,7 @@ pub struct VoxelShadowPass {
     /// The ground the faces were last asked for.
     drawn: Option<u64>,
     since_redraw: u32,
+    seen: u64,
 }
 
 fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -182,6 +183,7 @@ impl VoxelShadowPass {
             groups: GpuCache::new(),
             drawn: None,
             since_redraw: REDRAW_EVERY,
+            seen: 0,
         }
     }
 
@@ -265,9 +267,24 @@ impl RenderPass for VoxelShadowPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let atlas = ctx.value(self.io.target);
         let views = ctx.value(self.io.views);
+        self.seen += 1;
+        let say = self.seen % 300 == 1;
         let Some(residency) = views.residency.as_deref() else {
+            if say {
+                log::info!("voxel shadows: no residency");
+            }
             return Ok(());
         };
+        if say {
+            let held = residency.residents.iter().filter(|l| l.owner != 0);
+            log::info!(
+                "voxel shadows: residents {:?}, static work {}, selected {}, cut {}",
+                held.map(|l| (l.light_type, l.flags, l.tiles[0].size)).collect::<Vec<_>>(),
+                atlas.static_work,
+                atlas.selected.len(),
+                self.link.cut().is_some(),
+            );
+        }
         let local = residency
             .residents
             .iter()
