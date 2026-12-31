@@ -1289,8 +1289,17 @@ mod tests {
             assert_eq!(old.region_shift(voxel), shift, "{voxel} m");
         }
         // Without the caves at all: an older world still.
-        assert!(!serde_json::from_str::<Volumes>("{}").unwrap().caves.regions_in_metres);
-        assert!(!serde_json::from_str::<Caves>("{}").unwrap().regions_in_metres);
+        assert!(
+            !serde_json::from_str::<Volumes>("{}")
+                .unwrap()
+                .caves
+                .regions_in_metres
+        );
+        assert!(
+            !serde_json::from_str::<Caves>("{}")
+                .unwrap()
+                .regions_in_metres
+        );
     }
 
     /// Small regions (1 m voxels) keep what large ones do: a region's
