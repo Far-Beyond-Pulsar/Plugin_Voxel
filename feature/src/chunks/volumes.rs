@@ -275,6 +275,8 @@ pub(super) struct DrawLayouts {
     pub rays: wgpu::BindGroupLayout,
     pub ray_occlusion: wgpu::BindGroupLayout,
     pub ray_surfaces: wgpu::BindGroupLayout,
+    /// A lamp's shadow face (`super::shadow`).
+    pub shadow_face: wgpu::BindGroupLayout,
 }
 
 impl DrawLayouts {
@@ -347,6 +349,28 @@ impl DrawLayouts {
             read(65),
             write(66),
             Self::picture_entry(),
+        ]
+    }
+
+    /// A lamp's shadow face (`chunk_draw.wgsl` 9).
+    pub(crate) fn shadow_face_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        let c = wgpu::ShaderStages::COMPUTE;
+        vec![
+            uniform(71, c),
+            uniform(72, c),
+            wgpu::BindGroupLayoutEntry {
+                binding: 90,
+                visibility: c,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            storage(91, false, c),
+            storage(92, true, c),
+            storage(93, true, c),
         ]
     }
 
@@ -554,6 +578,10 @@ impl DrawLayouts {
             ray_occlusion: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel occlusion rays"),
                 entries: &Self::ray_occlusion_entries(),
+            }),
+            shadow_face: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel shadow face"),
+                entries: &Self::shadow_face_entries(),
             }),
             ray_surfaces: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("voxel ray surfaces"),
@@ -1646,6 +1674,12 @@ mod ray_layout_tests {
             &source,
             "ray_occlusion",
             &[(0, &draw), (1, &occ)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "shadow_face",
+            &[(0, &draw), (1, &DrawLayouts::shadow_face_entries())],
         )
         .unwrap_or_else(|e| panic!("{e}"));
         for entry in ["ray_surface", "ray_surface_full"] {

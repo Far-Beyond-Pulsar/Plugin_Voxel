@@ -43,6 +43,7 @@ pub mod ground;
 pub mod pass;
 pub mod portals;
 pub mod rays;
+pub(crate) mod shadow;
 pub mod residency;
 pub mod scene;
 
@@ -1839,6 +1840,8 @@ pub struct ChunkWorld {
     /// CPU time of the last update's occluder boxes (ms; `SunPageStats`).
     occluder_ms: f64,
     ground_later: Vec<(u64, NodeKey)>,
+    /// Counts the updates that changed the drawn ground (`rays::RayLink::ground`).
+    ground_revision: u64,
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
     scene: Option<scene::SceneState>,
@@ -2716,6 +2719,7 @@ impl ChunkWorld {
             ground_changes: Vec::new(),
             occluder_changes: Vec::new(),
             occluder_refined: Vec::new(),
+            ground_revision: 0,
             occluder_ms: 0.0,
             ground_later: Vec::new(),
             sky_reach: None,
@@ -4783,6 +4787,12 @@ impl ChunkWorld {
         // coarser in place of finer ones changes nothing worth tracing
         // again (a still view's cut breathes; the finer pages stand).
         let occluders = std::time::Instant::now();
+        let drawn = &self.drawn_set;
+        if self.changed_nodes.iter().any(|k| drawn.holds(*k))
+            || added.iter().any(|a| !over_removed.contains(&a.0))
+        {
+            self.ground_revision += 1;
+        }
         if self.sun_occlusion.is_some() {
             let added_keys: FxHashSet<NodeKey> = added.iter().map(|a| a.0).collect();
             let changed = self
@@ -6146,6 +6156,7 @@ impl ChunkWorld {
                 self.layouts.ray_occlusion.clone(),
                 self.layouts.ray_surfaces.clone(),
             ],
+            shadow_layout: self.layouts.shadow_face.clone(),
             eye: self.ray_eye.clone(),
             picture: self.gpu_cache.view(&targets.visibility),
             sun: rays::SunPages {
@@ -8192,6 +8203,11 @@ impl ChunkWorld {
     /// How surfaces are lit from the next draw on.
     pub fn set_lighting(&mut self, lighting: LightingConfig) {
         self.lighting = lighting;
+    }
+
+    /// How often the drawn ground changed ([`rays::RayLink::ground`]).
+    pub(super) fn ground_revision(&self) -> u64 {
+        self.ground_revision
     }
 
     /// The cut drawn last, enriched with the host's cached scene material
