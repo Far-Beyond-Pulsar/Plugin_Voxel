@@ -6,7 +6,8 @@ use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
 use pulsar_class::replication::{
-    ReplicatedLogRegistration, ReplicatedStateRegistration, SharedStateRegistration,
+    ReplicatedLogRegistration, ReplicatedStateRegistration, SavedLogRegistration,
+    SharedStateRegistration,
 };
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
