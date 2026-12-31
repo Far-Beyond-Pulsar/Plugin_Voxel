@@ -1195,6 +1195,94 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
     }
 }
 
+/// Three sizes of world under the same hills: the ground at a walker's feet is
+/// as fine on a world a kilometre in radius as on the Moon and on Earth, cell for
+/// cell the CPU's, and from there or from far away no cell past the finest
+/// covers more than a pixel.
+#[test]
+fn the_ground_is_as_fine_on_a_small_world_as_on_an_earth() {
+    /// Where cells of 10 cm cover a pixel and more (m).
+    const FINEST_WITHIN: f64 = 32.0;
+    let Some(gpu) = gpu() else { return };
+    let mut hills = TerrainLayers::flat().heightfield();
+    hills.layers = vec![Layer {
+        height_m: 6.0,
+        scale_km: 0.2,
+        octaves: 4,
+        persistence: 0.4,
+        ..Layer::new(LayerKind::Hills)
+    }];
+    let dir = DVec3::new(0.31, 0.87, 0.38).normalize();
+    // The mean size of a cell (pixels) at 2 to 4 m, to 8, to 16 and to 32.
+    let mut near = Vec::new();
+    // How many pixels of a thousand may meet a neighbour of the CPU's cell: a
+    // chunk's affine frame is off the curved grid by 5 mm on the smallest
+    // world (`compare`), which a ray grazing the ground 15 m off passes 4 cm
+    // along it.
+    for (name, radius, neighbours) in [
+        ("kilometre", 1_000.0, 3),
+        ("Moon", 1_737_400.0, 1),
+        ("Earth", 6_371_000.0, 1),
+    ] {
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: radius,
+            terrain: hills.source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut world = World::new(gpu, &planet);
+        // A cell of a hit in pixels.
+        let covers = |view: &View, h: &PickHit| {
+            planet.grid().voxel_size() * f64::from(1u32 << h.level)
+                / (h.distance * view.pixel_angle())
+        };
+        let coarse_fit = |view: &View, hits: &[Option<PickHit>], from: &str| {
+            let coarse = hits.iter().flatten().filter(|h| h.level > 0);
+            let worst = coarse.map(|h| covers(view, h)).fold(0.0, f64::max);
+            assert!(
+                worst <= 1.0,
+                "{name} from {from}: a cell covers {worst:.2} pixels"
+            );
+        };
+
+        let walker = ground_view(&planet, dir, [320, 180]);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &walker);
+        assert!(compared > 1_000, "{name}: {compared} pixels compared");
+        assert!(
+            mismatched * 1000 <= compared * neighbours,
+            "{name}: {mismatched}/{compared}"
+        );
+        let hits = world.chunks.read_hits();
+        coarse_fit(&walker, &hits, "the ground");
+        let mut rings = [(0u32, 0.0f64); 4];
+        for h in hits.iter().flatten().filter(|h| h.distance < FINEST_WITHIN) {
+            assert_eq!(h.level, 0, "{name}: {h:?}");
+            let ring = &mut rings[(h.distance.log2() as usize).clamp(1, 4) - 1];
+            ring.0 += 1;
+            ring.1 += covers(&walker, h);
+        }
+        near.push((name, rings.map(|(n, sum)| sum / f64::from(n))));
+
+        // A tenth of the radius up, over the horizon's curve.
+        let eye = planet.surface_point(dir, radius * 0.1);
+        let ahead = dir.any_orthonormal_vector();
+        let far = View::new(eye, (ahead - dir).as_vec3(), walker.size);
+        let hits = world.settle(gpu, &planet, &far);
+        let drawn = hits.iter().flatten().count();
+        assert!(drawn > 40_000, "{name}: ground in {drawn} pixels");
+        coarse_fit(&far, &hits, "far away");
+    }
+    let (_, earth) = near[2];
+    for (name, rings) in &near {
+        for (cell, wanted) in rings.iter().zip(earth) {
+            assert!(
+                (cell / wanted - 1.0).abs() < 0.05,
+                "{name}: cells of {rings:.2?} pixels, {earth:.2?} on Earth"
+            );
+        }
+    }
+}
+
 /// A planet and its asteroids get as fine as wanted soon after they come. The
 /// roots of smooth worlds, not measured yet, can pass the chunk budget alone,
 /// which makes the cut the coarsest there is; that goes with their count, not
