@@ -212,7 +212,7 @@ impl Growth {
                     Form::Shrub => flora::shrub(self.material, self.second_material, seed, voxel),
                     Form::Cactus => flora::cactus(self.material, seed, voxel),
                     Form::Boulder => {
-                        let rock = if self.second_material != 0 && seed % 3 == 0 {
+                        let rock = if self.second_material != 0 && seed.is_multiple_of(3) {
                             self.second_material
                         } else {
                             self.material

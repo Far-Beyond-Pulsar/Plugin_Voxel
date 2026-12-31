@@ -1050,7 +1050,7 @@ pub fn verify_field(
             (next() % 6) as i32
         };
         let along = (next() % whole) as i32;
-        let across = if n % 4 == 0 {
+        let across = if n.is_multiple_of(4) {
             (next() % 2) as i32 * (whole as i32 - 1)
         } else {
             (next() % whole) as i32
@@ -1060,7 +1060,7 @@ pub fn verify_field(
     let sample = |s: u32| {
         let mut next = draws(u64::from(s));
         let level = (next() % u64::from(grid.levels())) as u32;
-        let last = (grid.cells() >> level).max(1) as i32 - 1;
+        let last = (grid.cells() >> level).max(1) - 1;
         let (face, at) = place(s / PER_PLACE);
         // As far as a level's chunks go around an eye.
         let reach = (64 << level).min((1_500.0 / grid.voxel_size()) as i64) >> level;
@@ -1083,7 +1083,7 @@ pub fn verify_field(
         // Every third sample, a cell of a cave primitive about the place as
         // well, at a level that resolves it.
         let cave = volumes.filter(|v| v.caves() && s % 3 == 1).and_then(|v| {
-            let last = (grid.cells() >> v.region_shift()).max(1) as i32 - 1;
+            let last = (grid.cells() >> v.region_shift()).max(1) - 1;
             (0..16).find_map(|_| {
                 let [ri, rj] = at
                     .map(|at| ((at >> v.region_shift()) + (next() % 3) as i32 - 1).clamp(0, last));
@@ -1192,7 +1192,7 @@ fn verify_cells(
         ),
     );
     let pipeline = helio_core::shader::create_compute_pipeline(
-        &device,
+        device,
         wgpu::ComputePipelineDescriptor {
             label: Some("terrain verification"),
             layout: None,
@@ -1446,7 +1446,7 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
 }
 
 /// [`verify_field`]'s cell: solid, the primitives over it, the cliff's rise.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn verify_cell(
     planet: &Planet,
     face: u8,

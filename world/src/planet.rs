@@ -2126,7 +2126,7 @@ impl Planet {
         let middle = if self.grid.shape() == Shape::InfinitePlane {
             0
         } else {
-            (self.grid.cells() / 2) as i32
+            self.grid.cells() / 2
         };
         let top = self.terrain_top(face, middle, middle);
         match self.terrain_material(Cell::new(face, middle, middle, top - 64)) {

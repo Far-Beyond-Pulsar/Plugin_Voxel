@@ -167,7 +167,6 @@ impl ReflectedListItem for VoxelBlockShape {
     serialize_json_with = to_json::<VoxelBlockShape>,
     deserialize_json_with = from_json::<VoxelBlockShape>
 )]
-#[allow(dead_code)]
 type RegisteredVoxelBlockShape = VoxelBlockShape;
 
 // The list as a property value, as `materials` has its own.

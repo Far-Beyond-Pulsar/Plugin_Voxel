@@ -1548,7 +1548,7 @@ impl TerrainLayers {
         // Coarsest first, stable: each octave follows only coarser terrain
         // (erosion is steered by what precedes it), and the ridge weight
         // chains keep their order.
-        octaves.sort_by(|a, b| b.shift.cmp(&a.shift));
+        octaves.sort_by_key(|octave| std::cmp::Reverse(octave.shift));
         if WARP_OCTAVES + octaves.len() > OCTAVES {
             return Err(format!(
                 "the layers have {} octaves; at most {}",

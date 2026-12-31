@@ -737,9 +737,7 @@ pub struct EditLog {
 /// Hash of a brush history (what [`crate::planet::Edits::hash`] reports
 /// for a world with exactly these brushes applied in order).
 pub fn history_hash<'a>(brushes: impl IntoIterator<Item = &'a Brush>) -> u64 {
-    brushes
-        .into_iter()
-        .fold(0, |hash, brush| brush_hash(hash, brush))
+    brushes.into_iter().fold(0, brush_hash)
 }
 
 pub(crate) fn brush_hash(seed: u64, brush: &Brush) -> u64 {
@@ -788,7 +786,7 @@ impl EditLog {
         let faces = brush.resolve(grid)?;
         let id = self.len as u32;
         let prefix = brush_hash(if id == 0 { 0 } else { self.prefix_hash(id - 1) }, &brush);
-        if self.len % CHUNK == 0 {
+        if self.len.is_multiple_of(CHUNK) {
             self.chunks.push(Arc::new(Vec::with_capacity(CHUNK)));
         }
         // Copies only this chunk when another log still shares it.

@@ -54,7 +54,7 @@ impl SunOcclusion {
             })
         };
         let s = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let max_chunks = (device.limits().max_storage_buffer_binding_size / 4).min(1 << 20) as u64;
+        let max_chunks = (device.limits().max_storage_buffer_binding_size / 4).min(1 << 20);
         Self {
             params_ring: params_ring(device, sun_pages::MAX_VIEWS as u64),
             ring_passes: sun_pages::MAX_VIEWS as u64,

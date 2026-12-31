@@ -1564,7 +1564,7 @@ fn parts(
                 if let Some(g) = &ground {
                     h = g.height;
                     (land, wet) = relief_masks(h);
-                    calm = 65_536 - (g.floor * 7 >> 3);
+                    calm = 65_536 - ((g.floor * 7) >> 3);
                     river_bed = g.channel;
                     alluvium = g.floor >= 32_768;
                 }
@@ -1869,7 +1869,7 @@ pub fn ground_material(
 /// threshold (their coverage); strata bands follow the undulating altitude
 /// (`strata`); specks are single cells flagged
 /// [`crate::terrain::material::SPECK`] on the surface.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rules_material(
     c: &LandformConstants,
     maps: MapView,

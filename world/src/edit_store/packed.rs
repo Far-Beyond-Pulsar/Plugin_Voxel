@@ -50,8 +50,8 @@ impl Packed {
         for (word, edit) in words[1..].iter_mut().zip(&edits) {
             *word = edit.0;
         }
-        if bits > 0 {
-            let places = places.chunks_exact(32 / bits);
+        if let Some(per_word) = 32usize.checked_div(bits) {
+            let places = places.chunks_exact(per_word);
             for (word, places) in words[1 + edits.len()..].iter_mut().zip(places) {
                 *word = places
                     .iter()

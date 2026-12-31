@@ -154,12 +154,12 @@ impl Grid {
     /// A planet grid whose base cells are as close to `voxel_size` as the
     /// level hierarchy allows (within ~0.7 %). The planet radius is exact.
     pub fn new(radius: f64, voxel_size: f64) -> Result<Self, String> {
-        if !(radius.is_finite() && radius >= 1_000.0 && radius <= 50_000_000.0) {
+        if !(radius.is_finite() && (1_000.0..=50_000_000.0).contains(&radius)) {
             return Err(format!(
                 "planet radius {radius} m is outside 1 km..50 000 km"
             ));
         }
-        if !(voxel_size.is_finite() && voxel_size >= 0.01 && voxel_size <= 64.0) {
+        if !(voxel_size.is_finite() && (0.01..=64.0).contains(&voxel_size)) {
             return Err(format!("voxel size {voxel_size} m is outside 0.01..64 m"));
         }
         let layer_mm = (voxel_size * 1000.0).round();
@@ -192,7 +192,7 @@ impl Grid {
     /// (ignored for [`Shape::InfinitePlane`]). The layer thickness is exactly
     /// `voxel_size`, and so is the cell width up to the rounding of the edge.
     pub fn plane(shape: Shape, size: f64, voxel_size: f64) -> Result<Self, String> {
-        if !(voxel_size.is_finite() && voxel_size >= 0.01 && voxel_size <= 64.0) {
+        if !(voxel_size.is_finite() && (0.01..=64.0).contains(&voxel_size)) {
             return Err(format!("voxel size {voxel_size} m is outside 0.01..64 m"));
         }
         let layer_mm = (voxel_size * 1000.0).round();
