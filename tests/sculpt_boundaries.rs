@@ -66,6 +66,7 @@ fn brush(shape: VoxelBrushShape, radius: f32) -> VoxelBrushRequest {
         material: 0,
         form: None,
         single_block: false,
+        align: Default::default(),
         tool: VoxelBrushTool::Stamp,
         strength: 1.0,
         falloff: 0.0,
