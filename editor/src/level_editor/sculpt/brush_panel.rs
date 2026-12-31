@@ -18,6 +18,7 @@ use ui::{
 };
 use voxel_component::VoxelBlockForm;
 use voxel_component::data::VoxelBrushShape;
+use voxel_component::sculpt::VoxelBrushAlign;
 
 impl VoxelSculptPanel {
     pub(super) fn render_brush(
@@ -132,6 +133,33 @@ impl VoxelSculptPanel {
                 button.ghost()
             });
         }
+        let mut aligns = h_flex().gap_1();
+        for (id, key, align) in [
+            (
+                "voxel_align_level",
+                "LevelEditor.VoxelPanel.AlignLevel",
+                VoxelBrushAlign::Level,
+            ),
+            (
+                "voxel_align_ground",
+                "LevelEditor.VoxelPanel.AlignGround",
+                VoxelBrushAlign::Ground,
+            ),
+            (
+                "voxel_align_axes",
+                "LevelEditor.VoxelPanel.AlignAxes",
+                VoxelBrushAlign::Axes,
+            ),
+        ] {
+            let button = self
+                .button(id, t!(key).to_string(), cx, move |v| v.align = align)
+                .disabled(brush.single_block);
+            aligns = aligns.child(if brush.align == align {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
         let mut forms = h_flex().flex_wrap().gap_1();
         for (id, key, form) in [
             ("voxel_form_cube", "WholeBlock", None),
@@ -222,6 +250,11 @@ impl VoxelSculptPanel {
                     .child(t!("LevelEditor.VoxelPanel.SingleBlockHint").to_string()),
             )
             .child(shapes)
+            .children(
+                (brush.shape == VoxelBrushShape::Cube
+                    && !matches!(brush.mode, Mode::Flatten | Mode::Smooth))
+                .then_some(aligns),
+            )
             .child(
                 div()
                     .text_xs()

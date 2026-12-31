@@ -8,6 +8,7 @@
 //! Coordinates are a face's cells in quarters (`Q2`): horizontal base
 //! cells, vertical base layers. A column's cells share its horizontal
 //! position, and networks never cross a face's edge.
+use crate::exact;
 use crate::grid::{Grid, DOMAIN_UNIT};
 use crate::landform::noise_quantile;
 use crate::noise::{hash3, noise, scale, ONE};
@@ -22,8 +23,14 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Caves {
     pub enabled: bool,
-    /// Region size (rounded to a power of two cells, 2^10 to 2^13).
+    /// Region size (rounded to a power of two cells; [`Self::region_shift`]).
     pub spacing_m: f64,
+    /// Whether regions keep that size in metres in voxels up to 1 m too
+    /// (2^8 cells at least). A world saved before this setting lacks it and
+    /// reads as `false`: at least 2^10 cells, regions of over 1 km at 1 m
+    /// voxels, so that its caves stay where they were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regions_in_metres: bool,
     /// Share of regions with a network.
     pub share: f64,
     /// Depth of hubs and chambers under the reference ground.
@@ -69,6 +76,7 @@ impl Default for Caves {
         Self {
             enabled: true,
             spacing_m: 200.0,
+            regions_in_metres: true,
             share: 0.55,
             depth_min_m: 25.0,
             depth_max_m: 110.0,
@@ -95,6 +103,25 @@ impl Default for Caves {
 }
 
 impl Caves {
+    /// A region's size in base cells of `voxel` m, as a power of two. Voxel
+    /// sizes a power of two apart (0.1, 0.2, 0.4 and 0.8 m) give regions of
+    /// one size in metres, and so the same networks at the same places;
+    /// other sizes round to regions up to 1.41 times larger or smaller.
+    pub fn region_shift(&self, voxel: f64) -> u32 {
+        let least = if self.regions_in_metres { 8.0 } else { 10.0 };
+        exact::log2(self.spacing_m / voxel)
+            .round()
+            .clamp(least, 13.0) as u32
+    }
+
+    /// The default caves of a world saved before
+    /// [`Self::regions_in_metres`], as it laid them out.
+    pub fn before_metres() -> Self {
+        Self {
+            regions_in_metres: false,
+            ..Self::default()
+        }
+    }
     /// Lava tubes: long, wide, shallow passages with flat floors, linked
     /// from hub to hub, skylights for entrances, no chambers.
     pub fn lava_tubes() -> Self {
@@ -159,11 +186,20 @@ impl Default for Cliffs {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Volumes {
+    #[serde(default = "Caves::before_metres")]
     pub caves: Caves,
     pub cliffs: Cliffs,
 }
 
 impl Volumes {
+    /// The default shapes of a world saved without any
+    /// ([`Caves::before_metres`]).
+    pub fn before_metres() -> Self {
+        Self {
+            caves: Caves::before_metres(),
+            ..Self::default()
+        }
+    }
     /// None: a pure heightfield.
     pub fn none() -> Self {
         Self {
@@ -421,8 +457,8 @@ impl VolumeLayer {
         let q16 = |share: f64| (share.clamp(0.0, 1.0) * f64::from(ONE)).round() as i32;
         let q8 = |share: f64| (share.clamp(0.0, 4.0) * 256.0).round() as i32;
         let mm = |m: f64| (m.max(0.0) * 1000.0).round().min(f64::from(1 << 28)) as i32;
-        let domain_shift = |m: f64| ((m / DOMAIN_UNIT).log2().round().clamp(1.0, 30.0)) as i32;
-        let region = ((c.spacing_m / voxel).log2().round().clamp(10.0, 13.0)) as i32;
+        let domain_shift = |m: f64| exact::log2(m / DOMAIN_UNIT).round().clamp(1.0, 30.0) as i32;
+        let region = c.region_shift(voxel) as i32;
         let s = 1i32 << region;
         // Radii within a region's bounds (`docs/volumes.md`, owners): S/16
         // cells for tunnels, S/8 for chambers (Q2).
@@ -440,10 +476,9 @@ impl VolumeLayer {
         let shape = |height: f64, floor: f64| {
             q8(height.clamp(0.1, 1.0)) | (q8(floor.clamp(0.0, 1.0)) << 16)
         };
-        let rough_shift = ((c.roughness_m / voxel * 4.0)
-            .log2()
+        let rough_shift = exact::log2(c.roughness_m / voxel * 4.0)
             .round()
-            .clamp(2.0, 20.0)) as i32;
+            .clamp(2.0, 20.0) as i32;
         let eighths = |slope: f64| (slope * 8.0).round().clamp(0.0, 4096.0) as i32;
         let wn = (k.noise.clamp(0.0, 1.0) * 256.0 * 4.0 / 3.0).round() as i32;
         let ws = ((1.0 - k.noise.clamp(0.0, 1.0)) * 256.0).round() as i32;
@@ -1189,6 +1224,113 @@ mod tests {
             }
         }
         assert!(checked > 100, "{checked}");
+    }
+
+    /// A world's voxel size leaves its caves where they are: the same regions
+    /// have networks, with their hubs, chambers, entrances and links at the
+    /// same places in metres and the same sizes, on a planet and on a plane.
+    #[test]
+    fn caves_stay_where_they_are_at_any_voxel_size() {
+        let grids: [fn(f64) -> Grid; 2] = [
+            |voxel| Grid::new(6_371_000.0, voxel).unwrap(),
+            |voxel| Grid::plane(Shape::Plane, 100_000.0, voxel).unwrap(),
+        ];
+        for grid in grids {
+            let at = |voxel: f64| VolumeLayer::new(&Volumes::default(), &grid(voxel), 7);
+            let (fine, face) = (at(0.1), crate::grid::PLANE_FACE);
+            let mut networks = 0;
+            for voxel in [0.2, 0.4, 0.8] {
+                let coarse = at(voxel);
+                // Q2 units: a quarter cell; a cell of rounding each.
+                let m = |v: i64, voxel: f64| v as f64 * voxel / 4.0;
+                let slack = 4.0 * voxel;
+                for (ri, rj) in (100..130).flat_map(|i| (100..130).map(move |j| (i, j))) {
+                    let sites = [&fine, &coarse].map(|v| v.sites(face, ri, rj));
+                    assert_eq!(
+                        sites[0].map(|s| s.used),
+                        sites[1].map(|s| s.used),
+                        "{voxel} m, region {ri} {rj}"
+                    );
+                    let nets = [&fine, &coarse].map(|v| v.network(face, ri, rj, &GROUND));
+                    assert_eq!(nets[0].len(), nets[1].len());
+                    networks += usize::from(!nets[0].is_empty());
+                    for (a, b) in nets[0].iter().zip(&nets[1]) {
+                        assert_eq!(a.flags, b.flags);
+                        assert!((m(a.r.into(), 0.1) - m(b.r.into(), voxel)).abs() < slack);
+                        for n in 0..3 {
+                            let off = (m(a.a[n], 0.1) - m(b.a[n], voxel)).abs();
+                            assert!(off < slack, "{voxel} m, {a:?} and {b:?}: {off} m apart");
+                        }
+                    }
+                }
+            }
+            assert!(networks > 1000, "{networks}");
+        }
+    }
+
+    /// Regions keep near their spacing in metres at every size the terrain
+    /// component offers; a world saved before that keeps its own regions,
+    /// and its recipe's bytes (its fingerprint).
+    #[test]
+    fn a_saved_worlds_caves_keep_their_regions() {
+        let new = Caves::default();
+        for voxel in [0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.8, 1.0] {
+            let size = voxel * f64::from(1u32 << new.region_shift(voxel));
+            assert!((141.0..283.0).contains(&size), "{voxel} m: {size} m");
+        }
+        let mut saved = serde_json::to_value(&new).unwrap();
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("regions_in_metres")
+            .expect("a new world says so");
+        let old: Caves = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!old.regions_in_metres);
+        assert_eq!(serde_json::to_value(&old).unwrap(), saved);
+        for (voxel, shift) in [(0.1, 11), (0.2, 10), (0.4, 10), (0.5, 10), (1.0, 10)] {
+            assert_eq!(old.region_shift(voxel), shift, "{voxel} m");
+        }
+        // Without the caves at all: an older world still.
+        assert!(
+            !serde_json::from_str::<Volumes>("{}")
+                .unwrap()
+                .caves
+                .regions_in_metres
+        );
+        assert!(
+            !serde_json::from_str::<Caves>("{}")
+                .unwrap()
+                .regions_in_metres
+        );
+    }
+
+    /// Small regions (1 m voxels) keep what large ones do: a region's
+    /// primitives stay within its owners' reach.
+    #[test]
+    fn small_regions_hold_their_networks() {
+        let grid = Grid::plane(Shape::InfinitePlane, 0.0, 1.0).unwrap();
+        for caves in [Caves::default(), Caves::lava_tubes()] {
+            let v = VolumeLayer::new(
+                &Volumes {
+                    caves,
+                    ..Volumes::default()
+                },
+                &grid,
+                7,
+            );
+            let s = 4i64 << v.region_shift();
+            for (ri, rj) in (100..160).flat_map(|i| (100..160).map(move |j| (i, j))) {
+                for p in v.network(0, ri, rj, &GROUND) {
+                    let h = i64::from(p.reach(v.roughness()).0);
+                    for c in [p.a, p.b] {
+                        for (x, r) in [(c[0], ri), (c[1], rj)] {
+                            let r = i64::from(r);
+                            assert!(x - h >= s * r && x + h < s * (r + 2), "{p:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Coarse levels sample the same caves: the carved volume of a level's

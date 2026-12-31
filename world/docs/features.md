@@ -62,6 +62,15 @@ its limit, and it sinks a little so that a trunk's downhill side stands in
 the ground. Features read the terrain alone, never edits, so every
 chunk and every query sees the same placements; edits apply over them.
 
+**Face edges.** A stamp stands whole on its cube face, because its cells are
+its face's own columns. Its anchor therefore keeps its stamp's reach from the
+face's edge, and no more than that. Beside an edge, the square of ground that
+a candidate reads for its slope is moved in so that all of it lies on the
+face. Features stand on both sides of an edge as densely as elsewhere, except
+that no trunk stands within its own crown's reach of the edge: the crowns of
+the two sides meet there. A wide stamp, such as a crater of 100 m, leaves a
+strip as wide as its reach that has none of its kind.
+
 **Overlap and exclusion.** A spawn's own placements overlap where their
 stamps reach past their squares: a forest's crowns interlock. A candidate
 whose footprint (its stamp's reach each way) meets what an earlier spawn's

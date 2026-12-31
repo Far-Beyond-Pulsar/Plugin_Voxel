@@ -41,7 +41,7 @@ use crate::bodies::{Bodies, Body, Motion, Shape, meets};
 #[cfg(feature = "gpu")]
 use crate::runtime::GroundLook;
 use crate::runtime::{Applied, BuiltWorld, TerrainWorld, runtimes};
-use crate::world::{append_edits, planet_brush};
+use crate::world::{append_edits, block_brush, planet_brush};
 
 /// A piece of fewer voxels is a shard.
 const LEAST_PIECE: u64 = 8;
@@ -448,7 +448,7 @@ fn make_again(world: &BuiltWorld, kept: &[FallenPiece]) -> Result<Made, String> 
         let before: Vec<Brush> = edits
             .iter_from(applied)
             .take(at - applied)
-            .map(planet_brush)
+            .map(|edit| block_brush(&world.blocks, edit))
             .collect();
         planet.apply_all(&before)?;
         applied = at;

@@ -70,7 +70,29 @@ fn check(journal: &VoxelEditJournal) {
     let mut counted = journal.clone();
     counted.count();
     assert_eq!(counted.counts(), journal.counts());
-    assert_eq!(counted.unnamed, journal.unnamed);
+    assert_eq!(
+        (counted.unnamed, counted.nameless),
+        (journal.unnamed, journal.nameless)
+    );
+    // Taken apart and put together it is the same, and so it is once its two
+    // parts were saved and loaded.
+    let (rest, all) = (journal.uncounted(), lacked(journal, &empty()));
+    assert!(rest.counts().is_empty());
+    assert_eq!(rest.brought(), journal.brought());
+    let entries: usize = all.iter().map(|entries| entries.count as usize).sum();
+    let unfiled = |journal: &VoxelEditJournal| -> usize {
+        journal.parts().map(VoxelEditJournal::unfiled).sum()
+    };
+    assert_eq!(
+        unfiled(&rest) + entries,
+        unfiled(journal),
+        "nothing is lost"
+    );
+    for mut rest in [loaded(&rest), rest] {
+        rest.merge(borrowed(&all)).unwrap();
+        assert_eq!(rest.digest(), journal.digest());
+        assert_eq!(rest.counts(), journal.counts());
+    }
 }
 
 #[test]
@@ -213,6 +235,35 @@ fn nobody_writes_under_a_name_that_is_taken() {
     later.on_grid(6);
     later.write([edit(5)], || unreachable!("it has a name here"));
     assert_eq!(authors(&later), [9, 9, 4, 4]);
+}
+
+/// A save has the edits of nobody with the terrain and the others apart, on
+/// every size the terrain had.
+#[test]
+fn a_journal_comes_apart_into_what_is_counted_and_what_is_not() {
+    let mut journal = empty();
+    journal.extend(0, (0..5).map(edit));
+    let filed = journal.filed_in("a".into());
+    assert!(journal.file(6, filed));
+    journal.extend(0, (5..7).map(edit));
+    write(&mut journal, 3, 10..2000);
+    journal.extend(0, [edit(8)]);
+    write(&mut journal, 3, 2000..2002);
+    check(&journal);
+    journal.on_grid(7);
+    write(&mut journal, 4, 0..3);
+    check(&journal);
+    journal.on_grid(8);
+    journal.extend(0, (0..2).map(edit));
+    check(&journal);
+    let rest = journal.uncounted();
+    // Three on the first size, none on the second, two here.
+    assert_eq!((rest.unfiled(), rest.parts().count()), (2, 2));
+    // One that was loaded has not read its file.
+    let mut later = loaded(&journal);
+    later.on_grid(6);
+    assert_eq!(later.unread(), 5);
+    check(&later);
 }
 
 /// What the editor takes out and saves keeps the counts right.

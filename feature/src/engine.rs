@@ -255,6 +255,11 @@ pub(crate) struct RegionPool {
 }
 
 impl RegionPool {
+    /// Device memory it takes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
     /// A pool of `capacity` regions of `program`'s (none without regions:
     /// a one-word buffer for the binding).
     pub(crate) fn new(device: &wgpu::Device, program: &TerrainProgram, capacity: usize) -> Self {
@@ -733,6 +738,10 @@ pub(crate) fn terrain_source(
     if !program.wgsl.contains("terrain_still") {
         // Nothing moves over the ground (`TerrainField::still`).
         s.push_str("var<private> terrain_still: bool = false;\n");
+    }
+    if !program.wgsl.contains("fn stamps_keep_off") {
+        // No ground stamps (`TerrainField::keeps_spawns_off`).
+        s.push_str("fn stamps_keep_off(p: vec3<i32>) -> bool { return false; }\n");
     }
     // The volume layer (`docs/volumes.md`), reading the `volumes` uniform.
     s.push_str(helio_voxel_world::wgsl::SMOOTH);

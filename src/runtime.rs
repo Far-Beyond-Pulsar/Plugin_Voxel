@@ -5,14 +5,20 @@ use engine_backend::scene::level_streaming::sources::AreaReadyRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
-use pulsar_class::replication::{ReplicatedLogRegistration, ReplicatedStateRegistration};
+use pulsar_class::replication::{
+    ReplicatedLogRegistration, ReplicatedStateRegistration, SavedLogRegistration,
+    SharedStateRegistration,
+};
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
+use voxel_component::asteroids::turning;
 use voxel_component::dunes;
 use voxel_component::falling;
 use voxel_component::online;
 use voxel_component::runtime::VoxelWorlds;
-use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use voxel_component::{
+    AsteroidFieldComponent, VoxelStampComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent,
+};
 
 /// Asteroids turn while the game runs, before physics asks where they are.
 const ROCKS: System =
@@ -35,6 +41,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             ..ClassSpec::default()
         })
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
+        .class::<VoxelStampComponent>(ClassSpec::default())
         .class::<AsteroidFieldComponent>(ClassSpec {
             systems: &[ROCKS],
             ..ClassSpec::default()
@@ -126,6 +133,44 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         since: online::rocks::since,
         hear: online::rocks::hear,
         digest: online::rocks::digest,
+    });
+    // The same in a save: only what is new is written.
+    p.add(SavedLogRegistration {
+        origin: p.origin(),
+        class: "VoxelTerrainComponent",
+        field: "edits",
+        heads: online::terrain::saved::heads,
+        digest: online::terrain::saved::digest,
+        rest: online::terrain::saved::rest,
+        since: online::terrain::saved::since,
+        check: online::terrain::saved::check,
+        join: online::terrain::saved::join,
+    });
+    p.add(SavedLogRegistration {
+        origin: p.origin(),
+        class: "AsteroidFieldComponent",
+        field: "edits",
+        heads: online::rocks::saved::heads,
+        digest: online::rocks::saved::digest,
+        rest: online::rocks::saved::rest,
+        since: online::rocks::saved::since,
+        check: online::rocks::saved::check,
+        join: online::rocks::saved::join,
+    });
+    // How long the rocks have been turning, for the other servers and, by the
+    // same name, for the players of each.
+    p.add(SharedStateRegistration {
+        origin: p.origin(),
+        name: turning::NAME,
+        class: None,
+        now: turning::now,
+        hear: turning::hear,
+    });
+    p.add(ReplicatedStateRegistration {
+        origin: p.origin(),
+        name: turning::NAME,
+        news: turning::news,
+        hear: turning::hear_server,
     });
     // How far the wind moved its dunes.
     p.add(ReplicatedStateRegistration {
