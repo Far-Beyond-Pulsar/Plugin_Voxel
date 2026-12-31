@@ -1172,9 +1172,8 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
     }
 }
 
-/// The worlds the reference pictures show (`regression/cases.toml`,
-/// `voxel_far_*`), under the same hills: the ground at a walker's feet is as
-/// fine on a world a kilometre in radius as on the Moon and on Earth, cell for
+/// Three sizes of world under the same hills: the ground at a walker's feet is
+/// as fine on a world a kilometre in radius as on the Moon and on Earth, cell for
 /// cell the CPU's, and from there or from far away no cell past the finest
 /// covers more than a pixel.
 #[test]
