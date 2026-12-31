@@ -5484,39 +5484,8 @@ impl ChunkWorld {
         };
         let [w, h] = targets.size;
         let rows = |bytes: u32| (w * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let read = |texture: &wgpu::Texture, bytes: u32| -> Vec<u8> {
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: u64::from(rows(bytes) * h),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(rows(bytes)),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.queue.submit([encoder.finish()]);
-            staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            let out = staging.slice(..).get_mapped_range().unwrap().to_vec();
-            out
-        };
-        let (visibility, distance) = (read(&targets.visibility, 8), read(&targets.distance, 4));
+        let visibility = self.read_target(&targets.visibility, 8);
+        let distance = self.read_target(&targets.distance, 4);
         let volume_tags = self.volume_tags();
         let word =
             |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
@@ -5530,6 +5499,58 @@ impl ChunkWorld {
                     [word(&visibility, v), word(&visibility, v + 4)],
                     f32::from_bits(word(&distance, (y * rows(4) + x * 4) as usize)),
                 )
+            })
+            .collect()
+    }
+
+    /// A target's texels of `bytes` each, its rows padded as copies are.
+    fn read_target(&self, texture: &wgpu::Texture, bytes: u32) -> Vec<u8> {
+        let row = (texture.width() * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * texture.height()),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let out = staging.slice(..).get_mapped_range().unwrap().to_vec();
+        out
+    }
+
+    /// The pixels whose rays the last [`Self::draw`] left unfinished (out of
+    /// `walk`'s boxes, neither at a hit nor at the sky): they show the sky,
+    /// whatever lies past where they stopped (m). Waits for the GPU: tests
+    /// and diagnostics.
+    pub fn unfinished_rays(&self) -> Vec<([u32; 2], f32)> {
+        let Some(targets) = &self.targets else {
+            return Vec::new();
+        };
+        let [w, h] = targets.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let exits = self.read_target(&targets.exits, 4);
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| [x, y]))
+            .filter_map(|[x, y]| {
+                let at = (y * row + x * 4) as usize;
+                let exit = f32::from_le_bytes(exits[at..at + 4].try_into().unwrap());
+                (exit >= 0.0).then_some(([x, y], exit))
             })
             .collect()
     }

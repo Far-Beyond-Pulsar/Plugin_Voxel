@@ -339,11 +339,25 @@ impl World {
 
     /// Frames until residency settles; every pixel's hit then.
     fn settle(&mut self, gpu: &Gpu, planet: &Planet, view: &View) -> Vec<Option<PickHit>> {
+        self.settle_as_fine(gpu, planet, view, 1.0)
+    }
+
+    /// [`Self::settle`] with cells `finer` times as fine as the view's pixels
+    /// ask: those a screen of so many times the pixels draws.
+    fn settle_as_fine(
+        &mut self,
+        gpu: &Gpu,
+        planet: &Planet,
+        view: &View,
+        finer: f64,
+    ) -> Vec<Option<PickHit>> {
+        let mut config = view.config();
+        config.plan.pixel_angle /= finer;
         let started = self.frame;
         let clock = std::time::Instant::now();
         let mut patience = Patience::new();
         let stats = loop {
-            let stats = self.frame(gpu, planet, view, None);
+            let stats = self.frame_with(gpu, planet, view, &config);
             if self.chunks.settled() {
                 break stats;
             }
@@ -2975,6 +2989,196 @@ fn orbital_view_has_complete_coverage() {
     }
     assert!(ground > hits.len() / 3, "{ground} ground pixels");
     assert_eq!(wrong, 0);
+}
+
+/// No view's rays run out of boxes (`walk`'s budget): the ones that walk
+/// longest graze the ground to the horizon, over plains, hills and mountains,
+/// from eye height, a tower and a plane, on a planet and a flat world, drawn
+/// as fine as a 1440p screen asks; and one looks along a dug tunnel, whose
+/// rays start at the eye. A ray that ran out would show the sky.
+#[test]
+fn no_ray_runs_out_of_boxes() {
+    let Some(gpu) = gpu() else { return };
+    let capacity = Capacity {
+        chunks: 65536,
+        ..TEST_CAPACITY
+    };
+    let mut worst = Vec::new();
+    let mut check = |name: &str, planet: &Planet, view: View| {
+        let mut world = World::with_capacity(gpu, planet, capacity);
+        world.settle_as_fine(gpu, planet, &view, 1440.0 / f64::from(view.size[1]));
+        let left = world.chunks.unfinished_rays();
+        eprintln!("{name}: {} rays unfinished, {:?}", left.len(), left.first());
+        if !left.is_empty() {
+            worst.push((name.to_string(), left.len(), left[0]));
+        }
+    };
+    let size = [192, 108];
+    let earth = Planet::new(PlanetRecipe::default()).unwrap();
+    let flat = Planet::new(PlanetRecipe {
+        shape: Shape::InfinitePlane,
+        ..Default::default()
+    })
+    .unwrap();
+    for (name, planet, at) in [
+        ("planet", &earth, land(&earth, 4, 0.37, 0.61)),
+        ("mountains", &earth, land(&earth, 2, 0.31, 0.62)),
+        ("plane", &flat, DVec3::new(12.3, 0.0, -45.6)),
+    ] {
+        for (height, down) in [(1.7, 0.02), (30.0, 0.03), (2_000.0, 0.08)] {
+            let eye = planet.surface_point(at, height);
+            let up = planet.grid().up(eye);
+            let forward = up.any_orthonormal_vector() - up * down;
+            check(
+                &format!("{name} from {height} m"),
+                planet,
+                View::new(eye, forward.normalize().as_vec3(), size),
+            );
+        }
+    }
+    // A tunnel 300 m long, 60 m under the ground.
+    let mut dug = Planet::new(PlanetRecipe::default()).unwrap();
+    let from = dug.surface_point(land(&dug, 4, 0.37, 0.61), -60.0);
+    let up = from.normalize();
+    let along = up.any_orthonormal_vector();
+    for step in 0..200 {
+        dug.apply(Brush {
+            center: (from + along * (1.5 * f64::from(step))).to_array(),
+            radius: 2.5,
+            shape: BrushShape::Sphere,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        })
+        .unwrap();
+    }
+    check("tunnel", &dug, View::new(from, along.as_vec3(), size));
+    assert!(worst.is_empty(), "rays ran out of boxes: {worst:?}");
+}
+
+/// Heavy digging under a running world whose pools are too small for it: 1024
+/// chunk slots, their leaf pages and 64 detail pages (the least a world
+/// makes). The ground in view is dug full of holes and painted in many
+/// materials at once, whose chunks are made again whatever the budget says:
+/// both pools run out. The world settles all the same, coarser, with no hole
+/// where the ground is and every hit near the CPU's; and with the view turned
+/// to plain ground it has pages again and draws exactly.
+#[test]
+fn pools_that_run_out_leave_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 1_000.0,
+        terrain: TerrainLayers::flat().source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let ground = planet.surface_point(DVec3::ZERO, 0.0);
+    let tiny = Capacity {
+        chunks: 1024,
+        detail_pages: 64,
+        footprints: 256,
+        bricks: 4096,
+        counters: false,
+    };
+    let mut world = World::with_capacity(gpu, &planet, tiny);
+    let away = planet.surface_point(DVec3::new(300.0, 0.0, -300.0), 1.7);
+    let plain = View::new(away, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
+    let eye = ground + DVec3::Y * 6.0;
+    let view = View::new(eye, Vec3::new(0.8, -0.5, 0.6), [320, 180]);
+    // As fine as a screen of three times the pixels asks.
+    let mut config = view.config();
+    config.plan.pixel_angle /= 3.0;
+    world.settle_as_fine(gpu, &planet, &view, 3.0);
+    // Holes a metre apart, 40 m around, three deep; blocks of many materials
+    // between them.
+    let mut brush = |center: DVec3, radius: f64, shape, op, material| {
+        let brush = Brush {
+            center: center.to_array(),
+            radius,
+            shape,
+            op,
+            material,
+            height: 0.0,
+        };
+        planet.apply(brush).unwrap();
+    };
+    for (x, z) in (-40..40i32).flat_map(|x| (-40..40i32).map(move |z| (x, z))) {
+        let at = ground + DVec3::new(f64::from(x), 0.0, f64::from(z));
+        for deep in 0..3 {
+            brush(
+                at - DVec3::Y * f64::from(deep),
+                0.42,
+                BrushShape::Sphere,
+                BrushOp::Remove,
+                0,
+            );
+        }
+        let paint =
+            [material::BRICK, material::PLANKS, material::BASALT][(x + z).rem_euclid(3) as usize];
+        brush(
+            at + DVec3::new(0.5, 0.05, 0.5),
+            0.05,
+            BrushShape::Cube,
+            BrushOp::Add,
+            paint,
+        );
+    }
+    world.sync(gpu, &planet);
+    let (mut no_leaves, mut no_details) = (false, false);
+    let mut patience = Patience::new();
+    let arrived = world.frame;
+    while !world.chunks.settled() || world.frame < arrived + 8 {
+        let stats = world.frame_with(gpu, &planet, &view, &config);
+        eprintln!(
+            "leaf pages {:?}, detail pages {:?}, scale {:.2}",
+            stats.leaf_pages, stats.detail_pages, stats.scale
+        );
+        no_leaves |= stats.out_of_leaves;
+        no_details |= stats.out_of_details;
+        patience.wait(&world.chunks, &stats);
+    }
+    let stats = world.frame_with(gpu, &planet, &view, &config);
+    eprintln!(
+        "out of leaves {no_leaves}, of details {no_details}; settled in {} frames: {stats:?}",
+        world.frame
+    );
+    assert!(no_leaves && no_details, "both pools ran out");
+    let view_proj = view.view_proj(&planet);
+    let hits = world.chunks.read_hits();
+    let voxel = planet.grid().voxel_size();
+    let (mut compared, mut coarse, mut holes) = (0, 0, Vec::new());
+    for (n, hit) in hits.iter().enumerate() {
+        let (x, y) = (n as u32 % view.size[0], n as u32 / view.size[0]);
+        let dir = view.pixel_dir(view_proj, x, y);
+        let Some(cpu) = planet.raycast(eye, dir, 60.0) else {
+            continue;
+        };
+        compared += 1;
+        // The drawn ground: a hit, no farther past the CPU's than the holes
+        // are deep and its cell is wide, seen along the ray.
+        let found = hit.filter(|h| {
+            let across = voxel * f64::from(1u32 << h.level);
+            coarse += usize::from(h.level > 0);
+            let most = (3.5 + 2.0 * across) / -dir.y.min(-0.05);
+            (h.distance - cpu.distance).abs() <= most
+        });
+        if found.is_none() {
+            holes.push(([x, y], cpu.distance, *hit));
+        }
+    }
+    eprintln!("{compared} pixels, {coarse} coarse, {} holes", holes.len());
+    assert!(compared > 10_000, "{compared} pixels compared");
+    assert!(
+        holes.is_empty(),
+        "{} of {compared}: {:?}",
+        holes.len(),
+        &holes[..holes.len().min(8)]
+    );
+    // The same world over plain ground: its pages are free again.
+    let (compared, mismatched) = compare(gpu, &mut world, &planet, &plain);
+    assert!(compared > 1000, "{compared} pixels compared");
+    assert_eq!(mismatched, 0);
 }
 
 /// Hills seen from kilometres up show the rock their rules keep for steep
