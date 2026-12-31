@@ -17,6 +17,8 @@ requires = [
   { id = "pulsar.materials.api", optional = true },
   # The shore fields its terrain is shaded wet by.
   { id = "pulsar.water.api", optional = true },
+  # The terrain is drawn through portals' chains.
+  { id = "pulsar.portals.api", optional = true },
   { id = "pulsar.sky.classes", optional = true },
   { id = "pulsar.foliage.classes", optional = true },
   { id = "pulsar.fog.classes", optional = true },
