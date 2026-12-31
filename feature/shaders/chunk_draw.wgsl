@@ -224,11 +224,12 @@ fn key_hash(k: vec4<i32>) -> u32 {
     return h ^ (h >> 15u);
 }
 
-// The entry of key `k`, or NONE.
+// The entry of key `k`, or NONE. No entry is further from its place than
+// this looks (`drawn::PROBES`).
 fn find_entry(k: vec4<i32>) -> u32 {
     var i = key_hash(k) & params.table.x;
     var e = chunk_table[i * 2u];
-    for (var probe = 1u; probe < 64u && e.x != -1 && any(e != k); probe++) {
+    for (var probe = 1u; probe < PROBES_VALUE && e.x != -1 && any(e != k); probe++) {
         i = (i + 1u) & params.table.x;
         e = chunk_table[i * 2u];
     }

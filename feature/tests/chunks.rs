@@ -6,7 +6,7 @@ mod common;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{
-    pass, residency, Capacity, ChunkWorld, ResidencyConfig, UpdateStats, VolumeId,
+    self, pass, residency, Capacity, ChunkWorld, ResidencyConfig, UpdateStats, VolumeId,
 };
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
@@ -2878,6 +2878,56 @@ fn edited_chunks_released_by_age_come_back_the_same() {
     );
     assert!(generated > 200, "{generated} edited chunks generated again");
     assert_eq!(same, first.len(), "every pixel as before");
+}
+
+/// What the pools take is counted by what it is for, stays under what the
+/// world may take, and the most it took stays once edits are gone.
+#[test]
+fn the_memory_of_the_pools_and_the_edits_is_counted() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 1, 0.52, 0.48);
+    let ground = planet.surface_point(dir, 0.0);
+    let up = dir.normalize();
+    let view = View::new(
+        ground + up * 9.0,
+        up.any_orthonormal_vector().as_vec3() - up.as_vec3(),
+        [160, 90],
+    );
+    let (memory, budget) = (1u64 << 30, Capacity::of_memory(1 << 30));
+    let mut world = World::with_capacity(&gpu, &planet, budget);
+    world.settle(&gpu, &planet, &view);
+    let before = world.chunks.memory();
+    let part = |used: chunks::MemoryUse| [used.chunks, used.details, used.footprints];
+    assert!(part(before.now).iter().all(|&b| b > 0), "{before}");
+    assert_eq!(before.now.edits_cpu, 0);
+    assert!(before.peak_device <= memory, "{before}");
+
+    let dig = |planet: &mut Planet, at: DVec3| {
+        planet
+            .apply(Brush {
+                center: at.to_array(),
+                radius: 6.0,
+                shape: BrushShape::Sphere,
+                op: BrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            })
+            .unwrap();
+    };
+    let untouched = planet.clone();
+    dig(&mut planet, ground - up);
+    world.sync(&gpu, &planet);
+    world.settle(&gpu, &planet, &view);
+    let dug = world.chunks.memory();
+    assert!(dug.now.edits_cpu > 0 && dug.now.edits >= before.now.edits);
+
+    world.sync(&gpu, &untouched);
+    world.settle(&gpu, &untouched, &view);
+    let after = world.chunks.memory();
+    assert_eq!(after.now.edits_cpu, 0, "{after}");
+    assert_eq!(after.peak.edits_cpu, dug.now.edits_cpu, "{after}");
+    assert!(after.peak_device >= after.now.device() && after.peak_device >= dug.now.device());
 }
 
 /// Edits sealed under a running world: a crater and a mound too large to
