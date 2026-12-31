@@ -366,6 +366,8 @@ fn the_brush_outline_is_where_and_as_large_as_the_stamp() {
         form: None,
         single_block: false,
         tool: VoxelBrushTool::Stamp,
+        strength: 1.0,
+        falloff: 0.0,
     };
     hover(&world, entity, eye, down).unwrap();
     assert!(
@@ -744,6 +746,8 @@ fn an_edit_at_a_position_is_reproducible() {
             op: VoxelBrushOp::Remove,
             shape: VoxelBrushShape::Sphere,
             tool: VoxelBrushTool::Stamp,
+            strength: 1.0,
+            falloff: 0.0,
             ..level_brush(VoxelBrushTool::Stamp)
         };
         sculpt_at(&mut world, entity, DVec3::new(12.3, -0.4, -7.7), brush).unwrap();
