@@ -3,6 +3,8 @@
 //! casts, over natural terrain, caves, overhangs, planes, features and
 //! edits.
 mod common;
+#[path = "common/patience.rs"]
+mod patience;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{
@@ -22,6 +24,7 @@ use helio_voxel_world::edits::encode_up;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
+use patience::Patience;
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -145,52 +148,6 @@ struct World {
     /// Milliseconds the last frame took: its update, its draw recorded, its
     /// submit, and the wait for the graphics card.
     spent: [f64; 4],
-}
-
-/// How long a wait for a world goes on: while the world does something. How
-/// many frames that is depends on the machine (a frame on a fast card is
-/// short beside a plan on a busy processor), so frames are not counted.
-struct Patience {
-    started: std::time::Instant,
-    /// When the world last did something.
-    moved: std::time::Instant,
-}
-
-impl Patience {
-    /// Without a plan, a chunk or a footprint made, evicted or shown, or a
-    /// fade.
-    const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
-    /// In all: a world that makes the same chunks again and again is busy
-    /// without getting anywhere.
-    const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
-
-    fn new() -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            started: now,
-            moved: now,
-        }
-    }
-
-    /// After a frame that did `stats`: fails when the wait is over.
-    fn wait(&mut self, chunks: &ChunkWorld, stats: &UpdateStats) {
-        let did = stats.generated_footprints
-            + stats.cached_footprints
-            + stats.blown_footprints
-            + stats.generated_chunks
-            + stats.evicted_chunks
-            + stats.shown_chunks
-            + stats.fading_nodes;
-        if stats.planned || did > 0 {
-            self.moved = std::time::Instant::now();
-        }
-        let (still, all) = (self.moved.elapsed(), self.started.elapsed());
-        assert!(
-            still < Self::STALLED && all < Self::LONGEST,
-            "did not settle in {all:.0?}, nothing done for {still:.0?}: {}; {stats:?}",
-            chunks.settle_report()
-        );
-    }
 }
 
 impl World {
@@ -572,6 +529,86 @@ fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
     ]);
 }
 
+/// Ground stamps (circle, rectangle, road, flat, with a top material) on the
+/// GPU are the CPU's, over and around each of them, at every level.
+#[test]
+fn ground_stamps_are_bit_identical_to_cpu() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    for (shape, radius) in [
+        (Shape::Sphere, 1_000.0),
+        (Shape::Sphere, 6_371_000.0),
+        (Shape::Plane, 0.0),
+    ] {
+        let top = match shape {
+            Shape::Sphere => radius,
+            _ => 0.0,
+        };
+        let stamp = |x: f64, outline: Outline, flat: bool, material: u32| GroundStamp {
+            place: [centimetres(x), centimetres(top), 0],
+            heading: [23_000, 0, 23_000],
+            outline,
+            height: centimetres(25.0),
+            border: centimetres(15.0),
+            flat,
+            material,
+            thickness: centimetres(2.0),
+            keep_off: true,
+        };
+        let circle = Outline::Circle {
+            radius: centimetres(30.0),
+        };
+        let rectangle = Outline::Rectangle {
+            half: [centimetres(40.0), centimetres(15.0)],
+        };
+        let road = Outline::Path {
+            points: vec![
+                [0, 0],
+                [centimetres(700.0), centimetres(50.0)],
+                [centimetres(700.0), centimetres(200.0)],
+            ],
+            width: centimetres(9.0),
+        };
+        let planet = Planet::new(PlanetRecipe {
+            shape,
+            voxel_size_m: 0.5,
+            radius_m: if radius > 0.0 { radius } else { 1_000.0 },
+            plane_size_m: 5_000.0,
+            terrain: TerrainSource::default(),
+            stamps: Stamps::new(vec![
+                stamp(0.0, circle.clone(), false, 13),
+                stamp(20.0, rectangle, true, 0),
+                stamp(100.0, road, false, 15),
+                stamp(130.0, circle, true, 0),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let mut columns = Vec::new();
+        for level in 0..grid.levels().min(10) {
+            let mut next = xorshift(0x1234_5678 + u64::from(level));
+            for _ in 0..600 {
+                let x = (next() % 90_000) as f64 / 100.0 - 60.0;
+                let z = (next() % 30_000) as f64 / 100.0 - 60.0;
+                let at = match shape {
+                    Shape::Sphere => DVec3::new(x, radius, z).normalize() * radius,
+                    _ => DVec3::new(x, 0.0, z),
+                };
+                let (cell, _) = grid.locate(at);
+                columns.push([
+                    i32::from(cell.face),
+                    cell.i >> level,
+                    cell.j >> level,
+                    level as i32,
+                ]);
+            }
+        }
+        helio_pass_voxel_planet::engine::verify_columns(&gpu.device, &gpu.queue, &planet, &columns)
+            .unwrap_or_else(|e| panic!("stamps on {shape:?} {radius}: {e}"));
+    }
+}
+
 /// Dunes that the wind moved, at every level.
 #[test]
 fn moved_dunes_are_bit_identical_to_cpu() {
@@ -827,11 +864,12 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         world.sync(&gpu, &planet);
         let held = world.chunks.read_hits();
         let (mut made, mut coarser, mut frames) = (0, 0, 0);
+        let mut patience = Patience::new();
         while !world.chunks.settled() {
             let stats = world.frame(&gpu, &planet, &view, None);
             made += stats.blown_footprints;
             frames += 1;
-            assert!(frames < 2_000, "{stats:?}");
+            patience.wait(&world.chunks, &stats);
             let now = world.chunks.read_hits();
             coarser += (held.iter().zip(&now))
                 .filter(|(old, new)| {
@@ -3073,6 +3111,7 @@ fn large_sculpt_strokes_settle() {
         }
     }
     let started = world.frame;
+    let mut patience = Patience::new();
     let mut cpu = Vec::new();
     loop {
         let t = std::time::Instant::now();
@@ -3090,10 +3129,7 @@ fn large_sculpt_strokes_settle() {
             );
             eprintln!("  {stats:?}");
         }
-        assert!(
-            world.frame - started < 3000,
-            "sculpted Moon did not settle: {stats:?}"
-        );
+        patience.wait(&world.chunks, &stats);
     }
     cpu.sort_by(f64::total_cmp);
     eprintln!(
@@ -4679,6 +4715,108 @@ fn features_render_exactly() {
         ),
         5000,
     );
+}
+
+/// A pad and a road in the forest render exactly as the CPU makes them: the
+/// ground the chunk pipelines generate, its material and the spawns kept off.
+#[test]
+fn stamped_ground_renders_exactly() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    let (bare, dir) = forest_planet();
+    let radius = bare.grid().radius();
+    let ground_m = bare.surface_point(dir, 0.0).length() - radius;
+    let pad = |outline: Outline, height_m: f64, material: u32| GroundStamp {
+        place: (dir * radius).to_array().map(centimetres),
+        heading: [32_767, 0, 0],
+        outline,
+        height: centimetres(height_m),
+        border: centimetres(6.0),
+        flat: false,
+        material,
+        thickness: centimetres(0.5),
+        keep_off: true,
+    };
+    let road = Outline::Path {
+        points: vec![[0, 0], [centimetres(40.0), centimetres(25.0)]],
+        width: centimetres(4.0),
+    };
+    let circle = Outline::Circle {
+        radius: centimetres(9.0),
+    };
+    let planet = Planet::new(PlanetRecipe {
+        stamps: Stamps::new(vec![
+            pad(road, ground_m + 1.0, material::COBBLE),
+            pad(circle, ground_m + 2.0, material::BRICK),
+        ]),
+        ..bare.recipe().clone()
+    })
+    .unwrap();
+    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+}
+
+/// How long a view's chunks take to generate with 0, 10 and 1,000 stamps
+/// around it, on this machine's GPU: `cargo test --release -p
+/// helio-pass-voxel-planet --test chunks stamp_cost -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn stamp_cost_on_the_gpu() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    let (bare, dir) = forest_planet();
+    let radius = bare.grid().radius();
+    let ground_m = bare.surface_point(dir, 0.0).length() - radius;
+    let east = dir.any_orthonormal_vector();
+    let south = dir.cross(east);
+    for (count, spacing) in [(0, 0.0), (10, 60.0), (1_000, 60.0), (1_000, 6.0)] {
+        let side = f64::from(count).sqrt().ceil().max(1.0) as i32;
+        let stamps = (0..count)
+            .map(|n| {
+                let at = |i: i32| f64::from(i - side / 2) * spacing / radius;
+                let place = (dir + east * at(n % side) + south * at(n / side)).normalize() * radius;
+                GroundStamp {
+                    place: place.to_array().map(centimetres),
+                    heading: [32_767, 0, 0],
+                    outline: Outline::Circle {
+                        radius: centimetres(2.5),
+                    },
+                    height: centimetres(ground_m + 1.0),
+                    border: centimetres(2.0),
+                    flat: false,
+                    material: material::COBBLE,
+                    thickness: centimetres(0.5),
+                    keep_off: true,
+                }
+            })
+            .collect();
+        let planet = Planet::new(PlanetRecipe {
+            stamps: Stamps::new(stamps),
+            ..bare.recipe().clone()
+        })
+        .unwrap();
+        let view = |along: f64| {
+            let dir = (dir + east * (along / radius)).normalize();
+            ground_view(&planet, dir, [1280, 720])
+        };
+        // The pipelines compile before the clock starts.
+        let mut world = World::new(&gpu, &planet);
+        world.settle(&gpu, &planet, &view(0.0));
+        let mut times: Vec<f64> = [400.0, -400.0, 800.0, -800.0, 1_200.0]
+            .into_iter()
+            .map(|along| {
+                let view = view(along);
+                let started = std::time::Instant::now();
+                world.settle(&gpu, &planet, &view);
+                started.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{count} stamps {spacing} m apart: a new view's chunks in {:.0} ms (median of 5)",
+            times[2]
+        );
+    }
 }
 
 /// Every pixel whose CPU hit is a feature's cell draws its stamp's
@@ -9728,10 +9866,11 @@ fn what_the_view_shows_is_counted_while_ground_is_wanted() {
 
     let turned = View::new(view.eye, -view.forward, view.size);
     let mut counts = Vec::new();
+    let mut patience = Patience::new();
     while counts.is_empty() || !world.chunks.settled() {
         let stats = world.frame(gpu, &planet, &turned, None);
         counts.extend(stats.shown);
-        assert!(world.frame < 4000, "nothing was counted: {stats:?}");
+        patience.wait(&world.chunks, &stats);
     }
     let hits = world.chunks.read_hits();
     let hit = hits.iter().flatten().count() as f32 / hits.len() as f32;

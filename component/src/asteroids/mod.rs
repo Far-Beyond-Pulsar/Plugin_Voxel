@@ -63,7 +63,16 @@ pub struct RockEdit {
 }
 
 /// A field of floating rocks that can be dug.
-#[engine_class(category = "Voxel/Asteroids", clone, debug, serialize, deserialize)]
+///
+/// Saved data is version 2: in version 1 the edits had no order or author.
+#[engine_class(
+    version = 2,
+    category = "Voxel/Asteroids",
+    clone,
+    debug,
+    serialize,
+    deserialize
+)]
 #[category("Field", category_color = "#6FA86F")]
 #[category("Rocks", category_color = "#D1A73F")]
 #[category("Motion", category_color = "#6F9FD1")]

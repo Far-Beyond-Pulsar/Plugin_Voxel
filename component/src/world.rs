@@ -254,8 +254,12 @@ pub fn entity_source(
         seed: component.seed,
         settings: generator_settings(world, entity, component),
     };
+    let mut recipe = ground_recipe(component, scale, source);
+    if let Some(stamps) = world.get::<crate::stamps::TerrainStamps>(entity) {
+        recipe.stamps = stamps.0.clone();
+    }
     Ok(WorldSource {
-        recipe: ground_recipe(component, scale, source),
+        recipe,
         features: feature_recipe(&component.features),
     })
 }
