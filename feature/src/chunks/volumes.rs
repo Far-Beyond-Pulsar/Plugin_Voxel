@@ -950,7 +950,6 @@ impl DrawPipelines {
                             Some(&layouts.draw),
                             Some(&layouts.resolve_portal),
                             Some(textures),
-                            Some(shore_params),
                         ],
                         immediate_size: 0,
                     });
