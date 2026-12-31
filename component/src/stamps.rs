@@ -14,15 +14,15 @@ use engine_class_derive::engine_class;
 use glam::DVec3;
 use helio_component::components::reflected_list::ReflectedListItem;
 use helio_voxel_world::grid::Shape;
-use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+use helio_voxel_world::ground_stamps::{GroundStamp, Outline, Stamps, centimetres};
 use pulsar_scene_model::attachments::{self, ComponentOwner};
 use pulsar_scene_model::frames::world_pose_of;
 use pulsar_scene_model::{Parent, Transform};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 
-use crate::materials::{from_json, to_json, VoxelMaterialRef};
-use crate::world::entity_source;
 use crate::VoxelTerrainComponent;
+use crate::materials::{VoxelMaterialRef, from_json, to_json};
+use crate::world::entity_source;
 
 /// The outline of a stamp.
 #[derive(
@@ -114,19 +114,43 @@ pub struct VoxelStampComponent {
     pub enabled: bool,
     #[property(category = "Stamp")]
     pub shape: VoxelStampShape,
-    #[property(category = "Stamp", min = 0.5, max = 2000.0, step = 1.0, label = "Radius (m)")]
+    #[property(
+        category = "Stamp",
+        min = 0.5,
+        max = 2000.0,
+        step = 1.0,
+        label = "Radius (m)"
+    )]
     pub radius: f64,
-    #[property(category = "Stamp", min = 0.5, max = 4000.0, step = 1.0, label = "Length (m)")]
+    #[property(
+        category = "Stamp",
+        min = 0.5,
+        max = 4000.0,
+        step = 1.0,
+        label = "Length (m)"
+    )]
     pub length: f64,
     /// Of a rectangle or a path.
-    #[property(category = "Stamp", min = 0.5, max = 4000.0, step = 1.0, label = "Width (m)")]
+    #[property(
+        category = "Stamp",
+        min = 0.5,
+        max = 4000.0,
+        step = 1.0,
+        label = "Width (m)"
+    )]
     pub width: f64,
     #[property(category = "Stamp")]
     pub points: Vec<VoxelStampPoint>,
     #[property(category = "Stamp", min = -1.0e6, max = 1.0e6, step = 1.0, label = "Height (m)")]
     pub height: f64,
     /// How wide the slope from the natural ground to the stamp is.
-    #[property(category = "Stamp", min = 0.0, max = 2000.0, step = 1.0, label = "Border (m)")]
+    #[property(
+        category = "Stamp",
+        min = 0.0,
+        max = 2000.0,
+        step = 1.0,
+        label = "Border (m)"
+    )]
     pub border: f64,
     /// Flat on a planet, instead of following its curve.
     #[property(category = "Stamp")]
@@ -135,7 +159,13 @@ pub struct VoxelStampComponent {
     pub paint: bool,
     #[property(category = "Stamp", label = "Top material")]
     pub material: VoxelMaterialRef,
-    #[property(category = "Stamp", min = 0.1, max = 100.0, step = 0.1, label = "Top depth (m)")]
+    #[property(
+        category = "Stamp",
+        min = 0.1,
+        max = 100.0,
+        step = 0.1,
+        label = "Top depth (m)"
+    )]
     pub depth: f64,
     #[property(category = "Stamp", label = "Keep spawns off")]
     pub keep_spawns_off: bool,
@@ -269,7 +299,10 @@ impl StampSync {
         for cursor in &mut self.others {
             self.changes.clear();
             changed |= world.read_changes(cursor, &mut self.changes) == ChangeRead::Overflowed
-                || self.changes.iter().any(|c| self.watched.contains(&c.entity));
+                || self
+                    .changes
+                    .iter()
+                    .any(|c| self.watched.contains(&c.entity));
         }
         changed
     }
@@ -320,7 +353,8 @@ impl StampSync {
                 .filter_map(|&instance| ground(world, instance))
                 .collect()
         };
-        let mut of: Vec<Vec<(i32, u64, GroundStamp)>> = grounds.iter().map(|_| Vec::new()).collect();
+        let mut of: Vec<Vec<(i32, u64, GroundStamp)>> =
+            grounds.iter().map(|_| Vec::new()).collect();
         for &instance in &stamps {
             let Some(stamp) = world.get::<VoxelStampComponent>(instance) else {
                 continue;

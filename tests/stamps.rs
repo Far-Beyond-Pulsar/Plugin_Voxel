@@ -51,10 +51,7 @@ fn a_stamp_follows_its_object_onto_the_nearest_terrain() {
     sync.poll(&mut world);
     assert!(stamps_of(&world, here).is_empty());
     assert_eq!(stamps_of(&world, there), [[0, -100_000, 0]]);
-    world
-        .get_mut::<VoxelStampComponent>(stamp)
-        .unwrap()
-        .enabled = false;
+    world.get_mut::<VoxelStampComponent>(stamp).unwrap().enabled = false;
     sync.poll(&mut world);
     assert!(stamps_of(&world, there).is_empty());
 }

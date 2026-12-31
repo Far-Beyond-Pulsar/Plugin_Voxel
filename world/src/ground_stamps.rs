@@ -21,10 +21,10 @@ use std::sync::Arc;
 use glam::{DVec3, IVec3};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::grid::{Grid, DOMAIN_UNIT};
+use crate::grid::{DOMAIN_UNIT, Grid};
 use crate::noise::{mul_shr_signed, unit_q30};
 use crate::terrain::{
-    Column, TerrainAppearance, TerrainField, TerrainProgram, HEIGHT_ONE, MAX_CONSTANT_BYTES,
+    Column, HEIGHT_ONE, MAX_CONSTANT_BYTES, TerrainAppearance, TerrainField, TerrainProgram,
 };
 use crate::volumes::VolumeLayer;
 
@@ -364,8 +364,9 @@ impl Index {
                     local(half[1]),
                 ]
             };
-            let q30 =
-                |a: DVec3| IVec3::from_array(a.to_array().map(|x| (x * (1u32 << 30) as f64) as i32));
+            let q30 = |a: DVec3| {
+                IVec3::from_array(a.to_array().map(|x| (x * (1u32 << 30) as f64) as i32))
+            };
             let point = |m: DVec3| IVec3::from_array(m.to_array().map(units));
             self.prims.push(Prim {
                 centre: point(centre_m),
@@ -470,13 +471,8 @@ impl Index {
             return prim.target;
         }
         let d = p.wrapping_sub(prim.middle);
-        let drop = |x: i32| {
-            mul_shr_signed(
-                x,
-                mul_shr_signed(x, prim.drop as i32, prim.drop_shift),
-                30,
-            )
-        };
+        let drop =
+            |x: i32| mul_shr_signed(x, mul_shr_signed(x, prim.drop as i32, prim.drop_shift), 30);
         let units = drop(d.x) + drop(d.y) + drop(d.z);
         prim.target.wrapping_add(units.wrapping_mul(25) / 2)
     }
@@ -487,11 +483,8 @@ impl Index {
         let (mut stamp, mut weight, mut target) = (u32::MAX, 0, 0);
         let lay = |height: &mut i32, weight: i32, target: i32| {
             if weight > 0 {
-                *height = height.wrapping_add(mul_shr_signed(
-                    target.wrapping_sub(*height),
-                    weight,
-                    15,
-                ));
+                *height =
+                    height.wrapping_add(mul_shr_signed(target.wrapping_sub(*height), weight, 15));
             }
         };
         self.around(p, |prim| {
@@ -546,8 +539,7 @@ impl Index {
     fn keeps_off(&self, p: IVec3) -> bool {
         let mut off = false;
         self.around(p, |prim| {
-            off |=
-                prim.flags & KEEPS_OFF != 0 && Self::distance(prim, p).is_some_and(|d| d <= 0);
+            off |= prim.flags & KEEPS_OFF != 0 && Self::distance(prim, p).is_some_and(|d| d <= 0);
         });
         off
     }

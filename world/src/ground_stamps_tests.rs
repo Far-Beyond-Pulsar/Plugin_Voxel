@@ -80,14 +80,21 @@ fn a_stamp_survives_a_new_size_of_the_world() {
 fn a_road_follows_its_points_in_its_heading() {
     let r = 2_000.0;
     let road = Outline::Path {
-        points: vec![[0, 0], [centimetres(900.0), 0], [centimetres(900.0), centimetres(300.0)]],
+        points: vec![
+            [0, 0],
+            [centimetres(900.0), 0],
+            [centimetres(900.0), centimetres(300.0)],
+        ],
         width: centimetres(8.0),
     };
     let mut described = stamp(road, r);
     described.border = centimetres(2.0);
     let planet = Planet::new(flat_ground(r, vec![described])).unwrap();
     for (east, south) in [(0.0, 0.0), (450.0, 3.0), (880.0, 0.0)] {
-        assert!((height_at(&planet, east, south) - 30.0).abs() < 0.05, "{east} {south}");
+        assert!(
+            (height_at(&planet, east, south) - 30.0).abs() < 0.05,
+            "{east} {south}"
+        );
     }
     assert!((height_at(&planet, 450.0, 10.0) - 10.0).abs() < 0.05);
 }
@@ -112,7 +119,12 @@ fn a_flat_stamp_is_a_plane_and_a_curved_one_follows_the_planet() {
 #[test]
 fn a_later_stamp_lies_over_an_earlier_one_with_its_material_and_keeps_spawns_off() {
     let r = 2_000.0;
-    let mut low = stamp(Outline::Rectangle { half: [centimetres(40.0); 2] }, r);
+    let mut low = stamp(
+        Outline::Rectangle {
+            half: [centimetres(40.0); 2],
+        },
+        r,
+    );
     low.material = crate::terrain::material::BRICK;
     low.keep_off = true;
     let mut high = stamp(pad(), r);
@@ -126,11 +138,15 @@ fn a_later_stamp_lies_over_an_earlier_one_with_its_material_and_keeps_spawns_off
         cell.k = planet.column_top(cell.face, cell.i, cell.j, 0) - 1;
         (
             planet.terrain_material(cell),
-            planet.field().keeps_spawns_off(planet.grid().domain_point(cell.face, cell.i, cell.j, 0)),
+            planet
+                .field()
+                .keeps_spawns_off(planet.grid().domain_point(cell.face, cell.i, cell.j, 0)),
         )
     };
     assert!((height_at(&planet, 0.0, 0.0) - 40.0).abs() < 0.01);
-    assert!((height_at(&planet, 35.0, 0.0) - 30.0).abs() < 0.05 || height_at(&planet, 35.0, 0.0) > 30.0);
+    assert!(
+        (height_at(&planet, 35.0, 0.0) - 30.0).abs() < 0.05 || height_at(&planet, 35.0, 0.0) > 30.0
+    );
     assert_eq!(top(0.0), (crate::terrain::material::COBBLE, true));
     assert_eq!(top(35.0).0, crate::terrain::material::BRICK);
     assert!(!top(200.0).1);
@@ -146,10 +162,7 @@ fn a_thousand_stamps_are_looked_up_where_they_lie() {
             s
         })
         .collect();
-    let index = Index::new(
-        &flat_ground(r, Vec::new()).grid().unwrap(),
-        &stamps,
-    );
+    let index = Index::new(&flat_ground(r, Vec::new()).grid().unwrap(), &stamps);
     let longest = index.cells.values().map(Vec::len).max().unwrap();
     assert!(longest < 20, "{longest}");
     let planet = Planet::new(flat_ground(r, stamps)).unwrap();
@@ -163,7 +176,10 @@ fn digging_lies_on_a_stamp_and_a_recipe_keeps_its_stamps() {
     let recipe = flat_ground(r, vec![stamp(pad(), r)]);
     let again: PlanetRecipe = serde_json::from_str(&recipe.to_json()).unwrap();
     assert_eq!(again, recipe);
-    assert_ne!(recipe.fingerprint(), flat_ground(r, Vec::new()).fingerprint());
+    assert_ne!(
+        recipe.fingerprint(),
+        flat_ground(r, Vec::new()).fingerprint()
+    );
     let mut planet = Planet::new(recipe).unwrap();
     let up = DVec3::Y * (r + 30.0);
     assert!(planet.solid_point(up - DVec3::Y, crate::planet::Matter::Ground));
@@ -195,7 +211,11 @@ fn stamp_cost() {
             .map(|n| {
                 let at = |i: i32| f64::from(i - side / 2) * spacing;
                 let mut s = stamp(pad(), r);
-                s.place = [centimetres(at(n % side)), centimetres(r), centimetres(at(n / side))];
+                s.place = [
+                    centimetres(at(n % side)),
+                    centimetres(r),
+                    centimetres(at(n / side)),
+                ];
                 s
             })
             .collect();
