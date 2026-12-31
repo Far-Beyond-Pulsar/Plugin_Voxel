@@ -2201,8 +2201,8 @@ fn spawn_box(world: &mut pulsar_scenedb::World, centre: Vec3, half: Vec3, colour
 #[test]
 fn earth_scale_zero_width_origin_rays_leave_cleanly() {
     use helio_frame_api::rays::stream::{
-        surface_offset, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, SurfaceDetail,
-        TracerId, MASK_ALL,
+        surface_offset, unpack_unit, RayClass, SceneHit, SceneRay, Stream, StreamBuffers,
+        SurfaceDetail, TracerId, MASK_ALL,
     };
     use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};
     use helio_pass_voxel_planet::chunks::{
@@ -2325,13 +2325,6 @@ fn earth_scale_zero_width_origin_rays_leave_cleanly() {
     let (primary_hits, primary_surfaces) =
         common::trace_stream(gpu, &chunks, RayClass::Nearest, eye, &primary_rays, None, 0);
 
-    let unpack_face = |bits: u32| -> glam::DVec3 {
-        let x = ((bits & 0x3ff) as i32) - 511;
-        let y = (((bits >> 10) & 0x3ff) as i32) - 511;
-        let z = (((bits >> 20) & 0x3ff) as i32) - 511;
-        glam::DVec3::new(f64::from(x), f64::from(y), f64::from(z)).normalize()
-    };
-
     let mut samples: Vec<(glam::DVec3, glam::DVec3, u32)> = Vec::new();
     for ((h, s), r) in primary_hits
         .iter()
@@ -2343,7 +2336,7 @@ fn earth_scale_zero_width_origin_rays_leave_cleanly() {
         }
         let d = glam::DVec3::from_array(r.dir.map(f64::from));
         let p = eye + d * f64::from(h.t);
-        let n = unpack_face(s.face);
+        let n = glam::DVec3::from_array(unpack_unit(s.face).map(f64::from));
         samples.push((p, n, h.origin()));
     }
     assert!(
