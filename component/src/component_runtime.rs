@@ -7,7 +7,10 @@
 
 use engine_class_derive::{register_component_runtime, world_component};
 
-use crate::{TerrainEventsEventWriterExt as _, VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use crate::{
+    TerrainEventsEventWriterExt as _, VoxelStampComponent, VoxelTerrainComponent,
+    VoxelTerrainLayersComponent,
+};
 
 // Component callbacks borrow the authoritative terrain row from SceneDB.
 // The pending event list is transient transport state populated only after a
@@ -79,3 +82,7 @@ impl VoxelTerrainComponent {}
 // Settings of the terrain on the same object, read when it is projected.
 #[world_component]
 impl VoxelTerrainLayersComponent {}
+
+// Level ground on the terrain it is nearest, read by `stamps::StampSync`.
+#[world_component]
+impl VoxelStampComponent {}

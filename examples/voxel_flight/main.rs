@@ -34,7 +34,7 @@
 //!   ground and the ground's light on it (`volumes_hover.png`).
 //!
 //! World: `HELIO_VOXEL_FLIGHT_VOXEL` (0.1 m), `_SEED` (7), `_PRESET`
-//! (earth|moon|desert, [`worlds`]: the planet, its features, look, sky and
+//! (earth|moon|desert|kilometre, [`worlds`]: the planet, its features, look, sky and
 //! ground cover) or `_LAYERS=<json>` (a layer stack), `_EXPORT=<dir>` (its layers, features and look as a Pulsar level holds them), `_NO_FEATURES`, `_HEIGHTFIELD`, `_NO_CAVES`, `_NO_CLIFFS`,
 //! `_GRAIN=scale_m,octaves,ratio`, `_SUN=x,y,z`, `_SUN_ELEVATION=deg` (the
 //! terrain's sun that high over each view's horizon toward `_SUN`'s azimuth;
@@ -3369,7 +3369,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(7);
-    // HELIO_VOXEL_FLIGHT_PRESET=earth|moon|desert: the world (Earth).
+    // HELIO_VOXEL_FLIGHT_PRESET=earth|moon|desert|kilometre: the world (Earth).
     let preset = worlds::Preset::from_env();
     let stack = preset.stack();
     // HELIO_VOXEL_FLIGHT_LAYERS=<json>: a layer stack of its own (a Pulsar
@@ -3440,7 +3440,14 @@ fn main() {
         return;
     }
     // Ground spawn on the +Y face.
-    let dir = land_near(&planet, 2, 0.47, 0.53, 20.0, preset.level_spawn_m());
+    let dir = land_near(
+        &planet,
+        2,
+        0.47,
+        0.53,
+        preset.land_over_m(),
+        preset.level_spawn_m(),
+    );
     let ground = planet.surface_point(dir, 1.7);
     let heading = 0.6;
     // `HELIO_VOXEL_FLIGHT_FIND=cave|overhang`: only that view's search, on

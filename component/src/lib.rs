@@ -4,6 +4,8 @@
 //! - Components ([`component`]): `VoxelTerrainComponent` and
 //!   `VoxelTerrainLayersComponent`, their scripting methods (blocks,
 //!   brushes, ground queries, sculpting) and block events.
+//! - Ground stamps ([`stamps`]): `VoxelStampComponent`, level ground that
+//!   follows its object.
 //! - Their runtime ([`runtime`]): one world per terrain, built off the game
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
@@ -57,6 +59,7 @@ pub mod runtime;
 pub mod sculpt;
 pub mod shapes;
 pub mod solids;
+pub mod stamps;
 pub mod sync;
 pub mod world;
 
@@ -71,8 +74,15 @@ pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
 pub use rule_graph::VoxelRuleGraphPath;
 pub use shapes::{VoxelBlockForm, VoxelBlockShape};
+pub use stamps::{VoxelStampComponent, VoxelStampPoint, VoxelStampShape};
 
 use helio_voxel_world::terrain::material;
+
+/// A number at random.
+fn draw() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(0) as u32
+}
 
 /// Everyone this program has written edits as ([`write_edits`]).
 static AUTHORS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
@@ -84,8 +94,7 @@ pub fn write_edits(
     journal: &mut data::VoxelEditJournal,
     edits: impl IntoIterator<Item = data::VoxelBrushEdit>,
 ) {
-    use std::hash::{BuildHasher, RandomState};
-    journal.write(edits, || RandomState::new().hash_one(0) as u32);
+    journal.write(edits, draw);
     let mut authors = AUTHORS.lock().unwrap_or_else(|p| p.into_inner());
     authors.extend(journal.writer());
 }

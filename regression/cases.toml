@@ -198,6 +198,111 @@ prefix = "graph gpu p50 "
 report_only = true
 
 [[case]]
+name = "voxel_far_kilometre"
+guards = """
+The smallest of three worlds seen from far away, with one limit for all of
+them: an asteroid a kilometre in radius from 400 m up, its round horizon in
+view, held from frame 3000 of the run (1600x900). `largest_cell_px` is the
+largest cell drawn past the finest level, in pixels: no world, small or
+large, may show a cell larger than a pixel. The lit image catches holes, a
+wrong horizon and shading that goes wrong where the ground curves within a
+chunk. `chunks.rs`'s `the_ground_is_as_fine_on_a_small_world_as_on_an_earth`
+holds the same three sizes to the CPU's cells."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "kilometre", HELIO_VOXEL_FLIGHT_ALTITUDE = "400", HELIO_VOXEL_FLIGHT_PITCH = "-50", HELIO_VOXEL_FLIGHT_HOLD = "altitude", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "3000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "600", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "chunks_altitude_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "chunks_altitude_*.png"
+
+[[case.metric]]
+type = "log"
+id = "largest_cell_px"
+prefix = " worst_px="
+max = { largest_cell_px = 1.0 }
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case]]
+name = "voxel_far_moon"
+guards = """
+The Moon from 100 km up, the horizon in view: `voxel_far_kilometre`'s limit
+at 1737 km. Its craters are all far levels of detail, lit by a sun without
+air."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "moon", HELIO_VOXEL_FLIGHT_ALTITUDE = "100000", HELIO_VOXEL_FLIGHT_PITCH = "-30", HELIO_VOXEL_FLIGHT_HOLD = "altitude", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "3000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "600", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "chunks_altitude_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "chunks_altitude_*.png"
+
+[[case.metric]]
+type = "log"
+id = "largest_cell_px"
+prefix = " worst_px="
+max = { largest_cell_px = 1.0 }
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case]]
+name = "voxel_far_earth"
+guards = """
+Earth from 400 km up, the horizon and its air in view, the clouds off so that
+the ground shows: `voxel_far_kilometre`'s limit at 6371 km. The meadow's
+blades, which keep `voxel_flight_earth` out of the gate, are not drawn from
+here."""
+exe = "voxel_flight"
+package = "helio-voxel-examples"
+args = ["{out}", "1600", "900"]
+timeout_s = 1500
+env = { HELIO_VOXEL_FLIGHT_PRESET = "earth", HELIO_VOXEL_FLIGHT_ALTITUDE = "400000", HELIO_VOXEL_FLIGHT_PITCH = "-30", HELIO_VOXEL_FLIGHT_NO_CLOUDS = "1", HELIO_VOXEL_FLIGHT_HOLD = "altitude", HELIO_VOXEL_CHUNKS_ENGINE = "1", HELIO_VOXEL_FLIGHT_HOLD_FROM = "3000", HELIO_VOXEL_FLIGHT_HOLD_FRAMES = "600", HELIO_VOXEL_FLIGHT_BURST = "16", RUST_LOG = "info" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "chunks_altitude_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "chunks_altitude_*.png"
+
+[[case.metric]]
+type = "log"
+id = "largest_cell_px"
+prefix = " worst_px="
+max = { largest_cell_px = 1.0 }
+
+[[case.metric]]
+type = "log"
+id = "frame_gpu_ms"
+prefix = "graph gpu p50 "
+report_only = true
+
+[[case]]
 name = "voxel_editor_planet"
 guards = """
 The editor's path: the headless harness renders a fresh copy of the

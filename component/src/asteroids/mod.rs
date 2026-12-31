@@ -12,9 +12,11 @@
 //! float unless it lets them fall.
 
 pub mod field;
+pub mod journal;
 pub mod layout;
 #[cfg(test)]
 mod tests;
+pub mod turning;
 
 use engine_class_derive::{engine_class, world_component};
 use glam::DVec3;
@@ -25,6 +27,7 @@ use pulsar_solids::Ray;
 use crate::component::VoxelSurface;
 use crate::materials::{VoxelMaterial, VoxelMaterialRef};
 use field::{Field, RockAt};
+use journal::RockEdits;
 use layout::{Layout, MAX_ROCKS, MAX_SHAPES};
 
 /// The form of an asteroid field.
@@ -190,7 +193,7 @@ pub struct AsteroidFieldComponent {
     #[property(category = "Editing")]
     pub editable: bool,
     /// What was dug and built, in order, saved with the level.
-    pub edits: Vec<RockEdit>,
+    pub edits: RockEdits,
 }
 
 impl Default for AsteroidFieldComponent {
@@ -219,7 +222,7 @@ impl Default for AsteroidFieldComponent {
             ore_share: 0.08,
             materials: Vec::new(),
             editable: true,
-            edits: Vec::new(),
+            edits: RockEdits::default(),
         }
     }
 }
@@ -308,12 +311,27 @@ fn edit(
     let mut edits = rocks.edits_at(centre, radius, material as u8);
     let met = edits.len() as i64;
     rocks.edit_pieces(&mut edits);
-    if !edits.is_empty()
-        && let Some(mut field) = world.get_mut::<AsteroidFieldComponent>(entity)
-    {
-        field.edits.extend(edits);
-    }
+    append_rock_edits(world, entity, edits)?;
     Ok(met)
+}
+
+/// Adds `edits` after all others of the field `entity`: the server's, or a lone
+/// game's.
+pub fn append_rock_edits(
+    world: &mut World,
+    entity: Entity,
+    edits: Vec<RockEdit>,
+) -> Result<(), String> {
+    crate::online::may_edit(world)?;
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let rocks = Field::on(world, entity);
+    let mut field = world
+        .get_mut::<AsteroidFieldComponent>(entity)
+        .ok_or("the entity has no asteroid field")?;
+    rocks.write(&mut field.edits, edits);
+    Ok(())
 }
 
 #[pulsar_scenedb::component_methods]
