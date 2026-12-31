@@ -18,6 +18,7 @@ gpu = [
     "dep:helio-pass-voxel-planet",
     "dep:helio-mats",
     "helio_component/gpu",
+    "helio_textures/gpu",
     "pulsar_scenedb/gpu",
     "pulsar_scene_model/gpu",
     "engine_backend/render",
@@ -38,6 +39,7 @@ pulsar_air = { workspace = true }
 pulsar_events = { workspace = true }
 pulsar_class = { workspace = true }
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 # Ready-made worlds are levels (`presets`); the feature's settings resolve
 # through the project's. The game's slim feature set (as pulsar_game):
 # linking the plugin must not pull the editor's features into a game build.
