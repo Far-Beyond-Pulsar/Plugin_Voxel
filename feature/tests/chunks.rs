@@ -4410,12 +4410,12 @@ fn biome_generation_cost() {
                     .as_vec3(),
                 [480, 270],
             );
-            let mut world = World::new(&gpu, &planet);
-            world.settle(&gpu, &planet, &view);
+            let mut world = World::new(gpu, &planet);
+            world.settle(gpu, &planet, &view);
             world.chunks.take_timings();
             for _ in 0..3 {
                 world.chunks.regenerate_all();
-                world.settle(&gpu, &planet, &view);
+                world.settle(gpu, &planet, &view);
             }
             let t = world.chunks.take_timings();
             let (tiles, chunks) = (
