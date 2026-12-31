@@ -909,6 +909,7 @@ mod tests {
                     k_hi: 100,
                     center: [ci, cj, 0, w],
                     ball: [0; 4],
+                    axes: [[0; 4]; 3],
                 }
             })
             .collect();

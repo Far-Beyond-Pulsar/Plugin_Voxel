@@ -7,6 +7,7 @@
 //! A plane uses the +Y face basis with axis-aligned cells and horizontal
 //! layers. Either way a straight ray crosses each boundary family in closed
 //! form, which lets the GPU traverse the exact canonical grid.
+use crate::exact;
 use crate::noise::{mul_shr, Q30};
 use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,8 @@ pub enum Shape {
     /// A square plane of a given edge length, centred on the origin.
     Plane,
     /// A plane without edges within reach: 2^27 reference cells (about
-    /// 13 400 km) across, centred on the origin.
+    /// 13 400 km) across, centred on the origin; narrower at voxels under
+    /// 12.5 mm ([`MAX_PLANE_CELLS`]).
     InfinitePlane,
 }
 
@@ -129,9 +131,26 @@ pub struct Grid {
 /// Reference grid resolution: the terrain domain is identical for every
 /// authored voxel size, so changing the grid never reshapes the planet.
 pub const REFERENCE_VOXEL: f64 = 0.1;
+/// Largest planet radius (m): beyond it the reference grid needs
+/// [`MAX_FACE_CELLS`] cells a face or more.
+pub const LARGEST_PLANET_RADIUS: f64 = 34_044_000.0;
 /// Noise-domain unit (m): an eighth of a reference cell, so sphere domain
 /// points round to well under a layer of height on steep terrain.
 pub const DOMAIN_UNIT: f64 = REFERENCE_VOXEL / 8.0;
+
+/// A planet's faces have fewer base cells a side than this: a half-cell
+/// coordinate ([`Grid::sample_half`]) and its neighbours past the face's
+/// edges stay within 31 bits. An Earth reaches it at voxels of 19 mm.
+pub const MAX_FACE_CELLS: i64 = 1 << 29;
+/// A plane has at most this many base cells a side: nothing lies past its
+/// edges, so its half-cell coordinates may take all 31 bits.
+pub const MAX_PLANE_CELLS: i64 = 1 << 30;
+/// The highest and, on a plane, lowest layer an edit reaches: quarter layers
+/// from here, with the chunks and halos past it, stay within 31 bits.
+pub const MAX_LAYER: i32 = (1 << 29) - (1 << 16);
+/// How far from the middle the volume points a ball is made of may lie, on
+/// any axis, in [`DOMAIN_UNIT`]s: a little less than 31 bits hold.
+pub(crate) const MAX_VOLUME_POINT: f64 = 0.99 * (1u32 << 31) as f64;
 
 fn face_cells(radius: f64, voxel_size: f64) -> (i64, u32) {
     edge_cells(radius * std::f64::consts::FRAC_PI_2, voxel_size)
@@ -154,9 +173,9 @@ impl Grid {
     /// A planet grid whose base cells are as close to `voxel_size` as the
     /// level hierarchy allows (within ~0.7 %). The planet radius is exact.
     pub fn new(radius: f64, voxel_size: f64) -> Result<Self, String> {
-        if !(radius.is_finite() && radius >= 1_000.0 && radius <= 50_000_000.0) {
+        if !(radius.is_finite() && (1_000.0..=LARGEST_PLANET_RADIUS).contains(&radius)) {
             return Err(format!(
-                "planet radius {radius} m is outside 1 km..50 000 km"
+                "planet radius {radius} m is outside 1 km..34 044 km"
             ));
         }
         if !(voxel_size.is_finite() && voxel_size >= 0.01 && voxel_size <= 64.0) {
@@ -168,12 +187,19 @@ impl Grid {
         }
         let (cells, levels) = face_cells(radius, voxel_size);
         let (reference, _) = face_cells(radius, REFERENCE_VOXEL);
-        if cells >= (1i64 << 29) || reference >= (1i64 << 29) {
-            return Err("voxel grid exceeds 2^29 cells per face".into());
+        if cells >= MAX_FACE_CELLS {
+            let edge = radius * std::f64::consts::FRAC_PI_2;
+            return Err(format!(
+                "voxel size {voxel_size} m is too small for a planet of radius {radius} m: \
+                 {cells} cells per face, 2^29 or more (voxels of about {:.3} m fit)",
+                (edge / MAX_FACE_CELLS as f64 * 1000.0).ceil() / 1000.0
+            ));
         }
         let ratio = reference as f64 / cells as f64;
         if ratio > 15.0 {
-            return Err("voxel size is too coarse for the reference terrain domain".into());
+            return Err(format!(
+                "voxel size {voxel_size} m is too coarse for a planet: about 1.5 m at most"
+            ));
         }
         Ok(Self {
             shape: Shape::Sphere,
@@ -185,7 +211,7 @@ impl Grid {
             layer_mm: layer_mm as u32,
             reference_cells: reference as i32,
             domain_scale: (ratio * 16_777_216.0).round() as u32,
-            level_offset: ratio.log2().round().max(0.0) as u32,
+            level_offset: exact::log2(ratio).round().max(0.0) as u32,
         })
     }
     /// A plane grid: `size` is the edge length for [`Shape::Plane`]
@@ -214,9 +240,19 @@ impl Grid {
             Shape::InfinitePlane => reference_edge,
         };
         let (mut cells, mut levels) = edge_cells(edge, voxel_size);
-        // Round the infinite plane down so its reference domain stays within 2^27 cells.
+        if shape == Shape::Plane && cells > MAX_PLANE_CELLS {
+            return Err(format!(
+                "voxel size {voxel_size} m is too small for a plane of {size} m: \
+                 {cells} cells a side, over 2^30"
+            ));
+        }
+        // Round the infinite plane down so its reference domain stays within
+        // 2^27 cells, and its own cells within the most a plane has (at
+        // voxels under 12.5 mm it is narrower).
         while shape == Shape::InfinitePlane
-            && (cells as f64 * voxel_size / REFERENCE_VOXEL) > INFINITE_PLANE_REFERENCE_CELLS as f64
+            && (cells > MAX_PLANE_CELLS
+                || (cells as f64 * voxel_size / REFERENCE_VOXEL)
+                    > INFINITE_PLANE_REFERENCE_CELLS as f64)
         {
             let unit = 1i64 << (levels - 1 + COLUMN_LEVEL_BITS);
             cells -= unit;
@@ -227,7 +263,9 @@ impl Grid {
         }
         let ratio = voxel_size / REFERENCE_VOXEL;
         if ratio > 15.0 {
-            return Err("voxel size is too coarse for the reference terrain domain".into());
+            return Err(format!(
+                "voxel size {voxel_size} m is too coarse for a planet: about 1.5 m at most"
+            ));
         }
         Ok(Self {
             shape,
@@ -239,7 +277,7 @@ impl Grid {
             layer_mm: layer_mm as u32,
             reference_cells: (cells as f64 * ratio).round() as i32,
             domain_scale: (ratio * 16_777_216.0).round() as u32,
-            level_offset: ratio.log2().round().max(0.0) as u32,
+            level_offset: exact::log2(ratio).round().max(0.0) as u32,
         })
     }
     /// This grid with samples placed for `surface`.
@@ -413,7 +451,7 @@ impl Grid {
     /// (the planet sphere only).
     pub fn direction(&self, face: u8, i: f64, j: f64) -> DVec3 {
         let [n, a, b] = face_axes(face);
-        (n + a * self.angle(i).tan() + b * self.angle(j).tan()).normalize()
+        (n + a * exact::tan(self.angle(i)) + b * exact::tan(self.angle(j))).normalize()
     }
     /// World position of continuous index coordinates (planet-centred on a
     /// sphere, origin-centred on a plane).
@@ -452,8 +490,8 @@ impl Grid {
         if pn <= 0.0 {
             return None;
         }
-        let alpha = p.dot(a).atan2(pn);
-        let beta = p.dot(b).atan2(pn);
+        let alpha = exact::atan2(p.dot(a), pn);
+        let beta = exact::atan2(p.dot(b), pn);
         let k = (p.length() - self.radius) / self.voxel_size();
         Some([self.index_of_angle(alpha), self.index_of_angle(beta), k])
     }
@@ -824,9 +862,20 @@ fn domain_point(
     offset: i32,
 ) -> IVec3 {
     let [n, a, b] = FACE_BASIS[face as usize].map(IVec3::from_array);
-    let half = offset as u32;
-    let u = mul_q24(((i as u32) << (level + 1)).wrapping_add(half), scale) as i32 - reference;
-    let v = mul_q24(((j as u32) << (level + 1)).wrapping_add(half), scale) as i32 - reference;
+    // By magnitude (`cube_scaled` in WGSL): columns before a face's first,
+    // which slopes and the terrain's regions read, lie as far past its edge
+    // as those after its last. Scaled as unsigned they wrapped to the far
+    // side of the planet wherever the scale is no whole number.
+    let scaled = |x: i32| {
+        let x = (x << (level + 1)).wrapping_add(offset);
+        let m = mul_q24(x.unsigned_abs(), scale) as i32;
+        if x < 0 {
+            -m
+        } else {
+            m
+        }
+    };
+    let (u, v) = (scaled(i) - reference, scaled(j) - reference);
     n * reference + a * u + b * v
 }
 
@@ -944,6 +993,66 @@ mod tests {
         Grid::new(6_371_000.0, 0.1).unwrap()
     }
 
+    /// A world of a size that cannot be made is refused with the reason, and
+    /// the last sizes that can be are made.
+    #[test]
+    fn sizes_that_cannot_be_made_are_refused() {
+        let refused = |grid: Result<Grid, String>, reason: &str| {
+            let error = grid.expect_err(reason);
+            assert!(error.contains(reason), "{error:?} is not about {reason:?}");
+        };
+        for radius in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -6_371_000.0,
+            0.0,
+            999.999,
+            LARGEST_PLANET_RADIUS + 1.0,
+            50_000_000.0,
+        ] {
+            refused(Grid::new(radius, 1.0), "planet radius");
+        }
+        for radius in [1_000.0, LARGEST_PLANET_RADIUS] {
+            assert_eq!(Grid::new(radius, 1.0).unwrap().radius(), radius);
+        }
+        // The largest planet takes the reference voxel too, and no voxel too
+        // coarse for the terrain's domain.
+        assert!(Grid::new(LARGEST_PLANET_RADIUS, REFERENCE_VOXEL).is_ok());
+        refused(Grid::new(1_000_000.0, 4.0), "too coarse");
+
+        let largest = INFINITE_PLANE_REFERENCE_CELLS as f64 * REFERENCE_VOXEL;
+        for size in [f64::NAN, f64::INFINITY, -100.0, 0.0, 31.9, largest + 1.0] {
+            refused(Grid::plane(Shape::Plane, size, 0.5), "plane size");
+        }
+        for size in [32.0, largest] {
+            let plane = Grid::plane(Shape::Plane, size, 0.5).unwrap();
+            assert!(plane.is_plane() && plane.cells() > 0);
+        }
+        // An endless plane has no size to check.
+        assert!(Grid::plane(Shape::InfinitePlane, f64::NAN, 0.5).is_ok());
+        refused(Grid::plane(Shape::Sphere, 1_000.0, 0.5), "sphere");
+
+        for voxel in [f64::NAN, -0.1, 0.0, 0.009, 64.1] {
+            refused(Grid::new(6_371_000.0, voxel), "voxel size");
+            refused(Grid::plane(Shape::Plane, 5_000.0, voxel), "voxel size");
+        }
+        refused(
+            Grid::new(6_371_000.0, 0.0105),
+            "whole number of millimetres",
+        );
+        refused(
+            Grid::plane(Shape::Plane, 5_000.0, 0.0105),
+            "whole number of millimetres",
+        );
+        for coarse in [
+            Grid::new(6_371_000.0, 2.0),
+            Grid::plane(Shape::Plane, 5_000.0, 2.0),
+        ] {
+            refused(coarse, "too coarse");
+        }
+    }
+
     /// The f64 volume map agrees with the integer volume points, moves
     /// and bends within its bounds: edit culling proves with them that a
     /// ball holds or misses every cell of a box.
@@ -1036,9 +1145,111 @@ mod tests {
         }
     }
 
+    /// The largest grids: an Earth at the smallest voxels it may have, just
+    /// under 2^29 cells a face, and planes of 2^30 cells a side.
+    fn largest() -> [Grid; 3] {
+        let grids = [
+            Grid::new(6_371_000.0, 0.019).unwrap(),
+            Grid::plane(Shape::InfinitePlane, 0.0, 0.01).unwrap(),
+            Grid::plane(Shape::Plane, 10_737_418.0, 0.01).unwrap(),
+        ];
+        assert!(i64::from(grids[0].cells()) * 100 > MAX_FACE_CELLS * 98);
+        for plane in &grids[1..] {
+            assert!(i64::from(plane.cells()) * 100 > MAX_PLANE_CELLS * 98);
+            assert!(i64::from(plane.cells()) <= MAX_PLANE_CELLS);
+        }
+        grids
+    }
+
+    /// Past the largest grids a world is refused and says what is wrong: an
+    /// Earth of 1 cm voxels among them (docs/volumes.md).
+    #[test]
+    fn grids_past_the_limits_are_refused() {
+        for voxel in [0.01, 0.018] {
+            let error = Grid::new(6_371_000.0, voxel).unwrap_err();
+            assert!(
+                error.contains("too small") && error.contains("0.019 m fit"),
+                "{error}"
+            );
+        }
+        let error = Grid::new(40_000_000.0, 1.0).unwrap_err();
+        assert!(error.contains("1 km..34 044 km"), "{error}");
+        let error = Grid::plane(Shape::Plane, 12_000_000.0, 0.01).unwrap_err();
+        assert!(error.contains("too small"), "{error}");
+    }
+
+    /// The largest grids keep every coordinate in its type: samples' half
+    /// cells at every level, and noise points that agree with an ordinary
+    /// grid's at the same places, at the corners, edges and middle of every
+    /// face.
+    #[test]
+    fn the_largest_grids_keep_their_coordinates() {
+        for grid in largest() {
+            let n = grid.cells();
+            for level in 0..grid.levels() {
+                let last = (n >> level) - 1;
+                let half = (i64::from(last) << (level + 1)) + i64::from(grid.sample_offset(level));
+                assert_eq!(i64::from(grid.sample_half(last, level)), half);
+                assert_eq!(grid.sample_q2(last, level), 2 * half);
+            }
+            let usual = if grid.is_plane() {
+                Grid::plane(Shape::InfinitePlane, 0.0, 0.1).unwrap()
+            } else {
+                earth()
+            };
+            for &face in grid.faces() {
+                for (i, j) in [
+                    (0, 0),
+                    (n - 1, 0),
+                    (0, n - 1),
+                    (n - 1, n - 1),
+                    (n / 2, n / 2),
+                    (n / 3, n - 1),
+                ] {
+                    for k in [-300_000, 0, 400_000] {
+                        let p = grid.cell_center(Cell::new(face, i, j, k));
+                        let c = usual.locate(p).0;
+                        let q = usual.volume_point(c.face, c.i, c.j, c.k, 0);
+                        let off = grid.volume_point(face, i, j, k, 0) - q;
+                        // Half an ordinary cell each way, what the maps
+                        // round by, and the scale's own rounding (Q24).
+                        let most = 24 + (f64::from(q.abs().max_element()) * 3e-7) as i32;
+                        assert!(
+                            off.abs().max_element() <= most,
+                            "{:?} face {face} {i} {j} {k}: {off}",
+                            grid.shape()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A planet as large as its noise domain holds (31 bits of 1.25 cm):
+    /// its points stay on its ground's sphere on every face.
+    #[test]
+    fn the_largest_planet_keeps_its_noise_domain() {
+        let radius = 26_800_000.0;
+        let grid = Grid::new(radius, 0.1).unwrap();
+        let n = grid.cells();
+        for face in 0..6u8 {
+            for (i, j) in [(n / 2, n / 2), (0, 0), (n - 1, n / 2), (n / 3, n / 5)] {
+                let cell = Cell::new(face, i, j, 0);
+                let p = grid.domain_point(face, i, j, 0).as_dvec3() * DOMAIN_UNIT;
+                let off = p.distance(grid.cell_center(cell)) / radius;
+                assert!(off < 0.005, "{cell:?}: {off} of the radius off");
+            }
+        }
+    }
+
     #[test]
     fn locate_round_trips_cell_centres_including_face_edges() {
-        let grid = earth();
+        for grid in [earth(), largest()[0]] {
+            round_trips(&grid);
+        }
+    }
+
+    fn round_trips(grid: &Grid) {
         let n = grid.cells();
         for face in 0..6u8 {
             for &(i, j) in &[
@@ -1059,7 +1270,12 @@ mod tests {
 
     #[test]
     fn neighbours_across_cube_edges_are_adjacent_and_reciprocal() {
-        let grid = earth();
+        for grid in [earth(), largest()[0]] {
+            neighbours_across_edges(&grid);
+        }
+    }
+
+    fn neighbours_across_edges(grid: &Grid) {
         let n = grid.cells();
         for face in 0..6u8 {
             for (axis, step, cell) in [
@@ -1126,6 +1342,42 @@ mod tests {
         assert!(gap > 5.4 && gap < 8.6, "{a} {b}");
     }
 
+    /// Columns past a face's four edges go on where the face ends, at every
+    /// voxel size and level: slopes and halos read a few there. (At sizes
+    /// whose cells are no whole number of 0.1 m cells, those before the
+    /// first column lay elsewhere on the planet.)
+    #[test]
+    fn columns_past_a_faces_edges_go_on() {
+        for voxel in [0.1, 0.15, 0.2, 0.25, 0.3, 0.5, 0.7, 1.0, 0.03] {
+            let grid = Grid::new(6_371_000.0, voxel).unwrap();
+            for level in [0, 4, 10] {
+                let n = grid.cells() >> level;
+                let size = grid.level_size(level) / DOMAIN_UNIT;
+                for past in 1..80 {
+                    for (i, j) in [
+                        (-past, n / 3),
+                        (n / 3, -past),
+                        (n - 1 + past, n / 3),
+                        (n / 3, n - 1 + past),
+                        (-past, -past),
+                    ] {
+                        let at = |i: i32, j: i32| grid.domain_point(4, i, j, level).as_dvec3();
+                        let (di, dj) = (
+                            i32::from(i < 0) - i32::from(i >= n),
+                            i32::from(j < 0) - i32::from(j >= n),
+                        );
+                        // From the column one nearer the face.
+                        let step = at(i, j).distance(at(i + di, j + dj));
+                        assert!(
+                            step < 1.5 * size + 2.0,
+                            "{voxel} m, level {level}, ({i}, {j}): {step} units on, cells of {size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Volumetric noise samples one seamless 3D domain: cells at equal
     /// height across a cube edge get nearly equal points, a layer step moves
     /// the point by about one reference voxel per 0.1 m, and points stay in
@@ -1171,6 +1423,7 @@ mod tests {
             (Shape::Plane, 900.0, 0.7),
             (Shape::InfinitePlane, 0.0, 0.1),
             (Shape::InfinitePlane, 0.0, 1.0),
+            (Shape::InfinitePlane, 0.0, 0.013),
         ] {
             let grid = Grid::plane(shape, size, voxel).unwrap();
             assert_eq!(grid.faces(), &[PLANE_FACE]);

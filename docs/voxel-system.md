@@ -74,11 +74,34 @@ show the same `.material` hold it once and an edited material shows at once (`gr
 
 **Slabs, stairs, panels and posts.** A block may fill only some of its cell's 2x2x2 half cells: one byte, a bit each
 (`helio_voxel_world::shape::BlockShape`). A shape takes a material number of its own, as in a palette of block states:
-`block_shapes` lists which number is what shape of what material, so cells, edits, saves and replication know nothing
-new. The Sculpt tool and `set_block_shape` add what they place, counting down from 127 while a level's own materials
+`block_shapes` lists which number is what shape of what material, so cells know nothing
+new. What the Sculpt tool and `set_block_shape` place is not added to it: the edit says what the block is, in its
+material (`shapes::BlockName`), so servers that place new shapes at once mean the same. Each world gives these names
+numbers, in the order in which its edits first use them, counting down from 127 while a level's own materials
 count up from 29 (four ways to face, upright and upside down: eight numbers for one material's stairs). Walks,
 colliders, navigation and the picture read the one table. Only blocks worlds have shapes. Past the finest level a shaped
 block is drawn whole, and so it is in an asteroid or a falling piece. Do not change an entry blocks were built with.
+An edit that comes in before others may change the numbers of shapes first used after it: a script that keeps a block
+should keep its form and material. An engine from before there were names refuses such edits (the terrain does not build
+and says so).
+
+## Radius and voxel size
+
+`world/src/grid.rs` accepts these and refuses the rest, saying why:
+
+| | Planet (`Sphere`) | `Plane` |
+|---|---|---|
+| Size | radius 1 km to 34 044 km | 64 voxels to 13 421 km across |
+| Voxel size | 0.01 m to about 1.5 m, in whole millimetres | 0.01 m to 64 m, in whole millimetres |
+| Finest voxel | radius x pi/2 / 2^29 (an Earth of 6371 km: 0.019 m) | size / 2^30 |
+
+The inspector offers 0.1 m to 1 m.
+
+A cell's **radial thickness** is the voxel size exactly, everywhere. Its **width along the ground** is not: a planet is
+an equal-angle cube sphere, so each face has the same number of cells along every row. A cell is within about 0.7 % of
+the voxel size wide at the middle of a face, and narrows towards the face's edges and corners, down to about 0.71 of it
+across the middle of an edge and 0.82 at a corner. Widths also grow with height, by (radius + height) / radius. A plane's
+cells are the same everywhere.
 
 ## Edits and how they are saved
 
@@ -132,6 +155,8 @@ The renderer and the cameras know no voxel: they meet it through that payload an
   a form; Shift swaps dig and build. Stamps fill the gaps between pointer samples (`stroke_fill`). A stroke is one undo
   step, closed 150 ms after its last stamp. While its stamps land within 40 m of the eye it stamps at once; farther, it asks the renderer
   what is drawn under the pointer, and without an answer walks the exact ground up to 500 m.
+  Before a click the brush is outlined under the pointer (`sculpt::hover`, `sculpt::preview`), from the same
+  renderer pick and `brush_commit` the stamp uses.
 - **Focus** (F) frames a terrain from over the ground below the camera.
 - **Picking** a terrain by its ground works from any distance: the ray is cast in f64.
 
@@ -207,7 +232,10 @@ it comes from.
 
 - `PULSAR_VOXEL_STATS=1` writes `VOXEL_STATS` lines to `engine.log` twice a second: altitude, eye, viewport and the chunk
   pass's line (`ChunkPass::stats_line`). `waiting` that stays above 0 with a still camera, or `coarse` near 1 while
-  moving, means generation does not keep up.
+  moving, means generation does not keep up. The fields that end in `_mib` are the memory in MiB, now and at the most since
+  the world was made: `gpu_mib` in all, then the chunk pools, the per-voxel materials, the footprints, the planet's maps and
+  regions, and the edits, on the graphics card and in main memory (`edit_cpu_mib`). Batch buffers and the screen's targets
+  are not counted.
 - The profiler shows the pass as `VoxelChunks: ...` scopes (on the GPU: generate, sun occlusion, trace, shade, denoise, foliage ground, publish).
 - The editor's own renderer without a window: `cargo run --release -p voxel_plugin --example voxel_editor_harness`
   (views, flights, strokes, per-pass GPU times; its module docs list the steps).

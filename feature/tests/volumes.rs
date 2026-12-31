@@ -8,6 +8,8 @@
 //! probes' rays cross from one into another as CPU rays over every volume
 //! do.
 mod common;
+#[path = "common/patience.rs"]
+mod patience;
 use common::{gpu, Gpu};
 use glam::{DQuat, DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{Capacity, ChunkWorld, ResidencyConfig, VolumeId};
@@ -19,6 +21,7 @@ use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, VolumeTransform, Volumes, VoxelVolume,
 };
+use patience::Patience;
 use std::sync::Arc;
 
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
@@ -226,6 +229,7 @@ impl Scene {
     /// Frames until residency settles; every pixel's hit then.
     fn settle(&mut self, gpu: &Gpu, camera: &Camera) -> Vec<Option<PickHit>> {
         let started = self.frame;
+        let mut patience = Patience::new();
         loop {
             let stats = self.frame(gpu, camera, None);
             if self.world.settled() {
@@ -238,10 +242,7 @@ impl Scene {
                     self.world.volume_stats()
                 );
             }
-            assert!(
-                self.frame - started < 4000,
-                "residency did not settle: {stats:?}"
-            );
+            patience.wait(&self.world, &stats);
         }
         eprintln!(
             "settled in {} frames: {} chunks drawn",
@@ -584,6 +585,131 @@ fn a_moving_spinning_volume_renders_where_it_is_each_frame() {
             "frame {frame}: {a:?}"
         );
     }
+}
+
+/// A swarm over a planet's ground, some of it dug and built on while all of it
+/// flies and turns and the planet turns under it: every volume shows its own
+/// edits at its place, none waits for the others' to end.
+#[test]
+fn many_moving_volumes_are_dug_at_once() {
+    let Some(gpu) = gpu() else { return };
+    let mut terrain = TerrainLayers::flat().heightfield();
+    terrain.layers[0].height_m = 2.0;
+    let planet = Arc::new(
+        Planet::new(PlanetRecipe {
+            radius_m: 3_000.0,
+            voxel_size_m: 0.5,
+            terrain: terrain.source(3),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let eye = planet.surface_point(DVec3::new(0.2, 1.0, 0.1).normalize(), 30.0);
+    let up = eye.normalize();
+    let side = up.any_orthonormal_vector();
+    let forward = (side - up * 0.3).normalize();
+    let right = forward.cross(up).normalize();
+    let mut volumes = vec![VoxelVolume::new(1, planet, VolumeTransform::IDENTITY)];
+    volumes.extend((0..16).map(|n| VoxelVolume::new(10 + n, Arc::new(block()), far_turned())));
+    let mut volumes = Volumes::new(volumes);
+    // Eight pairs one behind the other, each a little higher, over the ground.
+    let place = |n: u32, frame: u32| {
+        let s = f64::from(frame) * 0.04;
+        let (row, column) = (f64::from(n / 2), f64::from(n % 2) - 0.5);
+        let sway = 0.3 * (s + f64::from(n)).sin();
+        let at = eye + side * (11.0 + 14.0 * row) + right * (column * 19.0 + sway)
+            - up * (8.0 - 0.9 * row - sway);
+        let turn = DQuat::from_rotation_y(s * (1.0 + f64::from(n) * 0.1))
+            * DQuat::from_rotation_z(0.1 * sway);
+        VolumeTransform::new(at, DQuat::from_rotation_arc(DVec3::Y, up) * turn)
+    };
+    let spin = |frame: u32| DQuat::from_axis_angle(up, f64::from(frame) * 0.002);
+    let set = |volumes: &mut Volumes, frame: u32| {
+        volumes.volumes[0].transform = VolumeTransform::new(DVec3::ZERO, spin(frame));
+        for n in 0..16 {
+            volumes.volumes[1 + n as usize].transform = place(n, frame);
+        }
+    };
+    let camera = Camera {
+        eye,
+        forward: forward.as_vec3(),
+        up: up.as_vec3(),
+        size: [480, 270],
+    };
+    set(&mut volumes, 0);
+    let mut scene = Scene::new(gpu, &volumes);
+    scene.settle(gpu, &camera);
+    let brush = |center: DVec3, radius: f64, op| Brush {
+        center: center.to_array(),
+        radius,
+        shape: BrushShape::Cube,
+        op,
+        material: material::BRICK,
+        height: 0.0,
+    };
+    for frame in 1..=40 {
+        set(&mut volumes, frame);
+        // The ground and five blocks a frame, each in turn.
+        let hole = eye + side * (30.0 + f64::from(frame)) + right * f64::from(frame % 9);
+        let ground = &volumes.volumes[0];
+        let hole = ground.transform.to_local(hole);
+        let hole = ground.planet.surface_point(hole, 0.0);
+        let mut dig = |index: usize, brushes: &[Brush]| {
+            let volume = &mut volumes.volumes[index];
+            let planet = Arc::make_mut(&mut volume.planet);
+            brushes.iter().for_each(|b| {
+                planet.apply(*b).unwrap();
+            });
+            scene.world.sync_edits(scene.ids[index], planet).unwrap();
+        };
+        dig(0, &[brush(hole, 2.0, BrushOp::Remove)]);
+        for n in 0..5 {
+            let index = 1 + (frame * 5 + n) as usize % 16;
+            let x = f64::from(frame % 8) - 4.0;
+            let post = DVec3::new(x, 1.8, f64::from(n) * 1.5 - 3.0);
+            dig(
+                index,
+                &[
+                    brush(post, 0.3, BrushOp::Add),
+                    brush(post - DVec3::new(0.0, 0.8, 0.6), 0.25, BrushOp::Remove),
+                ],
+            );
+        }
+        scene.place(&volumes);
+        scene.frame(gpu, &camera, None);
+    }
+    let hits = scene.settle(gpu, &camera);
+    let a = compare(&hits, &volumes, &camera);
+    let pixels = |v: &VoxelVolume| hits.iter().flatten().filter(|h| h.volume == v.id).count();
+    let seen: Vec<usize> = volumes.volumes.iter().map(pixels).collect();
+    eprintln!("{seen:?} {a:?}");
+    assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    let near = a.by_volume.iter().filter(|&&n| n > 100).count();
+    assert!(a.compared > 5000 && near >= 3, "{a:?}");
+    // The CPU's casts clip a plane to its terrain's band, so they pass the
+    // foot of a block's sides.
+    assert!(a.mismatched * 20 <= a.compared, "{a:?}");
+    assert!(a.other_volume * 20 <= a.coarse, "{a:?}");
+    // What is drawn is what each holds now: solid cells, open before them.
+    let (mut cells, mut old) = (0, 0);
+    for hit in hits.iter().flatten().filter(|h| h.level == 0) {
+        let volume = volumes.volumes.iter().find(|v| v.id == hit.volume);
+        let planet = &volume.unwrap().planet;
+        let side = hit.entered.map_or([0; 3], |code| {
+            let mut side = [0; 3];
+            side[(code >> 1) as usize] = if code & 1 == 1 { -1 } else { 1 };
+            side
+        });
+        let c = hit.cell;
+        let before = Cell::new(c.face, c.i + side[0], c.j + side[1], c.k + side[2]);
+        let n = planet.grid().cells();
+        let outside = |v: i32| !(0..n).contains(&v);
+        let open = outside(before.i) || outside(before.j) || !planet.solid(before);
+        cells += 1;
+        old += usize::from(!planet.solid(c) || !open);
+    }
+    eprintln!("{old} of {cells} cells not as they are");
+    assert!(cells > 20_000 && old * 1000 <= cells, "{old} of {cells}");
 }
 
 /// Picks name the volume they hit, at the hit the draw shows.
@@ -1746,10 +1872,11 @@ fn a_volume_has_ground_once_it_shows() {
     let ground = scene.ids[0];
     let shown = |scene: &Scene| scene.world.read_hits().iter().flatten().count();
     let mut frames = 0;
+    let mut patience = Patience::new();
     while !scene.world.has_ground(ground) {
-        scene.frame(gpu, &camera, None);
+        let stats = scene.frame(gpu, &camera, None);
         frames += 1;
-        assert!(frames < 4000, "the volume never had ground");
+        patience.wait(&scene.world, &stats);
     }
     let at_first = shown(&scene);
     scene.settle(gpu, &camera);
@@ -1787,9 +1914,10 @@ fn a_small_planet_has_the_ground_in_view() {
             .map(|h| h.as_ref().map(|h| h.distance))
             .collect()
     };
+    let mut patience = Patience::new();
     while !scene.world.has_ground(scene.ids[0]) {
-        scene.frame(gpu, &camera, None);
-        assert!(scene.frame < 4000, "the volume never had ground");
+        let stats = scene.frame(gpu, &camera, None);
+        patience.wait(&scene.world, &stats);
     }
     let at_first = distances(&scene);
     scene.settle(gpu, &camera);

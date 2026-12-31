@@ -13,6 +13,8 @@ bytemuck = { workspace = true, features = ["min_const_generics"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rustc-hash = { workspace = true }
+# Sines and powers that are the same on every machine (`exact`).
+libm = "0.2.16"
 # Brush baking and coarse rebuilds across cores (`edit_store`).
 rayon = { workspace = true }
 # Query workers run on the host's task system.
