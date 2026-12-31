@@ -1,4 +1,4 @@
-//! The flight's worlds (`HELIO_VOXEL_FLIGHT_PRESET=earth|moon|desert`):
+//! The flight's worlds (`HELIO_VOXEL_FLIGHT_PRESET=earth|moon|desert|kilometre`):
 //! each one's planet (layer stack, radius, features), its look (materials
 //! past the built-in ones), sky, haze and ground cover, all through the
 //! engine's generic APIs: the stress test exercises what voxel_craft does,
@@ -13,9 +13,11 @@
 //!   thrown out), boulders, and boulder fields on fresh ejecta.
 //! * Desert: sparse shrubs, rocks and sandstone boulders on the dunes;
 //!   dusty air with a few high clouds and a warm haze.
+//! * Kilometre: an asteroid a kilometre in radius, no air, bare grassed
+//!   hills: the smallest of the worlds whose far views are compared.
 
 use helio_pass_voxel_planet::feature_recipe::FeatureRecipe;
-use helio_pass_voxel_planet::layers::TerrainLayers;
+use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
 use helio_pass_voxel_planet::meadow::Meadow;
 use helio_pass_voxel_planet::planet::EARTH_RADIUS;
 
@@ -27,6 +29,7 @@ pub enum Preset {
     Earth,
     Moon,
     Desert,
+    Kilometre,
 }
 
 impl Preset {
@@ -35,6 +38,7 @@ impl Preset {
         match std::env::var("HELIO_VOXEL_FLIGHT_PRESET").as_deref() {
             Ok("moon") => Preset::Moon,
             Ok("desert") => Preset::Desert,
+            Ok("kilometre") => Preset::Kilometre,
             Ok("earth") | Err(_) => Preset::Earth,
             Ok(other) => panic!("unknown preset {other}"),
         }
@@ -45,6 +49,17 @@ impl Preset {
             Preset::Earth => TerrainLayers::earth(),
             Preset::Moon => TerrainLayers::moon(),
             Preset::Desert => TerrainLayers::desert(),
+            Preset::Kilometre => {
+                let mut stack = TerrainLayers::flat().heightfield();
+                stack.layers = vec![Layer {
+                    height_m: 110.0,
+                    scale_km: 0.9,
+                    octaves: 5,
+                    persistence: 0.45,
+                    ..Layer::new(LayerKind::Hills)
+                }];
+                stack
+            }
         }
     }
 
@@ -52,6 +67,7 @@ impl Preset {
         match self {
             Preset::Moon => MOON_RADIUS,
             Preset::Earth | Preset::Desert => EARTH_RADIUS,
+            Preset::Kilometre => 1_000.0,
         }
     }
 
@@ -61,6 +77,7 @@ impl Preset {
             Preset::Earth => FeatureRecipe::earth(),
             Preset::Moon => FeatureRecipe::moon(),
             Preset::Desert => FeatureRecipe::desert(),
+            Preset::Kilometre => FeatureRecipe::default(),
         }
     }
 
@@ -96,7 +113,7 @@ impl Preset {
             ..layer
         };
         match self {
-            Preset::Moon => None,
+            Preset::Moon | Preset::Kilometre => None,
             // Earth's air with cumulus, under weather (seed 2) that leaves
             // the spawn broken cumulus rather than inside a deck.
             Preset::Earth => {
@@ -151,7 +168,7 @@ impl Preset {
             return None;
         }
         let haze = match self {
-            Preset::Moon => return None,
+            Preset::Moon | Preset::Kilometre => return None,
             Preset::Earth => GlobalFogRow {
                 mode: 1,
                 extinction: 0.0006,
@@ -177,7 +194,7 @@ impl Preset {
     /// themselves.
     pub fn ambient(self) -> ([f32; 3], f32) {
         match self {
-            Preset::Moon => ([0.0; 3], 0.0),
+            Preset::Moon | Preset::Kilometre => ([0.0; 3], 0.0),
             Preset::Earth | Preset::Desert => ([0.45, 0.58, 0.8], 0.35),
         }
     }
@@ -187,8 +204,17 @@ impl Preset {
     /// lights the shade, nothing dims the sun).
     pub fn exposure(self) -> f32 {
         match self {
-            Preset::Moon => 3.5,
+            Preset::Moon | Preset::Kilometre => 3.5,
             Preset::Earth | Preset::Desert => 2.0,
+        }
+    }
+
+    /// The spawn's ground is higher than this (m over the radius): land. The
+    /// small world has no sea, so any ground is.
+    pub fn land_over_m(self) -> f64 {
+        match self {
+            Preset::Earth | Preset::Moon | Preset::Desert => 20.0,
+            Preset::Kilometre => -1_000.0,
         }
     }
 
@@ -198,7 +224,7 @@ impl Preset {
     pub fn level_spawn_m(self) -> Option<f64> {
         match self {
             Preset::Moon => Some(1.5),
-            Preset::Earth | Preset::Desert => None,
+            Preset::Earth | Preset::Desert | Preset::Kilometre => None,
         }
     }
 
@@ -214,7 +240,7 @@ impl Preset {
                     .with_tall_stands()
                     .with_wind([1.0, 0.35], 4.5, 0.8),
             ),
-            Preset::Moon | Preset::Desert => None,
+            Preset::Moon | Preset::Desert | Preset::Kilometre => None,
         }
     }
 }

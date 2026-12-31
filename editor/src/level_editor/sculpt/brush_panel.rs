@@ -18,6 +18,7 @@ use ui::{
 };
 use voxel_component::VoxelBlockForm;
 use voxel_component::data::VoxelBrushShape;
+use voxel_component::sculpt::VoxelBrushAlign;
 
 impl VoxelSculptPanel {
     pub(super) fn render_brush(
@@ -132,6 +133,33 @@ impl VoxelSculptPanel {
                 button.ghost()
             });
         }
+        let mut aligns = h_flex().gap_1();
+        for (id, key, align) in [
+            (
+                "voxel_align_level",
+                "LevelEditor.VoxelPanel.AlignLevel",
+                VoxelBrushAlign::Level,
+            ),
+            (
+                "voxel_align_ground",
+                "LevelEditor.VoxelPanel.AlignGround",
+                VoxelBrushAlign::Ground,
+            ),
+            (
+                "voxel_align_axes",
+                "LevelEditor.VoxelPanel.AlignAxes",
+                VoxelBrushAlign::Axes,
+            ),
+        ] {
+            let button = self
+                .button(id, t!(key).to_string(), cx, move |v| v.align = align)
+                .disabled(brush.single_block);
+            aligns = aligns.child(if brush.align == align {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
         let mut forms = h_flex().flex_wrap().gap_1();
         for (id, key, form) in [
             ("voxel_form_cube", "WholeBlock", None),
@@ -222,6 +250,11 @@ impl VoxelSculptPanel {
                     .child(t!("LevelEditor.VoxelPanel.SingleBlockHint").to_string()),
             )
             .child(shapes)
+            .children(
+                (brush.shape == VoxelBrushShape::Cube
+                    && !matches!(brush.mode, Mode::Flatten | Mode::Smooth))
+                .then_some(aligns),
+            )
             .child(
                 div()
                     .text_xs()
@@ -328,14 +361,31 @@ impl VoxelSculptPanel {
         }
         let mut point = h_flex().w_full().gap_1();
         for input in &self.point {
-            point = point.child(div().flex_1().min_w_0().child(TextInput::new(input).small()));
+            point = point.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(TextInput::new(input).small()),
+            );
         }
         settings = settings
-            .child(div().text_xs().child(t!("LevelEditor.VoxelPanel.Strength").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Strength").to_string()),
+            )
             .child(strengths)
-            .child(div().text_xs().child(t!("LevelEditor.VoxelPanel.Falloff").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Falloff").to_string()),
+            )
             .child(falloffs)
-            .child(div().text_xs().child(t!("LevelEditor.VoxelPanel.Position").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Position").to_string()),
+            )
             .child(point)
             .child(
                 Button::new("voxel_apply_at")

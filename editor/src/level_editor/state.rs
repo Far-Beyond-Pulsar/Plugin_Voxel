@@ -2,7 +2,9 @@
 
 use engine_backend::scene::SceneWorldExt;
 use voxel_component::data::{VoxelBrushOp, VoxelBrushShape};
-use voxel_component::sculpt::{self, MIN_STRENGTH, VoxelBrushRequest, VoxelBrushTool};
+use voxel_component::sculpt::{
+    self, MIN_STRENGTH, VoxelBrushAlign, VoxelBrushRequest, VoxelBrushTool,
+};
 use voxel_component::world::material;
 use voxel_component::{VoxelBlockForm, VoxelMaterial};
 
@@ -30,6 +32,11 @@ pub struct VoxelSculptDomain {
     pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block per click.
     pub single_block: bool,
+    /// Whether Shift was held when the pointer last moved over the view: the
+    /// brush outline shows what a click would then do.
+    pub shift_held: bool,
+    /// How a cube brush is turned.
+    pub align: VoxelBrushAlign,
     /// How far one flatten or smooth stamp goes towards its level.
     pub strength: f32,
     /// The faded share of a flatten or smooth footprint's edge.
@@ -47,6 +54,8 @@ impl Default for VoxelSculptDomain {
             material: 15,
             form: None,
             single_block: false,
+            shift_held: false,
+            align: VoxelBrushAlign::Level,
             strength: 1.0,
             falloff: 0.0,
             favorite_materials: 0,
@@ -91,6 +100,7 @@ impl VoxelSculptDomain {
             material: self.material,
             form: self.form,
             single_block: self.single_block,
+            align: self.align,
             strength: self.strength,
             falloff: self.falloff,
             tool: match mode {
@@ -328,7 +338,10 @@ impl VoxelStroke {
     }
 
     /// The edits this machine made since the stroke began, by terrain.
-    fn own_edits(&self, world: &pulsar_scenedb::World) -> Vec<super::journal::VoxelEditJournalEntry> {
+    fn own_edits(
+        &self,
+        world: &pulsar_scenedb::World,
+    ) -> Vec<super::journal::VoxelEditJournalEntry> {
         let mut entries = Vec::new();
         for terrain_before in &self.before {
             let Some(terrain) =
@@ -558,7 +571,7 @@ mod tests {
                 &world,
                 world.entity_for(&id).unwrap(),
             )[0]
-                .0
+            .0
         };
         let entity = terrain_of(&state);
 
@@ -580,7 +593,11 @@ mod tests {
         assert!(VoxelStroke::cancel(&mut state));
         let world = state.scene.world();
         assert_eq!(
-            world.get::<VoxelTerrainComponent>(entity).unwrap().edits.len(),
+            world
+                .get::<VoxelTerrainComponent>(entity)
+                .unwrap()
+                .edits
+                .len(),
             0
         );
         drop(world);

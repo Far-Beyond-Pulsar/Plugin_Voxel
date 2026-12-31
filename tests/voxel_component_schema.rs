@@ -165,12 +165,29 @@ fn terrain_layers_component_is_the_generator_settings() {
             serde_json::from_value(serde_json::to_value(&stack).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&restored).unwrap(), json);
     }
-    // Empty settings are the Earth preset, like the generator's.
+    // Empty settings are the Earth preset, like the generator's, with its
+    // caves where a world that saved none has them.
     let empty: VoxelTerrainLayersComponent = serde_json::from_str("{}").unwrap();
+    let mut earth = VoxelTerrainLayersComponent::earth();
+    assert!(earth.stack.volumes.caves.regions_in_metres);
+    earth.stack.volumes.caves.regions_in_metres = false;
     assert_eq!(
         serde_json::to_value(empty).unwrap(),
-        serde_json::to_value(VoxelTerrainLayersComponent::earth()).unwrap()
+        serde_json::to_value(earth).unwrap()
     );
+    // A level saved before the caves' setting has the generator's old rule,
+    // and is saved again as it was.
+    let mut saved = serde_json::to_value(VoxelTerrainLayersComponent::moon()).unwrap();
+    let caves = saved["volumes"]["caves"].as_object_mut().unwrap();
+    caves
+        .remove("regions_in_metres")
+        .expect("a new world says so");
+    let old: VoxelTerrainLayersComponent = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!old.stack.volumes.caves.regions_in_metres);
+    let settings = serde_json::to_value(&old).unwrap();
+    assert_eq!(settings, saved);
+    let stack: TerrainLayers = serde_json::from_value(settings).unwrap();
+    assert!(!stack.volumes.caves.regions_in_metres);
     // One property: the whole stack, edited (and undone) as one value.
     let properties = VoxelTerrainLayersComponent::default().get_properties();
     assert_eq!(

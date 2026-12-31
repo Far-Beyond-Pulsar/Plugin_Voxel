@@ -10,6 +10,11 @@ pub enum VoxelBrushShape {
     Sphere,
     /// An axis-aligned cube in the world's own cell axes.
     Cube,
+    /// A cube turned so that its top faces `up`, a direction in the
+    /// terrain's axes as `helio_voxel_world::edits::encode_up` holds it.
+    Tilted {
+        up: [i16; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,7 +45,7 @@ pub struct VoxelBrushEdit {
     /// which each world has a number of its own; ignored by `Remove`.
     #[serde(default)]
     pub material: u32,
-    /// Cube only: half height along the vertical, metres; 0 is a cube of
+    /// Cubes, level or tilted: half height along the vertical, metres; 0 is a cube of
     /// `radius`. A flat-topped box (flatten, smooth).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub height: f64,
