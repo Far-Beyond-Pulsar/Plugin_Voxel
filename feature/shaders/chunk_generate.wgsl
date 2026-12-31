@@ -72,6 +72,8 @@ struct FaceBrush {
     k_hi: i32,
     center: vec4<i32>,
     ball: vec4<i32>,
+    // Tilted box: a row for each of its axes (`FaceBrush::axes`).
+    axes: array<vec4<i32>, 3>,
 }
 
 struct ChunkMeta {
@@ -475,6 +477,36 @@ fn bit_at(m: vec2<u32>, b: u32) -> bool {
 // 2^-22) and of the volume points' rounding; near tangency the root moves
 // by the square root of the discriminant's error. Cells within the margin
 // of either end are tested exactly (`brush_holds`).
+fn floor_div(a: i32, b: i32) -> i32 {
+    if a >= 0 { return a / b; }
+    return -((b - 1 - a) / b);
+}
+
+// `FaceBrush::tilted_column`: the heights (half cells) of a tilted box in
+// the column at `ch`, ends included, and whether it reaches it.
+fn tilted_column(b: FaceBrush, ch: vec2<i32>) -> vec3<i32> {
+    let none = vec3<i32>(0);
+    let d = ch - b.center.xy;
+    if any(abs(d) > vec2<i32>(b.center.w)) { return none; }
+    var lo = b.k_lo - b.center.z;
+    var hi = b.k_hi - b.center.z;
+    for (var n = 0u; n < 3u; n++) {
+        let a = b.axes[n];
+        var s = a.x * d.x + a.y * d.y;
+        var slope = a.z;
+        if slope == 0 {
+            if abs(s) > a.w { return none; }
+            continue;
+        }
+        // |s + slope dk| <= limit, with the slope made positive.
+        if slope < 0 { s = -s; slope = -slope; }
+        lo = max(lo, -floor_div(a.w + s, slope));
+        hi = min(hi, floor_div(a.w - s, slope));
+    }
+    if lo > hi { return none; }
+    return vec3<i32>(b.center.z + lo, b.center.z + hi, 1);
+}
+
 fn brush_cells(b: FaceBrush, p: vec3<i32>, ch: vec2<i32>, level: u32) -> vec4<i32> {
     let none = vec4<i32>(0, -1, 0, 0);
     if b.radius_half < (1u << level) { return none; }
@@ -485,6 +517,11 @@ fn brush_cells(b: FaceBrush, p: vec3<i32>, ch: vec2<i32>, level: u32) -> vec4<i3
         // centres `(k << shift) + half` from k_lo to k_hi).
         if any(vec2<u32>(abs(ch - b.center.xy)) > vec2<u32>(b.radius_half)) { return none; }
         return vec4<i32>(-((half - b.k_lo) >> shift), (b.k_hi - half) >> shift, 0, 1);
+    }
+    if ((b.flags >> 6u) & 3u) == 2u {
+        let span = tilted_column(b, ch);
+        if span.z == 0 { return none; }
+        return vec4<i32>(-((half - span.x) >> shift), (span.y - half) >> shift, 0, 1);
     }
     let h0 = (b.k_lo >> 1u) + (b.k_hi >> 1u);
     let q0 = volume_point_half(p, h0);
@@ -2289,30 +2326,27 @@ fn candidate_field(s: u32, p: vec3<i32>) -> bool {
 fn candidate_square(face: u32, s: u32, g: vec2<i32>) -> vec4<i32> {
     let f = i32(face);
     let sp = i32(spawn_word(s, 0u));
-    let reach = i32(spawn_word(s, 1u));
     let inset = i32(spawn_word(s, 17u));
     let seed = spawn_word(s, 5u);
     if (hash3(g.x, g.y, f, seed) >> 16u) >= spawn_word(s, 2u) { return vec4<i32>(0); }
-    // The anchor in the square's middle, its footprint on the face.
+    // The anchor in the square's middle, its stamp's footprint on the face.
     let slack = u32(sp - 2 * inset);
     let i = g.x * sp + inset + i32(hash3(g.x, g.y, f, seed ^ 0x9e3779b9u) % slack);
     let j = g.y * sp + inset + i32(hash3(g.x, g.y, f, seed ^ 0x85ebca6bu) % slack);
     let n = world.grid.z;
-    let edge = max(reach, SLOPE_REACH);
-    if i < edge || j < edge || i >= n - edge || j >= n - edge { return vec4<i32>(0); }
-    var d = 0;
-    if spawn_reads_around(s) {
-        let stamp = features[spawn_word(s, 12u) + hash3(g.x, g.y, f, seed ^ 0xc2b2ae35u) % spawn_word(s, 13u)];
-        d = max(i32(stamp_word(stamp, 3u)), SLOPE_REACH);
-    }
-    return vec4<i32>(i, j, d, 1);
+    let stamp = features[spawn_word(s, 12u) + hash3(g.x, g.y, f, seed ^ 0xc2b2ae35u) % spawn_word(s, 13u)];
+    let edge = i32(stamp_word(stamp, 3u));
+    let d = max(edge, SLOPE_REACH);
+    if i < edge || j < edge || i >= n - edge || j >= n - edge || n <= 2 * d { return vec4<i32>(0); }
+    return vec4<i32>(i, j, select(0, d, spawn_reads_around(s)), 1);
 }
 
 // The column a candidate's ground read `c` is (0 its anchor, 1-4 the
-// corners of the square around it).
+// corners of the square around it, moved in to lie on the face).
 fn candidate_read(a: vec4<i32>, c: u32) -> vec2<i32> {
     if c == 0u { return a.xy; }
-    return a.xy + vec2<i32>(select(-a.z, a.z, ((c - 1u) & 1u) != 0u), select(-a.z, a.z, c >= 3u));
+    let middle = clamp(a.xy, vec2<i32>(a.z), vec2<i32>(world.grid.z - 1 - a.z));
+    return middle + vec2<i32>(select(-a.z, a.z, ((c - 1u) & 1u) != 0u), select(-a.z, a.z, c >= 3u));
 }
 
 // The terrain's level-0 column `(i, j)` (height, surface word): read `r`

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::brush::VoxelBrushEdit;
+use crate::brush::{VoxelBrushEdit, VoxelBrushShape};
 use crate::edit_file::{self, Filed};
 
 mod entries;
@@ -134,7 +134,14 @@ pub(crate) fn edit_hash(seed: u64, edit: &VoxelBrushEdit) -> u64 {
         eat(c.to_bits());
     }
     eat(edit.radius.to_bits());
-    eat(edit.shape as u64);
+    eat(match edit.shape {
+        VoxelBrushShape::Sphere => 0,
+        VoxelBrushShape::Cube => 1,
+        VoxelBrushShape::Tilted { up } => {
+            // The turn is part of the shape.
+            2 | u64::from(up[0] as u16) << 8 | u64::from(up[1] as u16) << 24
+        }
+    });
     eat(edit.op as u64);
     eat(u64::from(edit.material));
     // Boxes only: cubes and balls keep the hashes they always had.
@@ -605,7 +612,7 @@ impl<'de> Deserialize<'de> for VoxelEditJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{VoxelBrushOp, VoxelBrushShape};
+    use crate::VoxelBrushOp;
 
     fn edit(x: f64) -> VoxelBrushEdit {
         VoxelBrushEdit {

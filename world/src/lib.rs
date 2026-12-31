@@ -36,6 +36,7 @@ pub mod dunes;
 pub mod edit_store;
 pub mod edit_yield;
 pub mod edits;
+mod exact;
 pub mod eye;
 pub mod fall;
 pub mod feature_recipe;
@@ -76,7 +77,12 @@ pub use volume::{VolumeTransform, Volumes, VoxelVolume};
 /// hot reloading (`HELIO_SHADER_FROM_DISK`).
 pub mod wgsl {
     /// This crate's directory (the mirrors' paths are relative to it).
-    pub const DIR: &str = env!("CARGO_MANIFEST_DIR");
+    /// Empty in a build that must name no folder of its machine
+    /// (`helio_core::source_dir!`, which this crate has no dependency for).
+    pub const DIR: &str = match option_env!("PULSAR_NO_SOURCE_PATHS") {
+        Some(_) => "",
+        None => env!("CARGO_MANIFEST_DIR"),
+    };
     /// Integer noise ([`crate::noise`]).
     pub const NOISE: &str = include_str!("../shaders/noise.wgsl");
     pub const NOISE_PATH: &str = "shaders/noise.wgsl";
