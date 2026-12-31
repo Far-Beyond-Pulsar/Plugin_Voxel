@@ -255,6 +255,11 @@ pub(crate) struct RegionPool {
 }
 
 impl RegionPool {
+    /// Device memory it takes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
     /// A pool of `capacity` regions of `program`'s (none without regions:
     /// a one-word buffer for the binding).
     pub(crate) fn new(device: &wgpu::Device, program: &TerrainProgram, capacity: usize) -> Self {

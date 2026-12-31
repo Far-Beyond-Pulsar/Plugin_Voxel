@@ -17,8 +17,10 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod found_empty;
+mod generation;
 mod idle;
 mod kernels;
+mod memory;
 mod region_keys;
 mod roots_over;
 mod shown;
@@ -30,6 +32,7 @@ mod volumes;
 mod world_tests;
 use brick_cache::{BrickCache, BRICK_BYTES};
 use helio_light_api::sun_pages;
+pub use memory::{MemoryStats, MemoryUse};
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
@@ -1787,9 +1790,7 @@ pub struct ChunkWorld {
     capacity: Capacity,
     /// The device has 64-bit integers (generation's wide products).
     wide64: bool,
-    /// Generation's layouts, shared by every volume's pipelines.
-    gen_layout: wgpu::BindGroupLayout,
-    gen_pipeline_layout: wgpu::PipelineLayout,
+    gen_layouts: generation::Layouts,
     layouts: volumes::DrawLayouts,
     /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
     /// from when a volume of that form comes. These and the ones below are
@@ -2043,6 +2044,8 @@ pub struct ChunkWorld {
     shown_unsent: Option<shown::Shares>,
     /// This frame's drawn nodes.
     drawn_set: drawn::DrawnSet,
+    /// What the pools take now, and the most they took.
+    memory: memory::MemoryStats,
     /// Nodes whose chunks changed since the drawn set last saw them.
     changed_nodes: FxHashSet<NodeKey>,
     /// The drawn set's version whose slots `drawn_slots` holds.
@@ -2396,9 +2399,10 @@ fn draw_source(form: Form, counting: bool) -> String {
     // The frame's prelude (its G-buffer tags), the noise library (materials'
     // patches), then the draw (from disk with `HELIO_SHADER_FROM_DISK`).
     let source = |rel: &str, embedded: &'static str| {
-        helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+        helio_core::shader::hot::source_text(helio_core::source_dir!(), rel, embedded)
     };
     helio_core::shader::resolve(&(format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + helio_portal_api::PORTAL_CHAIN_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+        .replace("PROBES_VALUE", &format!("{}u", drawn::PROBES))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
         .replace("ASK_SHARE_VALUE", &format!("{ASK_SHARE}u"))
         .replace("SUN_BANDS_VALUE", &format!("{SUN_BANDS}u"))
@@ -2552,57 +2556,7 @@ impl ChunkWorld {
     pub fn with_capacity(device: &wgpu::Device, queue: &wgpu::Queue, capacity: Capacity) -> Self {
         let wide64 = device.features().contains(wgpu::Features::SHADER_INT64);
         let c = wgpu::ShaderStages::COMPUTE;
-        let gen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("chunk generation"),
-            entries: &[
-                uniform(1, c),
-                uniform(16, c),
-                uniform(18, c),
-                storage(2, true, c),
-                storage(3, false, c),
-                storage(4, false, c),
-                storage(5, true, c),
-                storage(6, false, c),
-                storage(7, true, c),
-                storage(8, true, c),
-                storage(9, false, c),
-                storage(10, false, c),
-                storage(11, false, c),
-                storage(12, false, c),
-                storage(13, false, c),
-                storage(14, false, c),
-                storage(15, false, c),
-                storage(17, false, c),
-                storage(19, false, c),
-                storage(20, false, c),
-                storage(21, true, c),
-                storage(22, true, c),
-                storage(23, true, c),
-                storage(24, false, c),
-                storage(25, false, c),
-                storage(26, false, c),
-                storage(27, false, c),
-                storage(28, false, c),
-                storage(29, false, c),
-                storage(30, false, c),
-                storage(31, false, c),
-                storage(32, false, c),
-                storage(33, false, c),
-                storage(34, false, c),
-                storage(35, false, c),
-                storage(36, true, c),
-                storage(37, false, c),
-                storage(38, false, c),
-                storage(39, false, c),
-                storage(40, true, c),
-                storage(41, true, c),
-            ],
-        });
-        let gen_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&gen_layout)],
-            immediate_size: 0,
-        });
+        let gen_layouts = generation::Layouts::new(device);
         let table_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk table"),
             entries: &[storage(0, true, c), storage(1, false, c)],
@@ -2739,8 +2693,7 @@ impl ChunkWorld {
             queue: queue.clone(),
             capacity,
             wide64,
-            gen_layout,
-            gen_pipeline_layout,
+            gen_layouts,
             layouts,
             pipelines: [const { None }; Form::COUNT],
             cross: [const { None }; Form::COUNT],
@@ -2964,6 +2917,7 @@ impl ChunkWorld {
             shown,
             shown_unsent: None,
             drawn_set,
+            memory: Default::default(),
             changed_nodes: Default::default(),
             slots_version: None,
             volume_slot_ranges: Vec::new(),
@@ -3213,59 +3167,6 @@ impl ChunkWorld {
                 self.upload_chunk_table();
             }
         }
-    }
-
-    fn gen_group(&self, vol: &volumes::Volume) -> wgpu::BindGroup {
-        self.gpu_cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk generation"),
-                layout: &self.gen_layout,
-                entries: &[
-                    entry(1, &vol.world),
-                    entry(16, &vol.terrain),
-                    entry(18, &vol.volumes),
-                    entry(40, &vol.terrain_tables),
-                    entry(41, vol.regions.buffer()),
-                    entry(2, &self.tile_jobs),
-                    entry(3, &vol.tile_data),
-                    entry(25, &self.tile_node_data),
-                    entry(26, &vol.tile_cave_data),
-                    entry(34, &vol.tile_slope_data),
-                    entry(35, &self.slope_lattice),
-                    entry(36, &vol.feature_set),
-                    entry(37, &vol.tile_placements),
-                    entry(38, &self.job_features),
-                    entry(39, &vol.feature_blocks),
-                    entry(4, &self.tile_ranges),
-                    entry(5, &self.chunk_jobs),
-                    entry(6, &self.column_masks),
-                    entry(7, &vol.brushes),
-                    entry(8, &self.refs_buffer),
-                    entry(9, &self.chunk_meta),
-                    entry(10, &self.mids),
-                    entry(11, &self.mid_leaves),
-                    entry(12, &self.leaves),
-                    entry(13, &self.leaf_alloc),
-                    entry(14, &self.column_materials),
-                    entry(15, &self.leaf_materials),
-                    entry(27, &self.leaf_normals),
-                    entry(17, &self.mid_materials),
-                    entry(19, &self.job_results),
-                    entry(20, &self.free_pages),
-                    entry(21, &self.evictions_buffer),
-                    entry(24, &self.leaf_pages),
-                    entry(22, &self.baked_refs_buffer),
-                    entry(23, &vol.brick_cache.buffer),
-                    entry(28, &self.cell_materials),
-                    entry(29, &self.detail_pages),
-                    entry(30, &self.detail_cells),
-                    entry(31, &self.detail_alloc),
-                    entry(32, &self.detail_free),
-                    entry(33, &self.slot_details),
-                ],
-            },
-        )
     }
 
     /// A generated node's chunk is resident in `slot`.
@@ -4539,7 +4440,8 @@ impl ChunkWorld {
             vol.regions.flush(&self.queue);
             vol.regions.send_asks();
         }
-        let group = self.gen_group(&vol);
+        let [footprints, columns, build] =
+            generation::Stage::ALL.map(|stage| self.gen_group(&vol, stage));
         if !tile_jobs.is_empty() {
             self.uploads.write(
                 encoder,
@@ -4638,12 +4540,13 @@ impl ChunkWorld {
                 label: Some("chunk tile nodes"),
                 timestamp_writes: stamp(Some(0), 8),
             });
-            pass.set_bind_group(0, &group, &[]);
             if !evicted.is_empty() {
+                pass.set_bind_group(0, &build, &[]);
                 pass.set_pipeline(&gen.evict);
                 pass.dispatch_workgroups((evicted.len() / EVICT_GROUP) as u32, 1, 1);
             }
             if computed_count > 0 {
+                pass.set_bind_group(0, &footprints, &[]);
                 pass.set_pipeline(&gen.tile_nodes);
                 pass.dispatch_workgroups(computed_count as u32, 1, 1);
                 pass.set_pipeline(&gen.tile_slope_nodes);
@@ -4655,7 +4558,7 @@ impl ChunkWorld {
                 label: Some("chunk tile columns"),
                 timestamp_writes: stamp(None, 9),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_columns);
                 pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
@@ -4678,7 +4581,7 @@ impl ChunkWorld {
                 label: Some("chunk tile volumes"),
                 timestamp_writes: stamp(None, 1),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if computed_count > 0 {
                 // The footprints' cave primitives, then each column's
                 // volume extent (`docs/volumes.md`).
@@ -4697,7 +4600,7 @@ impl ChunkWorld {
                 label: Some("chunk tile features"),
                 timestamp_writes: stamp(None, 10),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if block_jobs > 0 {
                 pass.set_pipeline(&gen.feature_block_quads);
                 pass.dispatch_workgroups(block_jobs, 1, 1);
@@ -4726,7 +4629,7 @@ impl ChunkWorld {
                 label: Some("chunk columns"),
                 timestamp_writes: stamp(None, 5),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &columns, &[]);
             if !chunk_jobs.is_empty() {
                 pass.set_pipeline(&gen.chunk_columns);
                 pass.dispatch_workgroups(brick_columns, chunk_jobs.len() as u32, 1);
@@ -4737,17 +4640,18 @@ impl ChunkWorld {
                 label: Some("chunk build"),
                 timestamp_writes: stamp(None, 6),
             });
-            pass.set_bind_group(0, &group, &[]);
             // Detail jobs' leaf cells first (`chunk_cells_main`).
             if let Some(cells) = gen
                 .chunk_cells
                 .as_ref()
                 .filter(|_| chunk_jobs.iter().any(|j| j.detail != u32::MAX))
             {
+                pass.set_bind_group(0, &columns, &[]);
                 pass.set_pipeline(cells);
                 pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
             }
             if !chunk_jobs.is_empty() {
+                pass.set_bind_group(0, &build, &[]);
                 pass.set_pipeline(&gen.chunk_build);
                 pass.dispatch_workgroups(chunk_jobs.len() as u32, 1, 1);
             }
@@ -5024,6 +4928,7 @@ impl ChunkWorld {
         stats.chunk_slots = self.slot_capacity;
         stats.leaf_pages = (pages.saturating_sub(self.free_pages_seen), pages);
         stats.resident_chunks = self.nodes.len();
+        self.memory.saw(self.measure_memory());
         self.flush_records(encoder);
         self.uploads.flush();
         stats
@@ -5143,7 +5048,8 @@ impl ChunkWorld {
                         buffer: &slot.buffer,
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 256 * n as u64 + at,
-                            bytes_per_row: None,
+                            // Metal copies nothing without one.
+                            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
                             rows_per_image: None,
                         },
                     },
@@ -5427,12 +5333,17 @@ impl ChunkWorld {
             .flatten()
             .map(|v| {
                 format!(
-                    "volume {}: current {} requests {} urgent {} stale {}",
+                    "volume {}: current {} requests {} (asked {} waiting {} held back {} events {}) urgent {} stale {} blown {}",
                     v.tag,
                     v.planned_for.is_some_and(|p| p.edits == v.edits.version),
                     v.last_requests,
+                    v.plan.requests.len(),
+                    v.plan.waiting,
+                    v.plan.held_back,
+                    v.events.len(),
                     v.urgent.len(),
                     v.stale.len(),
+                    !v.blown.is_empty(),
                 )
             })
             .collect();
@@ -5448,7 +5359,11 @@ impl ChunkWorld {
             },
         );
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            "drawable {}; steady {} scale {:?} planned {}; {}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            self.drawable,
+            self.steady,
+            self.plan_made.2,
+            self.planned == Some(self.worker.events_sent()),
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
@@ -5539,39 +5454,8 @@ impl ChunkWorld {
         };
         let [w, h] = targets.size;
         let rows = |bytes: u32| (w * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let read = |texture: &wgpu::Texture, bytes: u32| -> Vec<u8> {
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: u64::from(rows(bytes) * h),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(rows(bytes)),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.queue.submit([encoder.finish()]);
-            staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            let out = staging.slice(..).get_mapped_range().unwrap().to_vec();
-            out
-        };
-        let (visibility, distance) = (read(&targets.visibility, 8), read(&targets.distance, 4));
+        let visibility = self.read_target(&targets.visibility, 8);
+        let distance = self.read_target(&targets.distance, 4);
         let volume_tags = self.volume_tags();
         let word =
             |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
@@ -5585,6 +5469,58 @@ impl ChunkWorld {
                     [word(&visibility, v), word(&visibility, v + 4)],
                     f32::from_bits(word(&distance, (y * rows(4) + x * 4) as usize)),
                 )
+            })
+            .collect()
+    }
+
+    /// A target's texels of `bytes` each, its rows padded as copies are.
+    fn read_target(&self, texture: &wgpu::Texture, bytes: u32) -> Vec<u8> {
+        let row = (texture.width() * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * texture.height()),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let out = staging.slice(..).get_mapped_range().unwrap().to_vec();
+        out
+    }
+
+    /// The pixels whose rays the last [`Self::draw`] left unfinished (out of
+    /// `walk`'s boxes, neither at a hit nor at the sky): they show the sky,
+    /// whatever lies past where they stopped (m). Waits for the GPU: tests
+    /// and diagnostics.
+    pub fn unfinished_rays(&self) -> Vec<([u32; 2], f32)> {
+        let Some(targets) = &self.targets else {
+            return Vec::new();
+        };
+        let [w, h] = targets.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let exits = self.read_target(&targets.exits, 4);
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| [x, y]))
+            .filter_map(|[x, y]| {
+                let at = (y * row + x * 4) as usize;
+                let exit = f32::from_le_bytes(exits[at..at + 4].try_into().unwrap());
+                (exit >= 0.0).then_some(([x, y], exit))
             })
             .collect()
     }
