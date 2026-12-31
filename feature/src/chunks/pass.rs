@@ -573,6 +573,15 @@ impl ChunkPass {
         }
     }
 
+    /// No volumes: the chunks and their storage go, and rays find none.
+    fn let_go(&mut self) {
+        self.shown = None;
+        self.world = None;
+        self.held.clear();
+        self.rays.publish(None);
+        self.rays.set_volumes(false);
+    }
+
     fn prepare_frame(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         // The last frame was submitted: its results can be mapped.
         if let Some(world) = &mut self.world {
@@ -590,11 +599,7 @@ impl ChunkPass {
         self.planet_ground
             .set_absent(frame.as_ref().is_none_or(|frame| frame.volumes.is_empty()));
         let Some(frame) = frame else {
-            self.shown = None;
-            self.world = None;
-            self.held.clear();
-            self.rays.publish(None);
-            self.rays.set_volumes(false);
+            self.let_go();
             return Ok(());
         };
         self.rays.set_volumes(!frame.volumes.is_empty());
@@ -872,6 +877,20 @@ impl RenderPass for ChunkNode {
     }
     fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
         self.pass.lock().set_frame_inputs(inputs);
+    }
+    /// Without volumes: what it held goes, and foliage is told that no voxel
+    /// ground comes, as a frame of it would.
+    fn draws_nothing(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        let none = scene
+            .scene_buffers()
+            .and_then(|buffers| buffers.payload(&VOXEL_FRAME))
+            .is_none_or(|frame| frame.volumes.is_empty());
+        if none {
+            let mut pass = self.pass.lock();
+            pass.planet_ground.set_absent(true);
+            pass.let_go();
+        }
+        none
     }
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
