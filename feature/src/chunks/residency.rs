@@ -64,6 +64,9 @@ const VIEW_GUARD: f64 = 0.35;
 /// Levels under a measured footprint whose ranges may be estimated: a
 /// margin of two of its cells is eight cells three levels down.
 const GUESS_LEVELS: u8 = 3;
+/// How much of the ground in view may still be to come when a volume is said to
+/// have its ground: slivers at the horizon.
+const BARE: f64 = 0.01;
 
 /// Frames a node must be out of the cut before it is evicted: longer than a
 /// plan's lag (one still fading out is kept past it: `ChunkWorld::update`).
@@ -269,6 +272,9 @@ pub struct Plan {
     pub held_back: bool,
     /// Footprints the plan visited.
     pub visits: usize,
+    /// The ground in view is there, if only at its coarsest: what is still to
+    /// come covers no more than [`BARE`] of it.
+    pub has_ground: bool,
     /// Drawn footprints in view whose cells project larger than wanted, as
     /// a share of them (the refinement still to come).
     pub coarse_share: f64,
@@ -360,6 +366,10 @@ struct Visit<'a> {
     shown: usize,
     coarse: usize,
     worst: Option<(f64, Footprint)>,
+    /// The shares of the view that the ground in the cut covers, and those of
+    /// it still to come.
+    ground: f64,
+    bare: f64,
 }
 
 /// A footprint as the plan's eyes see it.
@@ -750,6 +760,27 @@ impl Planner {
         })
     }
 
+    /// The share of the view that the ground of branch `i` covers, 0 out of
+    /// view: `seen` says it once its heights are measured. Before that they are
+    /// a wide guess, by which the eye is inside every tile of a small planet,
+    /// so the ground is taken to lie at the grid's own surface.
+    fn covers(&self, i: u32, seen: Option<Seen>, v: &Visit) -> f64 {
+        let b = &self.branches[i as usize];
+        if b.exact || v.grid.is_plane() {
+            return seen.filter(|s| s.in_view).map_or(0.0, |s| s.covers);
+        }
+        let layers = (0, 1);
+        let near = tile_distance(v.grid, b.fp, layers, &v.eyes[0]).max(1e-3);
+        let size = v.grid.level_size(b.fp.level) * f64::from(CHUNK);
+        let (eye, ground) = (v.eyes[0].position.length(), v.grid.radius());
+        let horizon = (eye * eye - ground * ground).max(0.0).sqrt() + size;
+        if (eye > ground && near > horizon) || !v.sees(b.fp, layers) {
+            return 0.0;
+        }
+        let height = (eye - ground).max(0.0);
+        ((size / near).powi(2) * (height / near).clamp(0.02, 1.0) / v.solid).min(1.0)
+    }
+
     /// How far an eye at `eye` moving at `velocity` goes in
     /// `prefetch_seconds`: down to half way to the ground at most. One that
     /// falls to the ground slows down over it, and from under it nothing has
@@ -829,13 +860,21 @@ impl Planner {
             shown: 0,
             coarse: 0,
             worst: None,
+            ground: 0.0,
+            bare: 0.0,
         };
+        let mut whole = true;
         for root in self.roots.clone() {
             self.classify(root);
             v.scale.base += self.branches[root as usize].chunks();
-            self.visit(root, &mut v);
+            whole &= !self.visit(root, &mut v);
         }
         let mut plan = Plan {
+            has_ground: match v.ground > 0.0 {
+                true => v.bare <= BARE * v.ground,
+                // (Nothing of it in view: once it is there everywhere.)
+                false => whole,
+            },
             waiting: v.wanted.len(),
             held_back: v.held_back,
             visits: v.visits,
@@ -905,6 +944,7 @@ impl Planner {
         let stays = open && !whole;
         let b = &mut self.branches[i as usize];
         b.open = if held_back { open } else { ready || stays };
+        let mut covers = 0.0;
         let waits = if b.open {
             // What its nodes were before an edit split them, their children
             // are until their chunks come.
@@ -950,10 +990,16 @@ impl Planner {
                     }
                 }
             }
-            !self.branches[i as usize]
+            let missing = !self.branches[i as usize]
                 .layers
                 .iter()
-                .all(|l| l.kind != Kind::Mixed || l.chunk != Chunk::None)
+                .all(|l| l.kind != Kind::Mixed || l.chunk != Chunk::None);
+            covers = self.covers(i, seen, v);
+            v.ground += covers;
+            if missing {
+                v.bare += covers;
+            }
+            missing
         };
         // Its own chunks: drawn, or kept for when it coarsens.
         let b = &mut self.branches[i as usize];
@@ -961,9 +1007,15 @@ impl Planner {
             let key = b.fp.node(l.cz);
             let missing = l.kind == Kind::Mixed && l.chunk == Chunk::None;
             if missing && (!b.open || stays) {
+                // Ground in view comes first, the nearest before the rest, also
+                // where it is wanted finer: until then there is a hole.
                 let want = Want {
-                    turn: if refine { Turn::Rest } else { Turn::Needed },
-                    gain: 0.0,
+                    turn: if refine && covers == 0.0 {
+                        Turn::Rest
+                    } else {
+                        Turn::Needed
+                    },
+                    gain: covers,
                     error: 0.0,
                 };
                 v.wanted.push((want, key));
@@ -1830,9 +1882,16 @@ mod tests {
 
     impl Sim {
         fn new() -> Self {
-            let grid = Grid::new(6_371_000.0, 0.1).unwrap();
+            Self::of(6_371_000.0, 2000)
+        }
+
+        /// A planet of `radius` metres, its ground said to be within `range`
+        /// layers of its datum.
+        fn of(radius: f64, range: i32) -> Self {
+            let grid = Grid::new(radius, 0.1).unwrap();
             let config = super::super::ResidencyConfig::default().plan;
-            let planner = Planner::new(0, &grid, (-2000, 2000), config, Arc::new(no_edits(&grid)));
+            let edits = Arc::new(no_edits(&grid));
+            let planner = Planner::new(0, &grid, (-range, range), config, edits);
             Self {
                 grid,
                 planning: FxHashMap::from_iter([(
@@ -2542,6 +2601,40 @@ mod tests {
             assert!(with.levels < without.levels * 0.5, "{flight:?}");
             assert!(with.last < without.last * 0.5, "{flight:?}");
         }
+    }
+
+    /// A small planet comes with the ground in view first and has its ground
+    /// then, not with its far side: its heights are a guess that puts the eye
+    /// inside every tile.
+    #[test]
+    fn a_small_planet_comes_near_side_first() {
+        let mut sim = Sim::of(1000.0, 11_200);
+        let eye = sim.at(0.0, 0.0, 200.0);
+        let view = View {
+            forward: -eye.normalize(),
+            cos_half: 0.6f64.cos(),
+        };
+        sim.pace = 100;
+        let under = sim.grid.locate(eye).0;
+        let first = sim.step(eye, DVec3::ZERO, Some(view)).requests[0].footprint();
+        let off = |cell: i32, tile: i32| ((cell >> first.level) / CHUNK - tile).abs();
+        assert_eq!(first.face, under.face);
+        assert!(
+            off(under.i, first.cx) <= 1 && off(under.j, first.cy) <= 1,
+            "{first:?} is not next to the ground under the eye"
+        );
+        while !sim.step(eye, DVec3::ZERO, Some(view)).has_ground {
+            assert!(sim.frame < 1000, "it never had ground");
+        }
+        let far = sim.resident.iter().filter(|k| {
+            let half = f64::from(CHUNK) * 0.5;
+            let at = |c: i32| (f64::from(c * CHUNK) + half) * f64::from(1u32 << k.level);
+            sim.grid
+                .position(k.face, [at(k.cx), at(k.cy), 0.0])
+                .dot(eye)
+                < 0.0
+        });
+        assert_eq!(far.count(), 0, "chunks of its far side");
     }
 
     /// So it does in a fall whose counts come back when the eye is half as
