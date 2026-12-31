@@ -1015,6 +1015,13 @@ pub struct VoxelCaves {
         label = "Spacing (m)"
     )]
     pub spacing_m: f64,
+    /// Keep the caves' spacing in metres at any voxel size. Off in a world
+    /// saved before this setting, whose caves stay where they were. Turning
+    /// it on or off moves the caves of a world of large voxels (over 0.28 m
+    /// at a spacing of 200 m).
+    #[property(category = "Caves", label = "Spacing at any voxel size")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regions_in_metres: bool,
     /// Share of regions with a network.
     #[property(
         min = 0.0,
@@ -1201,6 +1208,7 @@ impl VoxelCaves {
         Self {
             enabled: c.enabled,
             spacing_m: c.spacing_m,
+            regions_in_metres: c.regions_in_metres,
             share: c.share,
             depth_min_m: c.depth_min_m,
             depth_max_m: c.depth_max_m,
@@ -1436,9 +1444,20 @@ impl VoxelCliffs {
 #[serde(default)]
 pub struct VoxelVolumes {
     #[property]
+    #[serde(default = "caves_before_metres")]
     pub caves: VoxelCaves,
     #[property]
     pub cliffs: VoxelCliffs,
+}
+
+/// A level saved without caves, or without any volumes, has the default ones
+/// where they were then (`volumes::Caves::before_metres`).
+fn caves_before_metres() -> VoxelCaves {
+    VoxelCaves::from_volumes(&volumes::Caves::before_metres())
+}
+
+fn volumes_before_metres() -> VoxelVolumes {
+    VoxelVolumes::from_volumes(&volumes::Volumes::before_metres())
 }
 
 impl Default for VoxelVolumes {
@@ -1468,6 +1487,7 @@ pub struct VoxelTerrainStack {
     pub layers: Vec<VoxelTerrainLayer>,
     /// Caves and cliff shapes (docs/volumes.md).
     #[property]
+    #[serde(default = "volumes_before_metres")]
     pub volumes: VoxelVolumes,
     #[property(label = "Material style")]
     pub materials: VoxelMaterialStyle,

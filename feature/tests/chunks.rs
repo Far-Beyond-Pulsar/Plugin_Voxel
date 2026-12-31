@@ -1052,6 +1052,22 @@ fn lava_tube_view_matches_canonical_cpu_ray_casts() {
     cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
+/// The same in voxels of 1 m, whose cave regions are 2^8 cells (the least):
+/// their networks, read on finer reference ground than 2^10 cells had.
+#[test]
+fn a_cave_of_metre_voxels_matches_canonical_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        voxel_size_m: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let caves = TerrainLayers::earth().volumes.caves;
+    assert_eq!(caves.region_shift(1.0), 8);
+    let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
+    cave_matches(gpu, &planet, eye, forward, TEST_CAPACITY);
+}
+
 /// An eye over a cliff shape, looking up the slope: a column whose cells
 /// the cliff layer moved off the heightfield by two cells or more.
 fn find_overhang(planet: &Planet) -> Option<(DVec3, Vec3)> {
