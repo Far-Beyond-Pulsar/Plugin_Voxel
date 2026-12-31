@@ -32,6 +32,9 @@ pub struct VoxelSculptDomain {
     pub form: Option<VoxelBlockForm>,
     /// Edit exactly one block per click.
     pub single_block: bool,
+    /// Whether Shift was held when the pointer last moved over the view: the
+    /// brush outline shows what a click would then do.
+    pub shift_held: bool,
     /// How a cube brush is turned.
     pub align: VoxelBrushAlign,
     /// How far one flatten or smooth stamp goes towards its level.
@@ -51,6 +54,7 @@ impl Default for VoxelSculptDomain {
             material: 15,
             form: None,
             single_block: false,
+            shift_held: false,
             align: VoxelBrushAlign::Level,
             strength: 1.0,
             falloff: 0.0,
