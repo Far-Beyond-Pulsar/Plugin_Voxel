@@ -257,6 +257,8 @@ pub(super) struct DrawLayouts {
     pub trace: wgpu::BindGroupLayout,
     pub seed: wgpu::BindGroupLayout,
     pub resolve: wgpu::BindGroupLayout,
+    /// [`Self::resolve`] with a portal chain's rows and aperture mask.
+    pub resolve_portal: wgpu::BindGroupLayout,
     /// The cull writes the draw list the draw layout reads: its own layouts.
     pub cull: [wgpu::BindGroupLayout; 2],
     pub sky_sample: wgpu::BindGroupLayout,
@@ -455,6 +457,20 @@ impl DrawLayouts {
                 sampler_entry(26, f),
             ],
         });
+        let resolve_portal = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("chunk portal resolve"),
+            entries: &[
+                texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }, f),
+                texture_entry(7, wgpu::TextureSampleType::Uint, f),
+                texture_entry(14, wgpu::TextureSampleType::Float { filterable: false }, f),
+                texture_entry(28, wgpu::TextureSampleType::Float { filterable: false }, f),
+                texture_entry(25, wgpu::TextureSampleType::Float { filterable: true }, f),
+                sampler_entry(26, f),
+                storage(50, true, f),
+                storage(51, true, f),
+                texture_entry(52, wgpu::TextureSampleType::Uint, f),
+            ],
+        });
         let hits = [
             texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }, c),
             texture_entry(7, wgpu::TextureSampleType::Uint, c),
@@ -552,6 +568,7 @@ impl DrawLayouts {
             trace,
             seed,
             resolve,
+            resolve_portal,
             cull,
         }
     }
@@ -666,6 +683,9 @@ pub(super) struct DrawPipelines {
     /// ([`CrossPipelines`]).
     pub module: wgpu::ShaderModule,
     pub publish: wgpu::RenderPipeline,
+    /// [`Self::publish`] of a portal chain's view (`publish_portal`).
+    pub publish_portal: wgpu::RenderPipeline,
+    pub publish_portal_scene: Option<wgpu::RenderPipeline>,
     /// Opens rects of an orthographic view's exits (`trace_view`'s `open`).
     pub exits_open: wgpu::RenderPipeline,
     /// The publish with the host's scene materials (devices with texture
@@ -815,6 +835,34 @@ impl DrawPipelines {
                 },
             )
         });
+        let publish_portal = kernels.add(|| {
+            helio_core::shader::create_render_pipeline(
+                device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some("chunk portal gbuffer"),
+                    layout: Some(&layout(&layouts.resolve_portal)),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("portal_vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    // Nearer than what the frame has there: other chains, and the
+                    // meshes' occurrences.
+                    depth_stencil: depth(helio_core::depth::NEARER_EQUAL),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("publish_portal"),
+                        compilation_options: Default::default(),
+                        targets: &gbuffer_targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            )
+        });
         let exits_open = kernels.add(|| {
             helio_core::shader::create_render_pipeline(
                 device,
@@ -896,6 +944,41 @@ impl DrawPipelines {
                         cache: None,
                     },
                 );
+                let portal_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[
+                            Some(&layouts.draw),
+                            Some(&layouts.resolve_portal),
+                            Some(textures),
+                            Some(shore_params),
+                        ],
+                        immediate_size: 0,
+                    });
+                let portal = helio_core::shader::create_render_pipeline(
+                    device,
+                    wgpu::RenderPipelineDescriptor {
+                        label: Some("chunk portal gbuffer (scene materials)"),
+                        layout: Some(&portal_layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("portal_vertex"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        primitive: Default::default(),
+                        depth_stencil: depth(helio_core::depth::NEARER_EQUAL),
+                        multisample: Default::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("publish_portal"),
+                            compilation_options: Default::default(),
+                            targets: &gbuffer_targets,
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    },
+                );
                 // The texture demand of the hits this publish shows: its own
                 // layout (the hits, the scene table, the demand buffer), so
                 // the shading pipeline above binds no demand.
@@ -921,7 +1004,7 @@ impl DrawPipelines {
                         cache: None,
                     },
                 );
-                (pipeline, module, demand)
+                (pipeline, module, demand, portal)
             })
         });
         let seed_outside = kernels.add(|| seed("seed_vertex", "seed_fragment"));
@@ -975,10 +1058,13 @@ impl DrawPipelines {
             )
         });
         kernels.compile();
-        let (publish_scene, scene_module, scene_demand) = match publish_scene.take() {
-            Some((pipeline, module, demand)) => (Some(pipeline), Some(module), Some(demand)),
-            None => (None, None, None),
-        };
+        let (publish_scene, scene_module, scene_demand, publish_portal_scene) =
+            match publish_scene.take() {
+                Some((pipeline, module, demand, portal)) => {
+                    (Some(pipeline), Some(module), Some(demand), Some(portal))
+                }
+                None => (None, None, None, None),
+            };
         Self {
             seed_outside: seed_outside.take(),
             seed_inside: seed_inside.take(),
@@ -995,6 +1081,8 @@ impl DrawPipelines {
             resolve_sky: resolve_sky.take(),
             ground_probe: ground_probe.take(),
             publish: publish.take(),
+            publish_portal: publish_portal.take(),
+            publish_portal_scene,
             exits_open: exits_open.take(),
             publish_scene,
             scene_module,
