@@ -112,7 +112,7 @@ serde_json = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
 wgpu = { workspace = true }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 parking_lot = { workspace = true }
 pulsar_events = { workspace = true }
 engine_state = { workspace = true }
