@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::{DQuat, DVec3};
-use pulsar_scene_model::{NewInstance, Transform, attachments};
+use pulsar_scene_model::{NewInstance, SceneWorldExt, SpawnObject, Transform, attachments};
 use pulsar_scenedb::replication::SharedChangeTracker;
 use pulsar_scenedb::{Entity, World};
-use pulsar_solids::loose::{LooseId, LooseMoved, LooseSource};
+use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, LooseSource};
 use pulsar_solids::{Placement, Ray, Region};
 
 use super::field::{self, Field};
@@ -26,8 +26,9 @@ impl Scene {
         let mut world = World::new();
         // As every scene: a change is what the worlds step for.
         world.attach_change_tracker(SharedChangeTracker::new());
-        let object = world.spawn();
-        world.insert(object, Transform::default());
+        let object = world
+            .spawn_object(SpawnObject::new("rocks").with_id("rocks"))
+            .unwrap();
         let instance = NewInstance::new("AsteroidFieldComponent");
         let entity = attachments::spawn_instance(&mut world, object, instance).unwrap();
         world.insert(entity, component);
@@ -139,8 +140,7 @@ fn dig_and_undo(voxel_surface: VoxelSurface) {
         .world
         .get_mut::<AsteroidFieldComponent>(scene.entity)
         .unwrap()
-        .edits
-        .clear();
+        .edits = journal::RockEdits::default();
     scene.settle();
     assert_eq!(rocks.at(inside).unwrap().rock, rock);
     assert!((weighed(&rocks) / mass - 1.0).abs() < 1.0e-5);
@@ -262,6 +262,134 @@ fn rocks_turn_while_the_game_runs_and_go_on_from_where_physics_left_them() {
 fn field_runs(scene: &mut Scene, seconds: f32) {
     for (_, field) in field::fields(&scene.world) {
         field.advance(seconds);
+    }
+}
+
+/// Where a dug rock is follows from what was dug and for how long it turns, not
+/// from when it was dug: who hears of it late has it where the others do.
+#[test]
+fn a_dug_rock_is_where_it_is_whenever_it_was_dug() {
+    let [mut early, mut late] = [Scene::new(small()), Scene::new(small())];
+    let half = |rock: u32| RockEdit {
+        rock,
+        centre: [6.0, 0.0, 0.0],
+        radius: 6.0,
+        material: 0,
+    };
+    let write = |scene: &mut Scene, edits: Vec<RockEdit>| {
+        append_rock_edits(&mut scene.world, scene.entity, edits).unwrap();
+        scene.settle();
+    };
+    let of = |scene: &Scene, rock: u64| {
+        let rocks = scene.rocks();
+        rocks.body(id(&rocks, rock)).unwrap()
+    };
+    let whole = of(&early, 3);
+    write(&mut early, vec![half(3)]);
+    let dug = of(&early, 3);
+    let is_at = |one: &LooseBody, other: &LooseBody| {
+        one.at.position.distance(other.at.position) < 1.0e-6
+            && one.at.rotation.angle_between(other.at.rotation) < 1.0e-6
+    };
+    assert!(is_at(&dug, &whole));
+    let moved = dug.weight.centre.distance(whole.weight.centre);
+    assert!(
+        moved > 0.2 && dug.velocity.length() > 0.0,
+        "its middle is another"
+    );
+    for _ in 0..40 {
+        for scene in [&mut early, &mut late] {
+            field_runs(scene, 1.0);
+        }
+    }
+    write(&mut late, vec![half(3)]);
+    let (one, other) = (of(&early, 3), of(&late, 3));
+    assert!(is_at(&one, &other));
+    // What physics looks for where its middle is, it finds.
+    let middle = one.at.to_world(one.weight.centre.as_dvec3());
+    let mut near = Vec::new();
+    let rocks = early.rocks();
+    rocks.near(&Region::around(middle, DVec3::splat(0.1)), &mut near);
+    assert!(near.contains(&id(&rocks, 3)));
+}
+
+/// An edit that others made before one made here comes to the same rocks, and
+/// leaves the pieces of other rocks alone.
+#[test]
+fn an_edit_that_comes_late_is_in_its_place() {
+    let [mut one, mut other] = [Scene::new(small()), Scene::new(small())];
+    let ball = |rock, x: f32, material| RockEdit {
+        rock,
+        centre: [x, 0.0, 0.0],
+        radius: 3.0,
+        material,
+    };
+    let write = |scene: &mut Scene, edits: Vec<RockEdit>| {
+        append_rock_edits(&mut scene.world, scene.entity, edits).unwrap();
+        scene.settle();
+    };
+    write(&mut one, vec![ball(1, 0.0, 0), ball(2, 1.0, 0)]);
+    write(&mut other, vec![ball(1, 1.0, 3)]);
+    let edits = |scene: &Scene| {
+        let field = scene.world.get::<AsteroidFieldComponent>(scene.entity);
+        field.unwrap().edits.clone()
+    };
+    let (of_one, of_other) = (edits(&one), edits(&other));
+    for (scene, had, news) in [
+        (&mut one, &of_one, &of_other),
+        (&mut other, &of_other, &of_one),
+    ] {
+        let mut all = Vec::new();
+        news.since(had.heads(), &mut |entries| all.push(entries));
+        let field = scene.world.get_mut::<AsteroidFieldComponent>(scene.entity);
+        field.unwrap().edits.merge(&all).unwrap();
+        scene.settle();
+    }
+    assert_eq!(edits(&one), edits(&other));
+    let weights = |scene: &Scene| -> Vec<f32> {
+        let rocks = scene.rocks();
+        let mass = |n| rocks.body(id(&rocks, n)).unwrap().weight.mass;
+        (0..4).map(mass).collect()
+    };
+    assert_eq!(weights(&one), weights(&other));
+    assert_eq!(one.rocks().len(), other.rocks().len());
+}
+
+/// The oldest is right between servers. A player follows the server, but not
+/// one that has just started.
+#[test]
+fn rocks_turn_as_long_as_the_others_say() {
+    use pulsar_class::replication::mirror_server;
+    use turning::{LATE, hear, hear_server, news, now};
+    let [mut old, mut young] = [Scene::new(small()), Scene::new(small())];
+    let age = |scene: &Scene| scene.rocks().age().unwrap();
+    field_runs(&mut old, 90.0);
+    field_runs(&mut young, 1.0);
+    let of_young = now(&young.world).unwrap();
+    hear(&old.world, &of_young).unwrap();
+    assert!((age(&old) - 90.0).abs() < 1.0e-6);
+    let of_old = now(&old.world).unwrap();
+    hear(&young.world, &of_old).unwrap();
+    assert!((age(&young) - 90.0).abs() < 1.0e-6);
+    // It is the same to say until some time went by, and then what is so.
+    field_runs(&mut old, 1.0);
+    assert_eq!(now(&old.world), Some(of_old));
+    field_runs(&mut old, 1.5);
+    let mut told = Vec::new();
+    news(&old.world, false, &mut |key, bytes| told.push((key, bytes)));
+    assert_eq!(told.len(), 1);
+    news(&old.world, false, &mut |_, _| panic!("nothing is new"));
+
+    let mut player = Scene::new(small());
+    mirror_server(&mut player.world, 1);
+    let (key, bytes) = &told[0];
+    assert!(!hear_server(&mut player.world, key + 1, bytes).unwrap());
+    assert!(hear_server(&mut player.world, *key, bytes).unwrap());
+    assert!((age(&player) - 92.5).abs() < 1.0e-6);
+    // The server fell behind; another one began.
+    for (said, is) in [(90.0f64, 90.0), (90.0 + LATE / 2.0, 90.0), (0.0, 90.0)] {
+        hear_server(&mut player.world, *key, &said.to_le_bytes()).unwrap();
+        assert!((age(&player) - is).abs() < 1.0e-6, "{said}");
     }
 }
 

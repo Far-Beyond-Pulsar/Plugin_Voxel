@@ -35,14 +35,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, Vec3};
-use helio_voxel_data::{EditKey, VoxelEditJournal};
+use helio_voxel_data::{EditKey, VoxelBrushEdit, VoxelEditJournal};
 use helio_voxel_world::edit_yield::EditYield;
 use helio_voxel_world::fingerprint::grid_fingerprint;
 use helio_voxel_world::frame::{
     MaterialTextures, PickHit, PickRequest, PlanetFrame, VolumeAnswers, VolumeFrame, VolumeRequests,
 };
 use helio_voxel_world::queries::WorldQueries;
-use helio_voxel_world::shape::BlockShapes;
 use helio_voxel_world::terrain::{TerrainAppearance, material};
 use helio_voxel_world::{Brush, Planet, VoxelVolume};
 use pulsar_scene_model::shown::is_shown;
@@ -50,9 +49,9 @@ use pulsar_scenedb::{Entity, World};
 
 #[cfg(feature = "gpu")]
 use crate::ground_look::GroundLooks;
-use crate::shapes::block_shapes;
+use crate::shapes::{Blocks, Listed, block_shapes};
 use crate::sync::VoxelWorldSync;
-use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
+use crate::world::{WorldSource, block_brush, entity_source, is_generated, journal_planet};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
 
 /// Worker threads answering a world's brick queries. They sleep until somebody
@@ -68,9 +67,9 @@ const MAX_PENDING_EVENTS: usize = 10_000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldTarget {
     pub source: WorldSource,
-    /// The shapes of its blocks: nothing of the ground follows from them, so
-    /// a world takes others as it takes edits.
-    pub shapes: BlockShapes,
+    /// The shapes of blocks it lists: nothing of the ground follows from them,
+    /// so a world takes others as it takes edits.
+    pub shapes: Listed,
     /// How far the wind moved its dunes (m), in whole cells: its world takes
     /// this as it takes edits.
     pub dunes_moved: f64,
@@ -81,6 +80,8 @@ pub struct WorldTarget {
 #[derive(Clone)]
 pub struct BuiltWorld {
     pub target: WorldTarget,
+    /// Its shaped blocks, with the numbers its cells have.
+    pub blocks: Arc<Blocks>,
     pub planet: Arc<Planet>,
 }
 
@@ -729,12 +730,21 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
         })?;
     }
     let edits = &target.edits;
+    let names = edits.block_names();
+    let blocks = Blocks::new(&target.shapes, names.iter().map(|(_, name)| *name));
     let shared = base
         .filter(|base| base.target.source == target.source)
         .and_then(|base| {
             let alike = edits.common(&base.target.edits)?;
-            Some((base, alike))
+            // From the first edit whose blocks have another number now, all are
+            // made again.
+            let is_other =
+                |(_, name): &&(EditKey, u32)| blocks.number(*name) != base.blocks.number(*name);
+            let other = names.iter().find(is_other);
+            let other = other.and_then(|(key, _)| edits.find(*key));
+            Some((base, other.map_or(alike, |other| alike.min(other))))
         });
+    let brush = |edit: &VoxelBrushEdit| block_brush(&blocks, edit);
     let (mut planet, how, applied) = match shared {
         Some((base, alike)) => {
             let undone = base.target.edits.len() - alike;
@@ -749,7 +759,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
                 (planet, "changed")
             } else {
                 let mut planet = Planet::new(target.source.grown())?;
-                let before: Vec<Brush> = edits.iter_from(0).take(alike).map(planet_brush).collect();
+                let before: Vec<Brush> = edits.iter_from(0).take(alike).map(brush).collect();
                 planet.apply_all(&before)?;
                 (planet, "rebuilt")
             };
@@ -758,7 +768,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
                 let (key, edit) = (edits.key(n)?, edits.get(n)?);
                 Some(AppliedEdit {
                     key,
-                    brush: planet_brush(edit),
+                    brush: brush(edit),
                     new: !base.target.edits.has(key, edit),
                 })
             };
@@ -773,12 +783,12 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
             (planet, how, applied)
         }
         None => (
-            journal_planet(target.source.grown(), edits)?,
+            journal_planet(target.source.grown(), edits, &blocks)?,
             "rebuilt",
             None,
         ),
     };
-    planet.set_shapes(target.shapes.clone());
+    planet.set_shapes(block_shapes(blocks.entries()));
     planet.set_dunes_moved(target.dunes_moved);
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     if ms >= 20.0 {
@@ -787,6 +797,7 @@ fn build(target: &WorldTarget, base: Option<&BuiltWorld>) -> Built {
     Ok((
         BuiltWorld {
             target,
+            blocks: Arc::new(blocks),
             planet: Arc::new(planet),
         },
         applied,
@@ -827,7 +838,7 @@ pub fn entity_target(
     let mut edits = component.edits.clone();
     edits.on_grid(grid_fingerprint(&source.recipe.grid()?));
     Ok(WorldTarget {
-        shapes: block_shapes(&component.block_shapes),
+        shapes: Listed::new(&component.materials, &component.block_shapes),
         dunes_moved: whole_cells(component.dunes_moved, source.recipe.voxel_size_m),
         edits,
         source,
@@ -951,7 +962,7 @@ impl VoxelWorlds {
         }
         // Sculpt samples whose picks came back stamp, in order.
         for (entity, runtime) in &runtimes {
-            if runtime.strokes().waiting() {
+            if runtime.strokes().due() {
                 crate::sculpt::resolve_strokes(world, *entity, runtime);
             }
         }
@@ -1151,7 +1162,8 @@ pub fn wait_for_voxel_worlds(world: &mut World, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+    use crate::shapes::VoxelBlockForm;
+    use helio_voxel_data::{VoxelBrushOp, VoxelBrushShape};
     use helio_voxel_world::layers::TerrainLayers;
     use helio_voxel_world::{PlanetRecipe, TerrainSource};
 
@@ -1167,7 +1179,7 @@ mod tests {
                 },
                 features: Default::default(),
             },
-            shapes: BlockShapes::default(),
+            shapes: Listed::default(),
             dunes_moved: 0.0,
             edits: VoxelEditJournal::default(),
         }
@@ -1358,7 +1370,12 @@ mod tests {
         let expected: Vec<EditYield> = dug
             .edits
             .iter_from(0)
-            .map(|edit| replay.apply_counted(planet_brush(edit)).unwrap().1)
+            .map(|edit| {
+                replay
+                    .apply_counted(crate::world::planet_brush(edit))
+                    .unwrap()
+                    .1
+            })
             .collect();
         assert_eq!(counted, expected);
 
@@ -1378,6 +1395,85 @@ mod tests {
         land(&world, Counted::None);
         assert!(world.shown().is_some_and(|shown| shown.target == dug));
         assert!(!world.settling());
+    }
+
+    /// A shape that comes in before others takes its number, and theirs change:
+    /// the world made on from the one before is the one made of all edits.
+    /// Undone, they have their old numbers again.
+    #[test]
+    fn a_shape_that_comes_before_others_changes_their_numbers() {
+        let world = TerrainWorld::built_by(build);
+        let mut ours = target(1);
+        ours.edits.on_grid(7);
+        world.want(ours.clone());
+        land(&world, Counted::None);
+        let ground = world.world().expect("built").surface_point(DVec3::Y, 0.0);
+        let none = Blocks::default();
+        let block = |x: f64, form| VoxelBrushEdit {
+            center: (ground + DVec3::X * x + DVec3::Y * 3.0).to_array(),
+            radius: 1.0,
+            shape: VoxelBrushShape::Cube,
+            op: VoxelBrushOp::Add,
+            material: none.shaped(&[], material::STONE, form, 0, false).unwrap(),
+            height: 0.0,
+        };
+        let (post, slab, stairs) = (
+            block(0.0, VoxelBlockForm::Post),
+            block(8.0, VoxelBlockForm::Slab),
+            block(16.0, VoxelBlockForm::Stairs),
+        );
+        ours.edits.write([slab, stairs], || 9);
+        world.want(ours.clone());
+        land(&world, Counted::None);
+        let before = world.shown().unwrap();
+        let number = |world: &BuiltWorld, edit: &VoxelBrushEdit| {
+            let (cell, _) = world.planet.grid().locate(DVec3::from(edit.center));
+            let number = world.planet.material(cell);
+            assert_eq!(number, world.blocks.number(edit.material));
+            number
+        };
+        let last = number(&before, &slab);
+        assert_eq!(number(&before, &stairs), last - 1);
+
+        let mut theirs = target(1);
+        theirs.edits.on_grid(7);
+        theirs.edits.write([post], || 5);
+        let mut pieces = Vec::new();
+        theirs
+            .edits
+            .entries_since(|_| 0, |piece| pieces.push(piece));
+        let pieces = pieces.iter().map(|piece| helio_voxel_data::Entries {
+            author: piece.author,
+            first: piece.first,
+            count: piece.count,
+            bytes: &piece.bytes[..],
+        });
+        assert_eq!(ours.edits.merge(pieces).unwrap(), 0);
+        let post_key = ours.edits.key(0).unwrap();
+        let of = |form: VoxelBlockForm| form.placed(0, false);
+        let check = |target: &WorldTarget, all: &[(VoxelBrushEdit, VoxelBlockForm)]| {
+            world.want(target.clone());
+            land(&world, Counted::None);
+            let shown = world.shown().unwrap();
+            assert!(shown.target == *target);
+            for (n, (edit, form)) in all.iter().enumerate() {
+                let number = number(&shown, edit);
+                assert_eq!(number, last - n as u32);
+                assert_eq!(shown.planet.shapes().of(number), of(*form));
+            }
+            let recipe = target.source.grown();
+            let anew = journal_planet(recipe, &target.edits, &shown.blocks).unwrap();
+            assert_eq!(shown.planet.edits().hash(), anew.edits().hash());
+        };
+        let slab = (slab, VoxelBlockForm::Slab);
+        let stairs = (stairs, VoxelBlockForm::Stairs);
+        check(&ours, &[(post, VoxelBlockForm::Post), slab, stairs]);
+        assert!(ours.edits.remove(&[post_key]));
+        check(&ours, &[slab, stairs]);
+        // The list of the level changes: its shape has the number it says.
+        ours.shapes.shapes = world.shown().unwrap().blocks.entries()[1..].to_vec();
+        ours.shapes.shapes[0].block.0 = last;
+        check(&ours, &[stairs, slab]);
     }
 
     /// Edits that others' come before are counted once, where they are; those
@@ -1433,7 +1529,7 @@ mod tests {
         assert_eq!(count(&ours), 1, "the one that was not counted yet");
         let shown = world.shown().unwrap();
         assert!(shown.target == ours);
-        let anew = journal_planet(ours.source.grown(), &ours.edits).unwrap();
+        let anew = journal_planet(ours.source.grown(), &ours.edits, &Blocks::default()).unwrap();
         assert_eq!(shown.planet.edits().hash(), anew.edits().hash());
         for n in -1..102 {
             let at = ground + DVec3::X * f64::from(n) * 4.0 - DVec3::Y;

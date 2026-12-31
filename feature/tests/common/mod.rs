@@ -17,16 +17,15 @@ pub fn gpu() -> Option<&'static Gpu> {
         // `WGPU_BACKEND` picks the API.
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             // 64-bit integers as the engine's devices request them
             // (`helio::required_wgpu_features`): the hardware wide products.
             required_features: adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::SHADER_INT64),
-            required_limits: wgpu::Limits {
-                max_buffer_size: limits.max_buffer_size.min(u32::MAX as u64),
-                ..limits
-            },
+            // Every layout also fits a Mac's shader stages.
+            required_limits: helio::with_metal_stage_limits(helio::required_wgpu_limits(
+                adapter.limits(),
+            )),
             ..Default::default()
         }))
         .ok()?;

@@ -74,11 +74,16 @@ show the same `.material` hold it once and an edited material shows at once (`gr
 
 **Slabs, stairs, panels and posts.** A block may fill only some of its cell's 2x2x2 half cells: one byte, a bit each
 (`helio_voxel_world::shape::BlockShape`). A shape takes a material number of its own, as in a palette of block states:
-`block_shapes` lists which number is what shape of what material, so cells, edits, saves and replication know nothing
-new. The Sculpt tool and `set_block_shape` add what they place, counting down from 127 while a level's own materials
+`block_shapes` lists which number is what shape of what material, so cells know nothing
+new. What the Sculpt tool and `set_block_shape` place is not added to it: the edit says what the block is, in its
+material (`shapes::BlockName`), so servers that place new shapes at once mean the same. Each world gives these names
+numbers, in the order in which its edits first use them, counting down from 127 while a level's own materials
 count up from 29 (four ways to face, upright and upside down: eight numbers for one material's stairs). Walks,
 colliders, navigation and the picture read the one table. Only blocks worlds have shapes. Past the finest level a shaped
 block is drawn whole, and so it is in an asteroid or a falling piece. Do not change an entry blocks were built with.
+An edit that comes in before others may change the numbers of shapes first used after it: a script that keeps a block
+should keep its form and material. An engine from before there were names refuses such edits (the terrain does not build
+and says so).
 
 ## Edits and how they are saved
 
@@ -132,6 +137,8 @@ The renderer and the cameras know no voxel: they meet it through that payload an
   a form; Shift swaps dig and build. Stamps fill the gaps between pointer samples (`stroke_fill`). A stroke is one undo
   step, closed 150 ms after its last stamp. While its stamps land within 40 m of the eye it stamps at once; farther, it asks the renderer
   what is drawn under the pointer, and without an answer walks the exact ground up to 500 m.
+  Before a click the brush is outlined under the pointer (`sculpt::hover`, `sculpt::preview`), from the same
+  renderer pick and `brush_commit` the stamp uses.
 - **Focus** (F) frames a terrain from over the ground below the camera.
 - **Picking** a terrain by its ground works from any distance: the ray is cast in f64.
 
