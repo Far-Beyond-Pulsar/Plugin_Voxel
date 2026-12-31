@@ -131,6 +131,9 @@ pub struct Grid {
 /// Reference grid resolution: the terrain domain is identical for every
 /// authored voxel size, so changing the grid never reshapes the planet.
 pub const REFERENCE_VOXEL: f64 = 0.1;
+/// Largest planet radius (m): beyond it the reference grid needs
+/// [`MAX_FACE_CELLS`] cells a face or more.
+pub const LARGEST_PLANET_RADIUS: f64 = 34_044_000.0;
 /// Noise-domain unit (m): an eighth of a reference cell, so sphere domain
 /// points round to well under a layer of height on steep terrain.
 pub const DOMAIN_UNIT: f64 = REFERENCE_VOXEL / 8.0;
@@ -170,9 +173,9 @@ impl Grid {
     /// A planet grid whose base cells are as close to `voxel_size` as the
     /// level hierarchy allows (within ~0.7 %). The planet radius is exact.
     pub fn new(radius: f64, voxel_size: f64) -> Result<Self, String> {
-        if !(radius.is_finite() && radius >= 1_000.0 && radius <= 50_000_000.0) {
+        if !(radius.is_finite() && (1_000.0..=LARGEST_PLANET_RADIUS).contains(&radius)) {
             return Err(format!(
-                "planet radius {radius} m is outside 1 km..50 000 km"
+                "planet radius {radius} m is outside 1 km..34 044 km"
             ));
         }
         if !(voxel_size.is_finite() && voxel_size >= 0.01 && voxel_size <= 64.0) {
@@ -184,11 +187,6 @@ impl Grid {
         }
         let (cells, levels) = face_cells(radius, voxel_size);
         let (reference, _) = face_cells(radius, REFERENCE_VOXEL);
-        if reference >= MAX_FACE_CELLS {
-            return Err(format!(
-                "planet radius {radius} m is too large: its terrain needs 2^29 cells per face or more"
-            ));
-        }
         if cells >= MAX_FACE_CELLS {
             let edge = radius * std::f64::consts::FRAC_PI_2;
             return Err(format!(
@@ -199,7 +197,9 @@ impl Grid {
         }
         let ratio = reference as f64 / cells as f64;
         if ratio > 15.0 {
-            return Err("voxel size is too coarse for the reference terrain domain".into());
+            return Err(format!(
+                "voxel size {voxel_size} m is too coarse for a planet: about 1.5 m at most"
+            ));
         }
         Ok(Self {
             shape: Shape::Sphere,
@@ -263,7 +263,9 @@ impl Grid {
         }
         let ratio = voxel_size / REFERENCE_VOXEL;
         if ratio > 15.0 {
-            return Err("voxel size is too coarse for the reference terrain domain".into());
+            return Err(format!(
+                "voxel size {voxel_size} m is too coarse for a planet: about 1.5 m at most"
+            ));
         }
         Ok(Self {
             shape,
@@ -1006,15 +1008,18 @@ mod tests {
             -6_371_000.0,
             0.0,
             999.999,
-            50_000_000.1,
+            LARGEST_PLANET_RADIUS + 1.0,
+            50_000_000.0,
         ] {
             refused(Grid::new(radius, 1.0), "planet radius");
         }
-        for radius in [1_000.0, 34_000_000.0] {
+        for radius in [1_000.0, LARGEST_PLANET_RADIUS] {
             assert_eq!(Grid::new(radius, 1.0).unwrap().radius(), radius);
         }
-        // Within the radii, and more cells than there are numbers for.
-        refused(Grid::new(50_000_000.0, 0.1), "2^29 cells");
+        // The largest planet takes the reference voxel too, and no voxel too
+        // coarse for the terrain's domain.
+        assert!(Grid::new(LARGEST_PLANET_RADIUS, REFERENCE_VOXEL).is_ok());
+        refused(Grid::new(1_000_000.0, 4.0), "too coarse");
 
         let largest = INFINITE_PLANE_REFERENCE_CELLS as f64 * REFERENCE_VOXEL;
         for size in [f64::NAN, f64::INFINITY, -100.0, 0.0, 31.9, largest + 1.0] {
@@ -1168,7 +1173,7 @@ mod tests {
             );
         }
         let error = Grid::new(40_000_000.0, 1.0).unwrap_err();
-        assert!(error.contains("too large"), "{error}");
+        assert!(error.contains("1 km..34 044 km"), "{error}");
         let error = Grid::plane(Shape::Plane, 12_000_000.0, 0.01).unwrap_err();
         assert!(error.contains("too small"), "{error}");
     }
