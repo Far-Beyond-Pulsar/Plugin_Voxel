@@ -824,9 +824,20 @@ fn domain_point(
     offset: i32,
 ) -> IVec3 {
     let [n, a, b] = FACE_BASIS[face as usize].map(IVec3::from_array);
-    let half = offset as u32;
-    let u = mul_q24(((i as u32) << (level + 1)).wrapping_add(half), scale) as i32 - reference;
-    let v = mul_q24(((j as u32) << (level + 1)).wrapping_add(half), scale) as i32 - reference;
+    // By magnitude (`cube_scaled` in WGSL): columns before a face's first,
+    // which slopes and the terrain's regions read, lie as far past its edge
+    // as those after its last. Scaled as unsigned they wrapped to the far
+    // side of the planet wherever the scale is no whole number.
+    let scaled = |x: i32| {
+        let x = (x << (level + 1)).wrapping_add(offset);
+        let m = mul_q24(x.unsigned_abs(), scale) as i32;
+        if x < 0 {
+            -m
+        } else {
+            m
+        }
+    };
+    let (u, v) = (scaled(i) - reference, scaled(j) - reference);
     n * reference + a * u + b * v
 }
 
@@ -1124,6 +1135,42 @@ mod tests {
         let b = grid.domain_point(edge.face, edge.i, edge.j, 0);
         let gap = (a - b).as_dvec3().length();
         assert!(gap > 5.4 && gap < 8.6, "{a} {b}");
+    }
+
+    /// Columns past a face's four edges go on where the face ends, at every
+    /// voxel size and level: slopes and halos read a few there. (At sizes
+    /// whose cells are no whole number of 0.1 m cells, those before the
+    /// first column lay elsewhere on the planet.)
+    #[test]
+    fn columns_past_a_faces_edges_go_on() {
+        for voxel in [0.1, 0.15, 0.2, 0.25, 0.3, 0.5, 0.7, 1.0, 0.03] {
+            let grid = Grid::new(6_371_000.0, voxel).unwrap();
+            for level in [0, 4, 10] {
+                let n = grid.cells() >> level;
+                let size = grid.level_size(level) / DOMAIN_UNIT;
+                for past in 1..80 {
+                    for (i, j) in [
+                        (-past, n / 3),
+                        (n / 3, -past),
+                        (n - 1 + past, n / 3),
+                        (n / 3, n - 1 + past),
+                        (-past, -past),
+                    ] {
+                        let at = |i: i32, j: i32| grid.domain_point(4, i, j, level).as_dvec3();
+                        let (di, dj) = (
+                            i32::from(i < 0) - i32::from(i >= n),
+                            i32::from(j < 0) - i32::from(j >= n),
+                        );
+                        // From the column one nearer the face.
+                        let step = at(i, j).distance(at(i + di, j + dj));
+                        assert!(
+                            step < 1.5 * size + 2.0,
+                            "{voxel} m, level {level}, ({i}, {j}): {step} units on, cells of {size}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Volumetric noise samples one seamless 3D domain: cells at equal
