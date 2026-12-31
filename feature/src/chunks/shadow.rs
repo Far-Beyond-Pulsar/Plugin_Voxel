@@ -33,6 +33,10 @@ const SKIPS_STATIC: u32 = 16;
 /// Frames between two redraws the ground's changes ask for, so ground that
 /// keeps changing (streaming) does not redraw the faces every frame.
 const REDRAW_EVERY: u32 = 30;
+/// Frames the ground must hold still before its faces are drawn again, and the
+/// longest they wait while it keeps changing (streaming in while flying).
+const SETTLED: u32 = 8;
+const REDRAW_AT_LATEST: u32 = 180;
 
 #[derive(Clone, Copy)]
 pub struct VoxelShadowPorts {
@@ -109,6 +113,8 @@ pub struct VoxelShadowPass {
     /// The ground the faces were last asked for.
     drawn: Option<u64>,
     since_redraw: u32,
+    /// The drawn ground seen last frame, and for how many frames.
+    seen: (u64, u32),
 }
 
 fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -208,6 +214,7 @@ impl VoxelShadowPass {
             groups: GpuCache::new(),
             drawn: None,
             since_redraw: REDRAW_EVERY,
+            seen: (0, 0),
         }
     }
 
@@ -216,7 +223,12 @@ impl VoxelShadowPass {
     fn follow_ground(&mut self, residency: &helio_light_api::ResidencyTable) {
         self.since_redraw = self.since_redraw.saturating_add(1);
         let ground = self.link.ground();
-        if self.drawn == Some(ground) || self.since_redraw < REDRAW_EVERY {
+        self.seen = if self.seen.0 == ground {
+            (ground, self.seen.1.saturating_add(1))
+        } else {
+            (ground, 0)
+        };
+        if self.drawn == Some(ground) || !redraw_now(self.since_redraw, self.seen.1) {
             return;
         }
         (self.drawn, self.since_redraw) = (Some(ground), 0);
@@ -256,6 +268,25 @@ impl VoxelShadowPass {
             });
         }
         jobs
+    }
+}
+
+/// Whether faces drawn `since` frames ago are due, the ground having held
+/// still for `still` frames: soon after a dig, seldom while it streams.
+fn redraw_now(since: u32, still: u32) -> bool {
+    since >= REDRAW_AT_LATEST || (since >= REDRAW_EVERY && still >= SETTLED)
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn moving_ground_is_redrawn_late_and_settled_ground_soon() {
+        assert!(!redraw_now(REDRAW_EVERY, 0));
+        assert!(redraw_now(REDRAW_EVERY, SETTLED));
+        assert!(!redraw_now(REDRAW_EVERY - 1, SETTLED));
+        assert!(redraw_now(REDRAW_AT_LATEST, 0));
     }
 }
 

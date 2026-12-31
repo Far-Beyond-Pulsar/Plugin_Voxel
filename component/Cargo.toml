@@ -52,7 +52,6 @@ glam = { workspace = true }
 tracing = { workspace = true }
 helio = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
-helio-settings = { workspace = true }
 # The world builder's thread runs on the host's task system.
 helio-tasks = { workspace = true }
 # The scene materials the ground shows, as the scene's shared instances.
