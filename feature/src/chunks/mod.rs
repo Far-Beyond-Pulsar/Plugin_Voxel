@@ -36,6 +36,7 @@ use targets::{
 pub use targets::{CaptureState, CaptureView, Targets};
 pub mod ground;
 pub mod pass;
+pub mod portals;
 pub mod rays;
 pub mod residency;
 pub mod scene;
@@ -632,6 +633,9 @@ struct ViewInput {
     /// Eye-relative world clip plane `[nx, ny, nz, d_eye]`; zero `xyz` disables clipping.
     clip_plane: [f32; 4],
     space: Option<u32>,
+    /// The pixels the view draws (`[x0, y0, x1, y1]`), when not all of them:
+    /// a portal chain's opening on screen.
+    limit: Option<[u32; 4]>,
     /// The sky rays a camera's pixels cast, in `DrawParams::sky`'s x: how
     /// far (metres; 0: the lighting's own reach), or [`NO_SKY_RAYS`].
     sky_reach: f32,
@@ -692,6 +696,30 @@ fn world_moved_from(
     eye: DVec3,
 ) -> Mat4 {
     moved_from(prev, now.to_local(eye), eye) * Mat4::from_mat3(now.matrix().transpose().as_mat3())
+}
+
+/// `rect` within `limit`, never inverted.
+fn limited(rect: [u32; 4], limit: Option<[u32; 4]>) -> [u32; 4] {
+    let Some(limit) = limit else {
+        return rect;
+    };
+    let x0 = rect[0].max(limit[0]);
+    let y0 = rect[1].max(limit[1]);
+    [
+        x0,
+        y0,
+        rect[2].min(limit[2]).max(x0),
+        rect[3].min(limit[3]).max(y0),
+    ]
+}
+
+/// The chain a [`ChunkWorld::publish_portal`] publishes: the portals' rows
+/// and aperture mask (`helio_portal_api`), and which row.
+pub(super) struct PortalPublish<'a> {
+    pub chains: &'a wgpu::Buffer,
+    pub stages: &'a wgpu::Buffer,
+    pub mask: &'a wgpu::TextureView,
+    pub chain: u32,
 }
 
 /// The sun's angular radius as seen from Earth (radians).
@@ -2321,7 +2349,7 @@ fn draw_source(form: Form, counting: bool) -> String {
     let source = |rel: &str, embedded: &'static str| {
         helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
     };
-    helio_core::shader::resolve(&(format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+    helio_core::shader::resolve(&(format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + helio_portal_api::PORTAL_CHAIN_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
         .replace("ASK_SHARE_VALUE", &format!("{ASK_SHARE}u"))
         .replace("SUN_BANDS_VALUE", &format!("{SUN_BANDS}u"))
@@ -5736,10 +5764,13 @@ impl ChunkWorld {
                 traced,
                 flags,
             ],
-            rect: match vol {
-                Some((vol, _)) if pass > 0 && v.ortho.is_none() => screen_rect(v, vol),
-                _ => [0, 0, v.size[0], v.size[1]],
-            },
+            rect: limited(
+                match vol {
+                    Some((vol, _)) if pass > 0 && v.ortho.is_none() => screen_rect(v, vol),
+                    _ => [0, 0, v.size[0], v.size[1]],
+                },
+                v.limit,
+            ),
             lighting: self.lighting.gpu(
                 if self.sun_rest.moved_within(SUN_REST_FRAMES, self.sun_frame) {
                     self.lighting.sun_moving_coarseness
@@ -6578,6 +6609,7 @@ impl ChunkWorld {
         let view_proj = proj * look;
         let drawn = self.drawn_set.list.len() as u32;
         let input = ViewInput {
+            limit: None,
             frame,
             eye,
             view_proj,
@@ -6644,6 +6676,7 @@ impl ChunkWorld {
                 &self.no_scene_depth,
                 None,
                 Some(&rects),
+                false,
             );
         }
         for (key, physical) in &terrain {
@@ -6837,6 +6870,7 @@ impl ChunkWorld {
         scene_depth: &wgpu::TextureView,
         timing: Option<(&wgpu::QuerySet, u32)>,
         open: Option<&[[u32; 4]]>,
+        limited: bool,
     ) -> wgpu::BindGroup {
         let pipelines = self.form_pipelines(Form::of(&vol.grid));
         let (pass_index, passes) = (params.volume[1], params.volume[2]);
@@ -7034,7 +7068,7 @@ impl ChunkWorld {
                 pass.set_bind_group(0, &group, &[]);
                 pass.set_bind_group(1, &seed_group, &[]);
                 // An orthographic view of pages seeds their rect alone.
-                if open.is_some() {
+                if open.is_some() || limited {
                     let [x0, y0, x1, y1] = params.rect;
                     pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                 }
@@ -7117,6 +7151,30 @@ impl ChunkWorld {
         capture: &mut CaptureState,
         view: &CaptureView<'_>,
     ) {
+        self.draw_secondary(encoder, capture, view, None);
+        self.settle_capture(capture);
+    }
+
+    /// The volumes' transforms `capture` drew them at, kept for its next
+    /// frame's motion: once a frame, after the frame's draws into it.
+    pub(super) fn settle_capture(&self, capture: &mut CaptureState) {
+        for vol in self.volumes.iter().flatten() {
+            if let Some(drawn) = capture.drawn_transform.get_mut(usize::from(vol.index)) {
+                *drawn = Some(vol.transform);
+            }
+        }
+    }
+
+    /// [`Self::draw_capture`] of the pixels in `limit` alone, when given,
+    /// without settling: several views may share one [`CaptureState`] in a
+    /// frame (the portal chains, each traced and published in turn).
+    pub(super) fn draw_secondary(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        capture: &mut CaptureState,
+        view: &CaptureView<'_>,
+        limit: Option<[u32; 4]>,
+    ) {
         if !self.drawable || self.sun_occlusion.is_none() || self.primary.is_none() {
             capture.last_groups.clear();
             return;
@@ -7142,6 +7200,7 @@ impl ChunkWorld {
         }
         let drawn = self.drawn_set.list.len() as u32;
         let input = ViewInput {
+            limit,
             frame: view.frame,
             eye: view.eye,
             view_proj: view.view_proj,
@@ -7168,7 +7227,6 @@ impl ChunkWorld {
             let last = capture.drawn_transform[idx].unwrap_or(vol.transform);
             moved |= last != vol.transform;
             prev.push((vol.index, last));
-            capture.drawn_transform[idx] = Some(vol.transform);
         }
         if moved {
             for &(index, last) in &prev {
@@ -7248,6 +7306,7 @@ impl ChunkWorld {
                 scene_depth,
                 None,
                 None,
+                limit.is_some(),
             );
             groups.push((index, group, params.rect));
         }
@@ -7288,6 +7347,33 @@ impl ChunkWorld {
             gbuffer,
             depth,
             inputs,
+            None,
+        );
+    }
+
+    /// [`Self::publish_capture`] of a portal chain's view into the frame's
+    /// G-buffer, where the chain shows it.
+    pub(super) fn publish_portal(
+        &self,
+        encoder: &mut helio_core::CommandRecorder<'_>,
+        capture: &CaptureState,
+        gbuffer: [&wgpu::TextureView; 8],
+        depth: &wgpu::TextureView,
+        inputs: Option<scene::SceneMaterialInputs<'_>>,
+        portal: &PortalPublish<'_>,
+    ) {
+        if !self.drawable || capture.last_groups.is_empty() {
+            return;
+        }
+        self.publish_with_targets(
+            encoder,
+            &capture.gpu_cache,
+            &capture.targets,
+            &capture.last_groups,
+            gbuffer,
+            depth,
+            inputs,
+            Some(portal),
         );
     }
 
@@ -7487,6 +7573,7 @@ impl ChunkWorld {
         let drawn = self.drawn_set.list.len() as u32;
         self.sync_drawn_slots(encoder);
         let input = ViewInput {
+            limit: None,
             frame,
             eye,
             view_proj,
@@ -7573,6 +7660,7 @@ impl ChunkWorld {
                     .zip(timing_ring)
                     .map(|((set, _), ring)| (set, ring)),
                 None,
+                false,
             );
             groups.push((index, group, params.rect));
         }
@@ -8137,6 +8225,7 @@ impl ChunkWorld {
             gbuffer,
             depth,
             inputs,
+            None,
         );
     }
 
@@ -8224,40 +8313,55 @@ impl ChunkWorld {
         gbuffer: [&wgpu::TextureView; 8],
         depth: &wgpu::TextureView,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
+        portal: Option<&PortalPublish<'_>>,
     ) {
         let sky = targets
             .sky
             .as_ref()
             .map_or_else(|| self.no_sky.clone(), |sky| cache.view(&sky.visibility));
+        let distance = cache.view(&targets.distance);
+        let visibility = cache.view(&targets.visibility);
+        let normal = cache.view(&targets.normal);
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&distance),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&visibility),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&normal),
+            },
+            view_entry(28, &sky),
+            view_entry(25, &self.uv_grid_view),
+            wgpu::BindGroupEntry {
+                binding: 26,
+                resource: wgpu::BindingResource::Sampler(&self.uv_grid_sampler),
+            },
+        ];
+        if let Some(portal) = portal {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 50,
+                resource: portal.chains.as_entire_binding(),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 51,
+                resource: portal.stages.as_entire_binding(),
+            });
+            entries.push(view_entry(52, portal.mask));
+        }
         let resolve_group = cache.bind_group(
             &self.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("chunk gbuffer"),
-                layout: &self.layouts.resolve,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(
-                            &cache.view(&targets.distance),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(
-                            &cache.view(&targets.visibility),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 14,
-                        resource: wgpu::BindingResource::TextureView(&cache.view(&targets.normal)),
-                    },
-                    view_entry(28, &sky),
-                    view_entry(25, &self.uv_grid_view),
-                    wgpu::BindGroupEntry {
-                        binding: 26,
-                        resource: wgpu::BindingResource::Sampler(&self.uv_grid_sampler),
-                    },
-                ],
+                layout: match portal {
+                    Some(_) => &self.layouts.resolve_portal,
+                    None => &self.layouts.resolve,
+                },
+                entries: &entries,
             },
         );
 
@@ -8289,16 +8393,21 @@ impl ChunkWorld {
             // Only a volume that shows a scene material, or a shore's swash,
             // pays for reading them.
             let reads_scene = shore || self.shows_textures(*index);
-            match (&pipelines.publish_scene, &scene_group) {
+            let (textured, plain) = match portal {
+                Some(_) => (&pipelines.publish_portal_scene, &pipelines.publish_portal),
+                None => (&pipelines.publish_scene, &pipelines.publish),
+            };
+            match (textured, &scene_group) {
                 (Some(textured), Some(_)) if reads_scene => pass.set_pipeline(textured),
-                _ => pass.set_pipeline(&pipelines.publish),
+                _ => pass.set_pipeline(plain),
             }
             pass.set_bind_group(0, group, &[]);
             if rect[2] <= rect[0] || rect[3] <= rect[1] {
                 continue;
             }
             pass.set_scissor_rect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
-            pass.draw(0..3, 0..1);
+            let chain = portal.map_or(0, |portal| portal.chain);
+            pass.draw(0..3, chain..chain + 1);
         }
     }
 

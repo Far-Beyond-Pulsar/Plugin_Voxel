@@ -39,7 +39,7 @@ unsafe impl Send for VoxelWorldRef {}
 unsafe impl Sync for VoxelWorldRef {}
 
 impl VoxelWorldRef {
-    fn world(&self) -> &ChunkWorld {
+    pub(super) fn world(&self) -> &ChunkWorld {
         // SAFETY: see the impls above.
         unsafe { self.0.as_ref() }
     }
@@ -1160,7 +1160,7 @@ fn primary_volume<'a>(
 /// centimetres on hills 500 m off. The depth published there lay off the
 /// terrain, and a pixel's sun ray no longer found the step it stood on
 /// (stripes: each step in its neighbour's shade).
-fn trace_camera(
+pub(super) fn trace_camera(
     camera: &helio_core::GpuCameraUniforms,
     world_origin: DVec3,
 ) -> (DVec3, Mat4, Mat4) {
