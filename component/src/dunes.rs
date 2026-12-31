@@ -6,6 +6,7 @@
 //! ([`crate::runtime`]), as it follows edits.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use glam::DVec3;
 use pulsar_air::weather::{self, Weather};
@@ -24,9 +25,18 @@ const ASKS: f64 = 0.5;
 const STORM: f64 = 20.0;
 const FREEZES: f32 = 273.15;
 
-/// What the wind does to a terrain's dunes, beside the terrain.
+/// What the wind does to a terrain's dunes, beside the terrain. The wind is
+/// behind a lock so that a tick that only counts time changes nothing in the
+/// scene: a write would have every terrain read again that frame.
 #[derive(Default)]
 struct Blows {
+    wind: Mutex<Wind>,
+    /// How far they came as the players were last told (its bits).
+    told: AtomicU64,
+}
+
+#[derive(Default)]
+struct Wind {
     /// Metres a second downwind, and seconds since that was asked for.
     speed: f64,
     asked: Option<f64>,
@@ -34,8 +44,6 @@ struct Blows {
     /// worth saying: a voxel, less than which the ground does not show.
     owed: f64,
     step: f64,
-    /// How far they came as the players were last told (its bits).
-    told: AtomicU64,
 }
 
 /// Loose grains that a wind of `speed` m/s carries over the ground, as a share
@@ -126,24 +134,27 @@ fn step(world: &mut World, terrain: Entity, storm: f64, seconds: f64) {
     if world.get::<Blows>(terrain).is_none() {
         world.insert(terrain, Blows::default());
     }
-    let is_time = world
-        .get::<Blows>(terrain)
-        .is_some_and(|blows| blows.asked.is_none_or(|asked| asked >= ASKS));
+    let is_time = world.get::<Blows>(terrain).is_some_and(|blows| {
+        let wind = blows.wind.lock().unwrap_or_else(PoisonError::into_inner);
+        wind.asked.is_none_or(|asked| asked >= ASKS)
+    });
     let push = is_time.then(|| strongest(world, terrain));
-    let Some(mut blows) = world.get_mut::<Blows>(terrain) else {
-        return;
+    let owed = {
+        let Some(blows) = world.get::<Blows>(terrain) else {
+            return;
+        };
+        let mut wind = blows.wind.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(push) = push {
+            (wind.speed, wind.step) = push.unwrap_or_default();
+            wind.asked = Some(0.0);
+        }
+        wind.asked = wind.asked.map(|asked| asked + seconds);
+        wind.owed += wind.speed * storm * seconds;
+        if wind.speed == 0.0 || wind.owed.abs() < wind.step {
+            return;
+        }
+        std::mem::take(&mut wind.owed)
     };
-    if let Some(push) = push {
-        (blows.speed, blows.step) = push.unwrap_or_default();
-        blows.asked = Some(0.0);
-    }
-    blows.asked = blows.asked.map(|asked| asked + seconds);
-    blows.owed += blows.speed * storm * seconds;
-    if blows.speed == 0.0 || blows.owed.abs() < blows.step {
-        return;
-    }
-    let owed = std::mem::take(&mut blows.owed);
-    drop(blows);
     if let Some(mut terrain) = world.get_mut::<VoxelTerrainComponent>(terrain) {
         terrain.dunes_moved += owed;
     }
