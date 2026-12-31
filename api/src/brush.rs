@@ -30,6 +30,9 @@ pub enum VoxelBrushOp {
     Fell,
 }
 
+/// The largest number a cell's material has.
+pub const MAX_MATERIAL: u32 = 255;
+
 /// One journal entry.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VoxelBrushEdit {
@@ -38,7 +41,8 @@ pub struct VoxelBrushEdit {
     pub shape: VoxelBrushShape,
     pub op: VoxelBrushOp,
     /// Terrain material for `Add` and `Paint` (the generator's material
-    /// table); ignored by `Remove`.
+    /// table), or past [`MAX_MATERIAL`] a name that says what the block is, for
+    /// which each world has a number of its own; ignored by `Remove`.
     #[serde(default)]
     pub material: u32,
     /// Cubes, level or tilted: half height along the vertical, metres; 0 is a cube of
@@ -52,6 +56,12 @@ fn is_zero(v: &f64) -> bool {
 }
 
 impl VoxelBrushEdit {
+    /// The name of the blocks it puts, if it does not give a material's number.
+    pub fn block_name(&self) -> Option<u32> {
+        let puts = matches!(self.op, VoxelBrushOp::Add | VoxelBrushOp::Paint);
+        (puts && self.material > MAX_MATERIAL).then_some(self.material)
+    }
+
     /// Finite centre, positive finite radius.
     pub fn validate(&self) -> Result<(), String> {
         if !(self.height.is_finite() && self.height >= 0.0) {
