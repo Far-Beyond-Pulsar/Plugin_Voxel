@@ -1,11 +1,12 @@
 //! What the voxel plugin registers for the editor (the `editor` feature):
 //! its tool modes, the sculpt stroke, the save hook, the generator
-//! follow-up, the terrain's picking and camera framing, and the inspector's
-//! editors of its feature and material lists.
+//! follow-up, the terrain's picking and camera framing, the assistant's
+//! tools, and the inspector's editors of its feature and material lists.
 
 use engine_backend::scene::pick::PickRegistration;
 use ui_level_editor::extend::{
-    CameraFraming, Interaction, PropertyFollowUp, SaveHook, StarterContent, ToolModeRegistration,
+    AiToolNamespace, CameraFraming, Interaction, PropertyFollowUp, SaveHook, StarterContent,
+    ToolModeRegistration,
 };
 use voxel_editor::{ground_textures, level_editor};
 
@@ -97,5 +98,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: "voxel.terrain",
         frame: level_editor::frame_terrain,
+    });
+
+    // ── Assistant ───────────────────────────────────────────────────────────
+
+    // The assistant's tools: worlds, the ground at a point, sculpting.
+    p.add(AiToolNamespace {
+        origin: p.origin(),
+        namespace: level_editor::ai_tools::AI_TOOL_NAMESPACE,
     });
 }

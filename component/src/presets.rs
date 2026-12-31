@@ -67,7 +67,7 @@ impl VoxelWorldPreset {
     ];
 
     /// What an added planet is called.
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Earth => "Earth",
             Self::Moon => "Moon",

@@ -20,6 +20,8 @@
 //! - Where a terrain is solid, for other plugins ([`solids`]), whether the
 //!   ground of a place is made ([`area_ready`]), and how a planet pulls
 //!   ([`gravity`]).
+//! - What a tool asks of a terrain before it reads or edits it: whether its
+//!   world is built, and the ground at a point ([`ground`]).
 //! - File formats: the edit journal (in the component) and its file beside
 //!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
@@ -44,6 +46,7 @@ pub mod edit_files;
 pub mod falling;
 pub mod features;
 pub mod gravity;
+pub mod ground;
 #[cfg(feature = "gpu")]
 mod ground_look;
 pub mod materials;

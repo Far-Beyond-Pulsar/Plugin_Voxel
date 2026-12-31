@@ -21,7 +21,7 @@ use helio_voxel_world::edits::encode_up;
 use helio_voxel_world::frame::PickHit;
 use helio_voxel_world::queries::Resident;
 use helio_voxel_world::terrain::material;
-use helio_voxel_world::{Grid, Matter, Planet};
+use helio_voxel_world::{Grid, Matter, Planet, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
 
 use crate::VoxelTerrainComponent;
@@ -300,29 +300,45 @@ pub fn sculpt_at(
     if !terrain.editable {
         return Err("the voxel terrain is not editable".into());
     }
-    if !point.is_finite() {
-        return Err("a sculpt point needs finite coordinates".into());
-    }
     let runtime = built_runtime(world, entity)?;
     let planet = runtime.world().ok_or("the voxel world is still building")?;
     let transform = crate::world::terrain_transform(world, entity)?;
+    let edits = stamp_at(&planet, &transform, point, None, brush)?;
+    append_edits(world, entity, edits)
+}
+
+/// The edits of one stamp of `brush` at the world point `point`, as
+/// [`sculpt_at`] makes it, on the terrain `planet` that stands at `transform`.
+/// Flatten levels to `level`, a radial coordinate of the terrain's grid (a
+/// stroke keeps its first point's), else to the point's height. It changes
+/// nothing, so it needs no scene.
+pub fn stamp_at(
+    planet: &Planet,
+    transform: &VolumeTransform,
+    point: DVec3,
+    level: Option<f64>,
+    brush: VoxelBrushRequest,
+) -> Result<Vec<VoxelBrushEdit>, String> {
+    if !point.is_finite() {
+        return Err("a sculpt point needs finite coordinates".into());
+    }
+    let grid = planet.grid();
     let local = transform.to_local(point);
-    let (cell, _) = planet.grid().locate(local);
     let material = stamp_material(brush)?;
     let commit = if brush.tool == VoxelBrushTool::Stamp {
-        cell_stamp(&planet, cell, 0.0, brush, material)?
+        cell_stamp(planet, grid.locate(local).0, 0.0, brush, material)?
     } else {
         // They start from the ground below or above the point, not from the
         // point's own block, which may be air.
-        let grid = planet.grid();
         let surface = planet.surface_point(local, 0.0);
         let inside = surface - grid.up(surface) * (grid.voxel_size() * 0.5);
-        let level = (brush.tool == VoxelBrushTool::Flatten).then(|| grid.radial(local));
-        level_stamp(&planet, grid.locate(inside).0, 0.0, brush, level, material)?
+        let level = (brush.tool == VoxelBrushTool::Flatten)
+            .then(|| level.unwrap_or_else(|| grid.radial(local)));
+        level_stamp(planet, grid.locate(inside).0, 0.0, brush, level, material)?
     };
     let mut edits = vec![commit.edit];
     edits.extend(commit.then);
-    append_edits(world, entity, edits)
+    Ok(edits)
 }
 
 /// Stamp the samples whose picks were answered (or timed out), in order:
@@ -551,15 +567,21 @@ fn stamp_material(request: VoxelBrushRequest) -> Result<u32, String> {
 }
 
 /// Which way the ground faces under a brush of `radius` at `cell`, in the
-/// terrain's axes: the slope between its heights across the footprint.
-fn ground_normal(planet: &Planet, cell: helio_voxel_world::grid::Cell, radius: f64) -> DVec3 {
+/// terrain's axes: the slope between the heights of its `matter` across the
+/// footprint.
+pub(crate) fn ground_normal(
+    planet: &Planet,
+    cell: helio_voxel_world::grid::Cell,
+    radius: f64,
+    matter: Matter,
+) -> DVec3 {
     let grid = planet.grid();
     let centre = grid.cell_center(cell);
     let up = grid.up(centre);
     let side = up.any_orthonormal_vector();
     let ahead = up.cross(side);
     let reach = radius.max(grid.voxel_size() * 2.0);
-    let at = |offset: DVec3| planet.surface_point(centre + offset * reach, 0.0);
+    let at = |offset: DVec3| planet.surface_point_of(centre + offset * reach, 0.0, matter);
     let normal = (at(side) - at(-side)).cross(at(ahead) - at(-ahead));
     let normal = normal.normalize_or(up);
     if normal.dot(up) < 0.0 {
@@ -578,7 +600,7 @@ fn aligned_shape(
 ) -> VoxelBrushShape {
     let up = match (request.shape, request.align) {
         (VoxelBrushShape::Cube, VoxelBrushAlign::Ground) => {
-            ground_normal(planet, cell, f64::from(request.radius))
+            ground_normal(planet, cell, f64::from(request.radius), Matter::All)
         }
         (VoxelBrushShape::Cube, VoxelBrushAlign::Axes) => DVec3::Y,
         (shape, _) => return shape,
@@ -764,9 +786,9 @@ pub fn stroke_fill(
         .collect()
 }
 
-/// The brush a script names: tool "dig", "build", "paint", "flatten" or
-/// "smooth"; shape "sphere", "cube", "ground cube" or "axes cube".
-fn script_brush(
+/// The brush a script or an assistant's tool names: tool "dig", "build",
+/// "paint", "flatten" or "smooth"; shape "sphere", "cube", "ground cube" or "axes cube".
+pub fn script_brush(
     tool: &str,
     shape: &str,
     radius: f64,
@@ -959,6 +981,6 @@ mod ground_tests {
         // ground has under the brush.
         let radial = planet.grid().up(planet.grid().cell_center(cell));
         assert!(decode_up(up).dot(radial) > 0.0);
-        assert!(decode_up(up).distance(ground_normal(&planet, cell, 4.0)) < 1.0e-4);
+        assert!(decode_up(up).distance(ground_normal(&planet, cell, 4.0, Matter::All)) < 1.0e-4);
     }
 }

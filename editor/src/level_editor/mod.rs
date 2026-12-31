@@ -11,9 +11,12 @@
 //! - choosing a terrain's generator attaches its settings
 //!   (`voxel_component::world::ensure_generator_settings`, the component's
 //!   method);
-//! - framing a voxel world over its ground, and picking it by that ground.
+//! - framing a voxel world over its ground, and picking it by that ground;
+//! - an assistant's tools ([`ai_tools`]): the same strokes and commands at
+//!   given places, and the ground there.
 
 pub mod add_world;
+pub mod ai_tools;
 pub mod journal;
 pub mod save;
 pub mod sculpt;

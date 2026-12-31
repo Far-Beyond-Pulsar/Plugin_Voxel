@@ -132,6 +132,9 @@ The renderer and the cameras know no voxel: they meet it through that payload an
   a form; Shift swaps dig and build. Stamps fill the gaps between pointer samples (`stroke_fill`). A stroke is one undo
   step, closed 150 ms after its last stamp. While its stamps land within 40 m of the eye it stamps at once; farther, it asks the renderer
   what is drawn under the pointer, and without an answer walks the exact ground up to 500 m.
+- **For an assistant.** The editor's MCP server has `voxel_list_worlds`, `voxel_list_presets`, `voxel_add_world`,
+  `voxel_add_to_sky`, `voxel_read_ground` and `voxel_sculpt` (`level_editor/ai_tools.rs`). They make the brush's stamps
+  and the panel's commands; one call is one undo step.
 - **Focus** (F) frames a terrain from over the ground below the camera.
 - **Picking** a terrain by its ground works from any distance: the ray is cast in f64.
 

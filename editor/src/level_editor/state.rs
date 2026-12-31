@@ -391,16 +391,25 @@ pub fn apply_at(
     if terrains.is_empty() {
         return Err("the level has no voxel terrain to edit".into());
     }
-    VoxelStroke::begin(state);
-    let mut outcome = Ok(());
-    {
-        let mut world = state.scene.world_mut();
+    as_stroke(state, |world| {
+        let mut outcome = Ok(());
         for terrain in terrains {
-            if let Err(error) = sculpt::sculpt_at(&mut world, terrain, point, request) {
+            if let Err(error) = sculpt::sculpt_at(world, terrain, point, request) {
                 outcome = Err(error);
             }
         }
-    }
+        outcome
+    })
+}
+
+/// Run `edit` as a whole stroke: all it edits of the level's terrains is one
+/// undo step. A stroke in progress is finished first.
+pub fn as_stroke(
+    state: &mut ui_level_editor::LevelEditorState,
+    edit: impl FnOnce(&mut pulsar_scenedb::World) -> Result<(), String>,
+) -> Result<(), String> {
+    VoxelStroke::begin(state);
+    let outcome = edit(&mut state.scene.world_mut());
     VoxelStroke::finish(state, true);
     outcome
 }
