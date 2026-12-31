@@ -2344,6 +2344,7 @@ mod tests {
             k_hi: half(deep) + 40,
             center: [half(node.cx), half(node.cy), half(deep), 40],
             ball: [0; 4],
+            axes: [[0; 4]; 3],
         };
         let rock = sim.over(NodeKey { cz: deep, ..node });
         assert!(rock.len() == 1 && rock[0].level > 1 && sim.drawn[&rock[0]] == Kind::Solid);

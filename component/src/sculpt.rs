@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use glam::DVec3;
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape};
+use helio_voxel_world::edits::encode_up;
 use helio_voxel_world::frame::PickHit;
 use helio_voxel_world::queries::Resident;
 use helio_voxel_world::terrain::material;
@@ -47,6 +48,9 @@ pub struct VoxelBrushRequest {
     pub single_block: bool,
     /// What a stamp does with the brush (see [`VoxelBrushTool`]).
     pub tool: VoxelBrushTool,
+    /// How a cube is turned. Spheres, single blocks, flatten and smooth
+    /// take no notice.
+    pub align: VoxelBrushAlign,
     /// How far one flatten or smooth stamp moves the ground towards its
     /// level, from [`MIN_STRENGTH`] to 1 (all the way). Digging, building and
     /// painting set whole blocks, so they ignore it.
@@ -61,6 +65,19 @@ pub struct VoxelBrushRequest {
 pub const MIN_STRENGTH: f32 = 0.05;
 /// The steps a falloff fades through, the middle one included.
 const FALLOFF_STEPS: u32 = 3;
+
+/// How a cube brush is turned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoxelBrushAlign {
+    /// Level with the world's cells: flat on the ground of a flat world or a
+    /// planet's sphere.
+    #[default]
+    Level,
+    /// Lying on the slope of the ground where it lands.
+    Ground,
+    /// Along the terrain's own X, Y and Z, wherever on it.
+    Axes,
+}
 
 /// What a sculpt stamp does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -711,6 +728,42 @@ fn stamp_material(request: VoxelBrushRequest) -> Result<u32, String> {
     Ok(material)
 }
 
+/// Which way the ground faces under a brush of `radius` at `cell`, in the
+/// terrain's axes: the slope between its heights across the footprint.
+fn ground_normal(planet: &Planet, cell: helio_voxel_world::grid::Cell, radius: f64) -> DVec3 {
+    let grid = planet.grid();
+    let centre = grid.cell_center(cell);
+    let up = grid.up(centre);
+    let side = up.any_orthonormal_vector();
+    let ahead = up.cross(side);
+    let reach = radius.max(grid.voxel_size() * 2.0);
+    let at = |offset: DVec3| planet.surface_point(centre + offset * reach, 0.0);
+    let normal = (at(side) - at(-side)).cross(at(ahead) - at(-ahead));
+    let normal = normal.normalize_or(up);
+    if normal.dot(up) < 0.0 {
+        -normal
+    } else {
+        normal
+    }
+}
+
+/// The shape a request's stamp at `cell` takes: its own, a cube turned as
+/// the request asks.
+fn aligned_shape(
+    planet: &Planet,
+    cell: helio_voxel_world::grid::Cell,
+    request: VoxelBrushRequest,
+) -> VoxelBrushShape {
+    let up = match (request.shape, request.align) {
+        (VoxelBrushShape::Cube, VoxelBrushAlign::Ground) => {
+            ground_normal(planet, cell, f64::from(request.radius))
+        }
+        (VoxelBrushShape::Cube, VoxelBrushAlign::Axes) => DVec3::Y,
+        (shape, _) => return shape,
+    };
+    encode_up(up).map_or(request.shape, |up| VoxelBrushShape::Tilted { up })
+}
+
 /// The brush itself, centred on `cell`.
 fn cell_stamp(
     planet: &Planet,
@@ -725,7 +778,7 @@ fn cell_stamp(
     } else {
         (
             f64::from(request.radius).max(grid.voxel_size() * 0.5),
-            request.shape,
+            aligned_shape(planet, cell, request),
         )
     };
     let edit = VoxelBrushEdit {
@@ -866,7 +919,8 @@ pub fn stroke_fill(
     voxel_size: f64,
 ) -> Vec<VoxelBrushEdit> {
     let same_brush = previous.op == next.op
-        && previous.shape == next.shape
+        // A turned cube follows the ground along a stroke.
+        && std::mem::discriminant(&previous.shape) == std::mem::discriminant(&next.shape)
         && previous.material == next.material
         && (previous.radius - next.radius).abs() < 1e-9;
     let (a, b) = (
@@ -889,7 +943,7 @@ pub fn stroke_fill(
 }
 
 /// The brush a script names: tool "dig", "build", "paint", "flatten" or
-/// "smooth"; shape "sphere" or "cube".
+/// "smooth"; shape "sphere", "cube", "ground cube" or "axes cube".
 fn script_brush(
     tool: &str,
     shape: &str,
@@ -908,10 +962,16 @@ fn script_brush(
             ));
         }
     };
-    let shape = match shape.to_ascii_lowercase().as_str() {
-        "sphere" => VoxelBrushShape::Sphere,
-        "cube" => VoxelBrushShape::Cube,
-        other => return Err(format!("unknown brush shape {other:?} (sphere, cube)")),
+    let (shape, align) = match shape.to_ascii_lowercase().as_str() {
+        "sphere" => (VoxelBrushShape::Sphere, VoxelBrushAlign::Level),
+        "cube" => (VoxelBrushShape::Cube, VoxelBrushAlign::Level),
+        "ground cube" => (VoxelBrushShape::Cube, VoxelBrushAlign::Ground),
+        "axes cube" => (VoxelBrushShape::Cube, VoxelBrushAlign::Axes),
+        other => {
+            return Err(format!(
+                "unknown brush shape {other:?} (sphere, cube, ground cube, axes cube)"
+            ));
+        }
     };
     if !radius.is_finite() || radius <= 0.0 {
         return Err("a brush needs a positive radius".into());
@@ -924,6 +984,7 @@ fn script_brush(
         form: None,
         single_block: false,
         tool,
+        align,
         strength: 1.0,
         falloff: 0.0,
     })
@@ -934,7 +995,9 @@ fn script_brush(
 impl VoxelTerrainComponent {
     /// One sample of a sculpt stroke along the ray from (x, y, z) towards
     /// (dx, dy, dz) (a camera's eye and view ray): `tool` is "dig",
-    /// "build", "paint", "flatten" or "smooth", `shape` "sphere" or "cube";
+    /// "build", "paint", "flatten" or "smooth", `shape` "sphere", "cube",
+    /// "ground cube" (lying on the slope) or "axes cube" (along the
+    /// terrain's axes);
     /// `start` begins a new stroke. The stamp lands where the ray hits the
     /// terrain as drawn, a few frames later.
     #[world_method(category = "Voxel|Sculpt")]
@@ -1013,5 +1076,67 @@ mod tests {
             ..edit(x)
         };
         assert_eq!(stroke_fill(&block(0.0), &block(1.0), 0.1).len(), 9);
+    }
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::*;
+
+    #[test]
+    fn scripts_name_how_a_cube_is_turned() {
+        let align = |shape| script_brush("dig", shape, 1.0, 1).map(|b| (b.shape, b.align));
+        assert_eq!(
+            align("cube"),
+            Ok((VoxelBrushShape::Cube, VoxelBrushAlign::Level))
+        );
+        assert_eq!(
+            align("Ground Cube"),
+            Ok((VoxelBrushShape::Cube, VoxelBrushAlign::Ground))
+        );
+        assert_eq!(
+            align("axes cube"),
+            Ok((VoxelBrushShape::Cube, VoxelBrushAlign::Axes))
+        );
+        assert!(align("sideways cube").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ground_tests {
+    use super::*;
+    use helio_voxel_world::edits::decode_up;
+
+    /// On level ground the slope is straight up, so the three alignments
+    /// differ only where the ground or the world curves.
+    #[test]
+    fn a_cube_takes_the_turn_its_request_names() {
+        let planet = Planet::new(Default::default()).expect("a planet");
+        let surface = planet.surface_point(DVec3::new(0.3, 0.9, 0.25), 0.0);
+        let cell = planet.grid().locate(surface).0;
+        let request = |align| VoxelBrushRequest {
+            align,
+            ..script_brush("dig", "cube", 4.0, 1).expect("a brush")
+        };
+        assert_eq!(
+            aligned_shape(&planet, cell, request(VoxelBrushAlign::Level)),
+            VoxelBrushShape::Cube
+        );
+        let VoxelBrushShape::Tilted { up } =
+            aligned_shape(&planet, cell, request(VoxelBrushAlign::Axes))
+        else {
+            panic!("an axes cube is turned");
+        };
+        assert!(decode_up(up).distance(DVec3::Y) < 1.0e-4);
+        let VoxelBrushShape::Tilted { up } =
+            aligned_shape(&planet, cell, request(VoxelBrushAlign::Ground))
+        else {
+            panic!("a ground cube is turned");
+        };
+        // Within a right angle of the world's up, and along the slope the
+        // ground has under the brush.
+        let radial = planet.grid().up(planet.grid().cell_center(cell));
+        assert!(decode_up(up).dot(radial) > 0.0);
+        assert!(decode_up(up).distance(ground_normal(&planet, cell, 4.0)) < 1.0e-4);
     }
 }

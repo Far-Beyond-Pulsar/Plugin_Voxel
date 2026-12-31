@@ -72,6 +72,8 @@ struct FaceBrush {
     k_hi: i32,
     center: vec4<i32>,
     ball: vec4<i32>,
+    // Tilted box: a row for each of its axes (`FaceBrush::axes`).
+    axes: array<vec4<i32>, 3>,
 }
 
 struct ChunkMeta {
@@ -475,6 +477,36 @@ fn bit_at(m: vec2<u32>, b: u32) -> bool {
 // 2^-22) and of the volume points' rounding; near tangency the root moves
 // by the square root of the discriminant's error. Cells within the margin
 // of either end are tested exactly (`brush_holds`).
+fn floor_div(a: i32, b: i32) -> i32 {
+    if a >= 0 { return a / b; }
+    return -((b - 1 - a) / b);
+}
+
+// `FaceBrush::tilted_column`: the heights (half cells) of a tilted box in
+// the column at `ch`, ends included, and whether it reaches it.
+fn tilted_column(b: FaceBrush, ch: vec2<i32>) -> vec3<i32> {
+    let none = vec3<i32>(0);
+    let d = ch - b.center.xy;
+    if any(abs(d) > vec2<i32>(b.center.w)) { return none; }
+    var lo = b.k_lo - b.center.z;
+    var hi = b.k_hi - b.center.z;
+    for (var n = 0u; n < 3u; n++) {
+        let a = b.axes[n];
+        var s = a.x * d.x + a.y * d.y;
+        var slope = a.z;
+        if slope == 0 {
+            if abs(s) > a.w { return none; }
+            continue;
+        }
+        // |s + slope dk| <= limit, with the slope made positive.
+        if slope < 0 { s = -s; slope = -slope; }
+        lo = max(lo, -floor_div(a.w + s, slope));
+        hi = min(hi, floor_div(a.w - s, slope));
+    }
+    if lo > hi { return none; }
+    return vec3<i32>(b.center.z + lo, b.center.z + hi, 1);
+}
+
 fn brush_cells(b: FaceBrush, p: vec3<i32>, ch: vec2<i32>, level: u32) -> vec4<i32> {
     let none = vec4<i32>(0, -1, 0, 0);
     if b.radius_half < (1u << level) { return none; }
@@ -485,6 +517,11 @@ fn brush_cells(b: FaceBrush, p: vec3<i32>, ch: vec2<i32>, level: u32) -> vec4<i3
         // centres `(k << shift) + half` from k_lo to k_hi).
         if any(vec2<u32>(abs(ch - b.center.xy)) > vec2<u32>(b.radius_half)) { return none; }
         return vec4<i32>(-((half - b.k_lo) >> shift), (b.k_hi - half) >> shift, 0, 1);
+    }
+    if ((b.flags >> 6u) & 3u) == 2u {
+        let span = tilted_column(b, ch);
+        if span.z == 0 { return none; }
+        return vec4<i32>(-((half - span.x) >> shift), (span.y - half) >> shift, 0, 1);
     }
     let h0 = (b.k_lo >> 1u) + (b.k_hi >> 1u);
     let q0 = volume_point_half(p, h0);

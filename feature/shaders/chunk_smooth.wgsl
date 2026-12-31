@@ -49,6 +49,17 @@ fn smooth_apply(z: i32, op: u32, depth: i32, material: u32) {
     }
 }
 
+// `FaceBrush::tilted_inside`: how far inside a tilted box the offset `d`
+// (half cells from its centre) is; negative outside.
+fn tilted_inside(b: FaceBrush, d: vec3<i32>) -> i32 {
+    var inside = min(min(b.center.w - abs(d.x), b.center.w - abs(d.y)), min(d.z - (b.k_lo - b.center.z), (b.k_hi - b.center.z) - d.z));
+    for (var n = 0u; n < 3u; n++) {
+        let a = b.axes[n];
+        inside = min(inside, (a.w - abs(a.x * d.x + a.y * d.y + a.z * d.z)) >> 12u);
+    }
+    return inside;
+}
+
 // How deep the sample of level cell `k` of the column over domain point `p`
 // (its half cells `ch`) lies in brush `b` (`FaceBrush::depth`).
 fn brush_depth(b: FaceBrush, p: vec3<i32>, ch: vec2<i32>, k: i32, level: u32) -> i32 {
@@ -57,6 +68,10 @@ fn brush_depth(b: FaceBrush, p: vec3<i32>, ch: vec2<i32>, k: i32, level: u32) ->
         let across = i32(b.radius_half) - abs(ch - b.center.xy);
         let inside = min(min(across.x, across.y), min(b.k_hi - h, h - b.k_lo));
         // Half base cells.
+        return smooth_signed(f32(inside) / f32(2u << level) * f32(SMOOTH_CELL), inside >= 0, SMOOTH_EDIT_FAR);
+    }
+    if ((b.flags >> 6u) & 3u) == 2u {
+        let inside = tilted_inside(b, vec3<i32>(ch, h) - b.center.xyz);
         return smooth_signed(f32(inside) / f32(2u << level) * f32(SMOOTH_CELL), inside >= 0, SMOOTH_EDIT_FAR);
     }
     let q = volume_point_half(p, h);

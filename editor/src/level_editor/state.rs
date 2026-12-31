@@ -2,7 +2,9 @@
 
 use engine_backend::scene::SceneWorldExt;
 use voxel_component::data::{VoxelBrushOp, VoxelBrushShape};
-use voxel_component::sculpt::{self, MIN_STRENGTH, VoxelBrushRequest, VoxelBrushTool};
+use voxel_component::sculpt::{
+    self, MIN_STRENGTH, VoxelBrushAlign, VoxelBrushRequest, VoxelBrushTool,
+};
 use voxel_component::world::material;
 use voxel_component::{VoxelBlockForm, VoxelMaterial};
 
@@ -33,6 +35,8 @@ pub struct VoxelSculptDomain {
     /// Whether Shift was held when the pointer last moved over the view: the
     /// brush outline shows what a click would then do.
     pub shift_held: bool,
+    /// How a cube brush is turned.
+    pub align: VoxelBrushAlign,
     /// How far one flatten or smooth stamp goes towards its level.
     pub strength: f32,
     /// The faded share of a flatten or smooth footprint's edge.
@@ -51,6 +55,7 @@ impl Default for VoxelSculptDomain {
             form: None,
             single_block: false,
             shift_held: false,
+            align: VoxelBrushAlign::Level,
             strength: 1.0,
             falloff: 0.0,
             favorite_materials: 0,
@@ -95,6 +100,7 @@ impl VoxelSculptDomain {
             material: self.material,
             form: self.form,
             single_block: self.single_block,
+            align: self.align,
             strength: self.strength,
             falloff: self.falloff,
             tool: match mode {

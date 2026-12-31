@@ -18,6 +18,7 @@ use helio_pass_voxel_planet::queries::{Resident, WorldQueries};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
+use helio_voxel_world::edits::encode_up;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
@@ -1758,6 +1759,50 @@ fn brushes_render_exactly() {
         View::new(eye, (side - up * 0.6).normalize().as_vec3(), [320, 180]),
         1000,
     );
+}
+
+/// Cubes turned against the ground, dug and built: the GPU's integer test
+/// takes the same cells as the CPU's, on a world of cells and on a smooth one.
+#[test]
+fn tilted_brushes_are_drawn_where_the_cpu_meets_them() {
+    let Some(gpu) = gpu() else { return };
+    for surface in [Surface::Blocks, Surface::Smooth] {
+        let mut planet = Planet::new(PlanetRecipe {
+            surface,
+            ..Default::default()
+        })
+        .unwrap();
+        let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
+        let ahead = planet
+            .raycast(view.eye, view.forward.as_dvec3(), 200.0)
+            .expect("ground ahead");
+        let at = view.eye + view.forward.as_dvec3() * ahead.distance;
+        let up = at.normalize();
+        let side = view.forward.as_dvec3().cross(view.eye).normalize();
+        for (centre, turned, op) in [
+            (at - side * 1.6, (up + side).normalize(), BrushOp::Remove),
+            // Lying along the world's axes, whatever the ground does.
+            (at + side * 1.6, DVec3::Y, BrushOp::Add),
+            (at + side * 4.0 + up, (up * 2.0 - side).normalize(), BrushOp::Add),
+        ] {
+            planet
+                .apply(Brush {
+                    center: centre.to_array(),
+                    radius: 1.0,
+                    shape: BrushShape::Tilted {
+                        up: encode_up(turned).expect("a direction"),
+                    },
+                    op,
+                    material: material::BRICK,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        match surface {
+            Surface::Blocks => matches_exactly(&gpu, &planet, view, 1000),
+            _ => matches(&gpu, &planet, view),
+        }
+    }
 }
 
 /// The floor of a ball 10 km across, dug from the surface: from a few metres
