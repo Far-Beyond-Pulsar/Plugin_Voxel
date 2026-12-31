@@ -1290,6 +1290,136 @@ fn appearance_edit_is_visible_in_one_frame_without_rebuilding_residency() {
     assert!(editor.renderer.offered(helio_pass_tsr::CONTROL).is_none());
 }
 
+/// Voxel materials shown with materials of the scene, each its own: two blocks
+/// side by side give off the light of the rows named for them, exchange them when
+/// the rows are exchanged and follow a row that changes, while the ground, which
+/// names none, keeps its look.
+#[test]
+fn each_voxel_material_shows_the_scene_material_named_for_it() {
+    use helio_mats::host_rows::MaterialComponent;
+    use helio_pass_voxel_planet::engine::{MaterialFace, MaterialTextures};
+    use helio_pass_voxel_planet::terrain::material::{BRICK, PLANKS};
+    let _gpu = gpu_serial();
+    // What the blocks give off themselves is measured: no indirect light.
+    let features = helio_feature_api::FeatureSet::new()
+        .with(helio_pass_voxel_planet::VoxelFeature)
+        .with(helio_pass_sky::SkyFeature);
+    let Some(mut editor) = editor_with(128, 72, features, None, &[]) else {
+        return;
+    };
+    if helio_pass_voxel_planet::chunks::scene::texture_capacity(&editor.device).is_none() {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_BINDING_ARRAYS: voxel scene materials");
+        return;
+    }
+    editor.renderer.set_editor_mode(false);
+    editor.renderer.set_jitter_enabled(false);
+    editor.renderer.set_feature_live(helio::AmbientLight {
+        color: [1.0; 3],
+        intensity: 1.0,
+    });
+    let mut planet = Planet::clone(&flat_world(None));
+    let ground = planet.surface_point(glam::DVec3::Y, 0.0);
+    for (material, x) in [(BRICK, -2.0), (PLANKS, 2.0)] {
+        planet
+            .apply(helio_pass_voxel_planet::Brush {
+                center: (ground + glam::DVec3::new(x, 0.0, 0.0)).to_array(),
+                radius: 1.0,
+                shape: helio_pass_voxel_planet::BrushShape::Cube,
+                op: helio_pass_voxel_planet::BrushOp::Add,
+                material,
+                height: 0.0,
+            })
+            .unwrap();
+    }
+    let planet = Arc::new(planet);
+    let paint = |editor: &mut Editor, colour: [f32; 3], old: Option<pulsar_scenedb::Entity>| {
+        let world = &mut editor.scene.world;
+        let entity = old.unwrap_or_else(|| world.spawn());
+        let [r, g, b] = colour;
+        let row = helio_mats::MaterialRow::new([0.0, 0.0, 0.0, 1.0], 0.9, 0.0, [r, g, b], 2.0);
+        world.insert(entity, MaterialComponent::from(row));
+        world.flush_gpu_mirror(&editor.queue);
+        entity
+    };
+    let red = paint(&mut editor, [0.8, 0.02, 0.02], None);
+    let blue = paint(&mut editor, [0.02, 0.02, 0.8], None);
+    let look = |rows: [Option<pulsar_scenedb::Entity>; 2]| {
+        let mut frame = PlanetFrame::single(planet.clone(), Vec3::Y);
+        let shown = [BRICK, PLANKS].into_iter().zip(rows);
+        frame.volumes[0].textures = shown
+            .filter_map(|(material, row)| {
+                let row = row?.index();
+                Some(MaterialTextures {
+                    material,
+                    faces: [MaterialFace {
+                        row,
+                        // The light of the row is all there is to see.
+                        colour: Some([0.0; 3]),
+                    }; 3],
+                    tile_m: 0.0,
+                    scatter: false,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+        Some(frame)
+    };
+    let camera = Camera::perspective_look_to(
+        ground + glam::DVec3::Y * 9.0,
+        -Vec3::Y,
+        Vec3::Z,
+        std::f32::consts::FRAC_PI_4,
+        16.0 / 9.0,
+        0.05,
+        1000.0,
+    );
+    // The blocks' and the ground's mean colours. Up is +z and the view is
+    // down, so +x is on the left.
+    let seen = |editor: &mut Editor| {
+        editor.settle_gi(&camera, 24, |_| {});
+        let pixels = editor.rgba();
+        [(80, 100), (28, 48), (60, 68)].map(|(from, to)| {
+            let mut sum = [0.0f64; 3];
+            for (y, x) in (30..42).flat_map(|y| (from..to).map(move |x| (y, x))) {
+                for (sum, value) in sum.iter_mut().zip(pixels[y * 128 + x]) {
+                    *sum += f64::from(value) / f64::from((to - from) as u32 * 12);
+                }
+            }
+            sum.map(f64::round)
+        })
+    };
+    editor.show(look([None, None]));
+    let own = seen(&mut editor);
+    editor.show(look([Some(red), Some(blue)]));
+    let named = seen(&mut editor);
+    editor.show(look([Some(blue), Some(red)]));
+    let exchanged = seen(&mut editor);
+    // The row BRICK shows turns green; nothing else is said of the volume.
+    paint(&mut editor, [0.02, 0.8, 0.02], Some(blue));
+    let changed = seen(&mut editor);
+    eprintln!("own {own:?}\nnamed {named:?}\nexchanged {exchanged:?}\nchanged {changed:?}");
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 6.0);
+    // Channel `c` is most of what is seen.
+    let shines = |seen: [f64; 3], c: usize| {
+        (0..3).all(|other| other == c || seen[c] > 3.0 * seen[other] && seen[c] > 80.0)
+    };
+    for block in 0..2 {
+        assert!((0..3).all(|c| !shines(own[block], c)), "{own:?}");
+    }
+    assert!(shines(named[0], 0) && shines(named[1], 2), "{named:?}");
+    assert!(
+        shines(exchanged[0], 2) && shines(exchanged[1], 0),
+        "{exchanged:?}"
+    );
+    assert!(
+        shines(changed[0], 1) && shines(changed[1], 0),
+        "{changed:?}"
+    );
+    for after in [named, exchanged, changed] {
+        assert!(near(after[2], own[2]), "the ground: {after:?} {own:?}");
+    }
+}
+
 /// Terrain under an atmosphere, from standing height to high above it, under
 /// a high sun and a low one in view: no black frame (a non-finite value
 /// spreading through temporal history, or a missing sky).
