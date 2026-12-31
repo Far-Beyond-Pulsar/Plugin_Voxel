@@ -908,6 +908,8 @@ pub struct VoxelWorlds {
     looks: GroundLooks,
     /// The scene revision the terrains were last read at.
     revision: Option<u64>,
+    /// And the rule graphs' ([`crate::rule_graph::revision`]).
+    graphs: u64,
 }
 
 impl VoxelWorlds {
@@ -942,7 +944,9 @@ impl VoxelWorlds {
         {
             landed |= self.looks.receive();
         }
-        if landed || self.revision != Some(world.revision()) {
+        let graphs = crate::rule_graph::revision();
+        if landed || self.revision != Some(world.revision()) || self.graphs != graphs {
+            self.graphs = graphs;
             self.want(world);
             crate::asteroids::field::want(world);
             #[cfg(feature = "gpu")]
