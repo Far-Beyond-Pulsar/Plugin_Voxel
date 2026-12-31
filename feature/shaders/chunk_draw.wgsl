@@ -4,9 +4,13 @@
 //    only the box's index. With the depth test on box front faces, each
 //    pixel keeps the nearest box its ray enters, and boxes behind it never
 //    run (the fragment shader writes no depth). Boxes cover their chunks'
-//    cells and a little more: they only say where a walk starts. A ray that
-//    runs out of boxes without a hit is seeded again, from where it left
-//    (`exits`), by the next round of seed and trace.
+//    cells and a little more: they only say where a walk starts. A walk
+//    ends at a hit, a mesh or the sky within its budget of boxes. One that
+//    does not is seeded again, from where it left (`exits`), by the next
+//    round of seed and trace, if there is one: a frame has one round
+//    (`set_trace_rounds`), so such a ray shows the sky.
+//    `ChunkWorld::unfinished_rays` finds them; the test
+//    `no_ray_runs_out_of_boxes` holds that the longest walks do not.
 // 2. Trace (compute): each pixel's ray walks the drawn cut from its seed
 //    box on (`walk`), on the grid measured from the eye (chunk_grid.wgsl):
 //    the drawn node over the cell it is in (`chunk_table`, `place_at`): its
@@ -220,11 +224,12 @@ fn key_hash(k: vec4<i32>) -> u32 {
     return h ^ (h >> 15u);
 }
 
-// The entry of key `k`, or NONE.
+// The entry of key `k`, or NONE. No entry is further from its place than
+// this looks (`drawn::PROBES`).
 fn find_entry(k: vec4<i32>) -> u32 {
     var i = key_hash(k) & params.table.x;
     var e = chunk_table[i * 2u];
-    for (var probe = 1u; probe < 64u && e.x != -1 && any(e != k); probe++) {
+    for (var probe = 1u; probe < PROBES_VALUE && e.x != -1 && any(e != k); probe++) {
         i = (i + 1u) & params.table.x;
         e = chunk_table[i * 2u];
     }

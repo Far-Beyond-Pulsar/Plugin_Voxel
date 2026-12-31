@@ -5,9 +5,12 @@ use engine_backend::scene::level_streaming::sources::AreaReadyRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
-use pulsar_class::replication::{ReplicatedLogRegistration, ReplicatedStateRegistration};
+use pulsar_class::replication::{
+    ReplicatedLogRegistration, ReplicatedStateRegistration, SharedStateRegistration,
+};
 use pulsar_world_registry::{SceneSubsystemRegistration, System};
 use voxel_component::asteroids::field as asteroids;
+use voxel_component::asteroids::turning;
 use voxel_component::dunes;
 use voxel_component::falling;
 use voxel_component::online;
@@ -126,6 +129,21 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         since: online::rocks::since,
         hear: online::rocks::hear,
         digest: online::rocks::digest,
+    });
+    // How long the rocks have been turning, for the other servers and, by the
+    // same name, for the players of each.
+    p.add(SharedStateRegistration {
+        origin: p.origin(),
+        name: turning::NAME,
+        class: None,
+        now: turning::now,
+        hear: turning::hear,
+    });
+    p.add(ReplicatedStateRegistration {
+        origin: p.origin(),
+        name: turning::NAME,
+        news: turning::news,
+        hear: turning::hear_server,
     });
     // How far the wind moved its dunes.
     p.add(ReplicatedStateRegistration {

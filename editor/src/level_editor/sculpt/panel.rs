@@ -33,6 +33,10 @@ pub struct VoxelSculptPanel {
     collapsed: HashSet<&'static str>,
     pub(super) radius: Entity<InputState>,
     pub(super) radius_error: bool,
+    /// The x, y and z of "apply at a position".
+    pub(super) point: [Entity<InputState>; 3],
+    /// Why the last apply at a position did nothing.
+    pub(super) point_error: Option<String>,
     pub(super) search: Entity<InputState>,
     pub(super) favorites_only: bool,
     _subscriptions: Vec<Subscription>,
@@ -57,6 +61,13 @@ impl VoxelSculptPanel {
         });
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("LevelEditor.VoxelPanel.Search").to_string())
+        });
+        let point = [0, 1, 2].map(|_| {
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_value("0.00", window, cx);
+                input
+            })
         });
         let radius_subscription = cx.subscribe_in(
             &radius,
@@ -107,6 +118,8 @@ impl VoxelSculptPanel {
             collapsed: HashSet::new(),
             radius,
             radius_error: false,
+            point,
+            point_error: None,
             search,
             favorites_only: false,
             _subscriptions: vec![radius_subscription, search_subscription],
@@ -134,6 +147,24 @@ impl VoxelSculptPanel {
                 }
                 cx.notify();
             }))
+    }
+
+    /// Apply the brush at the typed position.
+    pub(super) fn apply_at_point(&mut self, cx: &mut Context<Self>) {
+        let typed: Vec<f64> = self
+            .point
+            .iter()
+            .filter_map(|input| input.read(cx).text().to_string().trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .collect();
+        self.point_error = match typed[..] {
+            [x, y, z] => {
+                super::super::state::apply_at(&mut self.state.write(), glam::DVec3::new(x, y, z))
+                    .err()
+            }
+            _ => Some(t!("LevelEditor.VoxelPanel.InvalidPosition").to_string()),
+        };
+        cx.notify();
     }
 
     pub(super) fn section(

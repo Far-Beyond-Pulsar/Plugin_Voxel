@@ -17,8 +17,10 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod found_empty;
+mod generation;
 mod idle;
 mod kernels;
+mod memory;
 mod region_keys;
 mod roots_over;
 mod shown;
@@ -26,8 +28,11 @@ mod targets;
 mod tops;
 mod view_bounds;
 mod volumes;
+#[cfg(test)]
+mod world_tests;
 use brick_cache::{BrickCache, BRICK_BYTES};
 use helio_light_api::sun_pages;
+pub use memory::{MemoryStats, MemoryUse};
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
@@ -92,6 +97,12 @@ const DETAIL_JOBS: usize = 128;
 /// Drawn nodes in view an edit changed, generated in the frame it is made
 /// whatever the budget (a small edit's all).
 const EDITED_NOW: usize = 48;
+/// Footprints of the plan's requests a frame generates past what edits took
+/// of its budget: digging that fills every frame would else keep the ground
+/// coarse wherever the eye goes meanwhile.
+const PLANNED_NOW: usize = 8;
+/// `cell_materials` slots edits leave for them ([`DETAIL_JOBS`]).
+const PLANNED_DETAILS: usize = DETAIL_JOBS / 4;
 /// Levels whose chunks get per-voxel materials, natural and edited: cells
 /// of 0.1-0.2 m at 0.1 m voxels, near the eye. Coarser chunks' leaves keep
 /// their pairs (an edit's top materials vote in them): a dug wall's detail
@@ -117,6 +128,9 @@ const LEAF_DETAILS: u64 = 2;
 /// `Cull` of chunk_draw.wgsl: two counts, then 65 bins' counts and cursors.
 const CULL_BYTES: u64 = 4 * (2 + 2 * 65);
 
+/// A brush's bytes as words, the key it is counted by.
+type BrushWords = [u32; std::mem::size_of::<FaceBrush>() / 4];
+
 /// Metres over the highest possible solid cell where rays may end: far
 /// above the f32 error of the ceiling test.
 const CEILING_MARGIN: f64 = 16.0;
@@ -133,6 +147,7 @@ const NO_BRUSH: [FaceBrush; 1] = [FaceBrush {
     k_hi: 0,
     center: [0; 4],
     ball: [0; 4],
+    axes: [[0; 4]; 3],
 }];
 
 /// Chunk table entries a slot: the drawn nodes (Solid ones
@@ -1101,6 +1116,9 @@ struct GenBatch {
     baked_refs: Vec<u32>,
     /// `cell_materials` slots taken.
     details: u32,
+    /// How many of them are kept for the plan's requests, while edits take
+    /// theirs ([`PLANNED_DETAILS`]).
+    details_kept: usize,
 }
 
 /// Foliage tiles one ground probe answers at most (`ChunkWorld::probe_ground`): a frame's
@@ -1676,21 +1694,37 @@ struct SharedTable {
 /// volumes also have queued work (`pick_generating_volume`).
 const PRIMARY_GEN_QUOTA: u8 = 2;
 
-/// Pick the next volume to generate this frame, giving `primary` up to
-/// `PRIMARY_GEN_QUOTA` consecutive turns before stepping round-robin through
-/// the remaining volumes so background planets never starve.
+/// Frames in a row that go to volumes with edits to show while one without
+/// any waits for its ground (`pick_generating_volume`).
+const URGENT_GEN_QUOTA: u8 = 3;
+
+/// Whose turn it is to generate (`pick_generating_volume`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GenTurns {
+    /// Where the round through the other volumes goes on.
+    next: usize,
+    /// Turns in a row the primary volume had while others waited.
+    primary: u8,
+    /// Turns in a row edits had while a volume without any waited.
+    urgent: u8,
+}
+
+/// Pick the next volume to generate this frame: one with edits to show
+/// (`has_urgent`) before the others, up to `URGENT_GEN_QUOTA` times in a row,
+/// and of those `primary` up to `PRIMARY_GEN_QUOTA` consecutive turns before
+/// stepping round-robin through the remaining volumes. So neither background
+/// planets nor the ground of one volume while another is dug starve.
 fn pick_generating_volume(
     indices: &[u16],
     primary: Option<u16>,
-    gen_turn: usize,
-    primary_streak: u8,
+    turns: GenTurns,
     has_urgent: impl Fn(u16) -> bool,
     wants_gen: impl Fn(u16) -> bool,
-) -> Option<(u16, usize, u8)> {
+) -> Option<(u16, GenTurns)> {
     if indices.is_empty() {
         return None;
     }
-    let start = gen_turn % indices.len();
+    let start = turns.next % indices.len();
     let rotation: Vec<u16> = (0..indices.len())
         .map(|n| indices[(start + n) % indices.len()])
         .collect();
@@ -1701,6 +1735,7 @@ fn pick_generating_volume(
             .map_or(0, |pos| pos + 1)
     };
     let pick_tier = |pred: &dyn Fn(u16) -> bool| -> Option<(u16, usize, u8)> {
+        let (gen_turn, primary_streak) = (turns.next, turns.primary);
         let primary_wants = primary.filter(|&p| indices.contains(&p) && pred(p));
         let other = rotation
             .iter()
@@ -1719,11 +1754,29 @@ fn pick_generating_volume(
         other.map(|v| (v, next_after(v), 0))
     };
 
-    if let Some(choice) = pick_tier(&has_urgent).or_else(|| pick_tier(&wants_gen)) {
-        return Some(choice);
-    }
-    let fallback = rotation[0];
-    Some((fallback, next_after(fallback), 0))
+    let waits = |i: u16| wants_gen(i) && !has_urgent(i);
+    let others_wait = indices.iter().any(|&i| waits(i));
+    let urgent = (!others_wait || turns.urgent < URGENT_GEN_QUOTA)
+        .then(|| pick_tier(&has_urgent))
+        .flatten();
+    let streak = if urgent.is_some() && others_wait {
+        turns.urgent + 1
+    } else {
+        0
+    };
+    let fallback = || (rotation[0], next_after(rotation[0]), 0);
+    let (volume, next, primary) = urgent
+        .or_else(|| pick_tier(&waits))
+        .unwrap_or_else(fallback);
+    let urgent = streak;
+    Some((
+        volume,
+        GenTurns {
+            next,
+            primary,
+            urgent,
+        },
+    ))
 }
 
 /// Chunk trees of a scene's voxel volumes (`volumes`): one chunk pool, one
@@ -1737,9 +1790,7 @@ pub struct ChunkWorld {
     capacity: Capacity,
     /// The device has 64-bit integers (generation's wide products).
     wide64: bool,
-    /// Generation's layouts, shared by every volume's pipelines.
-    gen_layout: wgpu::BindGroupLayout,
-    gen_pipeline_layout: wgpu::PipelineLayout,
+    gen_layouts: generation::Layouts,
     layouts: volumes::DrawLayouts,
     /// Drawing's pipelines by world form ([`Form`]), compiled off the frame
     /// from when a volume of that form comes. These and the ones below are
@@ -1951,10 +2002,9 @@ pub struct ChunkWorld {
     planner_restarts: u32,
     /// Shared static terrain tables reused across volumes of the same maps.
     terrain_tables: Vec<SharedTable>,
-    /// The volume generating next: primary gets priority turns with fair
-    /// rotation through background volumes.
-    gen_turn: usize,
-    primary_gen_streak: u8,
+    /// The volume generating next: edits and the primary get priority turns
+    /// with fair rotation through background volumes.
+    gen_turns: GenTurns,
     /// Bumped whenever per-volume footprint pools grow or shrink so secondary
     /// captures drop cached bind groups over old buffers.
     footprint_epoch: u64,
@@ -1994,6 +2044,8 @@ pub struct ChunkWorld {
     shown_unsent: Option<shown::Shares>,
     /// This frame's drawn nodes.
     drawn_set: drawn::DrawnSet,
+    /// What the pools take now, and the most they took.
+    memory: memory::MemoryStats,
     /// Nodes whose chunks changed since the drawn set last saw them.
     changed_nodes: FxHashSet<NodeKey>,
     /// The drawn set's version whose slots `drawn_slots` holds.
@@ -2347,9 +2399,10 @@ fn draw_source(form: Form, counting: bool) -> String {
     // The frame's prelude (its G-buffer tags), the noise library (materials'
     // patches), then the draw (from disk with `HELIO_SHADER_FROM_DISK`).
     let source = |rel: &str, embedded: &'static str| {
-        helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+        helio_core::shader::hot::source_text(helio_core::source_dir!(), rel, embedded)
     };
     helio_core::shader::resolve(&(format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + helio_portal_api::PORTAL_CHAIN_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl"))))
+        .replace("PROBES_VALUE", &format!("{}u", drawn::PROBES))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
         .replace("ASK_SHARE_VALUE", &format!("{ASK_SHARE}u"))
         .replace("SUN_BANDS_VALUE", &format!("{SUN_BANDS}u"))
@@ -2503,57 +2556,7 @@ impl ChunkWorld {
     pub fn with_capacity(device: &wgpu::Device, queue: &wgpu::Queue, capacity: Capacity) -> Self {
         let wide64 = device.features().contains(wgpu::Features::SHADER_INT64);
         let c = wgpu::ShaderStages::COMPUTE;
-        let gen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("chunk generation"),
-            entries: &[
-                uniform(1, c),
-                uniform(16, c),
-                uniform(18, c),
-                storage(2, true, c),
-                storage(3, false, c),
-                storage(4, false, c),
-                storage(5, true, c),
-                storage(6, false, c),
-                storage(7, true, c),
-                storage(8, true, c),
-                storage(9, false, c),
-                storage(10, false, c),
-                storage(11, false, c),
-                storage(12, false, c),
-                storage(13, false, c),
-                storage(14, false, c),
-                storage(15, false, c),
-                storage(17, false, c),
-                storage(19, false, c),
-                storage(20, false, c),
-                storage(21, true, c),
-                storage(22, true, c),
-                storage(23, true, c),
-                storage(24, false, c),
-                storage(25, false, c),
-                storage(26, false, c),
-                storage(27, false, c),
-                storage(28, false, c),
-                storage(29, false, c),
-                storage(30, false, c),
-                storage(31, false, c),
-                storage(32, false, c),
-                storage(33, false, c),
-                storage(34, false, c),
-                storage(35, false, c),
-                storage(36, true, c),
-                storage(37, false, c),
-                storage(38, false, c),
-                storage(39, false, c),
-                storage(40, true, c),
-                storage(41, true, c),
-            ],
-        });
-        let gen_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&gen_layout)],
-            immediate_size: 0,
-        });
+        let gen_layouts = generation::Layouts::new(device);
         let table_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunk table"),
             entries: &[storage(0, true, c), storage(1, false, c)],
@@ -2690,8 +2693,7 @@ impl ChunkWorld {
             queue: queue.clone(),
             capacity,
             wide64,
-            gen_layout,
-            gen_pipeline_layout,
+            gen_layouts,
             layouts,
             pipelines: [const { None }; Form::COUNT],
             cross: [const { None }; Form::COUNT],
@@ -2893,8 +2895,7 @@ impl ChunkWorld {
             worker: residency::Worker::spawn(),
             planner_restarts: 0,
             terrain_tables: Vec::new(),
-            gen_turn: 0,
-            primary_gen_streak: 0,
+            gen_turns: GenTurns::default(),
             footprint_epoch: 0,
             planned: None,
             plan_made: (0, 0.0, 1.0),
@@ -2916,6 +2917,7 @@ impl ChunkWorld {
             shown,
             shown_unsent: None,
             drawn_set,
+            memory: Default::default(),
             changed_nodes: Default::default(),
             slots_version: None,
             volume_slot_ranges: Vec::new(),
@@ -3167,59 +3169,6 @@ impl ChunkWorld {
         }
     }
 
-    fn gen_group(&self, vol: &volumes::Volume) -> wgpu::BindGroup {
-        self.gpu_cache.bind_group(
-            &self.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("chunk generation"),
-                layout: &self.gen_layout,
-                entries: &[
-                    entry(1, &vol.world),
-                    entry(16, &vol.terrain),
-                    entry(18, &vol.volumes),
-                    entry(40, &vol.terrain_tables),
-                    entry(41, vol.regions.buffer()),
-                    entry(2, &self.tile_jobs),
-                    entry(3, &vol.tile_data),
-                    entry(25, &self.tile_node_data),
-                    entry(26, &vol.tile_cave_data),
-                    entry(34, &vol.tile_slope_data),
-                    entry(35, &self.slope_lattice),
-                    entry(36, &vol.feature_set),
-                    entry(37, &vol.tile_placements),
-                    entry(38, &self.job_features),
-                    entry(39, &vol.feature_blocks),
-                    entry(4, &self.tile_ranges),
-                    entry(5, &self.chunk_jobs),
-                    entry(6, &self.column_masks),
-                    entry(7, &vol.brushes),
-                    entry(8, &self.refs_buffer),
-                    entry(9, &self.chunk_meta),
-                    entry(10, &self.mids),
-                    entry(11, &self.mid_leaves),
-                    entry(12, &self.leaves),
-                    entry(13, &self.leaf_alloc),
-                    entry(14, &self.column_materials),
-                    entry(15, &self.leaf_materials),
-                    entry(27, &self.leaf_normals),
-                    entry(17, &self.mid_materials),
-                    entry(19, &self.job_results),
-                    entry(20, &self.free_pages),
-                    entry(21, &self.evictions_buffer),
-                    entry(24, &self.leaf_pages),
-                    entry(22, &self.baked_refs_buffer),
-                    entry(23, &vol.brick_cache.buffer),
-                    entry(28, &self.cell_materials),
-                    entry(29, &self.detail_pages),
-                    entry(30, &self.detail_cells),
-                    entry(31, &self.detail_alloc),
-                    entry(32, &self.detail_free),
-                    entry(33, &self.slot_details),
-                ],
-            },
-        )
-    }
-
     /// A generated node's chunk is resident in `slot`.
     fn insert_resident(&mut self, key: NodeKey, resident: Resident) -> Option<Resident> {
         let old = self.nodes.insert(key, resident);
@@ -3299,7 +3248,7 @@ impl ChunkWorld {
                 })
                 .collect();
             let detailed = grid.is_smooth() || fp.level < DETAIL_LEVELS;
-            if detailed && details >= DETAIL_JOBS {
+            if detailed && details + batch.details_kept >= DETAIL_JOBS {
                 break;
             }
             details += usize::from(detailed);
@@ -3511,7 +3460,7 @@ impl ChunkWorld {
                 .zip(view.faces.iter_from(start))
                 .take_while(|(a, b)| a == b)
                 .count();
-        let mut count: FxHashMap<[u32; 12], i32> = FxHashMap::default();
+        let mut count: FxHashMap<BrushWords, i32> = FxHashMap::default();
         for fb in vol.edits.faces.iter_from(same) {
             *count.entry(bytemuck::cast(*fb)).or_default() -= 1;
         }
@@ -3527,7 +3476,7 @@ impl ChunkWorld {
         let sealed_faces: usize = vol.edits.recent_counts.iter().take(sealed).sum();
         let large = vol.edits.large_faces;
         for fb in vol.edits.faces.iter_from(large).take(sealed_faces) {
-            if let Some(n) = count.get_mut(&bytemuck::cast::<FaceBrush, [u32; 12]>(*fb)) {
+            if let Some(n) = count.get_mut(&bytemuck::cast::<FaceBrush, BrushWords>(*fb)) {
                 if *n < 0 {
                     *n += 1;
                 }
@@ -4256,11 +4205,10 @@ impl ChunkWorld {
         // background volumes; a frame without work still runs evictions/packs
         // (with any volume's pipelines: they touch the shared pool only).
         let indices = self.volume_indices();
-        let Some((generating, next_turn, next_streak)) = pick_generating_volume(
+        let Some((generating, turns)) = pick_generating_volume(
             &indices,
             self.primary,
-            self.gen_turn,
-            self.primary_gen_streak,
+            self.gen_turns,
             |i| {
                 self.volumes[usize::from(i)]
                     .as_ref()
@@ -4277,8 +4225,7 @@ impl ChunkWorld {
             lap(&mut stats, 3);
             return self.finish_update(encoder, stats, added, removed, unseen);
         };
-        self.gen_turn = next_turn;
-        self.primary_gen_streak = next_streak;
+        self.gen_turns = turns;
         let mut vol = self.take_volume(generating).unwrap();
         let grid = vol.grid;
         let local_eye = Eye::new(&grid, vol.local_eye(eye));
@@ -4348,10 +4295,16 @@ impl ChunkWorld {
             .chain(vol.stale.iter().map(|k| (*k, None)))
             .collect();
         let mut now = 0;
+        let planned = if vol.plan.requests.is_empty() {
+            0
+        } else {
+            PLANNED_NOW
+        };
+        batch.details_kept = PLANNED_DETAILS * usize::from(planned > 0);
         for (key, urgent) in edited {
             let forced = urgent == Some(0) && now < EDITED_NOW;
-            let hard_full = batch.footprints() >= TILE_BATCH
-                || batch.chunk_jobs.len() >= CHUNK_BATCH
+            let hard_full = batch.footprints() + planned >= TILE_BATCH
+                || batch.chunk_jobs.len() + planned >= CHUNK_BATCH
                 || stats.out_of_slots;
             if hard_full || (!forced && full(&batch)) {
                 if urgent.is_some() {
@@ -4382,13 +4335,16 @@ impl ChunkWorld {
                 now += usize::from(forced);
             }
         }
+        batch.details_kept = 0;
+        let for_edits = batch.footprints();
         let urgent = &vol.urgent;
         vol.urgent_distance.retain(|k, _| urgent.contains(k));
         // The plan's requests, a footprint's nodes together.
         let requests_scope = helio_core::CpuScope::new("VoxelChunks: generate: plan requests");
         let requests = std::mem::take(&mut vol.plan.requests);
-        // The frame generates what it has room for of those whose terrain
-        // regions are resident. The regions of the others, and of the
+        // The frame generates what it has room for (`PLANNED_NOW` of them at
+        // least, whatever edits took) of those whose terrain regions are
+        // resident. The regions of the others, and of the
         // footprints the next frames may reach, are asked for in the same
         // order (they are made off the frame).
         vol.regions.admit(self.frame_now);
@@ -4406,7 +4362,7 @@ impl ChunkWorld {
                 continue;
             }
             let fp = wanted[0].footprint();
-            room &= !full(&batch);
+            room &= !full(&batch) || batch.footprints() < for_edits + planned;
             if !vol.regions.request(keys) || !room {
                 continue;
             }
@@ -4484,7 +4440,8 @@ impl ChunkWorld {
             vol.regions.flush(&self.queue);
             vol.regions.send_asks();
         }
-        let group = self.gen_group(&vol);
+        let [footprints, columns, build] =
+            generation::Stage::ALL.map(|stage| self.gen_group(&vol, stage));
         if !tile_jobs.is_empty() {
             self.uploads.write(
                 encoder,
@@ -4583,12 +4540,13 @@ impl ChunkWorld {
                 label: Some("chunk tile nodes"),
                 timestamp_writes: stamp(Some(0), 8),
             });
-            pass.set_bind_group(0, &group, &[]);
             if !evicted.is_empty() {
+                pass.set_bind_group(0, &build, &[]);
                 pass.set_pipeline(&gen.evict);
                 pass.dispatch_workgroups((evicted.len() / EVICT_GROUP) as u32, 1, 1);
             }
             if computed_count > 0 {
+                pass.set_bind_group(0, &footprints, &[]);
                 pass.set_pipeline(&gen.tile_nodes);
                 pass.dispatch_workgroups(computed_count as u32, 1, 1);
                 pass.set_pipeline(&gen.tile_slope_nodes);
@@ -4600,7 +4558,7 @@ impl ChunkWorld {
                 label: Some("chunk tile columns"),
                 timestamp_writes: stamp(None, 9),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if computed_count > 0 {
                 pass.set_pipeline(&gen.tile_columns);
                 pass.dispatch_workgroups(brick_columns, computed_count as u32, 1);
@@ -4623,7 +4581,7 @@ impl ChunkWorld {
                 label: Some("chunk tile volumes"),
                 timestamp_writes: stamp(None, 1),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if computed_count > 0 {
                 // The footprints' cave primitives, then each column's
                 // volume extent (`docs/volumes.md`).
@@ -4642,7 +4600,7 @@ impl ChunkWorld {
                 label: Some("chunk tile features"),
                 timestamp_writes: stamp(None, 10),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &footprints, &[]);
             if block_jobs > 0 {
                 pass.set_pipeline(&gen.feature_block_quads);
                 pass.dispatch_workgroups(block_jobs, 1, 1);
@@ -4671,7 +4629,7 @@ impl ChunkWorld {
                 label: Some("chunk columns"),
                 timestamp_writes: stamp(None, 5),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &columns, &[]);
             if !chunk_jobs.is_empty() {
                 pass.set_pipeline(&gen.chunk_columns);
                 pass.dispatch_workgroups(brick_columns, chunk_jobs.len() as u32, 1);
@@ -4682,17 +4640,18 @@ impl ChunkWorld {
                 label: Some("chunk build"),
                 timestamp_writes: stamp(None, 6),
             });
-            pass.set_bind_group(0, &group, &[]);
             // Detail jobs' leaf cells first (`chunk_cells_main`).
             if let Some(cells) = gen
                 .chunk_cells
                 .as_ref()
                 .filter(|_| chunk_jobs.iter().any(|j| j.detail != u32::MAX))
             {
+                pass.set_bind_group(0, &columns, &[]);
                 pass.set_pipeline(cells);
                 pass.dispatch_workgroups(64, chunk_jobs.len() as u32, 1);
             }
             if !chunk_jobs.is_empty() {
+                pass.set_bind_group(0, &build, &[]);
                 pass.set_pipeline(&gen.chunk_build);
                 pass.dispatch_workgroups(chunk_jobs.len() as u32, 1, 1);
             }
@@ -4969,6 +4928,7 @@ impl ChunkWorld {
         stats.chunk_slots = self.slot_capacity;
         stats.leaf_pages = (pages.saturating_sub(self.free_pages_seen), pages);
         stats.resident_chunks = self.nodes.len();
+        self.memory.saw(self.measure_memory());
         self.flush_records(encoder);
         self.uploads.flush();
         stats
@@ -5088,7 +5048,8 @@ impl ChunkWorld {
                         buffer: &slot.buffer,
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 256 * n as u64 + at,
-                            bytes_per_row: None,
+                            // Metal copies nothing without one.
+                            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
                             rows_per_image: None,
                         },
                     },
@@ -5354,6 +5315,15 @@ impl ChunkWorld {
             && self.ground_later.is_empty()
     }
 
+    /// Whether the last draw had the ground of volume `id` that is in view, if
+    /// only at its coarsest.
+    pub fn has_ground(&self, id: VolumeId) -> bool {
+        self.drawable
+            && self.volumes[usize::from(id.0)]
+                .as_ref()
+                .is_some_and(|v| v.plan.has_ground)
+    }
+
     /// What keeps the world from settling ([`Self::settled`]'s terms), for
     /// diagnostics.
     pub fn settle_report(&self) -> String {
@@ -5363,12 +5333,17 @@ impl ChunkWorld {
             .flatten()
             .map(|v| {
                 format!(
-                    "volume {}: current {} requests {} urgent {} stale {}",
+                    "volume {}: current {} requests {} (asked {} waiting {} held back {} events {}) urgent {} stale {} blown {}",
                     v.tag,
                     v.planned_for.is_some_and(|p| p.edits == v.edits.version),
                     v.last_requests,
+                    v.plan.requests.len(),
+                    v.plan.waiting,
+                    v.plan.held_back,
+                    v.events.len(),
                     v.urgent.len(),
                     v.stale.len(),
+                    !v.blown.is_empty(),
                 )
             })
             .collect();
@@ -5384,7 +5359,11 @@ impl ChunkWorld {
             },
         );
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            "drawable {}; steady {} scale {:?} planned {}; {}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
+            self.drawable,
+            self.steady,
+            self.plan_made.2,
+            self.planned == Some(self.worker.events_sent()),
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
@@ -5475,39 +5454,8 @@ impl ChunkWorld {
         };
         let [w, h] = targets.size;
         let rows = |bytes: u32| (w * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let read = |texture: &wgpu::Texture, bytes: u32| -> Vec<u8> {
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: u64::from(rows(bytes) * h),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(rows(bytes)),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.queue.submit([encoder.finish()]);
-            staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            let out = staging.slice(..).get_mapped_range().unwrap().to_vec();
-            out
-        };
-        let (visibility, distance) = (read(&targets.visibility, 8), read(&targets.distance, 4));
+        let visibility = self.read_target(&targets.visibility, 8);
+        let distance = self.read_target(&targets.distance, 4);
         let volume_tags = self.volume_tags();
         let word =
             |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
@@ -5521,6 +5469,58 @@ impl ChunkWorld {
                     [word(&visibility, v), word(&visibility, v + 4)],
                     f32::from_bits(word(&distance, (y * rows(4) + x * 4) as usize)),
                 )
+            })
+            .collect()
+    }
+
+    /// A target's texels of `bytes` each, its rows padded as copies are.
+    fn read_target(&self, texture: &wgpu::Texture, bytes: u32) -> Vec<u8> {
+        let row = (texture.width() * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * texture.height()),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let out = staging.slice(..).get_mapped_range().unwrap().to_vec();
+        out
+    }
+
+    /// The pixels whose rays the last [`Self::draw`] left unfinished (out of
+    /// `walk`'s boxes, neither at a hit nor at the sky): they show the sky,
+    /// whatever lies past where they stopped (m). Waits for the GPU: tests
+    /// and diagnostics.
+    pub fn unfinished_rays(&self) -> Vec<([u32; 2], f32)> {
+        let Some(targets) = &self.targets else {
+            return Vec::new();
+        };
+        let [w, h] = targets.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let exits = self.read_target(&targets.exits, 4);
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| [x, y]))
+            .filter_map(|[x, y]| {
+                let at = (y * row + x * 4) as usize;
+                let exit = f32::from_le_bytes(exits[at..at + 4].try_into().unwrap());
+                (exit >= 0.0).then_some(([x, y], exit))
             })
             .collect()
     }
@@ -8669,52 +8669,53 @@ mod tests {
 
     #[test]
     fn pick_generating_volume_prioritizes_primary_without_starving_others() {
+        use super::{pick_generating_volume, GenTurns};
+        /// Who generates in `frames` frames.
+        fn picked(
+            indices: &[u16],
+            frames: usize,
+            has_urgent: impl Fn(u16) -> bool,
+            wants_gen: impl Fn(u16) -> bool,
+        ) -> Vec<u16> {
+            let mut turns = GenTurns::default();
+            let pick = |_| {
+                let picked = pick_generating_volume(
+                    indices,
+                    Some(indices[0]),
+                    turns,
+                    &has_urgent,
+                    &wants_gen,
+                );
+                let (volume, next) = picked.unwrap();
+                turns = next;
+                volume
+            };
+            (0..frames).map(pick).collect()
+        }
+
         // 1. Single volume always selects itself.
-        assert_eq!(
-            super::pick_generating_volume(&[5], Some(5), 0, 0, |_| false, |_| true),
-            Some((5, 0, 0))
-        );
+        assert_eq!(picked(&[5], 4, |_| false, |_| true), [5; 4]);
+        assert_eq!(picked(&[5], 4, |_| true, |_| true), [5; 4]);
 
         // 2. Primary + 3 background volumes all wanting generation: primary gets 2 of
         // every 3 turns, while background volumes cycle cleanly in round-robin order.
         let indices = [0u16, 1, 2, 3];
-        let mut turn = 0usize;
-        let mut streak = 0u8;
-        let mut picked = Vec::new();
-        for _ in 0..9 {
-            let (v, next_turn, next_streak) =
-                super::pick_generating_volume(&indices, Some(0), turn, streak, |_| false, |_| true)
-                    .unwrap();
-            picked.push(v);
-            turn = next_turn;
-            streak = next_streak;
-        }
-        assert_eq!(picked, vec![0, 0, 1, 0, 0, 2, 0, 0, 3]);
+        assert_eq!(
+            picked(&indices, 9, |_| false, |_| true),
+            [0, 0, 1, 0, 0, 2, 0, 0, 3]
+        );
 
-        // 3. Urgent edits on a background volume preempt normal primary generation.
-        let (v, _, next_streak) =
-            super::pick_generating_volume(&indices, Some(0), 1, 0, |i| i == 2, |_| true).unwrap();
-        assert_eq!((v, next_streak), (2, 0));
+        // 3. Urgent edits on a background volume preempt normal primary generation,
+        // but not for as long as they go on.
+        assert_eq!(
+            picked(&indices, 8, |i| i == 2, |i| i == 0 || i == 2),
+            [2, 2, 2, 0, 2, 2, 2, 0]
+        );
+        // With nothing else to do, all turns are theirs.
+        assert_eq!(picked(&indices, 6, |i| i == 2, |i| i == 2), [2; 6]);
 
         // 4. When primary is idle, background volumes get every turn in round-robin.
-        let mut turn = 0usize;
-        let mut streak = 0u8;
-        let mut bg = Vec::new();
-        for _ in 0..3 {
-            let (v, next_turn, next_streak) = super::pick_generating_volume(
-                &indices,
-                Some(0),
-                turn,
-                streak,
-                |_| false,
-                |i| i != 0,
-            )
-            .unwrap();
-            bg.push(v);
-            turn = next_turn;
-            streak = next_streak;
-        }
-        assert_eq!(bg, vec![1, 2, 3]);
+        assert_eq!(picked(&indices, 3, |_| false, |i| i != 0), [1, 2, 3]);
     }
 
     /// Every point of a face is at its own index from the eye, wherever the

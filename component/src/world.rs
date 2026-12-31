@@ -39,7 +39,7 @@ use pulsar_solids::Ray;
 
 use helio_voxel_world::feature_recipe::FeatureRecipe;
 
-use crate::shapes::{VoxelBlockForm, entry_of, shape_material};
+use crate::shapes::{Blocks, Listed, VoxelBlockForm, entry_of};
 use crate::{
     VoxelAir, VoxelLayerKind, VoxelSurface, VoxelTerrainComponent, VoxelTerrainLayer,
     VoxelTerrainLayersComponent, VoxelTerrainStack, VoxelWorldShape, feature_recipe,
@@ -88,6 +88,8 @@ fn ground_recipe(
 }
 
 /// A journal edit as a world brush.
+/// A block that the edit names is a whole one of its material: which number it
+/// has, only a world knows ([`block_brush`]).
 pub fn planet_brush(edit: &VoxelBrushEdit) -> Brush {
     Brush {
         center: edit.center,
@@ -95,6 +97,7 @@ pub fn planet_brush(edit: &VoxelBrushEdit) -> Brush {
         shape: match edit.shape {
             VoxelBrushShape::Sphere => BrushShape::Sphere,
             VoxelBrushShape::Cube => BrushShape::Cube,
+            VoxelBrushShape::Tilted { up } => BrushShape::Tilted { up },
         },
         op: match edit.op {
             VoxelBrushOp::Remove => BrushOp::Remove,
@@ -102,8 +105,16 @@ pub fn planet_brush(edit: &VoxelBrushEdit) -> Brush {
             VoxelBrushOp::Paint => BrushOp::Paint,
             VoxelBrushOp::Fell => BrushOp::Fell,
         },
-        material: edit.material,
+        material: crate::shapes::plain(edit.material),
         height: edit.height,
+    }
+}
+
+/// `edit` in a world with `blocks`.
+pub fn block_brush(blocks: &Blocks, edit: &VoxelBrushEdit) -> Brush {
+    Brush {
+        material: blocks.number(edit.material),
+        ..planet_brush(edit)
     }
 }
 
@@ -288,9 +299,14 @@ pub fn terrain_world(world: &World, entity: Entity) -> Result<Arc<Planet>, Strin
 }
 
 /// The world of `recipe` with a journal's edits, which must be read.
-pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<Planet, String> {
+pub fn journal_planet(
+    recipe: PlanetRecipe,
+    edits: &VoxelEditJournal,
+    blocks: &Blocks,
+) -> Result<Planet, String> {
     let mut planet = Planet::new(recipe)?;
-    let brushes: Vec<Brush> = edits.iter_from(0).map(planet_brush).collect();
+    let brush = |edit| block_brush(blocks, edit);
+    let brushes: Vec<Brush> = edits.iter_from(0).map(brush).collect();
     planet.apply_all(&brushes)?;
     Ok(planet)
 }
@@ -310,7 +326,7 @@ pub fn journal_planet(recipe: PlanetRecipe, edits: &VoxelEditJournal) -> Result<
 pub fn append_edits(
     world: &mut World,
     entity: Entity,
-    edits: Vec<VoxelBrushEdit>,
+    mut edits: Vec<VoxelBrushEdit>,
 ) -> Result<(), String> {
     crate::online::may_edit(world)?;
     let component = world
@@ -323,9 +339,13 @@ pub fn append_edits(
         return Err("the voxel terrain is not editable".into());
     }
     let grid = entity_grid(world, entity, component)?;
-    for edit in &edits {
+    let blocks = shown_blocks(world, entity, component);
+    for edit in &mut edits {
         let puts = matches!(edit.op, VoxelBrushOp::Add | VoxelBrushOp::Paint);
-        if puts && !material::is_solid(edit.material) {
+        if puts {
+            edit.material = blocks.lasting(&component.block_shapes, edit.material);
+        }
+        if puts && !material::is_solid(crate::shapes::plain(edit.material)) {
             return Err(format!(
                 "material {} is not a solid terrain material (1 to {})",
                 edit.material,
@@ -411,10 +431,10 @@ pub fn facing(grid: &Grid, cell: Cell, toward: DVec3) -> u32 {
     }
 }
 
-/// The number blocks of `material` in the form `form` have on `entity`'s
-/// terrain, added to its list where new ([`crate::shapes::shape_material`]).
+/// The material of an edit that puts blocks of `material` in the form `form` on
+/// `entity`'s terrain ([`Blocks::shaped`]).
 pub fn form_material(
-    world: &mut World,
+    world: &World,
     entity: Entity,
     material: u32,
     form: VoxelBlockForm,
@@ -428,20 +448,22 @@ pub fn form_material(
     if !terrain.editable {
         return Err("the voxel terrain is not editable".into());
     }
-    let mut shapes = terrain.block_shapes.clone();
-    let known = shapes.len();
-    let block = shape_material(
-        &terrain.materials,
-        &mut shapes,
-        material,
-        form,
-        quarters,
-        upside_down,
-    )?;
-    if shapes.len() > known {
-        terrain_mut(world, entity)?.block_shapes = shapes;
-    }
-    Ok(block)
+    let blocks = shown_blocks(world, entity, terrain);
+    blocks.shaped(&terrain.block_shapes, material, form, quarters, upside_down)
+}
+
+/// The shaped blocks of the world shown, whose numbers its cells have. Before
+/// there is one, those that `terrain` lists.
+fn shown_blocks(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Arc<Blocks> {
+    let runtime = crate::runtime::VoxelTerrainRuntime::of(world, entity);
+    let shown = runtime.and_then(|runtime| runtime.shown());
+    shown.map_or_else(
+        || {
+            let listed = Listed::new(&terrain.materials, &terrain.block_shapes);
+            Arc::new(Blocks::new(&listed, []))
+        },
+        |shown| Arc::clone(&shown.blocks),
+    )
 }
 
 /// The edit that fills (or, with material 0, clears) a sphere or cube.
@@ -616,7 +638,8 @@ impl VoxelTerrainComponent {
     #[world_method(pure, category = "Voxel")]
     fn block_form(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<String, String> {
         let id = Self::get_block(world, entity, x, y, z)?;
-        let entry = entry_of(&terrain(world, entity)?.block_shapes, id);
+        let blocks = shown_blocks(world, entity, terrain(world, entity)?);
+        let entry = entry_of(blocks.entries(), id);
         Ok(match entry {
             _ if id == material::AIR => "",
             Some(entry) => entry.form.name(),
@@ -630,7 +653,8 @@ impl VoxelTerrainComponent {
     /// material's.
     #[world_method(pure, category = "Voxel")]
     fn block_material(world: &World, entity: Entity, block: u32) -> Result<u32, String> {
-        let entry = entry_of(&terrain(world, entity)?.block_shapes, block);
+        let blocks = shown_blocks(world, entity, terrain(world, entity)?);
+        let entry = entry_of(blocks.entries(), block);
         Ok(entry.map_or(block, |entry| entry.material.0))
     }
 

@@ -287,7 +287,10 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
         material: 0,
         form: None,
         single_block: false,
+        align: Default::default(),
         tool: VoxelBrushTool::Stamp,
+        strength: 1.0,
+        falloff: 0.0,
     };
     // Drawn far from the eye: the renderer's hit is the exact cell.
     let remote = eye - down * 300_000.0;
@@ -341,6 +344,98 @@ fn sculpt_samples_stamp_where_the_ray_hits() {
     );
 }
 
+/// Before a click, the brush is outlined where the renderer drew the surface
+/// under the pointer, and it is where and as large as what the click stamps.
+#[test]
+fn the_brush_outline_is_where_and_as_large_as_the_stamp() {
+    use voxel_component::sculpt::{
+        VoxelBrushRequest, VoxelBrushTool, hover, outline, preview, sculpt,
+    };
+    let (mut world, entity) = scene_with(planet_terrain());
+    settle(&mut world);
+    let runtime = VoxelTerrainRuntime::of(&world, entity).unwrap();
+    runtime.set_wait_for_bricks(true);
+    let planet = shown(&world, entity);
+    let eye = planet.surface_point(DVec3::new(0.2, 1.0, 0.3), 3.0);
+    let down = -eye.normalize();
+    let exact = planet.raycast(eye, down, 100.0).unwrap();
+    let ball = VoxelBrushRequest {
+        op: VoxelBrushOp::Remove,
+        shape: VoxelBrushShape::Sphere,
+        radius: 1.5,
+        material: 0,
+        form: None,
+        single_block: false,
+        align: Default::default(),
+        tool: VoxelBrushTool::Stamp,
+        strength: 1.0,
+        falloff: 0.0,
+    };
+    hover(&world, entity, eye, down).unwrap();
+    assert!(
+        preview(&world, entity, ball, false).is_none(),
+        "no answer yet"
+    );
+    let answer = |world: &mut World, hit: Option<PickHit>| {
+        let requests = runtime.volume_requests();
+        let pick = requests.picks.last().expect("a pick asked");
+        requests
+            .answers
+            .as_ref()
+            .expect("the runtime's inbox")
+            .push(PickResult { id: pick.id, hit });
+        VoxelWorlds::default().step(world);
+    };
+    let hit = PickHit {
+        volume: entity.bits(),
+        distance: exact.distance,
+        cell: exact.cell,
+        level: 0,
+        entered: Some(4),
+        material: 0,
+    };
+    answer(&mut world, Some(hit));
+    let lines = preview(&world, entity, ball, false).expect("an outline");
+    let center = planet.grid().cell_center(exact.cell);
+    for p in lines.iter().flatten() {
+        assert!((p.distance(center) - 1.5).abs() < 1e-6, "{p}");
+    }
+
+    // A cube of one block: its corners are the hit cell's.
+    let block = VoxelBrushRequest {
+        shape: VoxelBrushShape::Cube,
+        single_block: true,
+        ..ball
+    };
+    let lines = preview(&world, entity, block, false).expect("an outline");
+    let voxel = planet.grid().voxel_size();
+    let far = lines
+        .iter()
+        .flatten()
+        .map(|p| p.distance(center))
+        .fold(0.0, f64::max);
+    assert!((voxel * 0.6..voxel * 0.9).contains(&far), "{far}");
+
+    // The stamp the click makes is what was outlined.
+    sculpt(&mut world, entity, eye, down, ball, true).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    VoxelWorlds::default().step(&mut world);
+    let edit = *world
+        .get::<VoxelTerrainComponent>(entity)
+        .unwrap()
+        .edits
+        .get(0)
+        .unwrap();
+    assert!(DVec3::from_array(edit.center).distance(center) < voxel);
+    assert_eq!(edit.radius, 1.5);
+    assert!(!outline(planet.grid(), &edit).is_empty());
+
+    // Over the sky there is none.
+    hover(&world, entity, eye, -down).unwrap();
+    answer(&mut world, None);
+    assert!(preview(&world, entity, ball, false).is_none());
+}
+
 /// Blocks the sculpt tool builds in a form: the way the eye looks is their
 /// high side, on the ground upright and under a ceiling upside down.
 #[test]
@@ -363,7 +458,10 @@ fn sculpted_stairs_face_away_from_the_eye() {
         material: material::STONE,
         form: Some(VoxelBlockForm::Stairs),
         single_block: true,
+        align: Default::default(),
         tool: VoxelBrushTool::Stamp,
+        strength: 1.0,
+        falloff: 0.0,
     };
     for side in [up.any_orthonormal_vector(), -up.any_orthonormal_vector()] {
         let look = (side - up).normalize();
@@ -479,4 +577,275 @@ fn the_ground_in_a_group_goes_with_it() {
 
     assert!(ground_in([0.0; 3]).0.is_err());
     assert!(ground_in([1.0, 0.0, 1.0]).0.is_err());
+}
+
+/// A level plane at y = 0 with a flat brush request, built and ready.
+fn flat_world() -> (World, Entity) {
+    let terrain = VoxelTerrainComponent::plane(512.0);
+    let (mut world, entity) = scene_with(terrain);
+    settle(&mut world);
+    VoxelTerrainRuntime::of(&world, entity)
+        .unwrap()
+        .set_wait_for_bricks(true);
+    (world, entity)
+}
+
+fn level_brush(
+    tool: voxel_component::sculpt::VoxelBrushTool,
+) -> voxel_component::sculpt::VoxelBrushRequest {
+    voxel_component::sculpt::VoxelBrushRequest {
+        op: VoxelBrushOp::Add,
+        shape: VoxelBrushShape::Cube,
+        radius: 3.0,
+        material: material::STONE,
+        form: None,
+        single_block: false,
+        align: Default::default(),
+        tool,
+        strength: 1.0,
+        falloff: 0.0,
+    }
+}
+
+/// The height of the ground below (x, z).
+fn height_at(world: &World, entity: Entity, x: f64, z: f64) -> f64 {
+    let planet = shown(world, entity);
+    let hit = planet
+        .raycast(DVec3::new(x, 200.0, z), -DVec3::Y, 500.0)
+        .expect("ground below");
+    200.0 - hit.distance
+}
+
+/// Raise a square bump of `rise` metres over the ground at (x, z).
+fn bump(world: &mut World, entity: Entity, x: f64, z: f64, rise: f64) {
+    let ground = height_at(world, entity, x, z);
+    let edit = VoxelBrushEdit {
+        center: [x, ground + rise / 2.0, z],
+        radius: 1.0,
+        shape: VoxelBrushShape::Cube,
+        op: VoxelBrushOp::Add,
+        material: material::STONE,
+        height: rise / 2.0,
+    };
+    voxel_component::world::append_edits(world, entity, vec![edit]).unwrap();
+    settle(world);
+}
+
+/// Flatten leaves the whole footprint at the height it was given, carving
+/// what was above and filling what was below, and the ground outside alone.
+#[test]
+fn flatten_leaves_its_footprint_level() {
+    use voxel_component::sculpt::{VoxelBrushTool, sculpt_at};
+    let (mut world, entity) = flat_world();
+    let base = height_at(&world, entity, 0.0, 0.0);
+    bump(&mut world, entity, 1.0, 1.0, 2.0);
+    let outside = height_at(&world, entity, 20.0, 20.0);
+    let point = DVec3::new(0.0, base + 0.5, 0.0);
+    sculpt_at(
+        &mut world,
+        entity,
+        point,
+        level_brush(VoxelBrushTool::Flatten),
+    )
+    .unwrap();
+    settle(&mut world);
+    for (x, z) in [(0.0, 0.0), (1.0, 1.0), (-2.0, 2.0), (2.0, -2.0)] {
+        let height = height_at(&world, entity, x, z);
+        assert!((height - point.y).abs() < 0.15, "({x}, {z}) at {height}");
+    }
+    assert_eq!(height_at(&world, entity, 20.0, 20.0), outside);
+}
+
+/// Smooth moves a bump's top down towards the average of the ground around
+/// it, and the ground outside its footprint stays.
+#[test]
+fn smooth_lowers_a_bump_to_the_average_around_it() {
+    use voxel_component::sculpt::{VoxelBrushTool, sculpt_at};
+    let (mut world, entity) = flat_world();
+    let base = height_at(&world, entity, 0.0, 0.0);
+    bump(&mut world, entity, 0.0, 0.0, 2.0);
+    let top = height_at(&world, entity, 0.0, 0.0);
+    let outside = height_at(&world, entity, 20.0, 20.0);
+    sculpt_at(
+        &mut world,
+        entity,
+        DVec3::new(0.0, top - 0.05, 0.0),
+        level_brush(VoxelBrushTool::Smooth),
+    )
+    .unwrap();
+    settle(&mut world);
+    let after = height_at(&world, entity, 0.0, 0.0);
+    assert!(
+        after < top - 0.5 && after >= base - 0.15,
+        "{after} from {top}"
+    );
+    assert_eq!(height_at(&world, entity, 20.0, 20.0), outside);
+}
+
+/// Half strength goes half the way, and a falloff leaves the rim between the
+/// ground and the level.
+#[test]
+fn strength_and_falloff_go_part_of_the_way() {
+    use voxel_component::sculpt::{VoxelBrushTool, sculpt_at};
+    let flatten = |strength: f32, falloff: f32| {
+        let (mut world, entity) = flat_world();
+        let base = height_at(&world, entity, 0.0, 0.0);
+        let brush = voxel_component::sculpt::VoxelBrushRequest {
+            strength,
+            falloff,
+            ..level_brush(VoxelBrushTool::Flatten)
+        };
+        sculpt_at(&mut world, entity, DVec3::new(0.0, base + 2.4, 0.0), brush).unwrap();
+        settle(&mut world);
+        let rise = |x: f64| height_at(&world, entity, x, 0.0) - base;
+        (rise(0.0), rise(2.6))
+    };
+    let (half, _) = flatten(0.5, 0.0);
+    assert!((half - 1.2).abs() < 0.15, "{half}");
+    let (middle, rim) = flatten(1.0, 0.5);
+    assert!((middle - 2.4).abs() < 0.15, "{middle}");
+    assert!(rim > 0.3 && rim < middle - 0.3, "{rim}");
+}
+
+/// On a small planet, away from its top, flatten levels along the sphere:
+/// every column of the footprint ends at the same distance from the centre.
+#[test]
+fn flatten_follows_the_curve_of_a_planet() {
+    use voxel_component::sculpt::{VoxelBrushTool, sculpt_at};
+    let mut terrain = VoxelTerrainComponent::planet(1000.0);
+    terrain.voxel_size = 0.25;
+    let (mut world, entity) = scene_with(terrain);
+    settle(&mut world);
+    let runtime = VoxelTerrainRuntime::of(&world, entity).unwrap();
+    assert_eq!(runtime.error(), None);
+    runtime.set_wait_for_bricks(true);
+    let planet = shown(&world, entity);
+    let up = DVec3::new(0.7, 0.5, 0.5).normalize();
+    let ground = planet.surface_point(up, 0.0).length();
+    let target = up * (ground + 1.0);
+    let brush = voxel_component::sculpt::VoxelBrushRequest {
+        radius: 60.0,
+        ..level_brush(VoxelBrushTool::Flatten)
+    };
+    sculpt_at(&mut world, entity, target, brush).unwrap();
+    settle(&mut world);
+    let planet = shown(&world, entity);
+    let side = up.any_orthonormal_vector();
+    // At 50 m out, a flat cut would sit 1.25 m farther from the centre.
+    for offset in [0.0, 30.0, -50.0] {
+        let above = (up * ground + side * offset).normalize() * (ground + 60.0);
+        let hit = planet.raycast(above, -above.normalize(), 200.0).unwrap();
+        let radial = ground + 60.0 - hit.distance;
+        assert!((radial - target.length()).abs() < 0.6, "{offset}: {radial}");
+    }
+}
+
+/// The same numbers make the same edit, whatever cameras there are.
+#[test]
+fn an_edit_at_a_position_is_reproducible() {
+    use voxel_component::sculpt::{VoxelBrushTool, sculpt_at};
+    let edits = || {
+        let (mut world, entity) = flat_world();
+        let brush = voxel_component::sculpt::VoxelBrushRequest {
+            op: VoxelBrushOp::Remove,
+            shape: VoxelBrushShape::Sphere,
+            tool: VoxelBrushTool::Stamp,
+            strength: 1.0,
+            falloff: 0.0,
+            ..level_brush(VoxelBrushTool::Stamp)
+        };
+        sculpt_at(&mut world, entity, DVec3::new(12.3, -0.4, -7.7), brush).unwrap();
+        let terrain = world.get::<VoxelTerrainComponent>(entity).unwrap();
+        terrain
+            .edits
+            .iter_from(0)
+            .map(|edit| (edit.center, edit.radius))
+            .collect::<Vec<_>>()
+    };
+    let first = edits();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first, edits());
+}
+
+/// A world that is still building refuses a sample with a reason instead of
+/// dropping it.
+#[test]
+fn sculpting_an_unbuilt_world_says_so() {
+    use voxel_component::sculpt::{VoxelBrushTool, sculpt_at};
+    let (mut world, entity) = scene_with(VoxelTerrainComponent::plane(512.0));
+    VoxelWorlds::default().step(&mut world);
+    let result = sculpt_at(
+        &mut world,
+        entity,
+        DVec3::ZERO,
+        level_brush(VoxelBrushTool::Stamp),
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("building") || error.contains("not built"),
+        "{error}"
+    );
+    settle(&mut world);
+}
+
+/// A cancelled stroke makes no edit, even when its pick is answered later,
+/// and no later sample of it does.
+#[test]
+fn a_cancelled_stroke_lands_nothing() {
+    use voxel_component::sculpt::{VoxelBrushTool, cancel_stroke, samples_waiting, sculpt};
+    let (mut world, entity) = flat_world();
+    let brush = level_brush(VoxelBrushTool::Stamp);
+    let eye = DVec3::new(0.0, 300.0, 0.0);
+    sculpt(&mut world, entity, eye, -DVec3::Y, brush, true).unwrap();
+    assert!(samples_waiting(&world, entity));
+    cancel_stroke(&mut world, entity);
+    assert!(!samples_waiting(&world, entity));
+    sculpt(&mut world, entity, eye, -DVec3::Y, brush, false).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    VoxelWorlds::default().step(&mut world);
+    assert_eq!(
+        world
+            .get::<VoxelTerrainComponent>(entity)
+            .unwrap()
+            .edits
+            .len(),
+        0
+    );
+}
+
+/// Layers are non-destructive: hand edits stay in their own journal while a
+/// layer is turned off and on again.
+#[test]
+fn hand_edits_survive_a_layer_turned_off_and_on() {
+    let (mut world, entity) = scene_with(planet_terrain());
+    let owner = pulsar_scene_model::attachments::owner_of(&world, entity).unwrap();
+    let mut layers = VoxelTerrainLayersComponent::default();
+    let layers_entity =
+        pulsar_world_registry::attach_value(&mut world, owner, layers.clone()).unwrap();
+    settle(&mut world);
+    let planet = shown(&world, entity);
+    let dug = planet.surface_point(DVec3::Y, -1.0);
+    voxel_component::world::append_edits(&mut world, entity, vec![dig(dug, 2.0)]).unwrap();
+    settle(&mut world);
+    let edits = world
+        .get::<VoxelTerrainComponent>(entity)
+        .unwrap()
+        .edits
+        .len();
+    let before = shown(&world, entity).material(planet.grid().locate(dug).0);
+    for enabled in [false, true] {
+        for layer in &mut layers.stack.layers {
+            layer.enabled = enabled;
+        }
+        *world
+            .get_mut::<VoxelTerrainLayersComponent>(layers_entity)
+            .unwrap() = layers.clone();
+        settle(&mut world);
+        let terrain = world.get::<VoxelTerrainComponent>(entity).unwrap();
+        assert_eq!(terrain.edits.len(), edits);
+    }
+    assert_eq!(
+        shown(&world, entity).material(planet.grid().locate(dug).0),
+        before
+    );
 }

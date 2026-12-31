@@ -45,7 +45,7 @@ impl GenPipelines {
         device: &wgpu::Device,
         source: &str,
         smooth: bool,
-        gen_layout: &wgpu::PipelineLayout,
+        layouts: &generation::Layouts,
     ) -> Self {
         let module = helio_core::shader::module(device, "chunk generation", source);
         let compute = |entry: &str| {
@@ -53,7 +53,7 @@ impl GenPipelines {
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
-                    layout: Some(gen_layout),
+                    layout: Some(layouts.pipeline(generation::Stage::of(entry))),
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
@@ -1194,12 +1194,12 @@ impl ChunkWorld {
         }
         let gen_source = generation_source(world_form, &program, self.wide64);
         // Volumes of one terrain program and form share them.
-        let gen_layout = self.gen_pipeline_layout.clone();
+        let gen_layouts = self.gen_layouts.clone();
         let gen = helio_core::compile::Compiling::shared(
             &device,
             crate::fingerprint::fnv64(gen_source.as_bytes()),
             "voxel generation pipelines",
-            move |device| GenPipelines::new(device, &gen_source, world_form.smooth, &gen_layout),
+            move |device| GenPipelines::new(device, &gen_source, world_form.smooth, &gen_layouts),
         );
         // (A copy of the world shares its recipe and what it made.)
         let rock = helio_core::compile::Compiling::shared(
