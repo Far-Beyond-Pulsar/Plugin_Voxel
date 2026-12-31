@@ -7,7 +7,7 @@
 //! stays refined until they fall under [`COARSEN`] of that. Every node of a
 //! footprint switches with it: a coarse cell's ground, rounded, may lie one
 //! level finer in the node above or below. A footprint beyond the horizon
-//! is not refined.
+//! is not refined; one that is stays so a little farther ([`HORIZON_KEPT`]).
 //!
 //! One budget bounds it: when the chunks the rule wants pass it, the pixels
 //! a cell may cover grow, everywhere alike, until they fit ([`Scale`]).
@@ -54,6 +54,11 @@ pub const SMOOTH_PIXELS: f64 = 2.0;
 /// A refined footprint coarsens under this share of the pixels it was
 /// refined at.
 const COARSEN: f64 = 0.8;
+
+/// A refined footprint counts as past the horizon once this share of its
+/// distance is: an eye that bobs would else switch what the horizon meets up
+/// and down with it.
+const HORIZON_KEPT: f64 = 0.95;
 
 /// Out of view (past the view cone widened by [`VIEW_GUARD`] radians), cells
 /// may cover this many times the pixels: a level coarser, a quarter of the
@@ -728,7 +733,8 @@ impl Planner {
             let layers = (a * CHUNK, (z + 1) * CHUNK);
             for (eye, near) in v.eyes.iter().zip(&mut near) {
                 let d = tile_distance(v.grid, b.fp, layers, eye);
-                if !self.beyond(v.grid, b.fp, layers.1, eye, d) {
+                let kept = if b.open { HORIZON_KEPT } else { 1.0 };
+                if !self.beyond(v.grid, b.fp, layers.1, eye, d * kept) {
                     *near = near.min(d);
                 }
             }
@@ -2253,6 +2259,55 @@ mod tests {
         assert_eq!(sim.over(node), [node]);
     }
 
+    /// An eye that goes to and fro over the distance a level begins at: near
+    /// it nothing changes, once it has been at both ends; over a wider way
+    /// the cut follows it, and what it draws again is still there, also
+    /// where it looks ahead.
+    #[test]
+    fn to_and_fro_over_a_levels_edge_makes_nothing_again() {
+        let ends = |sim: &Sim, way: f64| [150.0 - way, 150.0 + way].map(|up| sim.at(0.0, 0.0, up));
+        // Come from below and from above, two metres apart, some of the
+        // ground is drawn at another level: that is where the edge is.
+        let cut = |from: f64, end: usize| {
+            let mut sim = Sim::new();
+            sim.settle(sim.at(0.0, 0.0, from), None);
+            sim.settle(ends(&sim, 1.0)[end], None);
+            let mut cut: Vec<_> = sim
+                .drawn
+                .keys()
+                .map(|n| (n.level, n.cx, n.cy, n.cz))
+                .collect();
+            cut.sort_unstable();
+            cut
+        };
+        assert_ne!(cut(140.0, 0), cut(160.0, 1), "no edge between");
+        let mut sim = Sim::new();
+        let near = ends(&sim, 1.0);
+        near.map(|eye| sim.settle(eye, None));
+        for n in 0..60 {
+            let plan = sim.step(near[n % 2], DVec3::ZERO, None);
+            let changes = plan.added.len() + plan.removed.len() + plan.requests.len();
+            assert_eq!(changes, 0, "plan {n}: {} added", plan.added.len());
+        }
+        // Three times as high and back.
+        for ahead in [0.0, 1.0] {
+            let far = ends(&sim, 75.0);
+            let eye = |n: usize| (far[n % 2], (far[n % 2] - far[(n + 1) % 2]) * ahead);
+            for n in 0..20 {
+                sim.step(eye(n).0, eye(n).1, None);
+            }
+            let (mut switched, mut made) = (0, 0);
+            for n in 20..80 {
+                let plan = sim.step(eye(n).0, eye(n).1, None);
+                switched += plan.added.len();
+                made += plan.requests.len();
+                sim.assert_covers_once();
+            }
+            assert!(switched > 1000, "{switched}: no edge on the way");
+            assert_eq!(made, 0, "made again over {switched} switches");
+        }
+    }
+
     /// Out of view, cells are twice as coarse.
     #[test]
     fn what_the_eye_does_not_see_is_a_level_coarser() {
@@ -2289,6 +2344,7 @@ mod tests {
             k_hi: half(deep) + 40,
             center: [half(node.cx), half(node.cy), half(deep), 40],
             ball: [0; 4],
+            axes: [[0; 4]; 3],
         };
         let rock = sim.over(NodeKey { cz: deep, ..node });
         assert!(rock.len() == 1 && rock[0].level > 1 && sim.drawn[&rock[0]] == Kind::Solid);

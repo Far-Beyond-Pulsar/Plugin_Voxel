@@ -16,6 +16,11 @@
 // output: diagnostics go to the host's logger (`log`), not to stderr.
 #![cfg_attr(not(test), deny(clippy::print_stderr))]
 
+// The tests in here share the integration tests' GPU helpers, which name the
+// crate as they see it.
+#[cfg(test)]
+extern crate self as helio_pass_voxel_planet;
+
 pub mod bodies;
 pub mod chunks;
 pub mod engine;
