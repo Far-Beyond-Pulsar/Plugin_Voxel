@@ -168,7 +168,12 @@ pub(crate) struct Body {
     /// None once nothing is left of it.
     pub shape: Option<Arc<Shape>>,
     pub scale: f64,
-    pub motion: Motion,
+    /// Of its middle, or of `pivot`.
+    motion: Motion,
+    /// A point of its shape's frame that it turns about instead of its middle,
+    /// wherever that comes to be when it is cut: so the frame goes as it did,
+    /// and where the body is does not depend on when it was cut.
+    pivot: Option<DVec3>,
     /// Physics has it: it is where that left it.
     pub simulated: bool,
     /// Where it is in [`Bodies::grid`].
@@ -181,9 +186,25 @@ impl Body {
             shape: Some(shape),
             scale,
             motion,
+            pivot: None,
             simulated: false,
             cell: IVec3::ZERO,
         }
+    }
+
+    /// Its frame goes on as it does now, whatever is cut out of it, until
+    /// physics takes it in.
+    pub fn anchored(mut self) -> Self {
+        self.pivot = self.shape.as_ref().map(|shape| shape.centre);
+        self
+    }
+
+    /// The farthest it reaches from its place in [`Bodies::grid`].
+    fn reach(&self) -> f64 {
+        self.shape.as_ref().map_or(0.0, |shape| {
+            let arm = self.pivot.map_or(0.0, |pivot| pivot.distance(shape.centre));
+            (shape.reach + arm) * self.scale
+        })
     }
 }
 
@@ -263,12 +284,18 @@ impl Bodies {
         Some((self.at.then(&origin), body.shape.as_ref()?, body.scale))
     }
 
+    /// How `body`'s middle goes.
     pub fn motion(&self, body: &Body) -> Motion {
         if body.simulated {
-            body.motion
-        } else {
-            body.motion.at(self.now, self.forces.1.into())
+            return body.motion;
         }
+        let mut motion = body.motion.at(self.now, self.forces.1.into());
+        if let (Some(pivot), Some(shape)) = (body.pivot, &body.shape) {
+            let arm = motion.rotation * ((shape.centre - pivot) * body.scale);
+            motion.centre += arm;
+            motion.velocity += motion.spin.cross(arm);
+        }
+        motion
     }
 
     /// The game went on by `seconds`: bodies that drift are where they are
@@ -304,21 +331,27 @@ impl Bodies {
     }
 
     fn put_in_grid(&mut self, n: usize) {
-        let cell = self.cell(self.motion(&self.list[n]).centre);
+        let cell = self.cell(self.grid_place(n));
         self.list[n].cell = cell;
         self.grid.entry(cell).or_default().push(n as u32);
-        if let Some(shape) = &self.list[n].shape {
-            self.reach = self.reach.max(shape.reach * self.list[n].scale);
+        self.reach = self.reach.max(self.list[n].reach());
+    }
+
+    /// The point of body `n` that says which cell it is in: one that stays
+    /// where it is while the body only turns.
+    fn grid_place(&self, n: usize) -> DVec3 {
+        let body = &self.list[n];
+        match body.pivot {
+            Some(_) if !body.simulated => body.motion.centre,
+            _ => self.motion(body).centre,
         }
     }
 
     /// Body `n` may be in another cell now.
     fn moved_in_grid(&mut self, n: usize) {
-        let (was, is) = (
-            self.list[n].cell,
-            self.cell(self.motion(&self.list[n]).centre),
-        );
+        let (was, is) = (self.list[n].cell, self.cell(self.grid_place(n)));
         if was == is {
+            self.reach = self.reach.max(self.list[n].reach());
             return;
         }
         if let Some(cell) = self.grid.get_mut(&was) {
@@ -332,11 +365,7 @@ impl Bodies {
 
     fn sort_grid(&mut self) {
         self.grid.clear();
-        let shapes = self.list.iter().filter_map(|body| {
-            let shape = body.shape.as_ref()?;
-            Some(shape.reach * body.scale)
-        });
-        self.reach = shapes.fold(0.0, f64::max);
+        self.reach = self.list.iter().map(Body::reach).fold(0.0, f64::max);
         self.side = (self.reach * 2.0).max(16.0);
         for n in 0..self.list.len() {
             self.put_in_grid(n);
@@ -453,7 +482,7 @@ impl Bodies {
         };
         let part = Part::of(body, self.motion(body));
         let body = &mut self.list[n];
-        if body.shape.is_some() {
+        if body.shape.is_some() && body.pivot.is_none() {
             body.motion = part.motion(&shape, now);
         }
         body.shape = Some(shape);
@@ -625,6 +654,7 @@ impl Bodies {
                 velocity: back * moved.velocity.as_dvec3(),
                 spin: back * moved.spin.as_dvec3(),
             };
+            body.pivot = None;
             body.simulated = !moved.left;
             self.moved_in_grid(n);
         }

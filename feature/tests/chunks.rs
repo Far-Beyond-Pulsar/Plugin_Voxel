@@ -3,6 +3,8 @@
 //! casts, over natural terrain, caves, overhangs, planes, features and
 //! edits.
 mod common;
+#[path = "common/patience.rs"]
+mod patience;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{
@@ -22,6 +24,7 @@ use helio_voxel_world::edits::encode_up;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
+use patience::Patience;
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -145,52 +148,6 @@ struct World {
     /// Milliseconds the last frame took: its update, its draw recorded, its
     /// submit, and the wait for the graphics card.
     spent: [f64; 4],
-}
-
-/// How long a wait for a world goes on: while the world does something. How
-/// many frames that is depends on the machine (a frame on a fast card is
-/// short beside a plan on a busy processor), so frames are not counted.
-struct Patience {
-    started: std::time::Instant,
-    /// When the world last did something.
-    moved: std::time::Instant,
-}
-
-impl Patience {
-    /// Without a plan, a chunk or a footprint made, evicted or shown, or a
-    /// fade.
-    const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
-    /// In all: a world that makes the same chunks again and again is busy
-    /// without getting anywhere.
-    const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
-
-    fn new() -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            started: now,
-            moved: now,
-        }
-    }
-
-    /// After a frame that did `stats`: fails when the wait is over.
-    fn wait(&mut self, chunks: &ChunkWorld, stats: &UpdateStats) {
-        let did = stats.generated_footprints
-            + stats.cached_footprints
-            + stats.blown_footprints
-            + stats.generated_chunks
-            + stats.evicted_chunks
-            + stats.shown_chunks
-            + stats.fading_nodes;
-        if stats.planned || did > 0 {
-            self.moved = std::time::Instant::now();
-        }
-        let (still, all) = (self.moved.elapsed(), self.started.elapsed());
-        assert!(
-            still < Self::STALLED && all < Self::LONGEST,
-            "did not settle in {all:.0?}, nothing done for {still:.0?}: {}; {stats:?}",
-            chunks.settle_report()
-        );
-    }
 }
 
 impl World {
@@ -907,11 +864,12 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         world.sync(&gpu, &planet);
         let held = world.chunks.read_hits();
         let (mut made, mut coarser, mut frames) = (0, 0, 0);
+        let mut patience = Patience::new();
         while !world.chunks.settled() {
             let stats = world.frame(&gpu, &planet, &view, None);
             made += stats.blown_footprints;
             frames += 1;
-            assert!(frames < 2_000, "{stats:?}");
+            patience.wait(&world.chunks, &stats);
             let now = world.chunks.read_hits();
             coarser += (held.iter().zip(&now))
                 .filter(|(old, new)| {
@@ -3153,6 +3111,7 @@ fn large_sculpt_strokes_settle() {
         }
     }
     let started = world.frame;
+    let mut patience = Patience::new();
     let mut cpu = Vec::new();
     loop {
         let t = std::time::Instant::now();
@@ -3170,10 +3129,7 @@ fn large_sculpt_strokes_settle() {
             );
             eprintln!("  {stats:?}");
         }
-        assert!(
-            world.frame - started < 3000,
-            "sculpted Moon did not settle: {stats:?}"
-        );
+        patience.wait(&world.chunks, &stats);
     }
     cpu.sort_by(f64::total_cmp);
     eprintln!(
@@ -9910,10 +9866,11 @@ fn what_the_view_shows_is_counted_while_ground_is_wanted() {
 
     let turned = View::new(view.eye, -view.forward, view.size);
     let mut counts = Vec::new();
+    let mut patience = Patience::new();
     while counts.is_empty() || !world.chunks.settled() {
         let stats = world.frame(gpu, &planet, &turned, None);
         counts.extend(stats.shown);
-        assert!(world.frame < 4000, "nothing was counted: {stats:?}");
+        patience.wait(&world.chunks, &stats);
     }
     let hits = world.chunks.read_hits();
     let hit = hits.iter().flatten().count() as f32 / hits.len() as f32;

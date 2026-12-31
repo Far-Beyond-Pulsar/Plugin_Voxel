@@ -80,10 +80,11 @@ hole is, and how long ago the last one was. Block events fire on every machine; 
 In a world in zones, which several servers share, each server digs in its terrain at once and tells the others. All of
 them, and all players, put the edits in the same order, so they get the same ground, also after a server was away. A
 zone's server fires block events for the edits it made itself and not for those of the others, so a drop given there is
-given once. Dunes stand still in such a world, because each server has a wind of its own.
+given once. The same goes for asteroid fields and for the shapes of placed blocks. Dunes stand still in such a world,
+because each server has a wind of its own.
 
-Not built: guessing a player's own dig before the server answers (it shows after the way there and back), digging in
-asteroid fields in a world in zones, and rocks that physics pushed (each machine moves its own).
+Not built: guessing a player's own dig before the server answers (it shows after the way there and back), and sharing
+rocks that physics pushed or pieces cut off a rock (each machine moves its own).
 
 ## Building and testing
 
