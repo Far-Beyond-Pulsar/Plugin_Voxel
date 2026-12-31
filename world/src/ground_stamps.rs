@@ -378,7 +378,7 @@ impl Index {
                 ends,
                 radius: local(piece_radius),
                 border: local(border),
-                target: (described.height.clamp(-2_000_000_00, 2_000_000_00) * 10) as i32,
+                target: (described.height.clamp(-200_000_000, 200_000_000) * 10) as i32,
                 top: (described.material & 0xff) | (thickness << 16),
                 middle: point(middle_m),
                 drop,

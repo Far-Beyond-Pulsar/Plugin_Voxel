@@ -79,7 +79,7 @@ impl ReflectedListItem for VoxelStampPoint {
     serialize_json_with = to_json::<VoxelStampPoint>,
     deserialize_json_with = from_json::<VoxelStampPoint>
 )]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the alias only registers the type")]
 type RegisteredVoxelStampPoint = VoxelStampPoint;
 
 // The list as a property value, as `block_shapes` has its own.
