@@ -66,6 +66,8 @@ pub fn terrain_layers() -> TerrainLayers {
         volumes: Volumes {
             caves: Caves {
                 spacing_m: 120.0,
+                // Its caves where its recorded views have them.
+                regions_in_metres: false,
                 share: 0.6,
                 depth_min_m: 12.0,
                 depth_max_m: 45.0,
