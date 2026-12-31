@@ -900,17 +900,24 @@ fn ground_view_matches_canonical_cpu_ray_casts() {
 /// across the face's edge 3 m away.
 #[test]
 fn ground_view_across_a_face_edge_matches_cpu_ray_casts() {
-    across_a_face_edge(PlanetRecipe::default().voxel_size_m);
+    across_a_face_edge(PlanetRecipe::default().voxel_size_m, false);
 }
 
 /// The same on an Earth of the smallest voxels it may have: just under 2^29
 /// cells a face, the most there are (`grid::MAX_FACE_CELLS`).
 #[test]
 fn the_largest_grid_matches_cpu_ray_casts_across_a_face_edge() {
-    across_a_face_edge(0.019);
+    across_a_face_edge(0.019, false);
 }
 
-fn across_a_face_edge(voxel_size_m: f64) {
+/// The same over a face's first columns, where the ground reads columns of
+/// negative number, at a voxel size that is no whole number of 0.1 m cells.
+#[test]
+fn ground_view_across_a_low_face_edge_matches_cpu_ray_casts() {
+    across_a_face_edge(0.25, true);
+}
+
+fn across_a_face_edge(voxel_size_m: f64, low: bool) {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe {
         voxel_size_m,
@@ -919,17 +926,18 @@ fn across_a_face_edge(voxel_size_m: f64) {
     .unwrap();
     let grid = *planet.grid();
     let n = grid.cells();
-    let i = n - 30;
+    let i = if low { 29 } else { n - 30 };
     let j = (n - n / 10..n)
         .step_by(997)
         .find(|&j| planet.column_top(4, i, j, 0) > 40)
         .expect("land near the edge");
-    assert!(i >= 1 << 26 && j >= 1 << 26);
+    assert!(low || (i >= 1 << 26 && j >= 1 << 26));
     let dir = grid.direction(4, f64::from(i) + 0.5, f64::from(j) + 0.5);
     let eye = planet.surface_point(dir, 1.7);
     let up = eye.normalize();
-    // Toward the edge (+i): across it, the neighbouring face.
-    let toward = grid.direction(4, f64::from(n) + 30.0, f64::from(j) + 0.5) - dir;
+    // Toward the edge: across it, the neighbouring face.
+    let past = if low { -30.0 } else { f64::from(n) + 30.0 };
+    let toward = grid.direction(4, past, f64::from(j) + 0.5) - dir;
     let forward = ((toward - up * toward.dot(up)).normalize() - up * 0.35).normalize();
     matches(&gpu, &planet, View::new(eye, forward.as_vec3(), [320, 180]));
 }
