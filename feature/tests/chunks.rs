@@ -4138,6 +4138,44 @@ fn features_render_exactly() {
     );
 }
 
+/// A pad and a road in the forest render exactly as the CPU makes them: the
+/// ground the chunk pipelines generate, its material and the spawns kept off.
+#[test]
+fn stamped_ground_renders_exactly() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    let (bare, dir) = forest_planet();
+    let radius = bare.grid().radius();
+    let ground_m = bare.surface_point(dir, 0.0).length() - radius;
+    let pad = |outline: Outline, height_m: f64, material: u32| GroundStamp {
+        place: (dir * radius).to_array().map(centimetres),
+        heading: [32_767, 0, 0],
+        outline,
+        height: centimetres(height_m),
+        border: centimetres(6.0),
+        flat: false,
+        material,
+        thickness: centimetres(0.5),
+        keep_off: true,
+    };
+    let road = Outline::Path {
+        points: vec![[0, 0], [centimetres(40.0), centimetres(25.0)]],
+        width: centimetres(4.0),
+    };
+    let circle = Outline::Circle {
+        radius: centimetres(9.0),
+    };
+    let planet = Planet::new(PlanetRecipe {
+        stamps: Stamps::new(vec![
+            pad(road, ground_m + 1.0, material::COBBLE),
+            pad(circle, ground_m + 2.0, material::BRICK),
+        ]),
+        ..bare.recipe().clone()
+    })
+    .unwrap();
+    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+}
+
 /// Every pixel whose CPU hit is a feature's cell draws its stamp's
 /// material at level 0.
 #[test]
