@@ -52,6 +52,7 @@ use pulsar_scenedb::{Entity, World};
 use crate::ground_look::GroundLooks;
 use crate::shapes::block_shapes;
 use crate::sync::VoxelWorldSync;
+use crate::stamps::StampSync;
 use crate::world::{WorldSource, entity_source, is_generated, journal_planet, planet_brush};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
 
@@ -904,6 +905,7 @@ pub(crate) fn runtimes(world: &World) -> Vec<(Entity, Arc<TerrainWorld>)> {
 #[derive(Default)]
 pub struct VoxelWorlds {
     sync: Option<VoxelWorldSync>,
+    stamps: Option<StampSync>,
     #[cfg(feature = "gpu")]
     looks: GroundLooks,
     /// The scene revision the terrains were last read at.
@@ -921,6 +923,9 @@ impl VoxelWorlds {
     pub fn step(&mut self, world: &mut World) -> bool {
         self.sync
             .get_or_insert_with(|| VoxelWorldSync::new(world))
+            .poll(world);
+        self.stamps
+            .get_or_insert_with(|| StampSync::new(world))
             .poll(world);
         let runtimes = runtimes(world);
         let shared_out = pulsar_class::replication::is_shared_out(world);

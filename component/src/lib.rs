@@ -4,6 +4,8 @@
 //! - Components ([`component`]): `VoxelTerrainComponent` and
 //!   `VoxelTerrainLayersComponent`, their scripting methods (blocks,
 //!   brushes, ground queries, sculpting) and block events.
+//! - Ground stamps ([`stamps`]): `VoxelStampComponent`, level ground that
+//!   follows its object.
 //! - Their runtime ([`runtime`]): one world per terrain, built off the game
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
@@ -55,6 +57,7 @@ pub mod runtime;
 pub mod sculpt;
 pub mod shapes;
 pub mod solids;
+pub mod stamps;
 pub mod sync;
 pub mod world;
 
@@ -68,6 +71,7 @@ pub use helio_mats::instance::register_columns;
 pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
 pub use shapes::{VoxelBlockForm, VoxelBlockShape};
+pub use stamps::{VoxelStampComponent, VoxelStampPoint, VoxelStampShape};
 
 use helio_voxel_world::terrain::material;
 

@@ -12,7 +12,9 @@ use voxel_component::dunes;
 use voxel_component::falling;
 use voxel_component::online;
 use voxel_component::runtime::VoxelWorlds;
-use voxel_component::{AsteroidFieldComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent};
+use voxel_component::{
+    AsteroidFieldComponent, VoxelStampComponent, VoxelTerrainComponent, VoxelTerrainLayersComponent,
+};
 
 /// Asteroids turn while the game runs, before physics asks where they are.
 const ROCKS: System =
@@ -35,6 +37,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             ..ClassSpec::default()
         })
         .class::<VoxelTerrainLayersComponent>(ClassSpec::default())
+        .class::<VoxelStampComponent>(ClassSpec::default())
         .class::<AsteroidFieldComponent>(ClassSpec {
             systems: &[ROCKS],
             ..ClassSpec::default()
