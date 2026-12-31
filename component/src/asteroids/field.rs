@@ -18,7 +18,9 @@ use pulsar_solids::loose::{LooseBody, LooseId, LooseMoved, LooseSource, PlacedLo
 use pulsar_solids::{Met, Placement, Ray, Region};
 use pulsar_world_registry::SystemContext;
 
+use super::journal::{Difference, RockEdits, new_author};
 use super::layout::{Layout, Placed};
+use super::turning::AGAIN;
 use super::{AsteroidFieldComponent, RockEdit};
 use crate::bodies::{Bodies, Body, Motion, Shape, meets};
 #[cfg(feature = "gpu")]
@@ -61,9 +63,6 @@ struct Built {
     rocks: Vec<Placed>,
 }
 
-/// Seconds the rocks of a player may turn behind the server's.
-const LATE: f64 = 0.25;
-
 #[derive(Default)]
 struct State {
     /// What is being built, and where it comes.
@@ -73,10 +72,18 @@ struct State {
     bodies: Bodies,
     /// The rocks' shapes as the field made them.
     natural: Vec<Arc<Shape>>,
-    edits: Vec<RockEdit>,
+    edits: RockEdits,
+    /// The rock each piece was dug off, wherever it is by now.
+    pieces: Vec<usize>,
+    /// Who digs here, and how often they have.
+    writer: Option<(u32, u32)>,
     /// Since when the rocks turn, in the bodies' time; `None`: since they
     /// were built.
     began: Option<f64>,
+    /// For how long they turned when that was said last, and what players were
+    /// told ([`super::turning`]).
+    said: Option<f64>,
+    told: Option<f64>,
     #[cfg(feature = "gpu")]
     look: GroundLook,
     #[cfg(feature = "gpu")]
@@ -103,50 +110,49 @@ impl State {
                 velocity: DVec3::ZERO,
                 spin: placed.spin,
             };
-            Body::new(shape(placed), placed.scale, motion)
+            Body::new(shape(placed), placed.scale, motion).anchored()
         });
         self.bodies.replace(rocks.collect());
+        self.pieces.clear();
         self.layout = Some(built.layout);
         let edits = std::mem::take(&mut self.edits);
         self.edit(&edits);
     }
 
-    /// Makes the rocks what `edits` say: goes on from the ones made, or
-    /// starts again from the rocks as they were when they are not among them.
-    fn edit(&mut self, edits: &[RockEdit]) {
-        if self.edits == edits {
-            return;
-        }
-        let made = self.edits.len();
-        let new = if edits.starts_with(&self.edits) {
-            &edits[made..]
-        } else {
-            self.bodies.keep_first(self.natural.len());
-            for edit in &self.edits {
-                let n = edit.rock as usize;
-                if let Some(natural) = self.natural.get(n) {
-                    self.bodies.reshape(n, natural.clone());
-                }
+    /// Makes the rocks what `edits` say. Those whose edits are the same stay as
+    /// they are, and one with others in between starts again from the rock as
+    /// it was.
+    fn edit(&mut self, edits: &RockEdits) {
+        for Difference { rock, anew, edits } in edits.differences(&self.edits) {
+            let n = rock as usize;
+            let Some(natural) = self.natural.get(n) else {
+                continue;
+            };
+            if anew {
+                self.bodies.reshape(n, natural.clone());
+                self.forget_pieces_of(n);
             }
-            edits
-        };
-        // A stroke is many edits of a few rocks: each is shaped once.
-        let mut by_rock: Vec<(usize, Vec<RockEdit>)> = Vec::new();
-        for edit in new {
-            let n = edit.rock as usize;
-            match by_rock.iter_mut().find(|(rock, _)| *rock == n) {
-                Some((_, of)) => of.push(*edit),
-                None => by_rock.push((n, vec![*edit])),
-            }
-        }
-        for (n, edits) in by_rock {
+            // A stroke is many edits of a few rocks: each is shaped once.
             self.shape(n, &edits);
         }
-        self.edits = edits.to_vec();
+        self.edits = edits.clone();
+    }
+
+    fn forget_pieces_of(&mut self, rock: usize) {
+        let first = self.natural.len();
+        for n in (first..)
+            .zip(&self.pieces)
+            .filter(|(_, of)| **of == rock)
+            .map(|(n, _)| n)
+        {
+            if self.bodies.list()[n].shape.is_some() {
+                self.bodies.remove(n);
+            }
+        }
     }
 
     fn shape(&mut self, n: usize, edits: &[RockEdit]) {
-        self.bodies.cut(n, LEAST_PIECE, |body| {
+        let new = self.bodies.cut(n, LEAST_PIECE, |body| {
             let mut changed = false;
             for edit in edits {
                 let centre = DVec3::from(edit.centre.map(f64::from));
@@ -155,10 +161,14 @@ impl State {
             }
             changed
         });
+        let first = self.natural.len();
+        let rock = n.checked_sub(first).map_or(n, |piece| self.pieces[piece]);
+        let new = new.into_iter().flatten().map(|_| rock);
+        self.pieces.extend(new);
         // Only so many pieces are kept: the oldest become nothing.
         let list = self.bodies.list().iter().enumerate();
         let pieces: Vec<usize> = list
-            .skip(self.natural.len())
+            .skip(first)
             .filter(|(_, piece)| piece.shape.is_some())
             .map(|(n, _)| n)
             .collect();
@@ -201,12 +211,35 @@ impl Field {
             && let Some(began) = state.began
         {
             let late = age - (state.bodies.now - began);
-            if late.abs() > LATE {
-                state.bodies.advance(late);
-            }
+            state.bodies.advance(late);
         } else {
             state.began = Some(state.bodies.now - age);
         }
+    }
+
+    /// Whether how long they turn was not said, or not lately.
+    pub(super) fn is_time_to_say(&self) -> bool {
+        let Some(age) = self.age() else {
+            return false;
+        };
+        let said = self.state().said;
+        said.is_none_or(|said| !(said..said + AGAIN).contains(&age))
+    }
+
+    /// What is said of how long they turn: what is so `now`, or what was said
+    /// last.
+    pub(super) fn say(&self, now: bool) -> Option<f64> {
+        let age = self.age()?;
+        let said = &mut self.state().said;
+        if now {
+            *said = Some(age);
+        }
+        *said
+    }
+
+    /// Players are told `age`. Whether that is news to them.
+    pub(super) fn tell(&self, age: f64) -> bool {
+        self.state().told.replace(age) != Some(age)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -322,6 +355,18 @@ impl Field {
             }
             own
         });
+    }
+
+    /// Adds `edits`, made here, after all others of `journal`.
+    pub(super) fn write(&self, journal: &mut RockEdits, edits: Vec<RockEdit>) {
+        let state = &mut *self.state();
+        // Of a journal that has less than was written here, the rest may be
+        // elsewhere, under the numbers that would be next.
+        let goes_on = |(author, count): &(u32, u32)| journal.heads().of(*author) == *count;
+        let author = state.writer.filter(goes_on).map(|(author, _)| author);
+        let author = author.unwrap_or_else(|| new_author(journal.heads(), crate::draw));
+        journal.write(author, edits);
+        state.writer = Some((author, journal.heads().of(author)));
     }
 
     /// What a ball at `centre` of the world does to the rocks it meets.
