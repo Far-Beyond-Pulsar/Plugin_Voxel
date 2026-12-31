@@ -965,7 +965,7 @@ impl VoxelWorlds {
         }
         // Sculpt samples whose picks came back stamp, in order.
         for (entity, runtime) in &runtimes {
-            if runtime.strokes().waiting() {
+            if runtime.strokes().due() {
                 crate::sculpt::resolve_strokes(world, *entity, runtime);
             }
         }
