@@ -2,6 +2,7 @@
 //! queries and ray casts.
 use crate::edit_store::{BrickKey, ColumnKey, EditStore, StoreUndo};
 use crate::edits::{apply, apply_depths, Brush, BrushOp, EditLog, FaceBrush, ALL_LAYERS};
+use crate::exact;
 use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, Placement, PlacementStore};
 use crate::grid::{face_axes, Cell, Grid, Shape, Surface, BRICK};
 pub use crate::shape::{BlockShape, BlockShapes};
@@ -2176,7 +2177,7 @@ impl Planet {
     /// close by has them ([`TerrainField::on_map`]).
     pub fn ground_on_map(&self, point: DVec3, width: f64) -> (f64, u32) {
         let (cell, _) = self.grid.locate(point);
-        let finest = (width / self.grid.voxel_size()).max(1.0).log2() as u32;
+        let finest = exact::log2((width / self.grid.voxel_size()).max(1.0)) as u32;
         let level = finest.min(self.grid.levels() - 1);
         let column = crate::terrain::Column {
             face: cell.face,
@@ -3132,8 +3133,8 @@ impl Planet {
         if g.is_plane() {
             return [a / s, b / s, n / s];
         }
-        let u = g.angle(f64::from(cell.i) + 0.5).tan();
-        let v = g.angle(f64::from(cell.j) + 0.5).tan();
+        let u = exact::tan(g.angle(f64::from(cell.i) + 0.5));
+        let v = exact::tan(g.angle(f64::from(cell.j) + 0.5));
         let w = n + a * u + b * v;
         let len = w.length();
         let dir = w / len;

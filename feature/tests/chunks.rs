@@ -14,13 +14,15 @@ use helio_pass_voxel_planet::grid::{Shape, Surface};
 use helio_pass_voxel_planet::layers::{
     Layer, LayerKind, MaterialRule, MaterialStyle, TerrainLayers,
 };
+use helio_pass_voxel_planet::queries::{Resident, WorldQueries};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, RayHit, TerrainSource,
+    Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
 use rayon::prelude::*;
+use std::sync::Arc;
 
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
 
@@ -757,9 +759,10 @@ fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
 
 /// Dunes that the wind carries under a running world are drawn where the CPU
 /// has them once it caught up, and until then as they were: no pixel near by
-/// shows a coarser level or a hole.
+/// shows a coarser level or a hole. The ground that bodies stand on (the
+/// world's queries) and its materials move with what is drawn.
 fn dunes_move_under_a_running_world(surface: Surface) {
-    use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+    use helio_pass_voxel_planet::layers::{Layer, LayerKind, MaterialRule, TerrainLayers};
     let Some(gpu) = gpu() else { return };
     let mut stack = TerrainLayers::desert();
     stack.layers = vec![Layer {
@@ -770,6 +773,16 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         ratio3: 1.0,
         ..Layer::new(LayerKind::Dunes)
     }];
+    // Stripes of gravel up the sand: a place's material changes as its ground
+    // rises and falls.
+    stack.rules = (0..12)
+        .map(|n| MaterialRule {
+            min_height_m: f64::from(n) - 4.0,
+            max_height_m: f64::from(n) - 3.5,
+            ..MaterialRule::new("Gravel")
+        })
+        .collect();
+    stack.rock = "Sand".into();
     let mut planet = Planet::new(PlanetRecipe {
         shape: Shape::Plane,
         plane_size_m: 5_000.0,
@@ -783,6 +796,9 @@ fn dunes_move_under_a_running_world(surface: Surface) {
     let view = View::new(stand, Vec3::new(0.8, -0.6, 0.3).normalize(), size);
     let mut world = World::new(&gpu, &planet);
     world.settle(&gpu, &planet, &view);
+    let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
+    queries.focus(1, stand, 14.0);
+    let mut other_materials = 0;
     for drift in [300, 900, 2_400] {
         let before = planet.clone();
         planet.set_drift(drift);
@@ -817,7 +833,44 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         );
         assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
         assert!(coarser * 1000 <= frames * held.len(), "{coarser} coarser");
+
+        queries.publish(Arc::new(planet.clone()));
+        let asked = std::time::Instant::now();
+        while queries.editing() + queries.loading() > 0 {
+            assert!(asked.elapsed().as_secs() < 60, "the queries never settle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view_proj = view.view_proj(&planet);
+        let mut stood_on = 0;
+        for y in (0..size[1]).step_by(4) {
+            for x in (0..size[0]).step_by(4) {
+                let dir = view.pixel_dir(view_proj, x, y);
+                let Some(cpu) = planet.raycast(view.eye, dir, 10.0) else {
+                    continue;
+                };
+                stood_on += 1;
+                assert_eq!(
+                    queries.raycast(view.eye, dir, 10.0, Matter::All),
+                    Resident::Ready(Some(cpu)),
+                    "{surface:?} {drift}: pixel {x},{y}"
+                );
+                let own = planet.material(cpu.cell);
+                assert_eq!(queries.material(cpu.cell), Resident::Ready(own));
+                other_materials += usize::from(before.terrain_material(cpu.cell) != own);
+            }
+        }
+        assert!(stood_on > 500, "{stood_on} rays meet the ground near by");
+        if surface == Surface::Blocks {
+            let mut confusions = std::collections::HashMap::new();
+            let now = world.chunks.read_hits();
+            let [(tops, wrong), ..] = material_agreement_of(&now, &planet, &view, &mut confusions);
+            assert!(
+                tops > 1000 && wrong == 0,
+                "{wrong} of {tops}: {confusions:?}"
+            );
+        }
     }
+    assert!(other_materials > 100, "{other_materials} changed material");
 }
 
 #[test]
@@ -2280,6 +2333,16 @@ fn material_agreement(
     confusions: &mut std::collections::HashMap<(u32, u32), usize>,
 ) -> [(usize, usize); 3] {
     let hits = World::new(gpu, planet).settle(gpu, planet, view);
+    material_agreement_of(&hits, planet, view, confusions)
+}
+
+/// [`material_agreement`] of what a settled world drew.
+fn material_agreement_of(
+    hits: &[Option<PickHit>],
+    planet: &Planet,
+    view: &View,
+    confusions: &mut std::collections::HashMap<(u32, u32), usize>,
+) -> [(usize, usize); 3] {
     let view_proj = view.view_proj(planet);
     let near = 0.7 * planet.grid().voxel_size() / view.pixel_angle();
     let mut counts = [(0, 0); 3];

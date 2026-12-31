@@ -896,7 +896,7 @@ fn cells_between(
     level: u32,
 ) -> std::ops::RangeInclusive<i32> {
     let [offset, ..] = points.sample_half([0; 3], level).map(f64::from);
-    let cell = |h: f64| (h - offset) / f64::from(level + 1).exp2();
+    let cell = |h: f64| (h - offset) / f64::from(1u32 << (level + 1));
     cell(lo).ceil() as i32..=cell(hi).floor() as i32
 }
 
