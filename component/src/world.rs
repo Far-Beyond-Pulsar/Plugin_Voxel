@@ -97,6 +97,7 @@ pub fn planet_brush(edit: &VoxelBrushEdit) -> Brush {
         shape: match edit.shape {
             VoxelBrushShape::Sphere => BrushShape::Sphere,
             VoxelBrushShape::Cube => BrushShape::Cube,
+            VoxelBrushShape::Tilted { up } => BrushShape::Tilted { up },
         },
         op: match edit.op {
             VoxelBrushOp::Remove => BrushOp::Remove,
