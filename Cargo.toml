@@ -70,6 +70,11 @@ required-features = ["editor"]
 name = "picking"
 required-features = ["editor"]
 
+# The assistant's tools, through the level editor.
+[[test]]
+name = "assistant"
+required-features = ["editor"]
+
 [dev-dependencies]
 # The plugin's integration tests (`tests/`) and the harness: the plugin as a
 # game links it, with the kinds a voxel world composes (sky, haze, wind,

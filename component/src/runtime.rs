@@ -468,6 +468,20 @@ impl TerrainWorld {
         lock(&self.state).has_failed()
     }
 
+    /// Why there will be no world for `target`. A failure of what the terrain
+    /// described before does not count.
+    pub(crate) fn failure_of(&self, target: &WorldTarget) -> Option<String> {
+        let state = lock(&self.state);
+        let (failed, why) = state.rejected.as_ref().filter(|_| state.has_failed())?;
+        let is_its = match failed {
+            Some(failed) => failed == target,
+            // An invalid description has no target, so this is another one. A
+            // builder that stopped builds nothing any more.
+            None => why == BUILDER_STOPPED,
+        };
+        is_its.then(|| why.clone())
+    }
+
     /// Whether a world with other ground is to take the place of the one shown.
     /// Edits do not count: a place where somebody digs would never be ready.
     pub(crate) fn is_replacing(&self) -> bool {
@@ -1268,6 +1282,20 @@ mod tests {
         let long_ago = Instant::now().checked_sub(crate::area_ready::LONGEST);
         lock(&world.state).late_since = Some(long_ago.expect("the clock runs for longer"));
         assert!(world.has_failed());
+    }
+
+    /// A failure is that of what was asked for, not of what is described since.
+    #[test]
+    fn a_failure_is_not_that_of_a_corrected_terrain() {
+        let world = TerrainWorld::built_by(|_, _| Err("refused".to_owned().into()));
+        world.want(target(3));
+        land(&world, Counted::All);
+        assert_eq!(world.failure_of(&target(3)).as_deref(), Some("refused"));
+        assert_eq!(world.failure_of(&target(1)), None);
+        world.reject("no such shape".into());
+        assert_eq!(world.failure_of(&target(3)), None);
+        lock(&world.state).rejected = Some((None, BUILDER_STOPPED.into()));
+        assert!(world.failure_of(&target(3)).is_some());
     }
 
     /// Other ground on its way is told apart from edits, and ends when it does
