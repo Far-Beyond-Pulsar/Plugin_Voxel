@@ -19,6 +19,8 @@ use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 mod common;
+#[path = "voxel_pass_graph/mixed_tracers.rs"]
+mod mixed_tracers;
 
 use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
 use helio_core::PortReads;
