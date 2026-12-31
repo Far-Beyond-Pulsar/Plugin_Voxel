@@ -89,7 +89,8 @@ from the field), with **noise only for detail** (walls, ledges).
   omitted, never replaced by something else.
 - Cheap per column; free where there is nothing (most of the planet).
 - Tight per-column bounds for classification.
-- Planet scale: any radius, planes, 2^27-cell faces, 1 cm to 1 m voxels.
+- Planet scale: any radius, planes, up to 2^29 cells a face
+  (an Earth from 19 mm voxels), 1 cm to 1 m voxels.
 - Generic: Earth, Moon, desert, flat block worlds; settings are data.
 - Reads planet context later (baked drainage and climate maps): karst
   where rock and water allow it, lava tubes on volcanic worlds.
@@ -128,8 +129,12 @@ from the field), with **noise only for detail** (walls, ledges).
 ## Scaling
 
 - **Planet size.** Networks are per face region and per-cell work is
-  local, so cost does not depend on the radius. Faces up to 2^27 cells
-  (Earth at 1 cm voxels: 2^30 cells, kept relative) fit because
+  local, so cost does not depend on the radius. A face has fewer than 2^29
+  cells a side (`grid::MAX_FACE_CELLS`), so that half-cell coordinates fit
+  31 bits. An Earth of 0.1 m voxels has 2^26.6 and the smallest voxels it may
+  have are 19 mm; an Earth of 1 cm voxels would need 2^29.9 and is refused.
+  1 cm voxels fit planets up to 3400 km in radius, such as Mars, and planes
+  up to 10 700 km across. Networks fit such faces because
   generation keeps coordinates relative to the footprint and the CPU
   uses 64 bits. The reference ground is one coarse column per site.
 - **Voxel size.** Settings are in metres; regions are a power of two

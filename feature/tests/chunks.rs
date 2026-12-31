@@ -900,8 +900,23 @@ fn ground_view_matches_canonical_cpu_ray_casts() {
 /// across the face's edge 3 m away.
 #[test]
 fn ground_view_across_a_face_edge_matches_cpu_ray_casts() {
+    across_a_face_edge(PlanetRecipe::default().voxel_size_m);
+}
+
+/// The same on an Earth of the smallest voxels it may have: just under 2^29
+/// cells a face, the most there are (`grid::MAX_FACE_CELLS`).
+#[test]
+fn the_largest_grid_matches_cpu_ray_casts_across_a_face_edge() {
+    across_a_face_edge(0.019);
+}
+
+fn across_a_face_edge(voxel_size_m: f64) {
     let Some(gpu) = gpu() else { return };
-    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let planet = Planet::new(PlanetRecipe {
+        voxel_size_m,
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
     let grid = *planet.grid();
     let n = grid.cells();
     let i = n - 30;
