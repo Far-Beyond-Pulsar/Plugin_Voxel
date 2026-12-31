@@ -137,6 +137,10 @@ fn move_one(data: &mut Map<String, Value>, lunar: bool) -> bool {
 
 /// Turns each terrain's appearance text into its material list and detail
 /// settings. Returns whether the object had any.
+#[expect(
+    clippy::ptr_arg,
+    reason = "registered as a function that takes the list"
+)]
 pub fn move_appearance(entries: &mut Vec<Value>) -> bool {
     let lunar = entries.iter().any(|entry| {
         is(entry, LAYERS)

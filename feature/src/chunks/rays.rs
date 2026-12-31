@@ -784,7 +784,6 @@ pub struct VoxelRayPass {
     /// The stream's answers this frame: short while the cut does not
     /// answer for every volume ([`RayLink::complete`]).
     answers: Arc<Answers>,
-    stream: Stream,
     tracer: StreamTracer,
     surface: bool,
     name: &'static str,
@@ -822,7 +821,6 @@ impl VoxelRayPass {
             name: helio_frame_api::static_name(&name),
             decls,
             ports,
-            stream,
         }
     }
 }
