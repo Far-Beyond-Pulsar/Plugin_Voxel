@@ -175,7 +175,10 @@ struct TileJob {
 const FOOTPRINT_POOL_START: usize = 128;
 const FOOTPRINT_RECENT: u64 = 120;
 /// How long a pool that grew goes unused before it is its first size again.
-const FOOTPRINT_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(3);
+/// Long, because shrinking drops every cached column: the next move doubles the
+/// pool back a frame at a time, copying it each time, and generates its columns
+/// again. A camera that stops to look around must not pay that.
+const FOOTPRINT_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(300);
 /// A footprint's cave primitives' bytes.
 const CAVE_SLOT_BYTES: u64 = crate::volumes::CAVE_SLOT_WORDS as u64 * 4;
 /// Material slope words a footprint (`SLOPE_STRIDE` of chunk_generate.wgsl:
@@ -8864,5 +8867,21 @@ mod tests {
             assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
         }
         assert_eq!(super::local_clip_plane([0.0; 4], eye_frame, rot), [0.0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod idle_shrink_tests {
+    use super::{idle::IdleTimer, FOOTPRINT_IDLE_SHRINK};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_camera_that_stops_and_moves_on_keeps_its_footprints() {
+        let start = Instant::now();
+        let mut timer = IdleTimer::new(start);
+        assert_eq!(timer.idle_for(1, start), Duration::ZERO);
+        // A minute spent looking around, nothing new generated.
+        let idle = timer.idle_for(1, start + Duration::from_secs(60));
+        assert!(idle < FOOTPRINT_IDLE_SHRINK);
     }
 }
