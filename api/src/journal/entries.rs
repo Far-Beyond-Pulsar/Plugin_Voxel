@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{EditKey, Entry, VoxelEditJournal, edit_hash};
+use super::{edit_hash, EditKey, Entry, VoxelEditJournal};
 use crate::brush::VoxelBrushEdit;
 use crate::edit_file::{self, RECORD_BYTES};
 
@@ -99,9 +99,9 @@ impl VoxelEditJournal {
     pub(super) fn tally(&mut self, key: EditKey, edit: &VoxelBrushEdit, came: bool) {
         if key.author == 0 {
             let hash = edit_hash(u64::from(key.order), edit);
-            self.unnamed = match came {
-                true => self.unnamed.wrapping_add(hash),
-                false => self.unnamed.wrapping_sub(hash),
+            (self.unnamed, self.nameless) = match came {
+                true => (self.unnamed.wrapping_add(hash), self.nameless + 1),
+                false => (self.unnamed.wrapping_sub(hash), self.nameless - 1),
             };
             return;
         }
@@ -122,7 +122,7 @@ impl VoxelEditJournal {
             let since = part.entries(part.len - part.unfiled());
             since.copied().collect::<Vec<Entry>>()
         };
-        (self.counts, self.unnamed) = Default::default();
+        (self.counts, self.unnamed, self.nameless) = Default::default();
         for entry in unfiled(self) {
             self.tally(entry.key, &entry.edit, true);
         }
@@ -276,6 +276,33 @@ impl VoxelEditJournal {
         let alike = self.common(&new).unwrap_or(new.unread);
         *self = new;
         Ok(alike)
+    }
+
+    /// The journal without the edits that are counted ([`Self::counts`]), on
+    /// every grid: what the level brought. [`Self::merge`] puts the others back.
+    /// It costs what stays, and has not read its file.
+    pub fn uncounted(&self) -> Self {
+        let aside = self.aside.iter().map(Self::uncounted_here);
+        Self {
+            aside: Arc::new(aside.filter(|part| !part.is_empty()).collect()),
+            ..self.uncounted_here()
+        }
+    }
+
+    fn uncounted_here(&self) -> Self {
+        let filed = self.len - self.unfiled();
+        let mut rest = Self {
+            filed: self.filed.clone(),
+            unread: filed,
+            len: filed,
+            grid: self.grid,
+            ..Self::default()
+        };
+        let unnamed = self.entries(filed).filter(|entry| entry.key.author == 0);
+        for entry in unnamed.take(self.nameless) {
+            rest.put(entry.key, entry.edit);
+        }
+        rest
     }
 
     /// Leave of this grid's edits what the level brought.
