@@ -2183,7 +2183,7 @@ mod tests {
 
     /// What a tile costs to make.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn tile_costs() {
         let r = earth();
         let level = r.finest;

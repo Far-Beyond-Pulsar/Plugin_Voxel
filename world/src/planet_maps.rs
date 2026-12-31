@@ -1659,7 +1659,7 @@ mod tests {
     /// Bake time by planet size (`--ignored --nocapture`): the
     /// Moon, Earth and twice Earth.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn bake_costs() {
         for radius in [1_737_000.0, 6_371_000.0, 12_742_000.0] {
             let grid = Grid::new(radius, 0.1).unwrap();

@@ -939,7 +939,7 @@ fn smooth_dunes_move_under_a_running_world() {
 /// Pictures of block and smooth ground from the same eyes (a report:
 /// `SURFACES=<dir>`, `--ignored`).
 #[test]
-#[ignore]
+#[ignore = "writes pictures to compare by eye; needs a GPU and SURFACES=<dir>"]
 fn surfaces_side_by_side() {
     let Some(gpu) = gpu() else { return };
     let dir = std::env::var("SURFACES").expect("SURFACES");
@@ -2643,7 +2643,7 @@ fn dug_walls_draw_canonical_materials() {
 /// (the leaf's subsurface byte). A report, not a gate:
 /// `cargo test --release --test chunks natural_cells -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn natural_cells_against_the_leaf_rule() {
     let Some(gpu) = gpu() else { return };
     let natural = Planet::new(PlanetRecipe::default()).unwrap();
@@ -2737,7 +2737,7 @@ fn natural_cells_against_the_leaf_rule() {
 /// (kept analytic). A report, not a gate:
 /// `cargo test --release --test chunks edit_cost -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn edit_cost_against_history() {
     let Some(gpu) = gpu() else { return };
     let base = Planet::new(PlanetRecipe::default()).unwrap();
@@ -3151,7 +3151,7 @@ fn large_sculpt_strokes_settle() {
 /// after the last stroke until the view is right again (`BURST_FRAMES=<dir>`
 /// saves some frames).
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a GPU"]
 fn sculpt_bursts_while_they_happen() {
     let Some(gpu) = gpu() else { return };
     let voxel = 0.1;
@@ -5073,7 +5073,7 @@ fn placements_match(gpu: &Gpu, planet: &Planet, dir: DVec3, at_edge: usize) {
 /// the GPU's time a tile and a chunk by stage, and the footprints'
 /// placements' memory.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn feature_generation_cost() {
     let Some(gpu) = gpu() else { return };
     let (forest, dir) = forest_planet();
@@ -7846,7 +7846,7 @@ fn record_streams(
 /// streams recorded before the draw on odd frames and after it on even
 /// ones; GPU timestamps, medians in milliseconds. A report: ignored.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn stream_rays_cost() {
     use helio_frame_api::rays::stream::{
         unpack_unit, Stream, StreamBuffers, SurfaceDetail, TracerId, MASK_ALL,
@@ -9584,7 +9584,7 @@ fn near_sun_rays_take_the_pages_past_their_first_metres() {
 /// drawn, the settled view, and the longest frame's CPU on the way. A
 /// measurement: `--ignored --nocapture load_in`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn load_in_from_a_new_world() {
     let Some(gpu) = gpu() else { return };
     let started = std::time::Instant::now();
@@ -9685,7 +9685,7 @@ fn load_in_from_a_new_world() {
 /// second, off the clock). A measurement: `--ignored --nocapture
 /// coarse_ground`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn coarse_ground_after_a_fast_flight() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe {
@@ -10265,7 +10265,7 @@ fn scene_demand_cost() {
 /// the mean and worst share of the light that jumps in a frame, and the
 /// share of the pixels that jump visibly.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a GPU"]
 fn level_changes_seen_in_flight() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
@@ -10360,7 +10360,7 @@ fn a_second_world_on_a_device_compiles_nothing_again() {
 /// the rays in 8x8 blocks of pixels rather than along the lines. GPU
 /// timestamps, medians of twelve. A report: ignored.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn pixel_sun_rays_cost() {
     use helio_frame_api::rays::stream::{unpack_unit, Stream, StreamBuffers, TracerId};
     use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};

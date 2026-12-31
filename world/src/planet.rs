@@ -4251,7 +4251,7 @@ mod scaling {
     /// (editor strokes): copy the world, apply a stamp, cast the editor's
     /// aim ray, find the ground. Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn sculpt_query_costs() {
         let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
         let ground = planet.surface_point(DVec3::new(0.3, 1.0, 0.2), 0.0);
@@ -4316,7 +4316,7 @@ mod scaling {
     /// Cost of copying a world with many edits (what a shared world pays per
     /// appended edit). Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn clone_cost_with_many_edits() {
         let mut planet = Planet::new(PlanetRecipe {
             shape: Shape::Plane,
