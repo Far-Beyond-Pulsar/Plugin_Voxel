@@ -180,8 +180,7 @@ impl Biomes {
             return out;
         }
         let units = |v: f64| (v * f64::from(UNIT)).round() as i32;
-        let shift = (self.border_noise_km * 1_000.0 / crate::grid::DOMAIN_UNIT)
-            .log2()
+        let shift = crate::exact::log2(self.border_noise_km * 1_000.0 / crate::grid::DOMAIN_UNIT)
             .round()
             .clamp(1.0, 30.0) as i32;
         out.head = [

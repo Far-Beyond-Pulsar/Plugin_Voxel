@@ -27,6 +27,7 @@
 //! Baking uses only IEEE basic operations and square roots (no
 //! transcendental functions), in a fixed order, so every machine bakes the
 //! same maps from the same world.
+use crate::exact;
 use crate::grid::{face_of, Grid, DOMAIN_UNIT, FACE_BASIS, PLANE_FACE};
 use crate::landform::{self, recip_q30, LandformConstants};
 use crate::noise::{mul_shr, noise_fine, FINE_ONE, Q30};
@@ -190,7 +191,11 @@ impl PlanetMaps {
         out.into_iter()
             .map(|(p, h)| {
                 let d = p.normalize_or(DVec3::Y);
-                (d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees(), h)
+                (
+                    exact::asin(d.y).to_degrees(),
+                    exact::atan2(d.z, d.x).to_degrees(),
+                    h,
+                )
             })
             .collect()
     }

@@ -14,13 +14,15 @@ use helio_pass_voxel_planet::grid::{Shape, Surface};
 use helio_pass_voxel_planet::layers::{
     Layer, LayerKind, MaterialRule, MaterialStyle, TerrainLayers,
 };
+use helio_pass_voxel_planet::queries::{Resident, WorldQueries};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, RayHit, TerrainSource,
+    Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
 use rayon::prelude::*;
+use std::sync::Arc;
 
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
 
@@ -788,9 +790,10 @@ fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
 
 /// Dunes that the wind carries under a running world are drawn where the CPU
 /// has them once it caught up, and until then as they were: no pixel near by
-/// shows a coarser level or a hole.
+/// shows a coarser level or a hole. The ground that bodies stand on (the
+/// world's queries) and its materials move with what is drawn.
 fn dunes_move_under_a_running_world(surface: Surface) {
-    use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+    use helio_pass_voxel_planet::layers::{Layer, LayerKind, MaterialRule, TerrainLayers};
     let Some(gpu) = gpu() else { return };
     let mut stack = TerrainLayers::desert();
     stack.layers = vec![Layer {
@@ -801,6 +804,16 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         ratio3: 1.0,
         ..Layer::new(LayerKind::Dunes)
     }];
+    // Stripes of gravel up the sand: a place's material changes as its ground
+    // rises and falls.
+    stack.rules = (0..12)
+        .map(|n| MaterialRule {
+            min_height_m: f64::from(n) - 4.0,
+            max_height_m: f64::from(n) - 3.5,
+            ..MaterialRule::new("Gravel")
+        })
+        .collect();
+    stack.rock = "Sand".into();
     let mut planet = Planet::new(PlanetRecipe {
         shape: Shape::Plane,
         plane_size_m: 5_000.0,
@@ -814,6 +827,9 @@ fn dunes_move_under_a_running_world(surface: Surface) {
     let view = View::new(stand, Vec3::new(0.8, -0.6, 0.3).normalize(), size);
     let mut world = World::new(&gpu, &planet);
     world.settle(&gpu, &planet, &view);
+    let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
+    queries.focus(1, stand, 14.0);
+    let mut other_materials = 0;
     for drift in [300, 900, 2_400] {
         let before = planet.clone();
         planet.set_drift(drift);
@@ -848,7 +864,44 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         );
         assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
         assert!(coarser * 1000 <= frames * held.len(), "{coarser} coarser");
+
+        queries.publish(Arc::new(planet.clone()));
+        let asked = std::time::Instant::now();
+        while queries.editing() + queries.loading() > 0 {
+            assert!(asked.elapsed().as_secs() < 60, "the queries never settle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view_proj = view.view_proj(&planet);
+        let mut stood_on = 0;
+        for y in (0..size[1]).step_by(4) {
+            for x in (0..size[0]).step_by(4) {
+                let dir = view.pixel_dir(view_proj, x, y);
+                let Some(cpu) = planet.raycast(view.eye, dir, 10.0) else {
+                    continue;
+                };
+                stood_on += 1;
+                assert_eq!(
+                    queries.raycast(view.eye, dir, 10.0, Matter::All),
+                    Resident::Ready(Some(cpu)),
+                    "{surface:?} {drift}: pixel {x},{y}"
+                );
+                let own = planet.material(cpu.cell);
+                assert_eq!(queries.material(cpu.cell), Resident::Ready(own));
+                other_materials += usize::from(before.terrain_material(cpu.cell) != own);
+            }
+        }
+        assert!(stood_on > 500, "{stood_on} rays meet the ground near by");
+        if surface == Surface::Blocks {
+            let mut confusions = std::collections::HashMap::new();
+            let now = world.chunks.read_hits();
+            let [(tops, wrong), ..] = material_agreement_of(&now, &planet, &view, &mut confusions);
+            assert!(
+                tops > 1000 && wrong == 0,
+                "{wrong} of {tops}: {confusions:?}"
+            );
+        }
     }
+    assert!(other_materials > 100, "{other_materials} changed material");
 }
 
 #[test]
@@ -1357,6 +1410,228 @@ fn worlds_that_just_came_get_fine_soon() {
         "scale {scale:.2} after {plans} plans, {} frames",
         world.frame
     );
+}
+
+/// Rays that skim the ground: an eye a hand over a plain and over hills,
+/// looking level, whose rays pass hundreds of cells beside the surface.
+#[test]
+fn grazing_views_match_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let plain = Planet::new(PlanetRecipe {
+        terrain: TerrainLayers::flat().source(3),
+        ..Default::default()
+    })
+    .unwrap();
+    let earth = Planet::new(PlanetRecipe::default()).unwrap();
+    for (planet, over, turn) in [(&plain, 0.15, 0.0), (&plain, 0.6, 1.1), (&earth, 0.3, 0.0)] {
+        let dir = if over == 0.3 {
+            land(planet, 4, 0.37, 0.61)
+        } else {
+            planet.grid().direction(1, 1.0e7 + 0.3, 2.0e7 + 0.6)
+        };
+        let eye = planet.surface_point(dir, over);
+        let up = eye.normalize();
+        let along = up.any_orthonormal_vector();
+        let level = along * f64::cos(turn) + up.cross(along) * f64::sin(turn);
+        matches(gpu, planet, View::new(eye, level.as_vec3(), [240, 135]));
+    }
+}
+
+/// Thin floors over each other with air between, seen from between them along
+/// them: a ray crosses many empty slabs, and only the cells of a floor's edge
+/// stop it.
+#[test]
+fn rays_between_thin_floors_match_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 1, 0.52, 0.48);
+    let ground = planet.surface_point(dir, 0.0);
+    let up = ground.normalize();
+    let side = up.any_orthonormal_vector();
+    for n in 0..20 {
+        let floor = Brush {
+            center: (ground + side * 14.0 + up * (4.0 + 0.7 * f64::from(n))).to_array(),
+            radius: 9.0,
+            shape: BrushShape::Cube,
+            op: BrushOp::Add,
+            material: material::BRICK,
+            height: 0.05,
+        };
+        planet.apply(floor).unwrap();
+    }
+    // From outside, and from between the tenth and the next.
+    let mut world = World::new(gpu, &planet);
+    for (away, tilt) in [(0.0, 0.0), (0.0, 0.35), (12.0, 0.0), (12.0, -0.02)] {
+        let eye = ground + side * away + up * (4.0 + 0.7 * 9.5);
+        let view = View::new(eye, (side + up * tilt).as_vec3(), [240, 135]);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
+        assert!(compared > 1000, "{compared} pixels compared");
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+    }
+}
+
+/// Into a cave from outside: a slanting tunnel into a hall, its mouth, its
+/// walls beside the rays and the hall's far wall.
+#[test]
+fn rays_that_enter_a_cave_match_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 1, 0.52, 0.48);
+    let mouth = planet.surface_point(dir, 0.0);
+    let up = mouth.normalize();
+    let down = (up.any_orthonormal_vector() - up * 0.7).normalize();
+    let mut dig = |at: DVec3, radius: f64| {
+        planet
+            .apply(Brush {
+                center: at.to_array(),
+                radius,
+                shape: BrushShape::Sphere,
+                op: BrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            })
+            .unwrap();
+    };
+    for n in 0..24 {
+        dig(mouth + down * f64::from(n), 1.4);
+    }
+    dig(mouth + down * 30.0, 8.0);
+    let mut world = World::new(gpu, &planet);
+    for (back, turn) in [(3.0, 0.0), (0.0, 0.0), (0.0, 0.05)] {
+        let eye = mouth - down * back;
+        let forward = down + down.any_orthonormal_vector() * turn;
+        let view = View::new(eye, forward.as_vec3(), [240, 135]);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
+        assert!(compared > 1000, "{compared} pixels compared");
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+    }
+}
+
+/// A flight over a cube face's edge and past a corner, up and down through
+/// the levels, not waited for: in every frame each ray that meets the ground
+/// on the CPU meets it as drawn, within the cells drawn there.
+#[test]
+fn a_flight_over_face_edges_and_levels_has_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let radius = 2_500.0;
+    let mut terrain = TerrainLayers::flat().heightfield();
+    terrain.layers = vec![Layer {
+        height_m: 60.0,
+        scale_km: 0.9,
+        octaves: 5,
+        persistence: 0.45,
+        ..Layer::new(LayerKind::Hills)
+    }];
+    let planet = Planet::new(PlanetRecipe {
+        radius_m: radius,
+        voxel_size_m: 0.5,
+        terrain: terrain.source(11),
+        ..Default::default()
+    })
+    .unwrap();
+    let grid = *planet.grid();
+    // From face 4 over its edge to face 0, close by the corner of face 2.
+    let from = DVec3::new(0.75, 0.70, 1.0).normalize();
+    let to = DVec3::new(1.0, 0.80, 0.70).normalize();
+    let pose = |t: f64| {
+        let high = 150.0 + 130.0 * (t * 9.0).cos();
+        let eye = planet.surface_point(from.lerp(to, t).normalize(), high);
+        let up = eye.normalize();
+        let on = (to - from).normalize();
+        let on = (on - up * on.dot(up)).normalize();
+        View::new(eye, (on - up * 0.55).as_vec3(), [160, 90])
+    };
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &pose(0.0));
+    let (mut compared, mut off) = (0, 0);
+    let mut faces = std::collections::BTreeSet::new();
+    let mut levels = std::collections::BTreeSet::new();
+    let mut switched = 0;
+    for n in 0..=48 {
+        let view = pose(f64::from(n) / 48.0);
+        switched += world.frame(gpu, &planet, &view, None).fading_nodes;
+        let hits = world.chunks.read_hits();
+        let view_proj = view.view_proj(&planet);
+        let pixels: Vec<(u32, u32)> = (0..view.size[1])
+            .step_by(3)
+            .flat_map(|y| (0..view.size[0]).step_by(3).map(move |x| (x, y)))
+            .collect();
+        let rays = pixels.par_iter().filter_map(|&(x, y)| {
+            let ray = view.pixel_dir(view_proj, x, y);
+            let cpu = planet.raycast(view.eye, ray, 1_500.0)?;
+            let met = view.eye + ray * cpu.distance;
+            // Not those that skim it: a coarse cell's hill may let them by.
+            if ray.dot(met.normalize()) > -0.2 {
+                return None;
+            }
+            let hit = hits[(y * view.size[0] + x) as usize];
+            let hit = hit.unwrap_or_else(|| panic!("frame {n}: a hole at {x},{y}, {cpu:?}"));
+            let met = view.eye + ray * hit.distance;
+            let cell = grid.locate(met).0;
+            let top = planet.column_top(cell.face, cell.i, cell.j, 0);
+            let over = grid.height(met) - f64::from(top) * grid.voxel_size();
+            Some((hit, over.abs() / grid.level_size(hit.level)))
+        });
+        for (hit, cells) in rays.collect::<Vec<_>>() {
+            compared += 1;
+            off += usize::from(cells > 3.0);
+            faces.insert(hit.cell.face);
+            levels.insert(hit.level);
+        }
+    }
+    eprintln!("{compared} rays, {off} off, {switched} switching, {faces:?}, {levels:?}");
+    assert!(compared > 20_000 && switched > 100);
+    assert!(
+        faces.len() >= 3 && levels.len() >= 3,
+        "{faces:?}, {levels:?}"
+    );
+    assert!(
+        off * 500 <= compared,
+        "{off} of {compared} not on the ground"
+    );
+}
+
+/// Built and dug where the numbers of layers are the largest a world has: a
+/// tower and a hall millions of metres over and under a plane of 1 cm voxels,
+/// and at a large planet's core.
+#[test]
+fn edits_at_the_last_layers_render_exactly() {
+    let Some(gpu) = gpu() else { return };
+    for high in [5_000_000.0, -5_000_000.0] {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: Shape::InfinitePlane,
+            voxel_size_m: 0.01,
+            terrain: TerrainLayers::flat().source(3),
+            ..Default::default()
+        })
+        .unwrap();
+        let at = DVec3::new(3.0, high, -4.0);
+        let cube = |by: DVec3, radius: f64, op| Brush {
+            center: (at + by).to_array(),
+            radius,
+            shape: BrushShape::Cube,
+            op,
+            material: material::BRICK,
+            height: 0.0,
+        };
+        if high < 0.0 {
+            planet
+                .apply(cube(DVec3::ZERO, 1.5, BrushOp::Remove))
+                .unwrap();
+        }
+        for (by, radius) in [
+            (DVec3::new(0.1, -0.35, 0.0), 0.25),
+            (DVec3::new(-0.15, -0.05, 0.1), 0.08),
+            (DVec3::new(0.1, 0.0, -0.1), 0.05),
+        ] {
+            planet.apply(cube(by, radius, BrushOp::Add)).unwrap();
+        }
+        let eye = at + DVec3::new(0.3, 0.2, 0.4);
+        let view = View::new(eye, (at - eye - DVec3::Y * 0.1).as_vec3(), [240, 135]);
+        let (compared, mismatched) = compare(gpu, &mut World::new(gpu, &planet), &planet, &view);
+        assert!(compared > 1000, "{compared} pixels compared at {high}");
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+    }
 }
 
 /// Finite and infinite planes, from the ground and from above.
@@ -2089,6 +2364,16 @@ fn material_agreement(
     confusions: &mut std::collections::HashMap<(u32, u32), usize>,
 ) -> [(usize, usize); 3] {
     let hits = World::new(gpu, planet).settle(gpu, planet, view);
+    material_agreement_of(&hits, planet, view, confusions)
+}
+
+/// [`material_agreement`] of what a settled world drew.
+fn material_agreement_of(
+    hits: &[Option<PickHit>],
+    planet: &Planet,
+    view: &View,
+    confusions: &mut std::collections::HashMap<(u32, u32), usize>,
+) -> [(usize, usize); 3] {
     let view_proj = view.view_proj(planet);
     let near = 0.7 * planet.grid().voxel_size() / view.pixel_angle();
     let mut counts = [(0, 0); 3];
