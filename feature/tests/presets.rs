@@ -144,7 +144,8 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
         .config
         .clone()
         .with_feature(helio_pass_voxel_planet::VoxelSettings::default());
-    for preset in [Preset::Deferred, Preset::DeferredFxaa] {
+    // Forward draws the terrain through a G-buffer.
+    for preset in [Preset::Deferred, Preset::DeferredFxaa, Preset::Forward] {
         let graph = fixtures.build(preset);
         let chunks = graph
             .offered(VOXEL_CHUNKS)
@@ -162,11 +163,6 @@ fn voxel_terrain_joins_every_preset_with_a_gbuffer() {
             preset.name()
         );
     }
-    // The forward preset has no G-buffer to draw into.
-    assert!(fixtures
-        .build(Preset::Forward)
-        .offered(VOXEL_CHUNKS)
-        .is_none());
     // Without the voxel feature, no preset knows the terrain.
     assert!(
         helio_mesh_host::presets::preset(helio_presets::Preset::Deferred)
