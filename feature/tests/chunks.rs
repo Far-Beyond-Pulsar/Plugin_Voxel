@@ -555,6 +555,86 @@ fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
     ]);
 }
 
+/// Ground stamps (circle, rectangle, road, flat, with a top material) on the
+/// GPU are the CPU's, over and around each of them, at every level.
+#[test]
+fn ground_stamps_are_bit_identical_to_cpu() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    for (shape, radius) in [
+        (Shape::Sphere, 1_000.0),
+        (Shape::Sphere, 6_371_000.0),
+        (Shape::Plane, 0.0),
+    ] {
+        let top = match shape {
+            Shape::Sphere => radius,
+            _ => 0.0,
+        };
+        let stamp = |x: f64, outline: Outline, flat: bool, material: u32| GroundStamp {
+            place: [centimetres(x), centimetres(top), 0],
+            heading: [23_000, 0, 23_000],
+            outline,
+            height: centimetres(25.0),
+            border: centimetres(15.0),
+            flat,
+            material,
+            thickness: centimetres(2.0),
+            keep_off: true,
+        };
+        let circle = Outline::Circle {
+            radius: centimetres(30.0),
+        };
+        let rectangle = Outline::Rectangle {
+            half: [centimetres(40.0), centimetres(15.0)],
+        };
+        let road = Outline::Path {
+            points: vec![
+                [0, 0],
+                [centimetres(700.0), centimetres(50.0)],
+                [centimetres(700.0), centimetres(200.0)],
+            ],
+            width: centimetres(9.0),
+        };
+        let planet = Planet::new(PlanetRecipe {
+            shape,
+            voxel_size_m: 0.5,
+            radius_m: if radius > 0.0 { radius } else { 1_000.0 },
+            plane_size_m: 5_000.0,
+            terrain: TerrainSource::default(),
+            stamps: Stamps::new(vec![
+                stamp(0.0, circle.clone(), false, 13),
+                stamp(20.0, rectangle, true, 0),
+                stamp(100.0, road, false, 15),
+                stamp(130.0, circle, true, 0),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let mut columns = Vec::new();
+        for level in 0..grid.levels().min(10) {
+            let mut next = xorshift(0x1234_5678 + u64::from(level));
+            for _ in 0..600 {
+                let x = (next() % 90_000) as f64 / 100.0 - 60.0;
+                let z = (next() % 30_000) as f64 / 100.0 - 60.0;
+                let at = match shape {
+                    Shape::Sphere => DVec3::new(x, radius, z).normalize() * radius,
+                    _ => DVec3::new(x, 0.0, z),
+                };
+                let (cell, _) = grid.locate(at);
+                columns.push([
+                    i32::from(cell.face),
+                    cell.i >> level,
+                    cell.j >> level,
+                    level as i32,
+                ]);
+            }
+        }
+        helio_pass_voxel_planet::engine::verify_columns(&gpu.device, &gpu.queue, &planet, &columns)
+            .unwrap_or_else(|e| panic!("stamps on {shape:?} {radius}: {e}"));
+    }
+}
+
 /// Dunes that the wind moved, at every level.
 #[test]
 fn moved_dunes_are_bit_identical_to_cpu() {

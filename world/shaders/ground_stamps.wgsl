@@ -42,15 +42,15 @@ fn stamp_around(p: vec3<i32>) -> StampCursor {
 fn stamp_next(cursor: ptr<function, StampCursor>) -> u32 {
     let footer = stamp_footer();
     var best = 0xffffffffu;
-    var from = 0u;
+    var source = 0u;
     for (var g = 0u; g < 5u; g++) {
         let at = (*cursor).at[g];
         if at >= (*cursor).end[g] { continue; }
         let prim = terrain_tables[footer.x + footer.z + (at >> 2u)][at & 3u];
-        if prim < best { best = prim; from = g; }
+        if prim < best { best = prim; source = g; }
     }
     if best == 0xffffffffu { return 0u; }
-    (*cursor).at[from] += 1u;
+    (*cursor).at[source] += 1u;
     return footer.x + footer.w + best * 7u;
 }
 
