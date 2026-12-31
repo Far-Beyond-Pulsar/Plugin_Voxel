@@ -133,9 +133,16 @@ from the field), with **noise only for detail** (walls, ledges).
   generation keeps coordinates relative to the footprint and the CPU
   uses 64 bits. The reference ground is one coarse column per site.
 - **Voxel size.** Settings are in metres; regions are a power of two
-  cells (2^10 to 2^13), so a 1 m voxel world gets 1-8 km regions and a
-  1 cm world 10-80 m ones. Spacing is held so that segment products fit
-  32 bits.
+  cells (2^8 to 2^13). Voxel sizes a power of two apart (0.1, 0.2, 0.4 and
+  0.8 m) therefore have regions of the same size in metres, and the same
+  networks at the same places. Another size, such as 0.25 or 1 m, rounds to
+  regions up to 1.41 times larger or smaller, and so has other networks of
+  the same density. The upper bound holds segment products within 32 bits: a
+  spacing over 8192 cells (819 m at 0.1 m voxels) is cut to that. Until
+  2026-12-30 regions were 2^10 cells at least, over 1 km at 1 m voxels.
+  `regions_in_metres` says which a world has. A world saved before lacks the
+  field, reads it as `false` and keeps its caves where they were; a new world
+  saves `true`.
 - **Cave density.** A region has at most 13 primitives, and a footprint
   meets at most 39 at the levels that resolve them (8 owners at tunnel
   levels, chambers only at two regions per footprint), within
@@ -175,7 +182,7 @@ through `TerrainField::volumes`. Two parts:
 
 **Regions.** Each face is divided into square regions of `S = 2^R` base
 cells (`spacing_m`, 200 m by default, rounded to a power of two cells and
-held to `2^8..2^13`). A region's network is a function of its face, its
+held to `2^8..2^13`; `Caves::region_shift`). A region's network is a function of its face, its
 indices and the world seed:
 
 - **active** by hash against `share`, times the generator's gate at its
