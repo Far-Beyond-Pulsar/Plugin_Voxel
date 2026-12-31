@@ -138,7 +138,6 @@ pub fn terrain_layers() -> TerrainLayers {
                 r.patch_share = 0.06;
             }),
         ],
-        ..TerrainLayers::earth()
     }
 }
 

@@ -156,7 +156,7 @@ impl Flight {
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let context = EngineGpuContext::new(device.clone(), queue.clone());
-        let mut store = SceneGpuStore::new(
+        let store = SceneGpuStore::new(
             &context,
             SceneGpuConfig {
                 classes: vec![],
@@ -165,18 +165,16 @@ impl Flight {
             },
         );
         helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-            &mut store, 4, &device,
+            &store, 4, &device,
         );
-        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&store, 16, &device);
         helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-            &mut store, 16, &device,
+            &store, 16, &device,
         );
-        helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-            &mut store, 16, &device,
-        );
-        helio_light_host::LightComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&store, 16, &device);
+        helio_light_host::LightComponent::register_gpu_columns_growable(&store, 16, &device);
         helio_pass_volumetric_fog::host_rows::GlobalFogComponent::register_gpu_columns_growable(
-            &mut store, 4, &device,
+            &store, 4, &device,
         );
         let mirror = GpuMirrorHandle::new(Arc::new(store), queue.clone());
         let mut scene = pulsar_scenedb::SceneDb::new();
@@ -327,7 +325,7 @@ impl Flight {
         let (ambient, intensity) = preset.ambient();
         renderer.set_feature_live(helio::AmbientLight {
             color: ambient,
-            intensity: intensity,
+            intensity,
         });
         // The camera's look: voxel_craft's outdoor one (AgX punchy, exposure
         // 2, a touch of contrast), so the stress test reads like the daily
@@ -970,7 +968,7 @@ fn chunk_settle(
             *frame,
             &config,
         );
-        if *frame % 50 == 0 || std::env::var_os("HELIO_VOXEL_CHUNKS_TRACE").is_some() {
+        if (*frame).is_multiple_of(50) || std::env::var_os("HELIO_VOXEL_CHUNKS_TRACE").is_some() {
             eprintln!(
                 "CHUNKSETTLE {} cpu {:.1} ms {stats:?}",
                 *frame,
@@ -983,7 +981,7 @@ fn chunk_settle(
         if world.settled() {
             return started.elapsed().as_secs_f64();
         }
-        if *frame % 8 == 0 {
+        if (*frame).is_multiple_of(8) {
             let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
@@ -1858,7 +1856,7 @@ fn memory_report(flight: &Flight, mode: &str) {
         entry.1 += 1;
     }
     let mut rows: Vec<_> = by_label.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.1 .0));
     let mut csv = String::from(
         "label,mb,count
 ",

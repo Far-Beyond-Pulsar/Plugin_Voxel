@@ -279,12 +279,6 @@ impl Avatar {
         let visible = player.third_person;
         let stride = player.stride as f32;
         let swing = (stride.sin() * 0.85 * player.swing as f32).clamp(-1.2, 1.2);
-        let sneak = if player.on_ground && player.velocity.length() < 1.0 {
-            0.0
-        } else {
-            0.0
-        };
-        let _ = sneak;
         for part in &self.parts {
             let matrix = if visible {
                 let angle = match part.swing {

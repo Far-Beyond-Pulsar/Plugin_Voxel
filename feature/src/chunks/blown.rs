@@ -109,7 +109,6 @@ impl ChunkWorld {
 
     /// Makes ground the wind moved again until `full`: each footprint whole,
     /// drawn as it was until it is there.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_blown(
         &mut self,
         vol: &mut volumes::Volume,

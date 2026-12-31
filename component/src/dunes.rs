@@ -176,7 +176,7 @@ pub fn hear(world: &mut World, _: u64, piece: &[u8]) -> Result<bool, String> {
         Some((moved, u64::from_le_bytes(terrain.try_into().ok()?)))
     };
     let (moved, key) = read().ok_or("this is not how far dunes came")?;
-    let mut all = world.query::<&VoxelTerrainComponent>().into_iter();
+    let mut all = world.query::<&VoxelTerrainComponent>();
     let terrain = all.find(|(it, _)| attachments::shared_key(world, *it) == Some(key));
     let terrain = terrain.map(|(it, _)| it);
     let Some(mut ours) = terrain.and_then(|it| world.get_mut::<VoxelTerrainComponent>(it)) else {
