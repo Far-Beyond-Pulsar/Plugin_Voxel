@@ -3,11 +3,14 @@
 //! it hits the terrain as drawn (the same method scripts call).
 
 use gpui::{AppContext as _, MouseButton};
+use pulsar_scenedb::{Entity, World};
+use voxel_component::data::VoxelBrushOp;
 
 use super::super::state::{VoxelSculptDomain, VoxelSculptMode as Mode, VoxelStroke};
+use ui_level_editor::tool_modes::{OverlayDepth, OverlayLine};
 use ui_level_editor::{
-    ModeLayout, PointerKind, StatusReadout, ToolMode, ToolModeContext, ToolModeId,
-    ToolPointerEvent, ToolPointerResult,
+    EditorCommand, LevelEditorState, ModeLayout, PointerKind, StatusReadout, ToolMode,
+    ToolModeContext, ToolModeId, ToolOverlay, ToolPointerEvent, ToolPointerResult,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -52,7 +55,18 @@ impl ToolMode for VoxelSculptMode {
     fn on_mode_entered(&mut self, _ctx: &mut ToolModeContext) {}
     fn on_mode_exited(&mut self, _ctx: &mut ToolModeContext) {}
 
+    fn on_command(&mut self, command: EditorCommand, ctx: &mut ToolModeContext) -> bool {
+        // Escape during a stroke takes it back.
+        command == EditorCommand::Cancel && VoxelStroke::cancel(ctx.state)
+    }
+
     fn status(&self, ctx: &ToolModeContext) -> Option<StatusReadout> {
+        if let Some(waiting) = not_built(ctx.state) {
+            return Some(StatusReadout {
+                text: waiting,
+                tooltip: Some("Sculpting starts once the voxel world is built".into()),
+            });
+        }
         let sculpt = &super::super::state::brush(ctx.state);
         let mode = match sculpt.mode {
             Mode::Dig => "Dig",
@@ -84,11 +98,47 @@ impl ToolMode for VoxelSculptMode {
         })
     }
 
+    /// The brush's outline where the pointer is over a terrain.
+    fn overlay(&self, state: &LevelEditorState) -> ToolOverlay {
+        let brush = super::super::state::brush(state);
+        let request = brush.request(brush.shift_held);
+        let stroking = super::super::state::in_progress(state).is_some();
+        let color = match request.op {
+            VoxelBrushOp::Remove => [1.0, 0.45, 0.3, 0.9],
+            _ => [0.35, 0.85, 1.0, 0.9],
+        };
+        let world = state.scene.world();
+        let lines = sculpted(&world)
+            .into_iter()
+            .filter_map(|terrain| {
+                voxel_component::sculpt::preview(&world, terrain, request, stroking)
+            })
+            .flatten()
+            .map(|[from, to]| OverlayLine {
+                from: from.to_array(),
+                to: to.to_array(),
+                color,
+                width: 1.5,
+                depth: OverlayDepth::OnTop,
+            })
+            .collect();
+        ToolOverlay {
+            lines,
+            ..Default::default()
+        }
+    }
+
     fn on_pointer(
         &mut self,
         event: &ToolPointerEvent,
         ctx: &mut ToolModeContext,
     ) -> ToolPointerResult {
+        if matches!(event.kind, PointerKind::Hover | PointerKind::Drag) {
+            super::super::state::brush_mut(ctx.state).shift_held = event.holding_mods.shift;
+        }
+        if event.kind == PointerKind::Hover {
+            return ToolPointerResult::Ray(hover_ray());
+        }
         if event.button != Some(MouseButton::Left) {
             return ToolPointerResult::PassThrough;
         }
@@ -115,6 +165,49 @@ impl ToolMode for VoxelSculptMode {
     }
 }
 
+/// The terrains the sculpt tool works on: enabled and editable.
+fn sculpted(world: &World) -> Vec<Entity> {
+    world
+        .query::<&voxel_component::VoxelTerrainComponent>()
+        .filter(|(entity, terrain)| {
+            terrain.enabled
+                && terrain.editable
+                && engine_backend::scene::attachments::is_enabled(world, *entity)
+        })
+        .map(|(entity, _)| entity)
+        .collect()
+}
+
+/// Follow the pointer, for the brush's outline.
+fn hover_ray() -> engine_backend::subsystems::render::ToolRay {
+    engine_backend::subsystems::render::ToolRay(std::sync::Arc::new(
+        |world, origin, direction, _| {
+            for terrain in sculpted(world) {
+                // Before the world is built there is nothing to outline.
+                let _ = voxel_component::sculpt::hover(world, terrain, origin, direction);
+            }
+        },
+    ))
+}
+
+/// Why the terrain cannot be sculpted yet, if one has no built world.
+fn not_built(state: &ui_level_editor::LevelEditorState) -> Option<String> {
+    let world = state.scene.world();
+    world
+        .query::<&voxel_component::VoxelTerrainComponent>()
+        .filter(|(_, terrain)| terrain.enabled && terrain.editable)
+        .find_map(|(entity, _)| {
+            let runtime = voxel_component::runtime::VoxelTerrainRuntime::of(&world, entity)?;
+            if runtime.world().is_some() {
+                return None;
+            }
+            Some(match runtime.error() {
+                Some(error) => format!("Voxel sculpt · the world could not be built: {error}"),
+                None => "Voxel sculpt · the world is still building".to_string(),
+            })
+        })
+}
+
 /// A stroke sample of `request` along the pointer ray, on every enabled,
 /// editable voxel terrain: through `VoxelTerrainComponent`'s `sculpt`.
 fn sculpt_ray(
@@ -122,21 +215,14 @@ fn sculpt_ray(
 ) -> engine_backend::subsystems::render::ToolRay {
     engine_backend::subsystems::render::ToolRay(std::sync::Arc::new(
         move |world, origin, direction, start| {
-            let terrains: Vec<_> = world
-                .query::<&voxel_component::VoxelTerrainComponent>()
-                .filter(|(entity, terrain)| {
-                    terrain.enabled
-                        && terrain.editable
-                        && engine_backend::scene::attachments::is_enabled(world, *entity)
-                })
-                .map(|(entity, _)| entity)
-                .collect();
-            for terrain in terrains {
+            for terrain in sculpted(world) {
                 if let Err(error) = voxel_component::sculpt::sculpt(
                     world, terrain, origin, direction, request, start,
                 ) {
                     tracing::warn!("Voxel sculpt: {error}");
                 }
+                // The outline follows the stroke.
+                let _ = voxel_component::sculpt::hover(world, terrain, origin, direction);
             }
         },
     ))

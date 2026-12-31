@@ -3,10 +3,12 @@
 //! casts, over natural terrain, caves, overhangs, planes, features and
 //! edits.
 mod common;
+#[path = "common/patience.rs"]
+mod patience;
 use common::{gpu, Gpu};
 use glam::{DVec3, Mat4, Vec3};
 use helio_pass_voxel_planet::chunks::{
-    pass, residency, Capacity, ChunkWorld, ResidencyConfig, VolumeId,
+    self, pass, residency, Capacity, ChunkWorld, ResidencyConfig, UpdateStats, VolumeId,
 };
 use helio_pass_voxel_planet::engine::{PickHit, PickResult, VolumeAnswers};
 use helio_pass_voxel_planet::features::{FeatureSet, Spawn};
@@ -14,13 +16,17 @@ use helio_pass_voxel_planet::grid::{Shape, Surface};
 use helio_pass_voxel_planet::layers::{
     Layer, LayerKind, MaterialRule, MaterialStyle, TerrainLayers,
 };
+use helio_pass_voxel_planet::queries::{Resident, WorldQueries};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
+use helio_voxel_world::edits::encode_up;
 use helio_pass_voxel_planet::{
-    Brush, BrushOp, BrushShape, Cell, Planet, PlanetRecipe, TerrainSource,
+    Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
+use patience::Patience;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
 
@@ -182,7 +188,7 @@ impl World {
         planet: &Planet,
         view: &View,
         picks: Option<&mut Picks>,
-    ) -> helio_pass_voxel_planet::chunks::UpdateStats {
+    ) -> UpdateStats {
         self.frame_picked(gpu, planet, view, &view.config(), picks)
     }
 
@@ -193,7 +199,7 @@ impl World {
         planet: &Planet,
         view: &View,
         config: &ResidencyConfig,
-    ) -> helio_pass_voxel_planet::chunks::UpdateStats {
+    ) -> UpdateStats {
         self.frame_picked(gpu, planet, view, config, None)
     }
 
@@ -204,7 +210,7 @@ impl World {
         view: &View,
         config: &ResidencyConfig,
         picks: Option<&mut Picks>,
-    ) -> helio_pass_voxel_planet::chunks::UpdateStats {
+    ) -> UpdateStats {
         let mut view_proj = view.view_proj(planet);
         let mut jitter = glam::Vec2::ZERO;
         if let Some(n) = self.jitter.as_mut() {
@@ -293,10 +299,25 @@ impl World {
 
     /// Frames until residency settles; every pixel's hit then.
     fn settle(&mut self, gpu: &Gpu, planet: &Planet, view: &View) -> Vec<Option<PickHit>> {
+        self.settle_as_fine(gpu, planet, view, 1.0)
+    }
+
+    /// [`Self::settle`] with cells `finer` times as fine as the view's pixels
+    /// ask: those a screen of so many times the pixels draws.
+    fn settle_as_fine(
+        &mut self,
+        gpu: &Gpu,
+        planet: &Planet,
+        view: &View,
+        finer: f64,
+    ) -> Vec<Option<PickHit>> {
+        let mut config = view.config();
+        config.plan.pixel_angle /= finer;
         let started = self.frame;
         let clock = std::time::Instant::now();
+        let mut patience = Patience::new();
         let stats = loop {
-            let stats = self.frame(gpu, planet, view, None);
+            let stats = self.frame_with(gpu, planet, view, &config);
             if self.chunks.settled() {
                 break stats;
             }
@@ -307,10 +328,7 @@ impl World {
                     clock.elapsed().as_secs_f64()
                 );
             }
-            assert!(
-                self.frame - started < 4000,
-                "residency did not settle: {stats:?}"
-            );
+            patience.wait(&self.chunks, &stats);
         };
         eprintln!(
             "settled in {} frames: {} chunks drawn; {stats:?}",
@@ -358,25 +376,39 @@ fn compare(gpu: &Gpu, world: &mut World, planet: &Planet, view: &View) -> (usize
             let drawn = hits[(y * view.size[0] + x) as usize];
             // A ray along the edge between two solid cells meets both at
             // once: either is exact.
-            let tie = |c: Cell| {
-                c.face == cpu.cell.face
-                    && (c.i - cpu.cell.i).abs()
-                        + (c.j - cpu.cell.j).abs()
-                        + (c.k - cpu.cell.k).abs()
-                        == 1
+            let tie = |cpu: Cell, c: Cell| {
+                c.face == cpu.face
+                    && (c.i - cpu.i).abs() + (c.j - cpu.j).abs() + (c.k - cpu.k).abs() == 1
                     && planet.solid(c)
             };
-            let exact = drawn.is_some_and(|h| {
-                let off = (h.distance - cpu.distance).abs();
-                if planet.grid().is_smooth() {
-                    let facing = cpu.normal.dot(view.pixel_dir(view_proj, x, y)).abs();
-                    return h.level == 0
-                        && off * facing <= voxel / 16.0 + cpu.distance * 1e-5 + frame;
+            let dir = view.pixel_dir(view_proj, x, y);
+            let meets = |cpu: &RayHit| {
+                drawn.is_some_and(|h| {
+                    let off = (h.distance - cpu.distance).abs();
+                    if planet.grid().is_smooth() {
+                        let facing = cpu.normal.dot(dir).abs();
+                        return h.level == 0
+                            && off * facing <= voxel / 16.0 + cpu.distance * 1e-5 + frame;
+                    }
+                    h.level == 0
+                        && (h.cell == cpu.cell || tie(cpu.cell, h.cell))
+                        && off <= 2e-3 + cpu.distance * 1e-5 + frame
+                })
+            };
+            // A ray through a corner of a cell for less than the walk's
+            // positions round by (f32, about the eye) may miss it, and then
+            // meets what the CPU's ray meets past it.
+            let past = cpu.distance * (1.0 + 4.0 * f64::from(f32::EPSILON));
+            let beyond = || {
+                let from = view.eye + dir * past;
+                if planet.grid().is_smooth() || planet.grid().locate(from).0 == cpu.cell {
+                    return None;
                 }
-                h.level == 0
-                    && (h.cell == cpu.cell || tie(h.cell))
-                    && off <= 2e-3 + cpu.distance * 1e-5 + frame
-            });
+                let mut next = planet.raycast(from, dir, near)?;
+                next.distance += past;
+                Some(next)
+            };
+            let exact = meets(&cpu) || beyond().is_some_and(|next| meets(&next));
             if !exact {
                 mismatched += 1;
                 if mismatched < 8 {
@@ -495,6 +527,86 @@ fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
         (Shape::Plane, 0.3, cliffs.clone()),
         (Shape::InfinitePlane, 1.0, cliffs),
     ]);
+}
+
+/// Ground stamps (circle, rectangle, road, flat, with a top material) on the
+/// GPU are the CPU's, over and around each of them, at every level.
+#[test]
+fn ground_stamps_are_bit_identical_to_cpu() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    for (shape, radius) in [
+        (Shape::Sphere, 1_000.0),
+        (Shape::Sphere, 6_371_000.0),
+        (Shape::Plane, 0.0),
+    ] {
+        let top = match shape {
+            Shape::Sphere => radius,
+            _ => 0.0,
+        };
+        let stamp = |x: f64, outline: Outline, flat: bool, material: u32| GroundStamp {
+            place: [centimetres(x), centimetres(top), 0],
+            heading: [23_000, 0, 23_000],
+            outline,
+            height: centimetres(25.0),
+            border: centimetres(15.0),
+            flat,
+            material,
+            thickness: centimetres(2.0),
+            keep_off: true,
+        };
+        let circle = Outline::Circle {
+            radius: centimetres(30.0),
+        };
+        let rectangle = Outline::Rectangle {
+            half: [centimetres(40.0), centimetres(15.0)],
+        };
+        let road = Outline::Path {
+            points: vec![
+                [0, 0],
+                [centimetres(700.0), centimetres(50.0)],
+                [centimetres(700.0), centimetres(200.0)],
+            ],
+            width: centimetres(9.0),
+        };
+        let planet = Planet::new(PlanetRecipe {
+            shape,
+            voxel_size_m: 0.5,
+            radius_m: if radius > 0.0 { radius } else { 1_000.0 },
+            plane_size_m: 5_000.0,
+            terrain: TerrainSource::default(),
+            stamps: Stamps::new(vec![
+                stamp(0.0, circle.clone(), false, 13),
+                stamp(20.0, rectangle, true, 0),
+                stamp(100.0, road, false, 15),
+                stamp(130.0, circle, true, 0),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let mut columns = Vec::new();
+        for level in 0..grid.levels().min(10) {
+            let mut next = xorshift(0x1234_5678 + u64::from(level));
+            for _ in 0..600 {
+                let x = (next() % 90_000) as f64 / 100.0 - 60.0;
+                let z = (next() % 30_000) as f64 / 100.0 - 60.0;
+                let at = match shape {
+                    Shape::Sphere => DVec3::new(x, radius, z).normalize() * radius,
+                    _ => DVec3::new(x, 0.0, z),
+                };
+                let (cell, _) = grid.locate(at);
+                columns.push([
+                    i32::from(cell.face),
+                    cell.i >> level,
+                    cell.j >> level,
+                    level as i32,
+                ]);
+            }
+        }
+        helio_pass_voxel_planet::engine::verify_columns(&gpu.device, &gpu.queue, &planet, &columns)
+            .unwrap_or_else(|e| panic!("stamps on {shape:?} {radius}: {e}"));
+    }
 }
 
 /// Dunes that the wind moved, at every level.
@@ -699,9 +811,10 @@ fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
 
 /// Dunes that the wind carries under a running world are drawn where the CPU
 /// has them once it caught up, and until then as they were: no pixel near by
-/// shows a coarser level or a hole.
+/// shows a coarser level or a hole. The ground that bodies stand on (the
+/// world's queries) and its materials move with what is drawn.
 fn dunes_move_under_a_running_world(surface: Surface) {
-    use helio_pass_voxel_planet::layers::{Layer, LayerKind, TerrainLayers};
+    use helio_pass_voxel_planet::layers::{Layer, LayerKind, MaterialRule, TerrainLayers};
     let Some(gpu) = gpu() else { return };
     let mut stack = TerrainLayers::desert();
     stack.layers = vec![Layer {
@@ -712,6 +825,16 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         ratio3: 1.0,
         ..Layer::new(LayerKind::Dunes)
     }];
+    // Stripes of gravel up the sand: a place's material changes as its ground
+    // rises and falls.
+    stack.rules = (0..12)
+        .map(|n| MaterialRule {
+            min_height_m: f64::from(n) - 4.0,
+            max_height_m: f64::from(n) - 3.5,
+            ..MaterialRule::new("Gravel")
+        })
+        .collect();
+    stack.rock = "Sand".into();
     let mut planet = Planet::new(PlanetRecipe {
         shape: Shape::Plane,
         plane_size_m: 5_000.0,
@@ -725,6 +848,9 @@ fn dunes_move_under_a_running_world(surface: Surface) {
     let view = View::new(stand, Vec3::new(0.8, -0.6, 0.3).normalize(), size);
     let mut world = World::new(&gpu, &planet);
     world.settle(&gpu, &planet, &view);
+    let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
+    queries.focus(1, stand, 14.0);
+    let mut other_materials = 0;
     for drift in [300, 900, 2_400] {
         let before = planet.clone();
         planet.set_drift(drift);
@@ -738,11 +864,12 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         world.sync(&gpu, &planet);
         let held = world.chunks.read_hits();
         let (mut made, mut coarser, mut frames) = (0, 0, 0);
+        let mut patience = Patience::new();
         while !world.chunks.settled() {
             let stats = world.frame(&gpu, &planet, &view, None);
             made += stats.blown_footprints;
             frames += 1;
-            assert!(frames < 2_000, "{stats:?}");
+            patience.wait(&world.chunks, &stats);
             let now = world.chunks.read_hits();
             coarser += (held.iter().zip(&now))
                 .filter(|(old, new)| {
@@ -759,7 +886,44 @@ fn dunes_move_under_a_running_world(surface: Surface) {
         );
         assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
         assert!(coarser * 1000 <= frames * held.len(), "{coarser} coarser");
+
+        queries.publish(Arc::new(planet.clone()));
+        let asked = std::time::Instant::now();
+        while queries.editing() + queries.loading() > 0 {
+            assert!(asked.elapsed().as_secs() < 60, "the queries never settle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view_proj = view.view_proj(&planet);
+        let mut stood_on = 0;
+        for y in (0..size[1]).step_by(4) {
+            for x in (0..size[0]).step_by(4) {
+                let dir = view.pixel_dir(view_proj, x, y);
+                let Some(cpu) = planet.raycast(view.eye, dir, 10.0) else {
+                    continue;
+                };
+                stood_on += 1;
+                assert_eq!(
+                    queries.raycast(view.eye, dir, 10.0, Matter::All),
+                    Resident::Ready(Some(cpu)),
+                    "{surface:?} {drift}: pixel {x},{y}"
+                );
+                let own = planet.material(cpu.cell);
+                assert_eq!(queries.material(cpu.cell), Resident::Ready(own));
+                other_materials += usize::from(before.terrain_material(cpu.cell) != own);
+            }
+        }
+        assert!(stood_on > 500, "{stood_on} rays meet the ground near by");
+        if surface == Surface::Blocks {
+            let mut confusions = std::collections::HashMap::new();
+            let now = world.chunks.read_hits();
+            let [(tops, wrong), ..] = material_agreement_of(&now, &planet, &view, &mut confusions);
+            assert!(
+                tops > 1000 && wrong == 0,
+                "{wrong} of {tops}: {confusions:?}"
+            );
+        }
     }
+    assert!(other_materials > 100, "{other_materials} changed material");
 }
 
 #[test]
@@ -842,21 +1006,44 @@ fn ground_view_matches_canonical_cpu_ray_casts() {
 /// across the face's edge 3 m away.
 #[test]
 fn ground_view_across_a_face_edge_matches_cpu_ray_casts() {
+    across_a_face_edge(PlanetRecipe::default().voxel_size_m, false);
+}
+
+/// The same on an Earth of the smallest voxels it may have: just under 2^29
+/// cells a face, the most there are (`grid::MAX_FACE_CELLS`).
+#[test]
+fn the_largest_grid_matches_cpu_ray_casts_across_a_face_edge() {
+    across_a_face_edge(0.019, false);
+}
+
+/// The same over a face's first columns, where the ground reads columns of
+/// negative number, at a voxel size that is no whole number of 0.1 m cells.
+#[test]
+fn ground_view_across_a_low_face_edge_matches_cpu_ray_casts() {
+    across_a_face_edge(0.25, true);
+}
+
+fn across_a_face_edge(voxel_size_m: f64, low: bool) {
     let Some(gpu) = gpu() else { return };
-    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let planet = Planet::new(PlanetRecipe {
+        voxel_size_m,
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
     let grid = *planet.grid();
     let n = grid.cells();
-    let i = n - 30;
+    let i = if low { 29 } else { n - 30 };
     let j = (n - n / 10..n)
         .step_by(997)
         .find(|&j| planet.column_top(4, i, j, 0) > 40)
         .expect("land near the edge");
-    assert!(i >= 1 << 26 && j >= 1 << 26);
+    assert!(low || (i >= 1 << 26 && j >= 1 << 26));
     let dir = grid.direction(4, f64::from(i) + 0.5, f64::from(j) + 0.5);
     let eye = planet.surface_point(dir, 1.7);
     let up = eye.normalize();
-    // Toward the edge (+i): across it, the neighbouring face.
-    let toward = grid.direction(4, f64::from(n) + 30.0, f64::from(j) + 0.5) - dir;
+    // Toward the edge: across it, the neighbouring face.
+    let past = if low { -30.0 } else { f64::from(n) + 30.0 };
+    let toward = grid.direction(4, past, f64::from(j) + 0.5) - dir;
     let forward = ((toward - up * toward.dot(up)).normalize() - up * 0.35).normalize();
     matches(&gpu, &planet, View::new(eye, forward.as_vec3(), [320, 180]));
 }
@@ -994,6 +1181,22 @@ fn lava_tube_view_matches_canonical_cpu_ray_casts() {
     cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
+/// The same in voxels of 1 m, whose cave regions are 2^8 cells (the least):
+/// their networks, read on finer reference ground than 2^10 cells had.
+#[test]
+fn a_cave_of_metre_voxels_matches_canonical_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe {
+        voxel_size_m: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let caves = TerrainLayers::earth().volumes.caves;
+    assert_eq!(caves.region_shift(1.0), 8);
+    let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
+    cave_matches(gpu, &planet, eye, forward, TEST_CAPACITY);
+}
+
 /// An eye over a cliff shape, looking up the slope: a column whose cells
 /// the cliff layer moved off the heightfield by two cells or more.
 fn find_overhang(planet: &Planet) -> Option<(DVec3, Vec3)> {
@@ -1114,12 +1317,102 @@ fn a_small_world_seen_from_orbit_has_no_holes() {
     }
 }
 
+/// Three sizes of world under the same hills: the ground at a walker's feet is
+/// as fine on a world a kilometre in radius as on the Moon and on Earth, cell for
+/// cell the CPU's, and from there or from far away no cell past the finest
+/// covers more than a pixel.
+#[test]
+fn the_ground_is_as_fine_on_a_small_world_as_on_an_earth() {
+    /// Where cells of 10 cm cover a pixel and more (m).
+    const FINEST_WITHIN: f64 = 32.0;
+    let Some(gpu) = gpu() else { return };
+    let mut hills = TerrainLayers::flat().heightfield();
+    hills.layers = vec![Layer {
+        height_m: 6.0,
+        scale_km: 0.2,
+        octaves: 4,
+        persistence: 0.4,
+        ..Layer::new(LayerKind::Hills)
+    }];
+    let dir = DVec3::new(0.31, 0.87, 0.38).normalize();
+    // The mean size of a cell (pixels) at 2 to 4 m, to 8, to 16 and to 32.
+    let mut near = Vec::new();
+    // How many pixels of a thousand may meet a neighbour of the CPU's cell: a
+    // chunk's affine frame is off the curved grid by 5 mm on the smallest
+    // world (`compare`), which a ray grazing the ground 15 m off passes 4 cm
+    // along it.
+    for (name, radius, neighbours) in [
+        ("kilometre", 1_000.0, 3),
+        ("Moon", 1_737_400.0, 1),
+        ("Earth", 6_371_000.0, 1),
+    ] {
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: radius,
+            terrain: hills.source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut world = World::new(gpu, &planet);
+        // A cell of a hit in pixels.
+        let covers = |view: &View, h: &PickHit| {
+            planet.grid().voxel_size() * f64::from(1u32 << h.level)
+                / (h.distance * view.pixel_angle())
+        };
+        let coarse_fit = |view: &View, hits: &[Option<PickHit>], from: &str| {
+            let coarse = hits.iter().flatten().filter(|h| h.level > 0);
+            let worst = coarse.map(|h| covers(view, h)).fold(0.0, f64::max);
+            assert!(
+                worst <= 1.0,
+                "{name} from {from}: a cell covers {worst:.2} pixels"
+            );
+        };
+
+        let walker = ground_view(&planet, dir, [320, 180]);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &walker);
+        assert!(compared > 1_000, "{name}: {compared} pixels compared");
+        assert!(
+            mismatched * 1000 <= compared * neighbours,
+            "{name}: {mismatched}/{compared}"
+        );
+        let hits = world.chunks.read_hits();
+        coarse_fit(&walker, &hits, "the ground");
+        let mut rings = [(0u32, 0.0f64); 4];
+        for h in hits.iter().flatten().filter(|h| h.distance < FINEST_WITHIN) {
+            assert_eq!(h.level, 0, "{name}: {h:?}");
+            let ring = &mut rings[(h.distance.log2() as usize).clamp(1, 4) - 1];
+            ring.0 += 1;
+            ring.1 += covers(&walker, h);
+        }
+        near.push((name, rings.map(|(n, sum)| sum / f64::from(n))));
+
+        // A tenth of the radius up, over the horizon's curve.
+        let eye = planet.surface_point(dir, radius * 0.1);
+        let ahead = dir.any_orthonormal_vector();
+        let far = View::new(eye, (ahead - dir).as_vec3(), walker.size);
+        let hits = world.settle(gpu, &planet, &far);
+        let drawn = hits.iter().flatten().count();
+        assert!(drawn > 40_000, "{name}: ground in {drawn} pixels");
+        coarse_fit(&far, &hits, "far away");
+    }
+    let (_, earth) = near[2];
+    for (name, rings) in &near {
+        for (cell, wanted) in rings.iter().zip(earth) {
+            assert!(
+                (cell / wanted - 1.0).abs() < 0.05,
+                "{name}: cells of {rings:.2?} pixels, {earth:.2?} on Earth"
+            );
+        }
+    }
+}
+
 /// A planet and its asteroids get as fine as wanted soon after they come. The
 /// roots of smooth worlds, not measured yet, can pass the chunk budget alone,
 /// which makes the cut the coarsest there is; that goes with their count, not
 /// 2% a plan.
 #[test]
 fn worlds_that_just_came_get_fine_soon() {
+    /// At 2% a plan the scale alone takes 550 from the coarsest.
+    const PLANS: usize = 300;
     let Some(gpu) = gpu() else { return };
     let recipe = |radius_m, height_m, scale_km, seed| {
         let mut terrain = TerrainLayers::flat().heightfield();
@@ -1154,16 +1447,19 @@ fn worlds_that_just_came_get_fine_soon() {
     world.chunks.wait_for_pipelines().unwrap();
     let eye = planet.surface_point(DVec3::new(-0.6, 0.35, -0.7), 400.0);
     let view = View::new(eye, -eye.as_vec3(), [640, 360]);
-    let (mut coarsest, mut scale) = (1.0f64, 0.0);
-    for _ in 0..400 {
-        scale = world.frame(gpu, &planet, &view, None).scale;
+    // Counted in plans, not frames: only a plan changes the scale, and how
+    // many frames one takes is the machine's speed.
+    let (mut coarsest, mut scale, mut plans) = (1.0f64, 0.0, 0);
+    let mut patience = Patience::new();
+    while !world.chunks.settled() {
+        let stats = world.frame(gpu, &planet, &view, None);
+        scale = stats.scale;
         coarsest = coarsest.max(scale);
-        if world.chunks.settled() {
-            break;
-        }
+        plans += usize::from(stats.planned);
+        patience.wait(&world.chunks, &stats);
     }
     eprintln!(
-        "scale {coarsest:.0}, then {scale:.2} after {} frames",
+        "scale {coarsest:.0}, then {scale:.2} after {plans} plans, {} frames",
         world.frame
     );
     assert!(
@@ -1171,10 +1467,232 @@ fn worlds_that_just_came_get_fine_soon() {
         "the roots alone pass the budget: {coarsest}"
     );
     assert!(
-        world.chunks.settled() && scale == 1.0,
-        "scale {scale:.2} after {} frames",
+        plans <= PLANS && scale == 1.0,
+        "scale {scale:.2} after {plans} plans, {} frames",
         world.frame
     );
+}
+
+/// Rays that skim the ground: an eye a hand over a plain and over hills,
+/// looking level, whose rays pass hundreds of cells beside the surface.
+#[test]
+fn grazing_views_match_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let plain = Planet::new(PlanetRecipe {
+        terrain: TerrainLayers::flat().source(3),
+        ..Default::default()
+    })
+    .unwrap();
+    let earth = Planet::new(PlanetRecipe::default()).unwrap();
+    for (planet, over, turn) in [(&plain, 0.15, 0.0), (&plain, 0.6, 1.1), (&earth, 0.3, 0.0)] {
+        let dir = if over == 0.3 {
+            land(planet, 4, 0.37, 0.61)
+        } else {
+            planet.grid().direction(1, 1.0e7 + 0.3, 2.0e7 + 0.6)
+        };
+        let eye = planet.surface_point(dir, over);
+        let up = eye.normalize();
+        let along = up.any_orthonormal_vector();
+        let level = along * f64::cos(turn) + up.cross(along) * f64::sin(turn);
+        matches(gpu, planet, View::new(eye, level.as_vec3(), [240, 135]));
+    }
+}
+
+/// Thin floors over each other with air between, seen from between them along
+/// them: a ray crosses many empty slabs, and only the cells of a floor's edge
+/// stop it.
+#[test]
+fn rays_between_thin_floors_match_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 1, 0.52, 0.48);
+    let ground = planet.surface_point(dir, 0.0);
+    let up = ground.normalize();
+    let side = up.any_orthonormal_vector();
+    for n in 0..20 {
+        let floor = Brush {
+            center: (ground + side * 14.0 + up * (4.0 + 0.7 * f64::from(n))).to_array(),
+            radius: 9.0,
+            shape: BrushShape::Cube,
+            op: BrushOp::Add,
+            material: material::BRICK,
+            height: 0.05,
+        };
+        planet.apply(floor).unwrap();
+    }
+    // From outside, and from between the tenth and the next.
+    let mut world = World::new(gpu, &planet);
+    for (away, tilt) in [(0.0, 0.0), (0.0, 0.35), (12.0, 0.0), (12.0, -0.02)] {
+        let eye = ground + side * away + up * (4.0 + 0.7 * 9.5);
+        let view = View::new(eye, (side + up * tilt).as_vec3(), [240, 135]);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
+        assert!(compared > 1000, "{compared} pixels compared");
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+    }
+}
+
+/// Into a cave from outside: a slanting tunnel into a hall, its mouth, its
+/// walls beside the rays and the hall's far wall.
+#[test]
+fn rays_that_enter_a_cave_match_cpu_ray_casts() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 1, 0.52, 0.48);
+    let mouth = planet.surface_point(dir, 0.0);
+    let up = mouth.normalize();
+    let down = (up.any_orthonormal_vector() - up * 0.7).normalize();
+    let mut dig = |at: DVec3, radius: f64| {
+        planet
+            .apply(Brush {
+                center: at.to_array(),
+                radius,
+                shape: BrushShape::Sphere,
+                op: BrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            })
+            .unwrap();
+    };
+    for n in 0..24 {
+        dig(mouth + down * f64::from(n), 1.4);
+    }
+    dig(mouth + down * 30.0, 8.0);
+    let mut world = World::new(gpu, &planet);
+    for (back, turn) in [(3.0, 0.0), (0.0, 0.0), (0.0, 0.05)] {
+        let eye = mouth - down * back;
+        let forward = down + down.any_orthonormal_vector() * turn;
+        let view = View::new(eye, forward.as_vec3(), [240, 135]);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
+        assert!(compared > 1000, "{compared} pixels compared");
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+    }
+}
+
+/// A flight over a cube face's edge and past a corner, up and down through
+/// the levels, not waited for: in every frame each ray that meets the ground
+/// on the CPU meets it as drawn, within the cells drawn there.
+#[test]
+fn a_flight_over_face_edges_and_levels_has_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let radius = 2_500.0;
+    let mut terrain = TerrainLayers::flat().heightfield();
+    terrain.layers = vec![Layer {
+        height_m: 60.0,
+        scale_km: 0.9,
+        octaves: 5,
+        persistence: 0.45,
+        ..Layer::new(LayerKind::Hills)
+    }];
+    let planet = Planet::new(PlanetRecipe {
+        radius_m: radius,
+        voxel_size_m: 0.5,
+        terrain: terrain.source(11),
+        ..Default::default()
+    })
+    .unwrap();
+    let grid = *planet.grid();
+    // From face 4 over its edge to face 0, close by the corner of face 2.
+    let from = DVec3::new(0.75, 0.70, 1.0).normalize();
+    let to = DVec3::new(1.0, 0.80, 0.70).normalize();
+    let pose = |t: f64| {
+        let high = 150.0 + 130.0 * (t * 9.0).cos();
+        let eye = planet.surface_point(from.lerp(to, t).normalize(), high);
+        let up = eye.normalize();
+        let on = (to - from).normalize();
+        let on = (on - up * on.dot(up)).normalize();
+        View::new(eye, (on - up * 0.55).as_vec3(), [160, 90])
+    };
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &pose(0.0));
+    let (mut compared, mut off) = (0, 0);
+    let mut faces = std::collections::BTreeSet::new();
+    let mut levels = std::collections::BTreeSet::new();
+    let mut switched = 0;
+    for n in 0..=48 {
+        let view = pose(f64::from(n) / 48.0);
+        switched += world.frame(gpu, &planet, &view, None).fading_nodes;
+        let hits = world.chunks.read_hits();
+        let view_proj = view.view_proj(&planet);
+        let pixels: Vec<(u32, u32)> = (0..view.size[1])
+            .step_by(3)
+            .flat_map(|y| (0..view.size[0]).step_by(3).map(move |x| (x, y)))
+            .collect();
+        let rays = pixels.par_iter().filter_map(|&(x, y)| {
+            let ray = view.pixel_dir(view_proj, x, y);
+            let cpu = planet.raycast(view.eye, ray, 1_500.0)?;
+            let met = view.eye + ray * cpu.distance;
+            // Not those that skim it: a coarse cell's hill may let them by.
+            if ray.dot(met.normalize()) > -0.2 {
+                return None;
+            }
+            let hit = hits[(y * view.size[0] + x) as usize];
+            let hit = hit.unwrap_or_else(|| panic!("frame {n}: a hole at {x},{y}, {cpu:?}"));
+            let met = view.eye + ray * hit.distance;
+            let cell = grid.locate(met).0;
+            let top = planet.column_top(cell.face, cell.i, cell.j, 0);
+            let over = grid.height(met) - f64::from(top) * grid.voxel_size();
+            Some((hit, over.abs() / grid.level_size(hit.level)))
+        });
+        for (hit, cells) in rays.collect::<Vec<_>>() {
+            compared += 1;
+            off += usize::from(cells > 3.0);
+            faces.insert(hit.cell.face);
+            levels.insert(hit.level);
+        }
+    }
+    eprintln!("{compared} rays, {off} off, {switched} switching, {faces:?}, {levels:?}");
+    assert!(compared > 20_000 && switched > 100);
+    assert!(
+        faces.len() >= 3 && levels.len() >= 3,
+        "{faces:?}, {levels:?}"
+    );
+    assert!(
+        off * 500 <= compared,
+        "{off} of {compared} not on the ground"
+    );
+}
+
+/// Built and dug where the numbers of layers are the largest a world has: a
+/// tower and a hall millions of metres over and under a plane of 1 cm voxels,
+/// and at a large planet's core.
+#[test]
+fn edits_at_the_last_layers_render_exactly() {
+    let Some(gpu) = gpu() else { return };
+    for high in [5_000_000.0, -5_000_000.0] {
+        let mut planet = Planet::new(PlanetRecipe {
+            shape: Shape::InfinitePlane,
+            voxel_size_m: 0.01,
+            terrain: TerrainLayers::flat().source(3),
+            ..Default::default()
+        })
+        .unwrap();
+        let at = DVec3::new(3.0, high, -4.0);
+        let cube = |by: DVec3, radius: f64, op| Brush {
+            center: (at + by).to_array(),
+            radius,
+            shape: BrushShape::Cube,
+            op,
+            material: material::BRICK,
+            height: 0.0,
+        };
+        if high < 0.0 {
+            planet
+                .apply(cube(DVec3::ZERO, 1.5, BrushOp::Remove))
+                .unwrap();
+        }
+        for (by, radius) in [
+            (DVec3::new(0.1, -0.35, 0.0), 0.25),
+            (DVec3::new(-0.15, -0.05, 0.1), 0.08),
+            (DVec3::new(0.1, 0.0, -0.1), 0.05),
+        ] {
+            planet.apply(cube(by, radius, BrushOp::Add)).unwrap();
+        }
+        let eye = at + DVec3::new(0.3, 0.2, 0.4);
+        let view = View::new(eye, (at - eye - DVec3::Y * 0.1).as_vec3(), [240, 135]);
+        let (compared, mismatched) = compare(gpu, &mut World::new(gpu, &planet), &planet, &view);
+        assert!(compared > 1000, "{compared} pixels compared at {high}");
+        assert!(mismatched * 1000 <= compared, "{mismatched}/{compared}");
+    }
 }
 
 /// Finite and infinite planes, from the ground and from above.
@@ -1215,6 +1733,7 @@ fn a_plan_is_generated_once() {
     let view = View::new(eye, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
     let mut world = World::new(gpu, &planet);
     let (mut since_plan, mut emptied) = (0, 0);
+    let mut patience = Patience::new();
     loop {
         let stats = world.frame(gpu, &planet, &view, None);
         if stats.planned {
@@ -1231,7 +1750,7 @@ fn a_plan_is_generated_once() {
         if world.chunks.settled() {
             break;
         }
-        assert!(world.frame < 4000, "residency did not settle: {stats:?}");
+        patience.wait(&world.chunks, &stats);
     }
     eprintln!("settled in {} frames, {emptied} found empty", world.frame);
     // About 4200; 5659 when those a plan still wanted were generated again
@@ -1278,6 +1797,50 @@ fn brushes_render_exactly() {
         View::new(eye, (side - up * 0.6).normalize().as_vec3(), [320, 180]),
         1000,
     );
+}
+
+/// Cubes turned against the ground, dug and built: the GPU's integer test
+/// takes the same cells as the CPU's, on a world of cells and on a smooth one.
+#[test]
+fn tilted_brushes_are_drawn_where_the_cpu_meets_them() {
+    let Some(gpu) = gpu() else { return };
+    for surface in [Surface::Blocks, Surface::Smooth] {
+        let mut planet = Planet::new(PlanetRecipe {
+            surface,
+            ..Default::default()
+        })
+        .unwrap();
+        let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
+        let ahead = planet
+            .raycast(view.eye, view.forward.as_dvec3(), 200.0)
+            .expect("ground ahead");
+        let at = view.eye + view.forward.as_dvec3() * ahead.distance;
+        let up = at.normalize();
+        let side = view.forward.as_dvec3().cross(view.eye).normalize();
+        for (centre, turned, op) in [
+            (at - side * 1.6, (up + side).normalize(), BrushOp::Remove),
+            // Lying along the world's axes, whatever the ground does.
+            (at + side * 1.6, DVec3::Y, BrushOp::Add),
+            (at + side * 4.0 + up, (up * 2.0 - side).normalize(), BrushOp::Add),
+        ] {
+            planet
+                .apply(Brush {
+                    center: centre.to_array(),
+                    radius: 1.0,
+                    shape: BrushShape::Tilted {
+                        up: encode_up(turned).expect("a direction"),
+                    },
+                    op,
+                    material: material::BRICK,
+                    height: 0.0,
+                })
+                .unwrap();
+        }
+        match surface {
+            Surface::Blocks => matches_exactly(&gpu, &planet, view, 1000),
+            _ => matches(&gpu, &planet, view),
+        }
+    }
 }
 
 /// The floor of a ball 10 km across, dug from the surface: from a few metres
@@ -1906,6 +2469,16 @@ fn material_agreement(
     confusions: &mut std::collections::HashMap<(u32, u32), usize>,
 ) -> [(usize, usize); 3] {
     let hits = World::new(gpu, planet).settle(gpu, planet, view);
+    material_agreement_of(&hits, planet, view, confusions)
+}
+
+/// [`material_agreement`] of what a settled world drew.
+fn material_agreement_of(
+    hits: &[Option<PickHit>],
+    planet: &Planet,
+    view: &View,
+    confusions: &mut std::collections::HashMap<(u32, u32), usize>,
+) -> [(usize, usize); 3] {
     let view_proj = view.view_proj(planet);
     let near = 0.7 * planet.grid().voxel_size() / view.pixel_angle();
     let mut counts = [(0, 0); 3];
@@ -2298,7 +2871,7 @@ fn edited_chunks_released_by_age_come_back_the_same() {
                   view: &View,
                   config: &ResidencyConfig|
      -> (Vec<Option<PickHit>>, usize) {
-        let started = world.frame;
+        let mut patience = Patience::new();
         let mut generated = 0;
         loop {
             let stats = world.frame_with(&gpu, &planet, view, config);
@@ -2306,10 +2879,7 @@ fn edited_chunks_released_by_age_come_back_the_same() {
             if world.chunks.settled() {
                 return (world.chunks.read_hits(), generated);
             }
-            assert!(
-                world.frame - started < 4000,
-                "residency did not settle: {stats:?}"
-            );
+            patience.wait(&world.chunks, &stats);
         }
     };
     let (first, _) = settle(&mut world, &here, &config);
@@ -2346,6 +2916,56 @@ fn edited_chunks_released_by_age_come_back_the_same() {
     );
     assert!(generated > 200, "{generated} edited chunks generated again");
     assert_eq!(same, first.len(), "every pixel as before");
+}
+
+/// What the pools take is counted by what it is for, stays under what the
+/// world may take, and the most it took stays once edits are gone.
+#[test]
+fn the_memory_of_the_pools_and_the_edits_is_counted() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let dir = land(&planet, 1, 0.52, 0.48);
+    let ground = planet.surface_point(dir, 0.0);
+    let up = dir.normalize();
+    let view = View::new(
+        ground + up * 9.0,
+        up.any_orthonormal_vector().as_vec3() - up.as_vec3(),
+        [160, 90],
+    );
+    let (memory, budget) = (1u64 << 30, Capacity::of_memory(1 << 30));
+    let mut world = World::with_capacity(&gpu, &planet, budget);
+    world.settle(&gpu, &planet, &view);
+    let before = world.chunks.memory();
+    let part = |used: chunks::MemoryUse| [used.chunks, used.details, used.footprints];
+    assert!(part(before.now).iter().all(|&b| b > 0), "{before}");
+    assert_eq!(before.now.edits_cpu, 0);
+    assert!(before.peak_device <= memory, "{before}");
+
+    let dig = |planet: &mut Planet, at: DVec3| {
+        planet
+            .apply(Brush {
+                center: at.to_array(),
+                radius: 6.0,
+                shape: BrushShape::Sphere,
+                op: BrushOp::Remove,
+                material: 0,
+                height: 0.0,
+            })
+            .unwrap();
+    };
+    let untouched = planet.clone();
+    dig(&mut planet, ground - up);
+    world.sync(&gpu, &planet);
+    world.settle(&gpu, &planet, &view);
+    let dug = world.chunks.memory();
+    assert!(dug.now.edits_cpu > 0 && dug.now.edits >= before.now.edits);
+
+    world.sync(&gpu, &untouched);
+    world.settle(&gpu, &untouched, &view);
+    let after = world.chunks.memory();
+    assert_eq!(after.now.edits_cpu, 0, "{after}");
+    assert_eq!(after.peak.edits_cpu, dug.now.edits_cpu, "{after}");
+    assert!(after.peak_device >= after.now.device() && after.peak_device >= dug.now.device());
 }
 
 /// Edits sealed under a running world: a crater and a mound too large to
@@ -2491,6 +3111,7 @@ fn large_sculpt_strokes_settle() {
         }
     }
     let started = world.frame;
+    let mut patience = Patience::new();
     let mut cpu = Vec::new();
     loop {
         let t = std::time::Instant::now();
@@ -2508,10 +3129,7 @@ fn large_sculpt_strokes_settle() {
             );
             eprintln!("  {stats:?}");
         }
-        assert!(
-            world.frame - started < 3000,
-            "sculpted Moon did not settle: {stats:?}"
-        );
+        patience.wait(&world.chunks, &stats);
     }
     cpu.sort_by(f64::total_cmp);
     eprintln!(
@@ -2787,6 +3405,196 @@ fn orbital_view_has_complete_coverage() {
     }
     assert!(ground > hits.len() / 3, "{ground} ground pixels");
     assert_eq!(wrong, 0);
+}
+
+/// No view's rays run out of boxes (`walk`'s budget): the ones that walk
+/// longest graze the ground to the horizon, over plains, hills and mountains,
+/// from eye height, a tower and a plane, on a planet and a flat world, drawn
+/// as fine as a 1440p screen asks; and one looks along a dug tunnel, whose
+/// rays start at the eye. A ray that ran out would show the sky.
+#[test]
+fn no_ray_runs_out_of_boxes() {
+    let Some(gpu) = gpu() else { return };
+    let capacity = Capacity {
+        chunks: 65536,
+        ..TEST_CAPACITY
+    };
+    let mut worst = Vec::new();
+    let mut check = |name: &str, planet: &Planet, view: View| {
+        let mut world = World::with_capacity(gpu, planet, capacity);
+        world.settle_as_fine(gpu, planet, &view, 1440.0 / f64::from(view.size[1]));
+        let left = world.chunks.unfinished_rays();
+        eprintln!("{name}: {} rays unfinished, {:?}", left.len(), left.first());
+        if !left.is_empty() {
+            worst.push((name.to_string(), left.len(), left[0]));
+        }
+    };
+    let size = [192, 108];
+    let earth = Planet::new(PlanetRecipe::default()).unwrap();
+    let flat = Planet::new(PlanetRecipe {
+        shape: Shape::InfinitePlane,
+        ..Default::default()
+    })
+    .unwrap();
+    for (name, planet, at) in [
+        ("planet", &earth, land(&earth, 4, 0.37, 0.61)),
+        ("mountains", &earth, land(&earth, 2, 0.31, 0.62)),
+        ("plane", &flat, DVec3::new(12.3, 0.0, -45.6)),
+    ] {
+        for (height, down) in [(1.7, 0.02), (30.0, 0.03), (2_000.0, 0.08)] {
+            let eye = planet.surface_point(at, height);
+            let up = planet.grid().up(eye);
+            let forward = up.any_orthonormal_vector() - up * down;
+            check(
+                &format!("{name} from {height} m"),
+                planet,
+                View::new(eye, forward.normalize().as_vec3(), size),
+            );
+        }
+    }
+    // A tunnel 300 m long, 60 m under the ground.
+    let mut dug = Planet::new(PlanetRecipe::default()).unwrap();
+    let from = dug.surface_point(land(&dug, 4, 0.37, 0.61), -60.0);
+    let up = from.normalize();
+    let along = up.any_orthonormal_vector();
+    for step in 0..200 {
+        dug.apply(Brush {
+            center: (from + along * (1.5 * f64::from(step))).to_array(),
+            radius: 2.5,
+            shape: BrushShape::Sphere,
+            op: BrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        })
+        .unwrap();
+    }
+    check("tunnel", &dug, View::new(from, along.as_vec3(), size));
+    assert!(worst.is_empty(), "rays ran out of boxes: {worst:?}");
+}
+
+/// Heavy digging under a running world whose pools are too small for it: 1024
+/// chunk slots, their leaf pages and 64 detail pages (the least a world
+/// makes). The ground in view is dug full of holes and painted in many
+/// materials at once, whose chunks are made again whatever the budget says:
+/// both pools run out. The world settles all the same, coarser, with no hole
+/// where the ground is and every hit near the CPU's; and with the view turned
+/// to plain ground it has pages again and draws exactly.
+#[test]
+fn pools_that_run_out_leave_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let mut planet = Planet::new(PlanetRecipe {
+        shape: Shape::Plane,
+        plane_size_m: 1_000.0,
+        terrain: TerrainLayers::flat().source(7),
+        ..Default::default()
+    })
+    .unwrap();
+    let ground = planet.surface_point(DVec3::ZERO, 0.0);
+    let tiny = Capacity {
+        chunks: 1024,
+        detail_pages: 64,
+        footprints: 256,
+        bricks: 4096,
+        counters: false,
+    };
+    let mut world = World::with_capacity(gpu, &planet, tiny);
+    let away = planet.surface_point(DVec3::new(300.0, 0.0, -300.0), 1.7);
+    let plain = View::new(away, Vec3::new(0.8, -0.35, 0.6), [320, 180]);
+    let eye = ground + DVec3::Y * 6.0;
+    let view = View::new(eye, Vec3::new(0.8, -0.5, 0.6), [320, 180]);
+    // As fine as a screen of three times the pixels asks.
+    let mut config = view.config();
+    config.plan.pixel_angle /= 3.0;
+    world.settle_as_fine(gpu, &planet, &view, 3.0);
+    // Holes a metre apart, 40 m around, three deep; blocks of many materials
+    // between them.
+    let mut brush = |center: DVec3, radius: f64, shape, op, material| {
+        let brush = Brush {
+            center: center.to_array(),
+            radius,
+            shape,
+            op,
+            material,
+            height: 0.0,
+        };
+        planet.apply(brush).unwrap();
+    };
+    for (x, z) in (-40..40i32).flat_map(|x| (-40..40i32).map(move |z| (x, z))) {
+        let at = ground + DVec3::new(f64::from(x), 0.0, f64::from(z));
+        for deep in 0..3 {
+            brush(
+                at - DVec3::Y * f64::from(deep),
+                0.42,
+                BrushShape::Sphere,
+                BrushOp::Remove,
+                0,
+            );
+        }
+        let paint =
+            [material::BRICK, material::PLANKS, material::BASALT][(x + z).rem_euclid(3) as usize];
+        brush(
+            at + DVec3::new(0.5, 0.05, 0.5),
+            0.05,
+            BrushShape::Cube,
+            BrushOp::Add,
+            paint,
+        );
+    }
+    world.sync(gpu, &planet);
+    let (mut no_leaves, mut no_details) = (false, false);
+    let mut patience = Patience::new();
+    let arrived = world.frame;
+    while !world.chunks.settled() || world.frame < arrived + 8 {
+        let stats = world.frame_with(gpu, &planet, &view, &config);
+        eprintln!(
+            "leaf pages {:?}, detail pages {:?}, scale {:.2}",
+            stats.leaf_pages, stats.detail_pages, stats.scale
+        );
+        no_leaves |= stats.out_of_leaves;
+        no_details |= stats.out_of_details;
+        patience.wait(&world.chunks, &stats);
+    }
+    let stats = world.frame_with(gpu, &planet, &view, &config);
+    eprintln!(
+        "out of leaves {no_leaves}, of details {no_details}; settled in {} frames: {stats:?}",
+        world.frame
+    );
+    assert!(no_leaves && no_details, "both pools ran out");
+    let view_proj = view.view_proj(&planet);
+    let hits = world.chunks.read_hits();
+    let voxel = planet.grid().voxel_size();
+    let (mut compared, mut coarse, mut holes) = (0, 0, Vec::new());
+    for (n, hit) in hits.iter().enumerate() {
+        let (x, y) = (n as u32 % view.size[0], n as u32 / view.size[0]);
+        let dir = view.pixel_dir(view_proj, x, y);
+        let Some(cpu) = planet.raycast(eye, dir, 60.0) else {
+            continue;
+        };
+        compared += 1;
+        // The drawn ground: a hit, no farther past the CPU's than the holes
+        // are deep and its cell is wide, seen along the ray.
+        let found = hit.filter(|h| {
+            let across = voxel * f64::from(1u32 << h.level);
+            coarse += usize::from(h.level > 0);
+            let most = (3.5 + 2.0 * across) / -dir.y.min(-0.05);
+            (h.distance - cpu.distance).abs() <= most
+        });
+        if found.is_none() {
+            holes.push(([x, y], cpu.distance, *hit));
+        }
+    }
+    eprintln!("{compared} pixels, {coarse} coarse, {} holes", holes.len());
+    assert!(compared > 10_000, "{compared} pixels compared");
+    assert!(
+        holes.is_empty(),
+        "{} of {compared}: {:?}",
+        holes.len(),
+        &holes[..holes.len().min(8)]
+    );
+    // The same world over plain ground: its pages are free again.
+    let (compared, mismatched) = compare(gpu, &mut world, &planet, &plain);
+    assert!(compared > 1000, "{compared} pixels compared");
+    assert_eq!(mismatched, 0);
 }
 
 /// Hills seen from kilometres up show the rock their rules keep for steep
@@ -3909,6 +4717,108 @@ fn features_render_exactly() {
     );
 }
 
+/// A pad and a road in the forest render exactly as the CPU makes them: the
+/// ground the chunk pipelines generate, its material and the spawns kept off.
+#[test]
+fn stamped_ground_renders_exactly() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    let (bare, dir) = forest_planet();
+    let radius = bare.grid().radius();
+    let ground_m = bare.surface_point(dir, 0.0).length() - radius;
+    let pad = |outline: Outline, height_m: f64, material: u32| GroundStamp {
+        place: (dir * radius).to_array().map(centimetres),
+        heading: [32_767, 0, 0],
+        outline,
+        height: centimetres(height_m),
+        border: centimetres(6.0),
+        flat: false,
+        material,
+        thickness: centimetres(0.5),
+        keep_off: true,
+    };
+    let road = Outline::Path {
+        points: vec![[0, 0], [centimetres(40.0), centimetres(25.0)]],
+        width: centimetres(4.0),
+    };
+    let circle = Outline::Circle {
+        radius: centimetres(9.0),
+    };
+    let planet = Planet::new(PlanetRecipe {
+        stamps: Stamps::new(vec![
+            pad(road, ground_m + 1.0, material::COBBLE),
+            pad(circle, ground_m + 2.0, material::BRICK),
+        ]),
+        ..bare.recipe().clone()
+    })
+    .unwrap();
+    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+}
+
+/// How long a view's chunks take to generate with 0, 10 and 1,000 stamps
+/// around it, on this machine's GPU: `cargo test --release -p
+/// helio-pass-voxel-planet --test chunks stamp_cost -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn stamp_cost_on_the_gpu() {
+    use helio_voxel_world::ground_stamps::{centimetres, GroundStamp, Outline, Stamps};
+    let Some(gpu) = gpu() else { return };
+    let (bare, dir) = forest_planet();
+    let radius = bare.grid().radius();
+    let ground_m = bare.surface_point(dir, 0.0).length() - radius;
+    let east = dir.any_orthonormal_vector();
+    let south = dir.cross(east);
+    for (count, spacing) in [(0, 0.0), (10, 60.0), (1_000, 60.0), (1_000, 6.0)] {
+        let side = f64::from(count).sqrt().ceil().max(1.0) as i32;
+        let stamps = (0..count)
+            .map(|n| {
+                let at = |i: i32| f64::from(i - side / 2) * spacing / radius;
+                let place = (dir + east * at(n % side) + south * at(n / side)).normalize() * radius;
+                GroundStamp {
+                    place: place.to_array().map(centimetres),
+                    heading: [32_767, 0, 0],
+                    outline: Outline::Circle {
+                        radius: centimetres(2.5),
+                    },
+                    height: centimetres(ground_m + 1.0),
+                    border: centimetres(2.0),
+                    flat: false,
+                    material: material::COBBLE,
+                    thickness: centimetres(0.5),
+                    keep_off: true,
+                }
+            })
+            .collect();
+        let planet = Planet::new(PlanetRecipe {
+            stamps: Stamps::new(stamps),
+            ..bare.recipe().clone()
+        })
+        .unwrap();
+        let view = |along: f64| {
+            let dir = (dir + east * (along / radius)).normalize();
+            ground_view(&planet, dir, [1280, 720])
+        };
+        // The pipelines compile before the clock starts.
+        let mut world = World::new(&gpu, &planet);
+        world.settle(&gpu, &planet, &view(0.0));
+        let mut times: Vec<f64> = [400.0, -400.0, 800.0, -800.0, 1_200.0]
+            .into_iter()
+            .map(|along| {
+                let view = view(along);
+                let started = std::time::Instant::now();
+                world.settle(&gpu, &planet, &view);
+                started.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{count} stamps {spacing} m apart: a new view's chunks in {:.0} ms (median of 5)",
+            times[2]
+        );
+    }
+}
+
 /// Every pixel whose CPU hit is a feature's cell draws its stamp's
 /// material at level 0.
 #[test]
@@ -4034,6 +4944,43 @@ fn coarse_features_match(
 fn footprint_placements_are_the_cpus() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir) = forest_planet();
+    placements_match(&gpu, &planet, dir, 0);
+}
+
+/// The same beside a cube face's edge, where a candidate stands as near it
+/// as its own stamp allows and reads its ground from a square moved in: the
+/// views draw the CPU's features there, some of them in the 32 columns
+/// along the edge.
+#[test]
+fn features_beside_a_face_edge_are_the_cpus() {
+    let Some(gpu) = gpu() else { return };
+    let bare = Planet::new(PlanetRecipe::default()).unwrap();
+    let grid = *bare.grid();
+    let (face, n) = (4, grid.cells());
+    let i = n - 30;
+    let j = (n - n / 10..n - 4096)
+        .step_by(997)
+        .find(|&j| {
+            let top = bare.column_top(face, i, j, 0);
+            // Land level enough for trees and huts.
+            top > 40 && (bare.column_top(face, i, j + 64, 0) - top).abs() < 6
+        })
+        .expect("level land near the edge");
+    let dir = grid.direction(face, f64::from(i) + 0.5, f64::from(j) + 0.5);
+    let ground_m = bare.surface_point(dir, 0.0).length() - grid.radius();
+    let planet = Planet::new(PlanetRecipe {
+        features: forest(ground_m),
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
+    placements_match(&gpu, &planet, dir, 10);
+    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+}
+
+/// Every candidate of the footprints drawn around `dir` against the CPU's,
+/// at least `at_edge` of them within 32 columns of a face's edge.
+fn placements_match(gpu: &Gpu, planet: &Planet, dir: DVec3, at_edge: usize) {
+    let mut beside = 0;
     let (features, grid) = (planet.features(), planet.grid());
     let heights = |f: u8, i: i32, j: i32, level: u32| planet.column_height(f, i, j, level);
     let mut cache = Default::default();
@@ -4056,10 +5003,10 @@ fn footprint_placements_are_the_cpus() {
                 .as_vec3(),
             [320, 180],
         );
-        let mut world = World::new(&gpu, &planet);
-        world.settle(&gpu, &planet, &view);
+        let mut world = World::new(gpu, planet);
+        world.settle(gpu, planet, &view);
         let (footprints, buffer) = world.chunks.footprint_placements(VolumeId(0));
-        let words = read_words(&gpu, buffer);
+        let words = read_words(gpu, buffer);
         for (fp, slot) in footprints {
             let near = features.near(fp.level);
             let first = [fp.cx * 64 << fp.level, fp.cy * 64 << fp.level];
@@ -4104,6 +5051,8 @@ fn footprint_placements_are_the_cpus() {
                         fp.level
                     );
                     by_level[fp.level as usize] += 1;
+                    let n = grid.cells();
+                    beside += usize::from([p.i, p.j].iter().any(|&v| v < 32 || v >= n - 32));
                     placed += usize::from(reaches && !out);
                     excluded += usize::from(out);
                 }
@@ -4115,6 +5064,7 @@ fn footprint_placements_are_the_cpus() {
         by_level[..2].iter().all(|&n| n > 1000) && placed > 1000 && excluded > 100,
         "{by_level:?} {placed} {excluded}"
     );
+    assert!(beside >= at_edge, "{beside} candidates beside an edge");
 }
 
 /// What features cost to generate (`cargo test --release --test chunks
@@ -5114,13 +6064,11 @@ fn moon_pole_rays_end_on_chunks() {
         ..ResidencyConfig::default()
     };
     let started = world.frame;
+    let mut patience = Patience::new();
     while !world.chunks.settled() {
         let stats = world.frame_with(&gpu, &planet, &view, &config);
         world.chunks.take_counts();
-        assert!(
-            world.frame - started < 4000,
-            "residency did not settle: {stats:?}"
-        );
+        patience.wait(&world.chunks, &stats);
     }
     let mut ends = 0;
     for frame in 0..31 {
@@ -8918,10 +9866,11 @@ fn what_the_view_shows_is_counted_while_ground_is_wanted() {
 
     let turned = View::new(view.eye, -view.forward, view.size);
     let mut counts = Vec::new();
+    let mut patience = Patience::new();
     while counts.is_empty() || !world.chunks.settled() {
         let stats = world.frame(gpu, &planet, &turned, None);
         counts.extend(stats.shown);
-        assert!(world.frame < 4000, "nothing was counted: {stats:?}");
+        patience.wait(&world.chunks, &stats);
     }
     let hits = world.chunks.read_hits();
     let hit = hits.iter().flatten().count() as f32 / hits.len() as f32;

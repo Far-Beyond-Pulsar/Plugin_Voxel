@@ -18,6 +18,7 @@ use ui::{
 };
 use voxel_component::VoxelBlockForm;
 use voxel_component::data::VoxelBrushShape;
+use voxel_component::sculpt::VoxelBrushAlign;
 
 impl VoxelSculptPanel {
     pub(super) fn render_brush(
@@ -132,6 +133,33 @@ impl VoxelSculptPanel {
                 button.ghost()
             });
         }
+        let mut aligns = h_flex().gap_1();
+        for (id, key, align) in [
+            (
+                "voxel_align_level",
+                "LevelEditor.VoxelPanel.AlignLevel",
+                VoxelBrushAlign::Level,
+            ),
+            (
+                "voxel_align_ground",
+                "LevelEditor.VoxelPanel.AlignGround",
+                VoxelBrushAlign::Ground,
+            ),
+            (
+                "voxel_align_axes",
+                "LevelEditor.VoxelPanel.AlignAxes",
+                VoxelBrushAlign::Axes,
+            ),
+        ] {
+            let button = self
+                .button(id, t!(key).to_string(), cx, move |v| v.align = align)
+                .disabled(brush.single_block);
+            aligns = aligns.child(if brush.align == align {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
         let mut forms = h_flex().flex_wrap().gap_1();
         for (id, key, form) in [
             ("voxel_form_cube", "WholeBlock", None),
@@ -222,6 +250,11 @@ impl VoxelSculptPanel {
                     .child(t!("LevelEditor.VoxelPanel.SingleBlockHint").to_string()),
             )
             .child(shapes)
+            .children(
+                (brush.shape == VoxelBrushShape::Cube
+                    && !matches!(brush.mode, Mode::Flatten | Mode::Smooth))
+                .then_some(aligns),
+            )
             .child(
                 div()
                     .text_xs()
@@ -289,6 +322,81 @@ impl VoxelSculptPanel {
                 button.ghost()
             });
         }
+        // Strength and falloff shape a levelled footprint; a dug, built or
+        // painted block is all or nothing.
+        let levels = matches!(brush.mode, Mode::Flatten | Mode::Smooth);
+        let mut strengths = h_flex().flex_wrap().gap_1();
+        for (id, value) in [
+            ("voxel_strength_25", 0.25),
+            ("voxel_strength_50", 0.5),
+            ("voxel_strength_75", 0.75),
+            ("voxel_strength_100", 1.0),
+        ] {
+            let label = format!("{:.0}%", value * 100.0);
+            let button = self
+                .button(id, label, cx, move |v| v.set_strength(value))
+                .disabled(!levels);
+            strengths = strengths.child(if (brush.strength - value).abs() < 0.001 {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
+        let mut falloffs = h_flex().flex_wrap().gap_1();
+        for (id, value) in [
+            ("voxel_falloff_0", 0.0),
+            ("voxel_falloff_25", 0.25),
+            ("voxel_falloff_50", 0.5),
+            ("voxel_falloff_100", 1.0),
+        ] {
+            let label = format!("{:.0}%", value * 100.0);
+            let button = self
+                .button(id, label, cx, move |v| v.set_falloff(value))
+                .disabled(!levels);
+            falloffs = falloffs.child(if (brush.falloff - value).abs() < 0.001 {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
+        let mut point = h_flex().w_full().gap_1();
+        for input in &self.point {
+            point = point.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(TextInput::new(input).small()),
+            );
+        }
+        settings = settings
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Strength").to_string()),
+            )
+            .child(strengths)
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Falloff").to_string()),
+            )
+            .child(falloffs)
+            .child(
+                div()
+                    .text_xs()
+                    .child(t!("LevelEditor.VoxelPanel.Position").to_string()),
+            )
+            .child(point)
+            .child(
+                Button::new("voxel_apply_at")
+                    .label(t!("LevelEditor.VoxelPanel.ApplyAtPosition").to_string())
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_at_point(cx))),
+            );
+        if let Some(error) = self.point_error.clone() {
+            settings = settings.child(div().text_xs().text_color(theme.danger).child(error));
+        }
+
         let reset = Button::new("voxel_reset_brush")
             .label(t!("LevelEditor.VoxelPanel.ResetBrush").to_string())
             .small()
@@ -300,6 +408,8 @@ impl VoxelSculptPanel {
                     let brush = state.editor.plugins.get_mut::<VoxelSculptDomain>();
                     brush.shape = defaults.shape;
                     brush.set_radius(defaults.radius_m);
+                    brush.strength = defaults.strength;
+                    brush.falloff = defaults.falloff;
                     brush.single_block = false;
                 }
                 this.radius_error = false;

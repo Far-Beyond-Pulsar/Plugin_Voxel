@@ -22,6 +22,7 @@ use helio_voxel_world::terrain::material;
 use helio_voxel_world::{
     Cell, ColumnSolids, Grid, Matter, Planet, RayHit, Standing, VolumeTransform,
 };
+use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::round::{Ball, RoundArea, Top};
 use pulsar_solids::{
@@ -52,6 +53,8 @@ struct State {
     queries: Option<Arc<WorldQueries>>,
     /// Where the world will be, before there is one.
     coming: Option<Region>,
+    /// Its ground was not on a screen yet, and will be.
+    undrawn: bool,
     /// In the world.
     changes: ChangeLog,
     /// In its own frame.
@@ -75,6 +78,11 @@ impl TerrainSolids {
     /// Its first world, still being built, will be in `place`.
     fn expect(&self, place: Region) {
         self.state().coming = Some(place);
+    }
+
+    /// Whether its ground is still to be drawn for the first time.
+    fn set_undrawn(&self, undrawn: bool) {
+        self.state().undrawn = undrawn;
     }
 
     /// Answers for `planet`, placed by `transform`, from now on; its surface
@@ -353,6 +361,18 @@ impl SolidSource for TerrainSolids {
         state.coming.filter(|_| state.shown.is_none())
     }
 
+    fn undrawn(&self) -> Option<Region> {
+        let state = self.state();
+        if !state.undrawn {
+            return None;
+        }
+        let Some((planet, transform)) = &state.shown else {
+            return state.coming;
+        };
+        let reach = DVec3::splat(planet.outer_radius());
+        (!planet.grid().is_plane()).then(|| Region::around(transform.position, reach))
+    }
+
     fn block_changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
         self.state().block_changes.since(cursor, out)
     }
@@ -510,9 +530,12 @@ pub(crate) fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainCompon
 /// its edits' file is late, for 30 s; one whose world cannot be built is not.
 pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
     for (entity, terrain) in world.query::<&VoxelTerrainComponent>() {
-        if !terrain.enabled || !pulsar_scene_model::attachments::is_enabled(world, entity) {
+        if !terrain.enabled || !attachments::is_enabled(world, entity) {
             continue;
         }
+        let owner = attachments::owner_of(world, entity).unwrap_or(entity);
+        // (A hidden terrain's ground is on its way to no screen.)
+        let is_shown = pulsar_scene_model::shown::is_shown(world, owner);
         let source = match VoxelTerrainRuntime::of(world, entity) {
             Some(runtime) => {
                 let planet = runtime.world();
@@ -529,12 +552,16 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
                         .solids()
                         .show(&planet, transform, runtime.shared_queries());
                 }
+                runtime
+                    .solids()
+                    .set_undrawn(is_shown && runtime.is_undrawn());
                 runtime.solids().clone()
             }
             // Its runtime comes with the scene's next step.
             None if crate::world::is_generated(terrain) => {
                 let solids = TerrainSolids::default();
                 solids.expect(coming(world, entity, terrain));
+                solids.set_undrawn(is_shown);
                 Arc::new(solids)
             }
             None => continue,
@@ -542,7 +569,7 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
         out.push(PlacedSource {
             id: entity.bits(),
             of: Some(Owner {
-                object: pulsar_scene_model::attachments::object_of(world, entity),
+                object: attachments::object_of(world, entity),
                 component: entity,
             }),
             source,
@@ -600,6 +627,26 @@ mod tests {
         assert!(solids.coming().is_none() && solids.frame().is_some());
     }
 
+    /// Its sea is not shown until its ground was drawn.
+    #[test]
+    fn a_planet_is_undrawn_until_its_ground_was_on_a_screen() {
+        let solids = TerrainSolids::default();
+        assert_eq!(solids.undrawn(), None, "nobody draws it");
+        let place = Region::around(DVec3::X, DVec3::splat(3.0));
+        solids.expect(place);
+        solids.set_undrawn(true);
+        assert_eq!(solids.undrawn(), Some(place));
+        let planet = Arc::new(planet());
+        let at = VolumeTransform::new(DVec3::Y * 50.0, DQuat::IDENTITY);
+        solids.show(&planet, at, None);
+        let place = solids
+            .undrawn()
+            .expect("its world is there, not its ground");
+        assert_eq!((place.min + place.max) * 0.5, DVec3::Y * 50.0);
+        solids.set_undrawn(false);
+        assert_eq!(solids.undrawn(), None);
+    }
+
     /// Before its first step too: a lake on it would be laid flat.
     #[test]
     fn a_terrain_with_no_runtime_is_coming() {
@@ -614,6 +661,7 @@ mod tests {
         };
         let place = source.source.coming().expect("on its way");
         assert!(place.holds(&Region::around(DVec3::X * 1200.0, DVec3::ONE)));
+        assert_eq!(source.source.undrawn(), Some(place));
     }
 
     /// Around a planet's top, columns are open above the ground its own

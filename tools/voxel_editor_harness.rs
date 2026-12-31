@@ -995,6 +995,9 @@ fn main() {
                     form: None,
                     single_block: false,
                     tool,
+                    strength: 1.0,
+                    falloff: 0.0,
+                    align: Default::default(),
                 };
                 // The editor's sculpt tool: the terrain component's `sculpt`
                 // along the frame camera's pointer ray.

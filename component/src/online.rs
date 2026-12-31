@@ -1,22 +1,29 @@
 //! Digging in a multiplayer game. The server edits a terrain as a game alone
 //! does ([`crate::world::append_edits`]); its journal is the log its players
-//! are told of ([`terrain`]), and each builds the same world from it. What
-//! falls off is found by the server alone, whose edits take it out of the
-//! ground: every player lets the piece fall for themselves.
+//! are told of ([`terrain`]), and each builds the same world from it. Where
+//! several servers have a part of the world each, all of them edit, and each
+//! has the edits of all. What falls off is found by the server that dug, whose
+//! edits take it out of the ground: every other server and every player lets
+//! the piece fall for themselves.
 //!
-//! An asteroid field's edits go the same way ([`rocks`]), with how long the
-//! rocks have been turning.
+//! In a save the edits are apart from the terrain ([`terrain::saved`]).
+//!
+//! An asteroid field's edits go the same way ([`rocks`]). How long its rocks
+//! have been turning is a state that all have
+//! ([`crate::asteroids::turning`]).
 
-use std::collections::HashMap;
+use std::any::Any;
+use std::sync::Arc;
 
-use helio_voxel_data::{MAX_PIECE_BYTES, VoxelEditJournal};
-use pulsar_class::replication::{MAX_PIECE, Told, has_authority};
+use helio_voxel_data::{MAX_ENTRIES_BYTES, VoxelEditJournal};
+use pulsar_class::replication::{Entries, Heads, MAX_PIECE, has_authority};
 use pulsar_scenedb::{Entity, World};
+use serde::Deserialize as _;
 
 use crate::VoxelTerrainComponent;
 use crate::world::change_edits;
 
-const _: () = assert!(MAX_PIECE_BYTES <= MAX_PIECE);
+const _: () = assert!(MAX_ENTRIES_BYTES <= MAX_PIECE);
 
 /// Refuses an edit on a player's machine: the server makes them.
 pub(crate) fn may_edit(world: &World) -> Result<(), String> {
@@ -28,122 +35,220 @@ pub(crate) fn may_edit(world: &World) -> Result<(), String> {
         .into())
 }
 
-/// What `told` is, which is a `T` of whoever asks.
-fn remembered<T: Default + Send + Sync + 'static>(told: &mut Told) -> Option<&mut T> {
-    told.get_or_insert_with(|| Box::new(T::default()))
-        .downcast_mut()
-}
-
-/// The terrains' edits ([`VoxelEditJournal::pieces_since`]).
+/// The terrains' edits ([`VoxelEditJournal::entries_since`]).
 pub mod terrain {
     use super::*;
 
-    /// What is new since `told`, which has the journals as the players have
-    /// them. Copies share their edits.
-    pub fn news(world: &World, told: &mut Told, say: &mut dyn FnMut(Entity, Vec<u8>)) {
-        let Some(told) = remembered::<HashMap<Entity, VoxelEditJournal>>(told) else {
-            return;
-        };
-        told.retain(|terrain, _| world.is_alive(*terrain));
+    fn journal(world: &World, entity: Entity) -> Option<&VoxelEditJournal> {
+        Some(&world.get::<VoxelTerrainComponent>(entity)?.edits)
+    }
+
+    /// Those that know their size: an edit is somewhere on it.
+    pub fn each(world: &World, log: &mut dyn FnMut(Entity)) {
         for (entity, terrain) in world.query::<&VoxelTerrainComponent>() {
-            let before = told.get(&entity);
-            if before == Some(&terrain.edits) {
-                continue;
+            if terrain.edits.grid() != 0 {
+                log(entity);
             }
-            let pieces = terrain.edits.pieces_since(before);
-            pieces.for_each(|piece| say(entity, piece));
-            told.insert(entity, terrain.edits.clone());
         }
     }
 
-    pub fn hear(world: &mut World, entity: Entity, piece: &[u8]) -> Result<(), String> {
-        change_edits(world, entity, |journal| journal.take_piece(piece))
+    pub fn base(world: &World, entity: Entity) -> u64 {
+        journal(world, entity).map_or(0, VoxelEditJournal::brought)
+    }
+
+    fn heads_of(journal: Option<&VoxelEditJournal>) -> Arc<Heads> {
+        let counts = journal.map(VoxelEditJournal::counts);
+        let counts = counts.into_iter().flat_map(|counts| counts.iter());
+        Arc::new(counts.map(|(author, count)| (*author, *count)).collect())
+    }
+
+    pub fn heads(world: &World, entity: Entity) -> Arc<Heads> {
+        heads_of(journal(world, entity))
+    }
+
+    pub fn since(world: &World, entity: Entity, from: &Heads, say: &mut dyn FnMut(Entries)) {
+        if let Some(journal) = journal(world, entity) {
+            say_since(journal, from, say);
+        }
+    }
+
+    fn say_since(journal: &VoxelEditJournal, from: &Heads, say: &mut dyn FnMut(Entries)) {
+        journal.entries_since(
+            |author| from.of(author),
+            |entries| {
+                say(Entries {
+                    author: entries.author,
+                    first: entries.first,
+                    count: entries.count,
+                    bytes: entries.bytes,
+                });
+            },
+        );
+    }
+
+    pub fn hear(
+        world: &mut World,
+        entity: Entity,
+        anew: bool,
+        all: &[Entries],
+    ) -> Result<(), String> {
+        change_edits(world, entity, |journal| match anew {
+            true => journal.restart(records(all)),
+            false => journal.merge(records(all)),
+        })
+    }
+
+    fn records(all: &[Entries]) -> impl Iterator<Item = helio_voxel_data::Entries<&[u8]>> {
+        all.iter().map(|entries| helio_voxel_data::Entries {
+            author: entries.author,
+            first: entries.first,
+            count: entries.count,
+            bytes: &entries.bytes[..],
+        })
+    }
+
+    pub fn digest(world: &World, entity: Entity) -> u64 {
+        journal(world, entity).map_or(0, VoxelEditJournal::digest)
+    }
+
+    /// The edits of a terrain's value, for a save
+    /// (`pulsar_class::replication::SavedLogRegistration`).
+    pub mod saved {
+        use super::*;
+
+        fn of(value: &dyn Any) -> Option<&VoxelTerrainComponent> {
+            value.downcast_ref()
+        }
+
+        pub fn heads(value: &dyn Any) -> Arc<Heads> {
+            heads_of(of(value).map(|terrain| &terrain.edits))
+        }
+
+        pub fn digest(value: &dyn Any) -> u64 {
+            of(value).map_or(0, |terrain| terrain.edits.digest())
+        }
+
+        /// With the edits the level brought, and those set aside of them.
+        pub fn rest(value: &dyn Any) -> Option<Box<dyn Any + Send + Sync>> {
+            let mut terrain = of(value)?.clone();
+            terrain.edits = terrain.edits.uncounted();
+            Some(Box::new(terrain))
+        }
+
+        pub fn check(edits: &serde_json::Value, all: &[Entries]) -> Result<u64, String> {
+            let journal = VoxelEditJournal::deserialize(edits);
+            let mut journal = journal.map_err(|error| error.to_string())?;
+            journal.merge(records(all))?;
+            Ok(journal.digest())
+        }
+
+        pub fn since(value: &dyn Any, from: &Heads, say: &mut dyn FnMut(Entries)) {
+            if let Some(terrain) = of(value) {
+                say_since(&terrain.edits, from, say);
+            }
+        }
+
+        pub fn join(value: &mut dyn Any, all: &[Entries]) -> Result<(), String> {
+            let terrain = value.downcast_mut::<VoxelTerrainComponent>();
+            let terrain = terrain.ok_or("it is no terrain")?;
+            terrain.edits.merge(records(all)).map(|_| ())
+        }
     }
 }
 
-/// The asteroid fields' edits: how many of them hold, how long the rocks have
-/// been turning, and the edits after those.
+/// The asteroid fields' edits ([`crate::asteroids::journal::RockEdits`]).
 pub mod rocks {
     use super::*;
-    use crate::asteroids::field::Field;
-    use crate::{AsteroidFieldComponent, RockEdit};
+    use crate::AsteroidFieldComponent;
+    use crate::asteroids::journal::RockEdits;
 
-    const EDIT_BYTES: usize = 21;
-    const HEAD_BYTES: usize = 4 + 8;
-    const PIECE_EDITS: usize = 2000;
-    const _: () = assert!(HEAD_BYTES + PIECE_EDITS * EDIT_BYTES <= MAX_PIECE);
-
-    fn write(edit: &RockEdit, out: &mut Vec<u8>) {
-        out.extend(edit.rock.to_le_bytes());
-        for value in edit.centre.into_iter().chain([edit.radius]) {
-            out.extend(value.to_le_bytes());
-        }
-        out.push(edit.material);
+    fn edits(world: &World, entity: Entity) -> Option<&RockEdits> {
+        Some(&world.get::<AsteroidFieldComponent>(entity)?.edits)
     }
 
-    fn read(bytes: &[u8]) -> Option<RockEdit> {
-        let bytes: &[u8; EDIT_BYTES] = bytes.try_into().ok()?;
-        let (words, material) = bytes.as_chunks::<4>();
-        let number = |n: usize| f32::from_le_bytes(words[n]);
-        let edit = RockEdit {
-            rock: u32::from_le_bytes(words[0]),
-            centre: [number(1), number(2), number(3)],
-            radius: number(4),
-            material: material[0],
-        };
-        let numbers = edit.centre.into_iter().chain([edit.radius]);
-        numbers.into_iter().all(f32::is_finite).then_some(edit)
+    pub fn each(world: &World, log: &mut dyn FnMut(Entity)) {
+        let fields = world.query::<&AsteroidFieldComponent>();
+        fields.for_each(|(entity, _)| log(entity));
     }
 
-    pub fn news(world: &World, told: &mut Told, say: &mut dyn FnMut(Entity, Vec<u8>)) {
-        let Some(told) = remembered::<HashMap<Entity, Vec<RockEdit>>>(told) else {
-            return;
-        };
-        told.retain(|field, _| world.is_alive(*field));
-        for (entity, component) in world.query::<&AsteroidFieldComponent>() {
-            // Said once the rocks are there, for how long they turn.
-            let Some(age) = Field::of(world, entity).and_then(|field| field.age()) else {
-                continue;
-            };
-            let edits = &component.edits;
-            let before = told.get(&entity);
-            if before == Some(edits) {
-                continue;
-            }
-            let before = before.map_or(&[][..], Vec::as_slice);
-            let alike = before.iter().zip(edits).take_while(|(a, b)| a == b).count();
-            let mut first = alike;
-            loop {
-                let last = edits.len().min(first + PIECE_EDITS);
-                let mut piece = (first as u32).to_le_bytes().to_vec();
-                piece.extend(age.to_le_bytes());
-                (edits[first..last].iter()).for_each(|edit| write(edit, &mut piece));
-                say(entity, piece);
-                first = last;
-                if first == edits.len() {
-                    break;
-                }
-            }
-            told.insert(entity, edits.clone());
+    /// The level's edits are entries like the others: a save from before edits
+    /// had authors has more of them than the level.
+    pub fn base(_: &World, _: Entity) -> u64 {
+        0
+    }
+
+    pub fn heads(world: &World, entity: Entity) -> Arc<Heads> {
+        edits(world, entity).map_or_else(Default::default, |edits| edits.heads().clone())
+    }
+
+    pub fn since(world: &World, entity: Entity, from: &Heads, say: &mut dyn FnMut(Entries)) {
+        if let Some(edits) = edits(world, entity) {
+            edits.since(from, say);
         }
     }
 
-    pub fn hear(world: &mut World, entity: Entity, piece: &[u8]) -> Result<(), String> {
-        let (keep, rest) = piece.split_first_chunk().ok_or("no edits of rocks")?;
-        let (age, edits) = rest.split_first_chunk().ok_or("no edits of rocks")?;
-        let (keep, age) = (u32::from_le_bytes(*keep) as usize, f64::from_le_bytes(*age));
-        let edits: Option<Vec<_>> = edits.chunks(EDIT_BYTES).map(read).collect();
-        let edits = edits.ok_or("an edit of a rock that cannot be read")?;
-        let mut component = world
+    pub fn hear(
+        world: &mut World,
+        entity: Entity,
+        anew: bool,
+        all: &[Entries],
+    ) -> Result<(), String> {
+        let mut field = world
             .get_mut::<AsteroidFieldComponent>(entity)
             .ok_or("the entity has no asteroid field")?;
-        if keep > component.edits.len() || !age.is_finite() {
-            return Err("the edits before it are not here".into());
+        match anew {
+            true => field.edits.restart(all),
+            false => field.edits.merge(all),
         }
-        component.edits.truncate(keep);
-        component.edits.extend(edits);
-        drop(component);
-        Field::on(world, entity).turn_since(age);
-        Ok(())
+    }
+
+    pub fn digest(world: &World, entity: Entity) -> u64 {
+        edits(world, entity).map_or(0, RockEdits::digest)
+    }
+
+    /// The edits of a field's value, for a save
+    /// (`pulsar_class::replication::SavedLogRegistration`).
+    pub mod saved {
+        use super::*;
+
+        fn of(value: &dyn Any) -> Option<&AsteroidFieldComponent> {
+            value.downcast_ref()
+        }
+
+        pub fn heads(value: &dyn Any) -> Arc<Heads> {
+            of(value).map_or_else(Default::default, |field| field.edits.heads().clone())
+        }
+
+        pub fn digest(value: &dyn Any) -> u64 {
+            of(value).map_or(0, |field| field.edits.digest())
+        }
+
+        /// Every edit is counted, so none stays.
+        pub fn rest(value: &dyn Any) -> Option<Box<dyn Any + Send + Sync>> {
+            let mut field = of(value)?.clone();
+            field.edits = RockEdits::default();
+            Some(Box::new(field))
+        }
+
+        pub fn check(edits: &serde_json::Value, all: &[Entries]) -> Result<u64, String> {
+            let edits = RockEdits::deserialize(edits);
+            let mut edits = edits.map_err(|error| error.to_string())?;
+            edits.merge(all)?;
+            Ok(edits.digest())
+        }
+
+        pub fn since(value: &dyn Any, from: &Heads, say: &mut dyn FnMut(Entries)) {
+            if let Some(field) = of(value) {
+                field.edits.since(from, say);
+            }
+        }
+
+        pub fn join(value: &mut dyn Any, all: &[Entries]) -> Result<(), String> {
+            let field = value.downcast_mut::<AsteroidFieldComponent>();
+            field.ok_or("it is no asteroid field")?.edits.merge(all)
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -39,7 +39,7 @@ unsafe impl Send for VoxelWorldRef {}
 unsafe impl Sync for VoxelWorldRef {}
 
 impl VoxelWorldRef {
-    fn world(&self) -> &ChunkWorld {
+    pub(super) fn world(&self) -> &ChunkWorld {
         // SAFETY: see the impls above.
         unsafe { self.0.as_ref() }
     }
@@ -331,7 +331,7 @@ impl ChunkPass {
         let s = &self.stats;
         let gpu = self.timings.last();
         format!(
-            "chunks settled={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} fading={} waiting={} footprints={} chunks={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} scale={:.2} chunk_budget={} root_chunks={} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?}",
+            "chunks settled={} detail_pages={} detail_capacity={} chunk_slots={} leaf_pages={} leaf_page_capacity={} grow_ms={:.2} out_of_details={} drawn_nodes={} drawn_chunks={} resident_chunks={} evicted={} fading={} waiting={} footprints={} chunks={} budget={} coarse={:.3} worst_px={:.2} worst={} plan_age={} plan_ms={:.1} scale={:.2} chunk_budget={} root_chunks={} out_of_slots={} out_of_leaves={} cpu_ms={:?} draw_ms={:?} shade_ms={:?} denoise_ms={:?} generate_ms={:?} {}",
             self.settled(),
             s.detail_pages.0,
             s.detail_pages.1,
@@ -367,6 +367,7 @@ impl ChunkPass {
             gpu.map(|t| t.shade),
             gpu.map(|t| t.denoise),
             gpu.map(|t| t.generate),
+            self.world.as_ref().map(ChunkWorld::memory).unwrap_or_default(),
         )
     }
 }
@@ -415,7 +416,12 @@ impl RenderPass for ChunkPass {
     }
     fn diagnostics(&self) -> Option<String> {
         self.shown.as_ref()?;
-        Some(self.stats_line())
+        let mut line = self.stats_line();
+        if let Some(world) = self.world.as_ref().filter(|_| !self.settled()) {
+            let rays = self.rays.wanted().is_empty() || self.rays.complete(self.rays.wanted());
+            line += &format!(" settling: {}; rays {rays}", world.settle_report());
+        }
+        Some(line)
     }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let started = std::time::Instant::now();
@@ -771,6 +777,9 @@ impl ChunkPass {
             let Some(answers) = &v.requests.answers else {
                 continue;
             };
+            if !answers.is_drawn() && world.has_ground(h.volume) {
+                answers.set_drawn();
+            }
             let fresh: Vec<_> = v
                 .requests
                 .picks
@@ -1160,7 +1169,7 @@ fn primary_volume<'a>(
 /// centimetres on hills 500 m off. The depth published there lay off the
 /// terrain, and a pixel's sun ray no longer found the step it stood on
 /// (stripes: each step in its neighbour's shade).
-fn trace_camera(
+pub(super) fn trace_camera(
     camera: &helio_core::GpuCameraUniforms,
     world_origin: DVec3,
 ) -> (DVec3, Mat4, Mat4) {

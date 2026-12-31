@@ -87,9 +87,14 @@ impl Wearer {
     /// how strong their detail is.
     fn says(&self, world: &World, entity: Entity) -> Option<Said> {
         match self {
-            Self::Terrain(_) => {
+            Self::Terrain(runtime) => {
                 let terrain = world.get::<VoxelTerrainComponent>(entity)?;
-                let shapes = terrain.block_shapes.clone();
+                // Those its edits name, too, once a world has numbers for them.
+                let shown = runtime.shown();
+                let shapes = shown.map_or_else(
+                    || terrain.block_shapes.clone(),
+                    |shown| shown.blocks.entries().to_vec(),
+                );
                 Some((terrain.materials.clone(), shapes, terrain.ground_detail()))
             }
             Self::Field(_) => {

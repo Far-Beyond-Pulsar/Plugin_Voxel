@@ -4,6 +4,8 @@
 //! - Components ([`component`]): `VoxelTerrainComponent` and
 //!   `VoxelTerrainLayersComponent`, their scripting methods (blocks,
 //!   brushes, ground queries, sculpting) and block events.
+//! - Ground stamps ([`stamps`]): `VoxelStampComponent`, level ground that
+//!   follows its object.
 //! - Their runtime ([`runtime`]): one world per terrain, built off the game
 //!   thread; the scene subsystem that keeps journals on their ground, skies
 //!   on their air ([`sync`]) and publishes the worlds to the renderer
@@ -55,6 +57,7 @@ pub mod runtime;
 pub mod sculpt;
 pub mod shapes;
 pub mod solids;
+pub mod stamps;
 pub mod sync;
 pub mod world;
 
@@ -68,16 +71,37 @@ pub use helio_mats::instance::register_columns;
 pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
 pub use shapes::{VoxelBlockForm, VoxelBlockShape};
+pub use stamps::{VoxelStampComponent, VoxelStampPoint, VoxelStampShape};
 
 use helio_voxel_world::terrain::material;
 
-/// Who makes edits here, by which a journal tells them from others' made at
-/// once ([`data::EditKey`]): drawn once a process, which nobody shares.
-pub fn author() -> u32 {
+/// A number at random.
+fn draw() -> u32 {
     use std::hash::{BuildHasher, RandomState};
-    static AUTHOR: std::sync::LazyLock<u32> =
-        std::sync::LazyLock::new(|| RandomState::new().hash_one(0) as u32);
-    *AUTHOR
+    RandomState::new().hash_one(0) as u32
+}
+
+/// Everyone this program has written edits as ([`write_edits`]).
+static AUTHORS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Add `edits`, made here, after all others of `journal`
+/// ([`data::VoxelEditJournal::write`]).
+pub fn write_edits(
+    journal: &mut data::VoxelEditJournal,
+    edits: impl IntoIterator<Item = data::VoxelBrushEdit>,
+) {
+    journal.write(edits, draw);
+    let mut authors = AUTHORS.lock().unwrap_or_else(|p| p.into_inner());
+    authors.extend(journal.writer());
+}
+
+/// Whether this program made the edit named `key`, on whichever copy of its
+/// journal. On the copy it was made on, [`data::VoxelEditJournal::is_own`]
+/// says so too.
+pub fn is_made_here(key: data::EditKey) -> bool {
+    let authors = AUTHORS.lock().unwrap_or_else(|p| p.into_inner());
+    authors.contains(&key.author())
 }
 
 /// The voxel feature: the chunk terrain at the G-buffer, its sun, its ray

@@ -8,7 +8,7 @@ use pulsar_scenedb::replication::SharedChangeTracker;
 
 use super::*;
 use crate::runtime::{VoxelTerrainRuntime, VoxelWorlds};
-use helio_voxel_world::terrain::material::STONE;
+use helio_voxel_world::terrain::material::{self, STONE};
 
 struct Scene {
     world: World,
@@ -301,6 +301,88 @@ fn a_piece_breaks_where_it_is_dug_and_comes_back_with_the_level() {
     assert!(again.falling().is_empty());
 }
 
+/// A block of eight materials, one in each eighth of it.
+const EIGHTHS: [u32; 8] = [
+    material::GRASS,
+    material::DIRT,
+    material::SAND,
+    material::SNOW,
+    material::GRAVEL,
+    material::SANDSTONE,
+    material::CLAY,
+    material::BRICK,
+];
+
+/// Which eighth of the block at [0, 4, 0] a point is in.
+fn eighth(at: DVec3) -> usize {
+    usize::from(at.x > 0.0) | usize::from(at.y > 4.0) << 1 | usize::from(at.z > 0.0) << 2
+}
+
+/// Every voxel of the only piece is of the material that was where it is now,
+/// `dropped` metres above.
+fn assert_materials(scene: &Scene, dropped: f64) {
+    let fallen = scene.fallen();
+    let state = fallen.state();
+    let pieces: Vec<_> = state.there().collect();
+    let [n] = pieces[..] else {
+        panic!("{pieces:?}");
+    };
+    let (place, shape, scale) = state.bodies.placed(n).unwrap();
+    let voxel = shape.body.voxel();
+    let [low, high] = shape
+        .body
+        .bounds()
+        .unwrap()
+        .map(|corner| (corner / voxel).round().as_ivec3());
+    let mut found = [0; 8];
+    for z in low.z..high.z {
+        for y in low.y..high.y {
+            for x in low.x..high.x {
+                let cell = IVec3::new(x, y, z);
+                let Some(of) = shape.body.material(cell) else {
+                    continue;
+                };
+                let middle = (cell.as_dvec3() + DVec3::splat(0.5)) * voxel * scale;
+                let was = place.to_world(middle) + DVec3::Y * dropped;
+                let expected = EIGHTHS[eighth(was)];
+                assert_eq!(u32::from(of), expected, "{cell} was at {was}");
+                found[eighth(was)] += 1;
+            }
+        }
+    }
+    assert_eq!(found, [BLOCK / 8; 8]);
+}
+
+/// The voxels of a piece keep their materials, each where it was: as it
+/// falls, where it comes to rest and when the level is read again.
+#[test]
+fn a_fallen_piece_keeps_the_material_of_each_voxel() {
+    let mut terrain = block();
+    let eighths = (0..8usize).map(|n| {
+        let side = |bit: usize| if n & bit == 0 { -0.5 } else { 0.5 };
+        let mut part = cube([side(1), 4.0 + side(2), side(4)], 0.5, VoxelBrushOp::Add);
+        part.material = EIGHTHS[n];
+        part
+    });
+    terrain.edits.extend(0, eighths);
+    let mut scene = Scene::new(terrain);
+    scene.play();
+    scene.dig(STEM, 0.5);
+    assert_eq!(scene.voxels(), [BLOCK]);
+    assert_materials(&scene, 0.0);
+
+    let [id] = scene.falling()[..] else {
+        panic!("{:?}", scene.falling());
+    };
+    scene.lands(id, 1.0);
+    scene.play();
+    assert_materials(&scene, 1.0);
+
+    let text = serde_json::to_string(scene.terrain()).unwrap();
+    let again = Scene::new(serde_json::from_str(&text).unwrap());
+    assert_materials(&again, 1.0);
+}
+
 #[test]
 fn what_is_small_drops_and_is_gone_and_only_so_many_pieces_stay() {
     let mut terrain = block();
@@ -362,4 +444,116 @@ fn a_piece_of_smooth_ground_is_smooth() {
     assert!(!body.cells.skin.is_empty() && !body.cells.cells.is_empty());
     let middle = body.at.to_world(body.weight.centre.as_dvec3());
     assert!(middle.distance(DVec3::Y * 4.0) < 0.1, "{middle}");
+}
+
+/// The edits of another server that had the same and then made `edits`.
+fn others(scene: &Scene, edits: Vec<VoxelBrushEdit>) -> VoxelEditJournal {
+    let text = serde_json::to_string(&scene.terrain().edits).unwrap();
+    let mut journal: VoxelEditJournal = serde_json::from_str(&text).unwrap();
+    crate::write_edits(&mut journal, edits);
+    journal
+}
+
+fn hear(scene: &mut Scene, from: &VoxelEditJournal) {
+    let mut all = Vec::new();
+    let has = scene.terrain().edits.counts().clone();
+    let has = |author| has.get(&author).copied().unwrap_or(0);
+    from.entries_since(has, |entries| all.push(entries));
+    let all = all.iter().map(|entries| helio_voxel_data::Entries {
+        author: entries.author,
+        first: entries.first,
+        count: entries.count,
+        bytes: &entries.bytes[..],
+    });
+    let terrain = scene.terrain;
+    crate::world::change_edits(&mut scene.world, terrain, |journal| journal.merge(all)).unwrap();
+}
+
+/// How many of a terrain's edits take something out of the ground.
+fn fells(scene: &Scene) -> usize {
+    let edits = scene.terrain().edits.iter_from(0);
+    edits.filter(|edit| edit.op == VoxelBrushOp::Fell).count()
+}
+
+/// An edit that lands before the one that took a piece out changes its number
+/// and not the piece, and one that a `Fell` was made with drops it here too.
+#[test]
+fn a_piece_falls_whatever_comes_before_the_edit_that_took_it_out() {
+    let mut there = Scene::new(block());
+    let mut here = Scene::new(block());
+    there.play();
+    here.play();
+    // Both go on at once: one far off, for longer, the other at the stem.
+    let far = |n: i32| cube([60.0 + f64::from(n), 0.0, 0.0], 0.5, VoxelBrushOp::Remove);
+    let far = others(&here, (0..3).map(far).collect());
+    there.dig(STEM, 0.5);
+    assert_eq!((there.voxels(), fells(&there)), (vec![BLOCK], 1));
+    let journal = there.terrain().edits.clone();
+
+    hear(&mut there, &far);
+    there.play();
+    assert_eq!((there.voxels(), fells(&there)), (vec![BLOCK], 1));
+    assert_eq!(there.terrain().fallen.len(), 1);
+
+    // Who has the far ones first hears of the dig and the fall between them.
+    hear(&mut here, &far);
+    here.play();
+    hear(&mut here, &journal);
+    here.play();
+    assert_eq!(here.terrain().edits, there.terrain().edits);
+    assert_eq!((here.voxels(), fells(&here)), (vec![BLOCK], 1));
+    assert!(!here.solid([0.0, 4.0, 0.0]));
+
+    // It comes back with the level, by its name and by an old level's number.
+    let kept = there.terrain().clone();
+    let mut edits = kept.edits.iter_from(0);
+    let at = edits
+        .position(|edit| edit.op == VoxelBrushOp::Fell)
+        .unwrap();
+    let mut old = serde_json::to_value(&kept).unwrap();
+    old["fallen"][0]["edit"] = serde_json::json!(at);
+    for level in [serde_json::to_value(&kept).unwrap(), old] {
+        let mut again = Scene::new(serde_json::from_value(level).unwrap());
+        assert_eq!(again.voxels(), [BLOCK]);
+        again.play();
+        assert_eq!(again.terrain().fallen[0].edit, kept.fallen[0].edit);
+    }
+}
+
+/// Two digs that cut a block loose only together: the server whose dig comes
+/// later looks again, and only it.
+#[test]
+fn one_of_two_servers_finds_what_both_cut_loose() {
+    // The block is on two stems.
+    let mut terrain = VoxelTerrainComponent::plane(256.0);
+    terrain.voxel_size = 0.25;
+    let stems = [-1.5, 1.5].map(|x| [x, 0.0]);
+    let beam = (-4..=4).map(|n| cube([f64::from(n) * 0.5, 3.5, 0.0], 0.5, VoxelBrushOp::Add));
+    let stood = stems.into_iter().flat_map(|at| stem(at, 0.5, 3.0));
+    terrain.edits.extend(0, stood.chain(beam));
+    let digs = [-1.5, 1.5].map(|x| cube([x, 2.5, 0.0], 0.5, VoxelBrushOp::Remove));
+
+    let mut scenes = [Scene::new(terrain.clone()), Scene::new(terrain)];
+    for (scene, dig) in scenes.iter_mut().zip(digs) {
+        scene.play();
+        append_edits(&mut scene.world, scene.terrain, vec![dig]).unwrap();
+        scene.play();
+        assert_eq!(fells(scene), 0, "it is on the other stem");
+    }
+    let [a, b] = &mut scenes;
+    let of = [&*a, &*b].map(|scene| scene.terrain().edits.clone());
+    hear(a, &of[1]);
+    hear(b, &of[0]);
+    a.play();
+    b.play();
+    let found = [fells(a), fells(b)];
+    let later = usize::from(of[1].last_key() > of[0].last_key());
+    assert_eq!((found[later], found[1 - later]), (1, 0));
+    let of = [&*a, &*b].map(|scene| scene.terrain().edits.clone());
+    hear(a, &of[1]);
+    hear(b, &of[0]);
+    a.play();
+    b.play();
+    assert_eq!(a.terrain().edits, b.terrain().edits);
+    assert_eq!((a.voxels().len(), a.voxels()), (1, b.voxels()));
 }
