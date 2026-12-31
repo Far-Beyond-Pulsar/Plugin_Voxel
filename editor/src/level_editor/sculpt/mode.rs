@@ -9,8 +9,8 @@ use voxel_component::data::VoxelBrushOp;
 use super::super::state::{VoxelSculptDomain, VoxelSculptMode as Mode, VoxelStroke};
 use ui_level_editor::tool_modes::{OverlayDepth, OverlayLine};
 use ui_level_editor::{
-    LevelEditorState, ModeLayout, PointerKind, StatusReadout, ToolMode, ToolModeContext,
-    ToolModeId, ToolOverlay, ToolPointerEvent, ToolPointerResult,
+    EditorCommand, LevelEditorState, ModeLayout, PointerKind, StatusReadout, ToolMode,
+    ToolModeContext, ToolModeId, ToolOverlay, ToolPointerEvent, ToolPointerResult,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -55,7 +55,18 @@ impl ToolMode for VoxelSculptMode {
     fn on_mode_entered(&mut self, _ctx: &mut ToolModeContext) {}
     fn on_mode_exited(&mut self, _ctx: &mut ToolModeContext) {}
 
+    fn on_command(&mut self, command: EditorCommand, ctx: &mut ToolModeContext) -> bool {
+        // Escape during a stroke takes it back.
+        command == EditorCommand::Cancel && VoxelStroke::cancel(ctx.state)
+    }
+
     fn status(&self, ctx: &ToolModeContext) -> Option<StatusReadout> {
+        if let Some(waiting) = not_built(ctx.state) {
+            return Some(StatusReadout {
+                text: waiting,
+                tooltip: Some("Sculpting starts once the voxel world is built".into()),
+            });
+        }
         let sculpt = &super::super::state::brush(ctx.state);
         let mode = match sculpt.mode {
             Mode::Dig => "Dig",
@@ -177,6 +188,24 @@ fn hover_ray() -> engine_backend::subsystems::render::ToolRay {
             }
         },
     ))
+}
+
+/// Why the terrain cannot be sculpted yet, if one has no built world.
+fn not_built(state: &ui_level_editor::LevelEditorState) -> Option<String> {
+    let world = state.scene.world();
+    world
+        .query::<&voxel_component::VoxelTerrainComponent>()
+        .filter(|(_, terrain)| terrain.enabled && terrain.editable)
+        .find_map(|(entity, _)| {
+            let runtime = voxel_component::runtime::VoxelTerrainRuntime::of(&world, entity)?;
+            if runtime.world().is_some() {
+                return None;
+            }
+            Some(match runtime.error() {
+                Some(error) => format!("Voxel sculpt · the world could not be built: {error}"),
+                None => "Voxel sculpt · the world is still building".to_string(),
+            })
+        })
 }
 
 /// A stroke sample of `request` along the pointer ray, on every enabled,
