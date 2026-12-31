@@ -48,11 +48,12 @@ fn a_terrains_edits_are_saved_apart_from_it() {
     let rest = rest.downcast_ref::<VoxelTerrainComponent>().unwrap();
     assert_eq!((rest.seed, rest.edits.len()), (77, 4));
     let saved = rest.to_json().unwrap();
+    let digest = terrain::saved::digest(&terrain);
+    assert_eq!(terrain::saved::check(&saved["edits"], &all), Ok(digest));
     let mut loaded: VoxelTerrainComponent = serde_json::from_value(saved).unwrap();
     terrain::saved::join(&mut loaded, &all).unwrap();
     assert_eq!(loaded.to_json().unwrap(), terrain.to_json().unwrap());
     assert_eq!(terrain::saved::heads(&loaded), heads);
-    let digest = terrain::saved::digest(&terrain);
     assert_eq!(terrain::saved::digest(&loaded), digest);
     assert!(terrain::saved::join(&mut loaded.clone(), &all[..1]).is_ok());
     assert!(terrain::saved::join(&mut rest.clone(), &all[1..]).is_err());
@@ -75,8 +76,13 @@ fn a_fields_edits_are_saved_apart_from_it() {
     let all = pieces(|say| rocks::saved::since(&field, &Heads::default(), say));
     assert_eq!(count(&all), 4);
     let mut rest = rocks::saved::rest(&field).unwrap();
-    assert!(rocks::saved::heads(rest.as_ref()).is_empty());
-    rocks::saved::join(rest.as_mut(), &all).unwrap();
+    assert!(rocks::saved::heads(&*rest).is_empty());
+    let digest = rocks::saved::digest(&field);
+    assert_eq!(
+        rocks::saved::check(&serde_json::json!([]), &all),
+        Ok(digest)
+    );
+    rocks::saved::join(&mut *rest, &all).unwrap();
     let joined = rest.downcast_ref::<AsteroidFieldComponent>().unwrap();
     assert_eq!(joined.to_json().unwrap(), field.to_json().unwrap());
     assert_eq!(rocks::saved::digest(joined), rocks::saved::digest(&field));

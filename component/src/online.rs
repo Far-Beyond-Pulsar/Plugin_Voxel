@@ -18,6 +18,7 @@ use std::sync::Arc;
 use helio_voxel_data::{MAX_ENTRIES_BYTES, VoxelEditJournal};
 use pulsar_class::replication::{Entries, Heads, MAX_PIECE, has_authority};
 use pulsar_scenedb::{Entity, World};
+use serde::Deserialize as _;
 
 use crate::VoxelTerrainComponent;
 use crate::world::change_edits;
@@ -134,6 +135,13 @@ pub mod terrain {
             Some(Box::new(terrain))
         }
 
+        pub fn check(edits: &serde_json::Value, all: &[Entries]) -> Result<u64, String> {
+            let journal = VoxelEditJournal::deserialize(edits);
+            let mut journal = journal.map_err(|error| error.to_string())?;
+            journal.merge(records(all))?;
+            Ok(journal.digest())
+        }
+
         pub fn since(value: &dyn Any, from: &Heads, say: &mut dyn FnMut(Entries)) {
             if let Some(terrain) = of(value) {
                 say_since(&terrain.edits, from, say);
@@ -220,6 +228,13 @@ pub mod rocks {
             let mut field = of(value)?.clone();
             field.edits = RockEdits::default();
             Some(Box::new(field))
+        }
+
+        pub fn check(edits: &serde_json::Value, all: &[Entries]) -> Result<u64, String> {
+            let edits = RockEdits::deserialize(edits);
+            let mut edits = edits.map_err(|error| error.to_string())?;
+            edits.merge(all)?;
+            Ok(edits.digest())
         }
 
         pub fn since(value: &dyn Any, from: &Heads, say: &mut dyn FnMut(Entries)) {

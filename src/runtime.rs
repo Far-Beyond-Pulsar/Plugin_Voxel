@@ -134,19 +134,23 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(SavedLogRegistration {
         origin: p.origin(),
         class: "VoxelTerrainComponent",
+        field: "edits",
         heads: online::terrain::saved::heads,
         digest: online::terrain::saved::digest,
         rest: online::terrain::saved::rest,
         since: online::terrain::saved::since,
+        check: online::terrain::saved::check,
         join: online::terrain::saved::join,
     });
     p.add(SavedLogRegistration {
         origin: p.origin(),
         class: "AsteroidFieldComponent",
+        field: "edits",
         heads: online::rocks::saved::heads,
         digest: online::rocks::saved::digest,
         rest: online::rocks::saved::rest,
         since: online::rocks::saved::since,
+        check: online::rocks::saved::check,
         join: online::rocks::saved::join,
     });
     // How long the rocks have been turning, for the other servers and, by the
