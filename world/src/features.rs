@@ -55,6 +55,7 @@
 //! horizon. Near spawns' cells stand over the far forms
 //! ([`CompiledFeatures::far_cover`]).
 
+use crate::exact;
 use crate::grid::Grid;
 use crate::noise::{hash3, noise, scale, ONE};
 use crate::stamp::{cell_of, coarse_of, CompiledPart, Stamp, MAX_STAMP_REACH, UNIT};
@@ -580,8 +581,7 @@ impl CompiledFeatures {
             };
             // The field's scale as the layer stack's noise takes it.
             let field_shift = if s.field_scale_m > 0.0 {
-                (s.field_scale_m / crate::grid::DOMAIN_UNIT)
-                    .log2()
+                exact::log2(s.field_scale_m / crate::grid::DOMAIN_UNIT)
                     .round()
                     .clamp(1.0, 30.0) as u32
             } else {
@@ -601,8 +601,7 @@ impl CompiledFeatures {
                 wet(s.moisture[0]) | wet(s.moisture[1]) << 16,
             ];
             let wander_shift = if s.height_wander_m[0] > 0.0 && s.height_wander_m[1] > 0.0 {
-                (s.height_wander_m[1] / crate::grid::DOMAIN_UNIT)
-                    .log2()
+                exact::log2(s.height_wander_m[1] / crate::grid::DOMAIN_UNIT)
                     .round()
                     .clamp(1.0, 30.0) as u32
             } else {
@@ -637,7 +636,7 @@ impl CompiledFeatures {
                 far_material: s.far_material,
                 far_height,
                 field_level: if s.field_scale_m > 0.0 {
-                    (s.field_scale_m / voxel).log2().ceil().clamp(0.0, 31.0) as u32
+                    exact::log2(s.field_scale_m / voxel).ceil().clamp(0.0, 31.0) as u32
                 } else {
                     0
                 },

@@ -58,6 +58,12 @@ pub struct NodeChunk {
 }
 
 const NONE: u32 = u32::MAX;
+/// Entries a lookup looks at before it gives up (`find_entry` of
+/// chunk_draw.wgsl). The table grows where an entry would be further from its
+/// place, so every one is found. A half full table of a million entries has
+/// runs of 40 to 60; most lookups end within two.
+pub(super) const PROBES: u32 = 256;
+
 const EMPTY: [i32; 4] = [-1, 0, 0, 0];
 
 /// `KIND_*`: a table entry's kind (`chunk_draw.wgsl`).
@@ -224,6 +230,9 @@ pub struct DrawnSet {
     table: Vec<[i32; 4]>,
     mask: u32,
     max_entries: usize,
+    /// The most entries a lookup looks at to find one, since the table was
+    /// last filled.
+    longest: u32,
     rebuilt: bool,
     /// Entries changed since the last upload.
     dirty: Vec<u32>,
@@ -253,6 +262,7 @@ impl DrawnSet {
             table: vec![EMPTY; 2 * entries],
             mask: entries as u32 - 1,
             max_entries: (1 << 20).max(entries),
+            longest: 0,
             rebuilt: false,
             dirty: Vec::new(),
             version: 0,
@@ -309,6 +319,7 @@ impl DrawnSet {
     fn rehash_table(&mut self, entries: usize) {
         let old = std::mem::replace(&mut self.table, vec![EMPTY; 2 * entries]);
         self.mask = entries as u32 - 1;
+        self.longest = 0;
         for pair in old.chunks_exact(2) {
             if pair[0][0] != -1 {
                 self.insert_slot(pair[0], pair[1]);
@@ -814,6 +825,7 @@ impl DrawnSet {
     fn put(&mut self, key: [i32; 4], value: [i32; 4]) {
         while self.needs_table_growth() && self.grow_table(self.max_entries) {}
         let i = self.insert_slot(key, value);
+        while self.longest > PROBES && self.grow_table(self.max_entries) {}
         if !self.rebuilt {
             self.dirty.push(i);
         }
@@ -822,9 +834,10 @@ impl DrawnSet {
     fn insert_slot(&mut self, key: [i32; 4], value: [i32; 4]) -> u32 {
         let cap = self.mask as usize + 1;
         let mut i = key_hash(key) & self.mask;
-        for _ in 0..cap {
+        for probe in 1..=cap as u32 {
             let cur = self.table[2 * i as usize];
             if cur[0] == -1 || cur == key {
+                self.longest = self.longest.max(probe);
                 self.table[2 * i as usize] = key;
                 self.table[2 * i as usize + 1] = value;
                 return i;
@@ -1374,6 +1387,68 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// Every entry of `set` is where a lookup of the GPU finds it.
+    fn assert_found(set: &DrawnSet) {
+        let mut entries = 0;
+        for (at, pair) in set.table.chunks_exact(2).enumerate() {
+            if pair[0] == EMPTY {
+                continue;
+            }
+            entries += 1;
+            let home = key_hash(pair[0]) & set.mask;
+            let from_home = (at as u32).wrapping_sub(home) & set.mask;
+            assert!(from_home < PROBES, "{:?} is {from_home} away", pair[0]);
+            assert!(from_home < set.longest);
+            let between = (0..from_home).map(|n| (home + n) & set.mask);
+            for i in between {
+                assert_ne!(set.table[2 * i as usize], EMPTY, "a hole before {at}");
+            }
+        }
+        assert_eq!(entries, set.entries);
+    }
+
+    #[test]
+    fn entries_that_share_a_place_are_still_within_the_gpus_reach() {
+        // Far from half full, but all of one place: the table grows until
+        // the lookup's reach holds them.
+        let mut set = DrawnSet::new(64, 4096);
+        set.set_volume(0, grid_up_to(0));
+        let crowded: Vec<(NodeKey, Kind)> = (0..)
+            .map(|n| node(0, n % 4096, n / 4096, 0))
+            .filter(|k| key_hash(k.table_key()) & 4095 == 77)
+            .take(PROBES as usize + 40)
+            .map(|k| (k, Kind::Solid))
+            .collect();
+        set.update(&crowded, &[], &Default::default(), 1, |_| None);
+        assert!(set.table.len() / 2 > 4096);
+        assert!(set.take_table_rebuilt());
+        assert_found(&set);
+        // Some go: what is left closes up behind them.
+        let gone: Vec<NodeKey> = crowded.iter().step_by(3).map(|k| k.0).collect();
+        set.update(&[], &gone, &Default::default(), 10_000, |_| None);
+        assert_found(&set);
+    }
+
+    #[test]
+    fn a_table_as_full_as_it_gets_is_within_the_gpus_reach() {
+        // Three levels of wide ground, as a view's cut is.
+        let mut set = DrawnSet::new(64, 1 << 10);
+        set.set_volume(0, grid_up_to(3));
+        for level in 0..3 {
+            let ground: Vec<(NodeKey, Kind)> = (0..150 * 150)
+                .map(|n| {
+                    (
+                        node(level, 300 * level as i32 + n % 150, n / 150, 0),
+                        Kind::Solid,
+                    )
+                })
+                .collect();
+            set.update(&ground, &[], &Default::default(), 1, |_| None);
+            assert_found(&set);
+        }
+        assert!(set.entries > 60_000 && set.longest > 8, "{}", set.longest);
     }
 
     #[test]
