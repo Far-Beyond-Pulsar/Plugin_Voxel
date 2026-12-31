@@ -214,6 +214,14 @@ cells may not show:
   coarse baked bricks are built by majority (a 4 m shaft vanishes in 6.4 m
   cells). Brushes classify at any size; `BrickIndex` marks every brick's
   node and all its ancestors.
+- **What is thinner than a cell** can vanish at a level though its brush
+  is active there. A coarse cell is what lies at its middle, so a wall, a
+  floor or a shaft shows only where it crosses middles: one at least a cell
+  wide always does, a thinner one by where it stands. A cell covers about
+  a pixel (`lod_pixels`), so what is lost is under a pixel wide; a long
+  thin wall seen from afar can still go as a whole, and a view with larger
+  `lod_pixels`, or over the chunk budget, loses it sooner. Physics and
+  casts read base cells and are not affected.
 - **Brush bands.** A box's band is its heights; a ball's, the heights of
   its sphere's lower and upper caps over the footprint
   (`EditView::surface_bands`), so a large blast asks for the layers its
@@ -234,7 +242,9 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   coarsens under `COARSEN` (0.8) of that. Out of view (past the view cone
   widened by `VIEW_GUARD`) cells may be `OUT_OF_VIEW` (2) times as large.
   On a sphere, a footprint below the horizon over the lowest ground is not
-  refined; a plane stops at `max_distance`. What hides behind a hill is as
+  refined; a plane stops at `max_distance`. One already refined stays so
+  until `HORIZON_KEPT` (0.95) of its distance is past them too, so an eye that bobs
+  switches nothing at the horizon. What hides behind a hill is as
   fine as what shows: rays used to report what they met, and cells no ray
   had met stayed coarse, so every ridge passed uncovered coarse ground.
 - **One budget.** `Scale` multiplies the pixels a cell may cover, over the
@@ -336,7 +346,14 @@ again: after a fast flight big blocks go sooner for some longer frames. Against 
 cost of a footprint's columns and of a chunk (`GenCost`), at most
 `footprints_per_frame` footprints. Nodes edits changed go first (coarsest,
 then drawn ones nearest first), then the plan's requests, a footprint's
-nodes together. A frame evaluates a share of
+nodes together. However much is edited, the plan's requests get
+`PLANNED_NOW` (8) footprints a frame, and detail slots kept for them
+(`PLANNED_DETAILS`): digging that never stops filled every frame, and the
+ground stayed as coarse as it was wherever the eye went.
+One volume generates a frame. One with edits to show goes before the
+others, but after `URGENT_GEN_QUOTA` (3) such frames in a row a volume
+that only waits for its ground has a turn; of several, the one the eye is
+at gets two turns of three (`pick_generating_volume`). A frame evaluates a share of
 the candidate blocks trees stand by; past it, footprints that need no new
 block go on.
 
@@ -413,6 +430,11 @@ stand-ins:
   is takes terrain made at a spot (seconds on a busy processor): it is found
   off the frame, and the volume is drawn once it is, as with its pipelines.
 - Changed baked columns regenerate the nodes over them within the budget.
+- A brush whose layers would pass `grid::MAX_LAYER` (2^29, less a margin)
+  is refused (`Brush::resolve`), and a sphere whose volume points would not
+  fit their 31 bits: over a plane about 26 500 km up or down, over a planet
+  two radii above its ground. Quarter layers and volume points past that
+  wrap around to the other end.
 - Sync is incremental: the large layer's faces live in shared runs
   (`Faces`) and their index in runs merged like a binary counter
   (`LargeIndex`), so a seal indexes its own large brushes; an edit

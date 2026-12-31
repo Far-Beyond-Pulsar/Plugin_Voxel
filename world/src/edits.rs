@@ -9,7 +9,7 @@
 //! same integer tests. Later brushes override earlier ones. At LOD level `L`
 //! a brush whose radius is below half a level cell is omitted (it is smaller
 //! than the point sample).
-use crate::grid::{face_axes, Grid, VolumeMap, VOLUME_MAP_ERROR};
+use crate::grid::{face_axes, Grid, VolumeMap, MAX_LAYER, MAX_VOLUME_POINT, VOLUME_MAP_ERROR};
 use crate::smooth;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec3, IVec3};
@@ -403,9 +403,6 @@ impl Brush {
                 continue;
             }
             let half = c.map(|v| (v * 2.0).round());
-            if half.iter().any(|v| v.abs() > 2.0e9) {
-                return Err("brush centre is outside the planet grid".into());
-            }
             let r = radius_half as i32;
             // A box's vertical half extent, in half cells (a cube's radius).
             let h = if self.height > 0.0 {
@@ -414,6 +411,12 @@ impl Brush {
             } else {
                 r
             };
+            let reach_h = if tilt.is_some() {
+                f64::from(h.max(r)) * 3f64.sqrt()
+            } else {
+                f64::from(h)
+            };
+            in_layers(grid, half[2] / 2.0, reach_h / 2.0)?;
             let mut brush = FaceBrush {
                 flags: flags | u32::from(face),
                 radius_half,
@@ -466,6 +469,21 @@ impl Brush {
             return Err("brush radius exceeds the volume space".into());
         }
         let radius_layers = self.radius / s;
+        // Where its volume points would not fit (`volume_point`): over a
+        // plane, or over two radii above a planet's ground.
+        let height = grid.height(center);
+        in_layers(grid, height / s, radius_layers)?;
+        let (far, most) = if grid.is_plane() {
+            (height.abs() + self.radius, MAX_VOLUME_POINT / units)
+        } else {
+            let most = MAX_VOLUME_POINT / units - grid.radius();
+            (height + self.radius, most.min(1.99 * grid.radius()))
+        };
+        if far > most {
+            return Err(format!(
+                "a sphere {far:.0} m from the ground is outside the volume space ({most:.0} m)"
+            ));
+        }
         let (ball_centre, centre_layer) = if !grid.is_plane() && center.length() < s {
             (IVec3::ZERO, -(grid.radius() / s))
         } else {
@@ -560,6 +578,26 @@ impl Brush {
         }
         Ok(out)
     }
+}
+
+/// Whether an edit `reach` layers around `layer` is within [`MAX_LAYER`]:
+/// farther, layer numbers wrap around to the other end. (What a brush
+/// reaches past a planet's centre is no place in it.)
+fn in_layers(grid: &Grid, layer: f64, reach: f64) -> Result<(), String> {
+    let most = f64::from(MAX_LAYER);
+    let low = if grid.is_plane() {
+        layer - reach
+    } else {
+        layer
+    };
+    if layer + reach <= most && low >= -most {
+        return Ok(());
+    }
+    Err(format!(
+        "a brush at a height of {:.0} m is outside the grid: its layers end at {:.0} m",
+        layer * grid.voxel_size(),
+        most * grid.voxel_size()
+    ))
 }
 
 /// An applied brush with stable id (its position in the ordered log).
