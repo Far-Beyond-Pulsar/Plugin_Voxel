@@ -2288,30 +2288,27 @@ fn candidate_field(s: u32, p: vec3<i32>) -> bool {
 fn candidate_square(face: u32, s: u32, g: vec2<i32>) -> vec4<i32> {
     let f = i32(face);
     let sp = i32(spawn_word(s, 0u));
-    let reach = i32(spawn_word(s, 1u));
     let inset = i32(spawn_word(s, 17u));
     let seed = spawn_word(s, 5u);
     if (hash3(g.x, g.y, f, seed) >> 16u) >= spawn_word(s, 2u) { return vec4<i32>(0); }
-    // The anchor in the square's middle, its footprint on the face.
+    // The anchor in the square's middle, its stamp's footprint on the face.
     let slack = u32(sp - 2 * inset);
     let i = g.x * sp + inset + i32(hash3(g.x, g.y, f, seed ^ 0x9e3779b9u) % slack);
     let j = g.y * sp + inset + i32(hash3(g.x, g.y, f, seed ^ 0x85ebca6bu) % slack);
     let n = world.grid.z;
-    let edge = max(reach, SLOPE_REACH);
-    if i < edge || j < edge || i >= n - edge || j >= n - edge { return vec4<i32>(0); }
-    var d = 0;
-    if spawn_reads_around(s) {
-        let stamp = features[spawn_word(s, 12u) + hash3(g.x, g.y, f, seed ^ 0xc2b2ae35u) % spawn_word(s, 13u)];
-        d = max(i32(stamp_word(stamp, 3u)), SLOPE_REACH);
-    }
-    return vec4<i32>(i, j, d, 1);
+    let stamp = features[spawn_word(s, 12u) + hash3(g.x, g.y, f, seed ^ 0xc2b2ae35u) % spawn_word(s, 13u)];
+    let edge = i32(stamp_word(stamp, 3u));
+    let d = max(edge, SLOPE_REACH);
+    if i < edge || j < edge || i >= n - edge || j >= n - edge || n <= 2 * d { return vec4<i32>(0); }
+    return vec4<i32>(i, j, select(0, d, spawn_reads_around(s)), 1);
 }
 
 // The column a candidate's ground read `c` is (0 its anchor, 1-4 the
-// corners of the square around it).
+// corners of the square around it, moved in to lie on the face).
 fn candidate_read(a: vec4<i32>, c: u32) -> vec2<i32> {
     if c == 0u { return a.xy; }
-    return a.xy + vec2<i32>(select(-a.z, a.z, ((c - 1u) & 1u) != 0u), select(-a.z, a.z, c >= 3u));
+    let middle = clamp(a.xy, vec2<i32>(a.z), vec2<i32>(world.grid.z - 1 - a.z));
+    return middle + vec2<i32>(select(-a.z, a.z, ((c - 1u) & 1u) != 0u), select(-a.z, a.z, c >= 3u));
 }
 
 // The terrain's level-0 column `(i, j)` (height, surface word): read `r`

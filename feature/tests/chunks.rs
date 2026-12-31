@@ -4095,6 +4095,43 @@ fn coarse_features_match(
 fn footprint_placements_are_the_cpus() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir) = forest_planet();
+    placements_match(&gpu, &planet, dir, 0);
+}
+
+/// The same beside a cube face's edge, where a candidate stands as near it
+/// as its own stamp allows and reads its ground from a square moved in: the
+/// views draw the CPU's features there, some of them in the 32 columns
+/// along the edge.
+#[test]
+fn features_beside_a_face_edge_are_the_cpus() {
+    let Some(gpu) = gpu() else { return };
+    let bare = Planet::new(PlanetRecipe::default()).unwrap();
+    let grid = *bare.grid();
+    let (face, n) = (4, grid.cells());
+    let i = n - 30;
+    let j = (n - n / 10..n - 4096)
+        .step_by(997)
+        .find(|&j| {
+            let top = bare.column_top(face, i, j, 0);
+            // Land level enough for trees and huts.
+            top > 40 && (bare.column_top(face, i, j + 64, 0) - top).abs() < 6
+        })
+        .expect("level land near the edge");
+    let dir = grid.direction(face, f64::from(i) + 0.5, f64::from(j) + 0.5);
+    let ground_m = bare.surface_point(dir, 0.0).length() - grid.radius();
+    let planet = Planet::new(PlanetRecipe {
+        features: forest(ground_m),
+        ..PlanetRecipe::default()
+    })
+    .unwrap();
+    placements_match(&gpu, &planet, dir, 10);
+    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+}
+
+/// Every candidate of the footprints drawn around `dir` against the CPU's,
+/// at least `at_edge` of them within 32 columns of a face's edge.
+fn placements_match(gpu: &Gpu, planet: &Planet, dir: DVec3, at_edge: usize) {
+    let mut beside = 0;
     let (features, grid) = (planet.features(), planet.grid());
     let heights = |f: u8, i: i32, j: i32, level: u32| planet.column_height(f, i, j, level);
     let mut cache = Default::default();
@@ -4117,10 +4154,10 @@ fn footprint_placements_are_the_cpus() {
                 .as_vec3(),
             [320, 180],
         );
-        let mut world = World::new(&gpu, &planet);
-        world.settle(&gpu, &planet, &view);
+        let mut world = World::new(gpu, planet);
+        world.settle(gpu, planet, &view);
         let (footprints, buffer) = world.chunks.footprint_placements(VolumeId(0));
-        let words = read_words(&gpu, buffer);
+        let words = read_words(gpu, buffer);
         for (fp, slot) in footprints {
             let near = features.near(fp.level);
             let first = [fp.cx * 64 << fp.level, fp.cy * 64 << fp.level];
@@ -4165,6 +4202,8 @@ fn footprint_placements_are_the_cpus() {
                         fp.level
                     );
                     by_level[fp.level as usize] += 1;
+                    let n = grid.cells();
+                    beside += usize::from([p.i, p.j].iter().any(|&v| v < 32 || v >= n - 32));
                     placed += usize::from(reaches && !out);
                     excluded += usize::from(out);
                 }
@@ -4176,6 +4215,7 @@ fn footprint_placements_are_the_cpus() {
         by_level[..2].iter().all(|&n| n > 1000) && placed > 1000 && excluded > 100,
         "{by_level:?} {placed} {excluded}"
     );
+    assert!(beside >= at_edge, "{beside} candidates beside an edge");
 }
 
 /// What features cost to generate (`cargo test --release --test chunks
