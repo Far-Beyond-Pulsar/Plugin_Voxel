@@ -1684,6 +1684,7 @@ fn spawn_word(s: u32, w: u32) -> u32 {
 // temperature range, moisture range) as they wander there
 // (`CompiledSpawn::grows_at`).
 fn spawn_grows_at(s: u32, p: vec3<i32>, ground: i32) -> bool {
+    if stamps_keep_off(p) { return false; }
     var g = ground;
     let shift = spawn_word(s, 20u);
     if shift > 0u {

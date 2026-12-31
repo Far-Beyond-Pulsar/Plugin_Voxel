@@ -377,6 +377,9 @@ impl CompiledSpawn {
         ground: i32,
     ) -> bool {
         let p = grid.domain_point(face, i, j, 0);
+        if field.keeps_spawns_off(p) {
+            return false;
+        }
         let wander = if self.wander_shift > 0 {
             scale(
                 noise(p, self.wander_shift, self.place_seed ^ 0x7a3d_e1f1),
