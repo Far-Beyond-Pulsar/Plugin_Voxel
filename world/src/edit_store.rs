@@ -354,6 +354,8 @@ pub struct EditStore {
     shards: Vec<Arc<Shard>>,
     /// Bricks stored per level.
     counts: Vec<usize>,
+    /// Bytes the stored bricks take.
+    bytes: u64,
     /// While recording: each changed column's contents before its first
     /// change.
     recording: Option<FxHashMap<ColumnKey, Option<Arc<Column>>>>,
@@ -364,6 +366,7 @@ impl Default for EditStore {
         Self {
             shards: (0..SHARDS).map(|_| Arc::new(Shard::default())).collect(),
             counts: Vec::new(),
+            bytes: 0,
             recording: None,
         }
     }
@@ -376,6 +379,10 @@ impl EditStore {
     /// Bricks stored at each level.
     pub fn brick_counts(&self) -> &[usize] {
         &self.counts
+    }
+    /// Bytes the stored bricks take (kept as bricks come and go).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
     /// A column's stored bricks by height, if any.
     pub fn column(&self, key: &ColumnKey) -> Option<&Arc<Column>> {
@@ -441,13 +448,17 @@ impl EditStore {
         let column = Arc::make_mut(shard.entry(column_key).or_default());
         for (bk, brick) in bricks {
             match (column.binary_search_by_key(&bk, |(bk, _)| *bk), brick) {
-                (Ok(at), Some(b)) => column[at].1 = b,
+                (Ok(at), Some(b)) => {
+                    self.bytes = self.bytes + b.bytes() - column[at].1.bytes();
+                    column[at].1 = b;
+                }
                 (Err(at), Some(b)) => {
+                    self.bytes += b.bytes();
                     column.insert(at, (bk, b));
                     self.counts[level] += 1;
                 }
                 (Ok(at), None) => {
-                    column.remove(at);
+                    self.bytes -= column.remove(at).1.bytes();
                     self.counts[level] -= 1;
                 }
                 (Err(_), None) => {}
@@ -483,6 +494,14 @@ impl EditStore {
                 Some(column) => shard.insert(key, Arc::clone(column)),
                 None => shard.remove(&key),
             };
+            let bytes = |column: &Option<Arc<Column>>| -> u64 {
+                column
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .map(|b| b.1.bytes())
+                    .sum()
+            };
+            self.bytes = self.bytes + bytes(&before) - bytes(&now);
             let (now, before) = (now.map_or(0, |c| c.len()), before.map_or(0, |c| c.len()));
             if self.counts.len() <= level {
                 self.counts.resize(level + 1, 0);
@@ -1619,10 +1638,51 @@ mod tests {
                     );
                 }
             }
+            assert_eq!(fast.bytes(), bytes_of(&fast));
             assert!(
                 fast.brick_counts().iter().sum::<usize>() > 0,
                 "grid {g} baked nothing"
             );
         }
+    }
+
+    fn bytes_of(store: &EditStore) -> u64 {
+        store.bricks().map(|(_, brick)| brick.bytes()).sum()
+    }
+
+    #[test]
+    fn the_bytes_follow_bricks_that_come_change_and_go() {
+        let key = |bi, bk| BrickKey {
+            face: 0,
+            level: 0,
+            bi,
+            bj: 0,
+            bk,
+        };
+        let filled = |edits: u32| {
+            let mut brick = Brick::default();
+            for (n, cell) in brick.cells.iter_mut().enumerate() {
+                *cell = CellEdit::UNCHANGED.then(BrushOp::Add, n as u32 % edits, 1);
+            }
+            Some(brick)
+        };
+        let mut store = EditStore::default();
+        store.set(key(0, 0), filled(1));
+        store.set(key(0, 1), filled(5));
+        let (small, before) = (store.brick(&key(0, 0)).unwrap().bytes(), store.bytes());
+        assert_eq!(before, bytes_of(&store));
+        assert!(before > 2 * small, "{before} of {small}");
+        store.begin_record();
+        store.set(key(0, 1), filled(1));
+        assert_eq!(store.bytes(), 2 * small);
+        store.set(key(0, 0), None);
+        store.set(key(3, 0), filled(2));
+        assert_eq!(store.bytes(), bytes_of(&store));
+        let undo = store.end_record();
+        store.restore(undo);
+        assert_eq!((store.bytes(), bytes_of(&store)), (before, before));
+        store.set(key(0, 0), None);
+        store.set(key(0, 1), None);
+        assert_eq!(store.bytes(), 0);
     }
 }
