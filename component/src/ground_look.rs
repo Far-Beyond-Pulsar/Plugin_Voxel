@@ -344,7 +344,7 @@ fn material_mean(bound: &dyn MaterialAsset, fallback: &helio_mats::asset::Surfac
     let (reply, mean) = mpsc::channel();
     let job = helio_tasks::JobSpec::new("Terrain material's mean colour").owner("voxel");
     helio_tasks::submit(job, move |_| {
-        let mean = match helio_component::texture_assets::mean_colour(&image) {
+        let mean = match helio_textures::texture_assets::mean_colour(&image) {
             Ok(mean) => Some(std::array::from_fn(|c| mean[c] * still.tint[c])),
             Err(error) => {
                 tracing::warn!(
