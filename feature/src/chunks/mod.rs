@@ -27,6 +27,8 @@ mod targets;
 mod tops;
 mod view_bounds;
 mod volumes;
+#[cfg(test)]
+mod world_tests;
 use brick_cache::{BrickCache, BRICK_BYTES};
 use helio_light_api::sun_pages;
 pub use sun_pages::SunPageStats;
@@ -93,6 +95,12 @@ const DETAIL_JOBS: usize = 128;
 /// Drawn nodes in view an edit changed, generated in the frame it is made
 /// whatever the budget (a small edit's all).
 const EDITED_NOW: usize = 48;
+/// Footprints of the plan's requests a frame generates past what edits took
+/// of its budget: digging that fills every frame would else keep the ground
+/// coarse wherever the eye goes meanwhile.
+const PLANNED_NOW: usize = 8;
+/// `cell_materials` slots edits leave for them ([`DETAIL_JOBS`]).
+const PLANNED_DETAILS: usize = DETAIL_JOBS / 4;
 /// Levels whose chunks get per-voxel materials, natural and edited: cells
 /// of 0.1-0.2 m at 0.1 m voxels, near the eye. Coarser chunks' leaves keep
 /// their pairs (an edit's top materials vote in them): a dug wall's detail
@@ -1102,6 +1110,9 @@ struct GenBatch {
     baked_refs: Vec<u32>,
     /// `cell_materials` slots taken.
     details: u32,
+    /// How many of them are kept for the plan's requests, while edits take
+    /// theirs ([`PLANNED_DETAILS`]).
+    details_kept: usize,
 }
 
 /// Foliage tiles one ground probe answers at most (`ChunkWorld::probe_ground`): a frame's
@@ -1677,21 +1688,37 @@ struct SharedTable {
 /// volumes also have queued work (`pick_generating_volume`).
 const PRIMARY_GEN_QUOTA: u8 = 2;
 
-/// Pick the next volume to generate this frame, giving `primary` up to
-/// `PRIMARY_GEN_QUOTA` consecutive turns before stepping round-robin through
-/// the remaining volumes so background planets never starve.
+/// Frames in a row that go to volumes with edits to show while one without
+/// any waits for its ground (`pick_generating_volume`).
+const URGENT_GEN_QUOTA: u8 = 3;
+
+/// Whose turn it is to generate (`pick_generating_volume`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GenTurns {
+    /// Where the round through the other volumes goes on.
+    next: usize,
+    /// Turns in a row the primary volume had while others waited.
+    primary: u8,
+    /// Turns in a row edits had while a volume without any waited.
+    urgent: u8,
+}
+
+/// Pick the next volume to generate this frame: one with edits to show
+/// (`has_urgent`) before the others, up to `URGENT_GEN_QUOTA` times in a row,
+/// and of those `primary` up to `PRIMARY_GEN_QUOTA` consecutive turns before
+/// stepping round-robin through the remaining volumes. So neither background
+/// planets nor the ground of one volume while another is dug starve.
 fn pick_generating_volume(
     indices: &[u16],
     primary: Option<u16>,
-    gen_turn: usize,
-    primary_streak: u8,
+    turns: GenTurns,
     has_urgent: impl Fn(u16) -> bool,
     wants_gen: impl Fn(u16) -> bool,
-) -> Option<(u16, usize, u8)> {
+) -> Option<(u16, GenTurns)> {
     if indices.is_empty() {
         return None;
     }
-    let start = gen_turn % indices.len();
+    let start = turns.next % indices.len();
     let rotation: Vec<u16> = (0..indices.len())
         .map(|n| indices[(start + n) % indices.len()])
         .collect();
@@ -1702,6 +1729,7 @@ fn pick_generating_volume(
             .map_or(0, |pos| pos + 1)
     };
     let pick_tier = |pred: &dyn Fn(u16) -> bool| -> Option<(u16, usize, u8)> {
+        let (gen_turn, primary_streak) = (turns.next, turns.primary);
         let primary_wants = primary.filter(|&p| indices.contains(&p) && pred(p));
         let other = rotation
             .iter()
@@ -1720,11 +1748,29 @@ fn pick_generating_volume(
         other.map(|v| (v, next_after(v), 0))
     };
 
-    if let Some(choice) = pick_tier(&has_urgent).or_else(|| pick_tier(&wants_gen)) {
-        return Some(choice);
-    }
-    let fallback = rotation[0];
-    Some((fallback, next_after(fallback), 0))
+    let waits = |i: u16| wants_gen(i) && !has_urgent(i);
+    let others_wait = indices.iter().any(|&i| waits(i));
+    let urgent = (!others_wait || turns.urgent < URGENT_GEN_QUOTA)
+        .then(|| pick_tier(&has_urgent))
+        .flatten();
+    let streak = if urgent.is_some() && others_wait {
+        turns.urgent + 1
+    } else {
+        0
+    };
+    let fallback = || (rotation[0], next_after(rotation[0]), 0);
+    let (volume, next, primary) = urgent
+        .or_else(|| pick_tier(&waits))
+        .unwrap_or_else(fallback);
+    let urgent = streak;
+    Some((
+        volume,
+        GenTurns {
+            next,
+            primary,
+            urgent,
+        },
+    ))
 }
 
 /// Chunk trees of a scene's voxel volumes (`volumes`): one chunk pool, one
@@ -1950,10 +1996,9 @@ pub struct ChunkWorld {
     planner_restarts: u32,
     /// Shared static terrain tables reused across volumes of the same maps.
     terrain_tables: Vec<SharedTable>,
-    /// The volume generating next: primary gets priority turns with fair
-    /// rotation through background volumes.
-    gen_turn: usize,
-    primary_gen_streak: u8,
+    /// The volume generating next: edits and the primary get priority turns
+    /// with fair rotation through background volumes.
+    gen_turns: GenTurns,
     /// Bumped whenever per-volume footprint pools grow or shrink so secondary
     /// captures drop cached bind groups over old buffers.
     footprint_epoch: u64,
@@ -2841,8 +2886,7 @@ impl ChunkWorld {
             worker: residency::Worker::spawn(),
             planner_restarts: 0,
             terrain_tables: Vec::new(),
-            gen_turn: 0,
-            primary_gen_streak: 0,
+            gen_turns: GenTurns::default(),
             footprint_epoch: 0,
             planned: None,
             plan_made: (0, 0.0, 1.0),
@@ -3194,7 +3238,7 @@ impl ChunkWorld {
                 })
                 .collect();
             let detailed = grid.is_smooth() || fp.level < DETAIL_LEVELS;
-            if detailed && details >= DETAIL_JOBS {
+            if detailed && details + batch.details_kept >= DETAIL_JOBS {
                 break;
             }
             details += usize::from(detailed);
@@ -4151,11 +4195,10 @@ impl ChunkWorld {
         // background volumes; a frame without work still runs evictions/packs
         // (with any volume's pipelines: they touch the shared pool only).
         let indices = self.volume_indices();
-        let Some((generating, next_turn, next_streak)) = pick_generating_volume(
+        let Some((generating, turns)) = pick_generating_volume(
             &indices,
             self.primary,
-            self.gen_turn,
-            self.primary_gen_streak,
+            self.gen_turns,
             |i| {
                 self.volumes[usize::from(i)]
                     .as_ref()
@@ -4172,8 +4215,7 @@ impl ChunkWorld {
             lap(&mut stats, 3);
             return self.finish_update(encoder, stats, added, removed, unseen);
         };
-        self.gen_turn = next_turn;
-        self.primary_gen_streak = next_streak;
+        self.gen_turns = turns;
         let mut vol = self.take_volume(generating).unwrap();
         let grid = vol.grid;
         let local_eye = Eye::new(&grid, vol.local_eye(eye));
@@ -4243,10 +4285,16 @@ impl ChunkWorld {
             .chain(vol.stale.iter().map(|k| (*k, None)))
             .collect();
         let mut now = 0;
+        let planned = if vol.plan.requests.is_empty() {
+            0
+        } else {
+            PLANNED_NOW
+        };
+        batch.details_kept = PLANNED_DETAILS * usize::from(planned > 0);
         for (key, urgent) in edited {
             let forced = urgent == Some(0) && now < EDITED_NOW;
-            let hard_full = batch.footprints() >= TILE_BATCH
-                || batch.chunk_jobs.len() >= CHUNK_BATCH
+            let hard_full = batch.footprints() + planned >= TILE_BATCH
+                || batch.chunk_jobs.len() + planned >= CHUNK_BATCH
                 || stats.out_of_slots;
             if hard_full || (!forced && full(&batch)) {
                 if urgent.is_some() {
@@ -4277,13 +4325,16 @@ impl ChunkWorld {
                 now += usize::from(forced);
             }
         }
+        batch.details_kept = 0;
+        let for_edits = batch.footprints();
         let urgent = &vol.urgent;
         vol.urgent_distance.retain(|k, _| urgent.contains(k));
         // The plan's requests, a footprint's nodes together.
         let requests_scope = helio_core::CpuScope::new("VoxelChunks: generate: plan requests");
         let requests = std::mem::take(&mut vol.plan.requests);
-        // The frame generates what it has room for of those whose terrain
-        // regions are resident. The regions of the others, and of the
+        // The frame generates what it has room for (`PLANNED_NOW` of them at
+        // least, whatever edits took) of those whose terrain regions are
+        // resident. The regions of the others, and of the
         // footprints the next frames may reach, are asked for in the same
         // order (they are made off the frame).
         vol.regions.admit(self.frame_now);
@@ -4301,7 +4352,7 @@ impl ChunkWorld {
                 continue;
             }
             let fp = wanted[0].footprint();
-            room &= !full(&batch);
+            room &= !full(&batch) || batch.footprints() < for_edits + planned;
             if !vol.regions.request(keys) || !room {
                 continue;
             }
@@ -8610,52 +8661,53 @@ mod tests {
 
     #[test]
     fn pick_generating_volume_prioritizes_primary_without_starving_others() {
+        use super::{pick_generating_volume, GenTurns};
+        /// Who generates in `frames` frames.
+        fn picked(
+            indices: &[u16],
+            frames: usize,
+            has_urgent: impl Fn(u16) -> bool,
+            wants_gen: impl Fn(u16) -> bool,
+        ) -> Vec<u16> {
+            let mut turns = GenTurns::default();
+            let pick = |_| {
+                let picked = pick_generating_volume(
+                    indices,
+                    Some(indices[0]),
+                    turns,
+                    &has_urgent,
+                    &wants_gen,
+                );
+                let (volume, next) = picked.unwrap();
+                turns = next;
+                volume
+            };
+            (0..frames).map(pick).collect()
+        }
+
         // 1. Single volume always selects itself.
-        assert_eq!(
-            super::pick_generating_volume(&[5], Some(5), 0, 0, |_| false, |_| true),
-            Some((5, 0, 0))
-        );
+        assert_eq!(picked(&[5], 4, |_| false, |_| true), [5; 4]);
+        assert_eq!(picked(&[5], 4, |_| true, |_| true), [5; 4]);
 
         // 2. Primary + 3 background volumes all wanting generation: primary gets 2 of
         // every 3 turns, while background volumes cycle cleanly in round-robin order.
         let indices = [0u16, 1, 2, 3];
-        let mut turn = 0usize;
-        let mut streak = 0u8;
-        let mut picked = Vec::new();
-        for _ in 0..9 {
-            let (v, next_turn, next_streak) =
-                super::pick_generating_volume(&indices, Some(0), turn, streak, |_| false, |_| true)
-                    .unwrap();
-            picked.push(v);
-            turn = next_turn;
-            streak = next_streak;
-        }
-        assert_eq!(picked, vec![0, 0, 1, 0, 0, 2, 0, 0, 3]);
+        assert_eq!(
+            picked(&indices, 9, |_| false, |_| true),
+            [0, 0, 1, 0, 0, 2, 0, 0, 3]
+        );
 
-        // 3. Urgent edits on a background volume preempt normal primary generation.
-        let (v, _, next_streak) =
-            super::pick_generating_volume(&indices, Some(0), 1, 0, |i| i == 2, |_| true).unwrap();
-        assert_eq!((v, next_streak), (2, 0));
+        // 3. Urgent edits on a background volume preempt normal primary generation,
+        // but not for as long as they go on.
+        assert_eq!(
+            picked(&indices, 8, |i| i == 2, |i| i == 0 || i == 2),
+            [2, 2, 2, 0, 2, 2, 2, 0]
+        );
+        // With nothing else to do, all turns are theirs.
+        assert_eq!(picked(&indices, 6, |i| i == 2, |i| i == 2), [2; 6]);
 
         // 4. When primary is idle, background volumes get every turn in round-robin.
-        let mut turn = 0usize;
-        let mut streak = 0u8;
-        let mut bg = Vec::new();
-        for _ in 0..3 {
-            let (v, next_turn, next_streak) = super::pick_generating_volume(
-                &indices,
-                Some(0),
-                turn,
-                streak,
-                |_| false,
-                |i| i != 0,
-            )
-            .unwrap();
-            bg.push(v);
-            turn = next_turn;
-            streak = next_streak;
-        }
-        assert_eq!(bg, vec![1, 2, 3]);
+        assert_eq!(picked(&indices, 3, |_| false, |i| i != 0), [1, 2, 3]);
     }
 
     /// Every point of a face is at its own index from the eye, wherever the

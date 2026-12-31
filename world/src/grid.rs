@@ -141,6 +141,12 @@ pub const MAX_FACE_CELLS: i64 = 1 << 29;
 /// A plane has at most this many base cells a side: nothing lies past its
 /// edges, so its half-cell coordinates may take all 31 bits.
 pub const MAX_PLANE_CELLS: i64 = 1 << 30;
+/// The highest and, on a plane, lowest layer an edit reaches: quarter layers
+/// from here, with the chunks and halos past it, stay within 31 bits.
+pub const MAX_LAYER: i32 = (1 << 29) - (1 << 16);
+/// How far from the middle the volume points a ball is made of may lie, on
+/// any axis, in [`DOMAIN_UNIT`]s: a little less than 31 bits hold.
+pub(crate) const MAX_VOLUME_POINT: f64 = 0.99 * (1u32 << 31) as f64;
 
 fn face_cells(radius: f64, voxel_size: f64) -> (i64, u32) {
     edge_cells(radius * std::f64::consts::FRAC_PI_2, voxel_size)
