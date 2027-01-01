@@ -252,7 +252,8 @@ pub fn entity_source(
         generator: component.generator.id.clone(),
         version: component.generator.version,
         seed: component.seed,
-        settings: generator_settings(world, entity, component),
+        // A rule graph the settings name becomes the rules it describes.
+        settings: crate::rule_graph::apply(generator_settings(world, entity, component))?,
     };
     let mut recipe = ground_recipe(component, scale, source);
     if let Some(stamps) = world.get::<crate::stamps::TerrainStamps>(entity) {

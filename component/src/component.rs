@@ -7,6 +7,7 @@
 
 use crate::VoxelFeatureSpawn;
 use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
+use crate::rule_graph::VoxelRuleGraphPath;
 use crate::shapes::VoxelBlockShape;
 use engine_class_derive::{component_events, engine_class};
 use helio_voxel_data::{
@@ -1507,6 +1508,10 @@ pub struct VoxelTerrainStack {
     /// Rules style: tried in order, at most 16.
     #[property]
     pub rules: Vec<VoxelMaterialRule>,
+    /// A terrain rule graph (`.terrainrules`). When one is named, it decides
+    /// the materials: the style and rules above are not used.
+    #[property(label = "Rule graph")]
+    pub rule_graph: VoxelRuleGraphPath,
 }
 
 impl Default for VoxelTerrainStack {
@@ -1616,6 +1621,7 @@ impl VoxelTerrainStack {
             soil: same(&layers.soil),
             rock: same(&layers.rock),
             rules: same(&layers.rules),
+            rule_graph: VoxelRuleGraphPath::default(),
         }
     }
 

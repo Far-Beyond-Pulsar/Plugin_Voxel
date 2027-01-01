@@ -29,7 +29,7 @@ methods. How the world is made and drawn is in the [renderer's README](../featur
 | Asteroid fields | `component/src/asteroids/` | `AsteroidFieldComponent`: where its rocks are and what they look like from a seed, their digs ([how](../world/docs/bodies.md)) |
 | Ready-made worlds | `component/src/presets.rs` | `VoxelWorldPreset`: an example level's world added to a level in one step |
 | Other kinds | `component/src/others.rs` | Sky, wind, fog, water, foliage, sun and look are reached by class name and property: the plugin links none of their crates |
-| Editor | `editor/src/` | Tool modes, the sculpt stroke, the save hook, inspectors for the layer stack and materials, the Ground Textures pack |
+| Editor | `editor/src/` | Tool modes, the sculpt stroke, the save hook, inspectors for the layer stack and materials, the rule graph editor (`rule_graph/`), the Ground Textures pack |
 
 ## The terrain component
 
@@ -84,6 +84,17 @@ block is drawn whole, and so it is in an asteroid or a falling piece. Do not cha
 An edit that comes in before others may change the numbers of shapes first used after it: a script that keeps a block
 should keep its form and material. An engine from before there were names refuses such edits (the terrain does not build
 and says so).
+
+**Terrain rule graphs.** A `.terrainrules` file is a node graph that says which material the ground gets
+(`component/src/rule_graph.rs`). The stack names one in `rule_graph`, and the graph then replaces the material style,
+the rules and the rock. A graph is compiled into the generator's own material rules (the `Rules` style), so the CPU and
+the GPU evaluate nothing new and a graph costs what its rules cost. Ground nodes are **Material** and **Paint** (one
+ground where a condition holds, another elsewhere). Conditions are slope, height, depth, moisture, temperature,
+erosion, river beds, dunes, patches, strata and specks, joined by **All of** and **Any of**. Compiling turns the
+conditions into an ordered list in which the first rule that holds wins. A graph that makes more than 16 rules, mixes
+two different patches, strata or specks in one rule, or wires a node into itself is refused with the node that is
+wrong. The file is read once and kept. A save in the editor is published as an asset update
+(`voxel.rule_graph_files`), the cache is dropped, and terrains are made again.
 
 ## Radius and voxel size
 

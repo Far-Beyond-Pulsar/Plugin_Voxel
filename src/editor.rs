@@ -36,6 +36,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         make: level_editor::terrain_mode,
     });
 
+    // ── Asset editors ───────────────────────────────────────────────────────
+
+    // `.terrainrules` files open in the rule graph editor.
+    p.add(plugin_manager::PluginEditorProvider {
+        origin: p.origin(),
+        id: voxel_editor::rule_graph::PROVIDER,
+        create: || std::sync::Arc::new(voxel_editor::rule_graph::RuleGraphProvider),
+    });
+
     // ── Editing ─────────────────────────────────────────────────────────────
 
     // A sculpt stroke is one undo step once its last samples landed: the
