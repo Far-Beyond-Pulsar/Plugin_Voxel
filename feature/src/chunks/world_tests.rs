@@ -57,7 +57,6 @@ struct Rig {
 
 impl Rig {
     fn new(planet: &Planet, eye: DVec3, forward: DVec3) -> Option<Self> {
-        let gpu = gpu()?;
         let capacity = Capacity {
             chunks: 8192,
             detail_pages: 8192,
@@ -65,6 +64,16 @@ impl Rig {
             bricks: 16384,
             counters: false,
         };
+        Self::with_capacity(planet, eye, forward, capacity)
+    }
+
+    fn with_capacity(
+        planet: &Planet,
+        eye: DVec3,
+        forward: DVec3,
+        capacity: Capacity,
+    ) -> Option<Self> {
+        let gpu = gpu()?;
         let mut config = ResidencyConfig {
             footprints_per_frame: TILE_BATCH,
             generate_ms: None,
@@ -751,4 +760,46 @@ fn changed_ground_asks_for_only_the_lamps_it_is_inside() {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     assert_eq!(test.answered(), Some(vec![0]));
+}
+
+/// A world that wants more detail pages than its pool may hold: it grows to
+/// its most, says it ran short, still settles its pages with one owner each,
+/// and digging gives pages back and takes them again. A smooth world, whose
+/// chunks all want detail pages.
+#[test]
+fn a_full_detail_pool_loses_and_crosses_no_page() {
+    let mut recipe = hills().recipe().clone();
+    recipe.surface = helio_voxel_world::grid::Surface::Smooth;
+    let mut planet = Planet::new(recipe).unwrap();
+    let up = DVec3::new(0.3, 1.0, 0.2).normalize();
+    let side = up.any_orthonormal_vector();
+    let ground = planet.surface_point(up, 0.0);
+    let eye = planet.surface_point(up, 12.0);
+    let capacity = Capacity {
+        chunks: 8192,
+        detail_pages: 64,
+        footprints: 1024,
+        bricks: 16384,
+        counters: false,
+    };
+    let Some(mut rig) = Rig::with_capacity(&planet, eye, side - up * 0.4, capacity) else {
+        return;
+    };
+    let mut short = false;
+    for round in 0..4 {
+        for _ in 0..200 {
+            short |= rig.frame().out_of_details;
+            if short && rig.world.settled() {
+                break;
+            }
+        }
+        let trees = Trees::read(&rig.world);
+        assert_pages(&rig.world, &trees);
+        let at = ground + side * (20.0 + 10.0 * f64::from(round));
+        planet
+            .apply(cube(at - up * 6.0, 8.0, BrushOp::Remove))
+            .unwrap();
+        rig.sync(&planet);
+    }
+    assert!(short, "the detail pages did not run out");
 }
