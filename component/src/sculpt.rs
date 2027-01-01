@@ -97,9 +97,13 @@ pub enum VoxelBrushTool {
 pub enum VoxelRayHint {
     /// The renderer's hit for this ray: what the user aimed at.
     Drawn(PickHit),
-    /// No renderer hit (nothing drawn there, no answer in time): the exact
-    /// terrain, walked this far.
+    /// The exact terrain's loaded bricks, walked this far: nothing where
+    /// the ray crosses ground still loading, so the renderer can be asked.
     Reach(f64),
+    /// The exact terrain itself, walked this far whether or not it is loaded:
+    /// for a sample with no later chance (no answer in time, the stroke
+    /// closing).
+    Exact(f64),
 }
 
 /// A stamp a brush ray makes: its edits and where.
@@ -425,7 +429,7 @@ pub fn flush_stroke(world: &mut World, entity: Entity) {
     let waiting: Vec<Sample> = runtime.strokes().pending.drain(..).collect();
     for sample in waiting {
         runtime.forget_pick(sample.pick);
-        let hint = VoxelRayHint::Reach(UNPICKED_REACH_M);
+        let hint = VoxelRayHint::Exact(UNPICKED_REACH_M);
         let applied = stamp(
             world,
             entity,
@@ -543,7 +547,7 @@ pub(crate) fn resolve_strokes(world: &mut World, entity: Entity, runtime: &Terra
                 Some(None) => None,
                 None if front.requested.elapsed() >= PICK_TIMEOUT => {
                     runtime.forget_pick(front.pick);
-                    Some(VoxelRayHint::Reach(UNPICKED_REACH_M))
+                    Some(VoxelRayHint::Exact(UNPICKED_REACH_M))
                 }
                 None => return,
             };
@@ -701,6 +705,7 @@ fn brush_commit(
             pick.level,
             pick.entered,
         )),
+        VoxelRayHint::Exact(reach) => planet.raycast(origin, d, reach),
         // The world's bricks around the sculpting camera: a ray past them
         // stamps nothing now (the renderer's pick takes it).
         VoxelRayHint::Reach(reach) => {

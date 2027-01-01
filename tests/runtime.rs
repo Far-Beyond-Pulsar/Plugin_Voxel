@@ -813,6 +813,31 @@ fn a_cancelled_stroke_lands_nothing() {
     );
 }
 
+/// A sample still waiting for the renderer over ground whose bricks are not
+/// loaded is stamped when its stroke closes (an undo, the next click) and
+/// when its pick times out.
+#[test]
+fn a_sample_on_ground_still_loading_is_not_lost() {
+    use voxel_component::sculpt::{VoxelBrushTool, flush_stroke, sculpt};
+    let brush = level_brush(VoxelBrushTool::Stamp);
+    let eye = DVec3::new(0.0, 300.0, 0.0);
+    for closed in [true, false] {
+        let (mut world, entity) = flat_world();
+        VoxelTerrainRuntime::of(&world, entity)
+            .unwrap()
+            .set_wait_for_bricks(false);
+        sculpt(&mut world, entity, eye, -DVec3::Y, brush, true).unwrap();
+        if closed {
+            flush_stroke(&mut world, entity);
+        } else {
+            std::thread::sleep(Duration::from_millis(200));
+            VoxelWorlds::default().step(&mut world);
+        }
+        let terrain = world.get::<VoxelTerrainComponent>(entity).unwrap();
+        assert_eq!(terrain.edits.len(), 1, "closed: {closed}");
+    }
+}
+
 /// Layers are non-destructive: hand edits stay in their own journal while a
 /// layer is turned off and on again.
 #[test]
