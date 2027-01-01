@@ -309,3 +309,15 @@ fn a_chain_of_any_length_is_refused_not_followed() {
     let refused = graph("paint", nodes).compile().map(|_| ());
     assert_eq!(refused.unwrap_err().why, Why::TooManyRules);
 }
+
+#[test]
+fn damaged_copies_of_a_terrain_rule_graph_never_crash_the_reader() {
+    let valid = TerrainRuleGraph::starter().to_text().into_bytes();
+    let mut damaged = pulsar_fuzz::json(&valid);
+    damaged.extend(pulsar_fuzz::bytes(&valid, 200));
+    pulsar_fuzz::survives(&damaged, |file| {
+        if let Ok(graph) = TerrainRuleGraph::parse(&String::from_utf8_lossy(file)) {
+            let _ = graph.to_text();
+        }
+    });
+}
