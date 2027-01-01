@@ -58,6 +58,8 @@ pub use classify::{Footprint, Kind, NodeKey};
 use glam::{DMat3, DVec3, Mat4, Vec2, Vec3};
 use helio_scene_join::origin_pair;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 pub use volumes::{VolumeId, MAX_VOLUMES};
 use wgpu::util::DeviceExt;
 
@@ -1143,6 +1145,66 @@ struct GenBatch {
 /// Foliage tiles one ground probe answers at most (`ChunkWorld::probe_ground`): a frame's
 /// placement budget, with room.
 const PROBE_TILES: usize = 1024;
+
+/// Time one frame's probe may spend working out column heights it does not
+/// know yet.
+const PROBE_BUDGET: Duration = Duration::from_millis(2);
+/// Columns from which working them out on the compute pool gains more than
+/// waiting for its threads costs (the render thread is none of them, and
+/// handing them work and waiting took about 2 ms a frame).
+const PROBE_PARALLEL_COLUMNS: usize = 1024;
+
+/// Run `work` over `columns` until `deadline`: at least one a lane, so that
+/// asking again always gets further. Whether all were done.
+fn columns_before<T: Copy + Sync>(
+    columns: &[T],
+    deadline: Instant,
+    work: impl Fn(T) + Sync,
+) -> bool {
+    let done = AtomicUsize::new(0);
+    let lanes = if columns.len() < PROBE_PARALLEL_COLUMNS {
+        1
+    } else {
+        helio_tasks::parallelism().max(1)
+    };
+    let lane = |lane: usize| {
+        for &column in columns.iter().skip(lane).step_by(lanes) {
+            work(column);
+            done.fetch_add(1, Ordering::Relaxed);
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    };
+    if lanes == 1 {
+        lane(0);
+    } else {
+        helio_tasks::parallel(lanes, &lane);
+    }
+    done.load(Ordering::Relaxed) == columns.len()
+}
+
+#[cfg(test)]
+mod probe_budget_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn columns_past_the_deadline_wait_for_the_next_frame() {
+        for count in [3, 2 * PROBE_PARALLEL_COLUMNS] {
+            let columns: Vec<usize> = (0..count).collect();
+            let seen = Mutex::new(Vec::new());
+            let late = Instant::now() - Duration::from_millis(1);
+            let work = |c| seen.lock().unwrap().push(c);
+            assert!(!columns_before(&columns, late, work));
+            let some = seen.lock().unwrap().len();
+            assert!(some >= 1 && some < count, "{some} of {count}");
+            let far = Instant::now() + Duration::from_secs(60);
+            assert!(columns_before(&columns, far, work));
+            assert_eq!(seen.lock().unwrap().len(), some + count);
+        }
+    }
+}
 
 /// Metres over a tile's highest terrain top its ground probes start their walks.
 const PROBE_MARGIN_M: f64 = 4.0;
@@ -7928,18 +7990,20 @@ impl ChunkWorld {
             return true;
         }
         // A column's height is a walk of the terrain's noise, and a camera
-        // crossing new ground asks for thousands in one frame: fill the
-        // planet's height cache on the host's compute pool, each column once
-        // (neighbouring tiles share corners).
+        // crossing new ground asks for thousands in one frame: a frame works
+        // out what its time allows, and the batch is asked again for the rest.
         let mut columns: Vec<(u8, i32, i32)> = corners.iter().flatten().copied().collect();
         columns.sort_unstable();
         columns.dedup();
-        let lanes = helio_tasks::parallelism().min(columns.len());
-        helio_tasks::parallel(lanes, &|lane| {
-            for &(face, i, j) in columns.iter().skip(lane).step_by(lanes) {
+        columns.retain(|&(face, i, j)| !planet.has_column_height(face, i, j, 0));
+        if !columns.is_empty() {
+            helio_core::cpu_scope!("VoxelChunks: ground columns");
+            if !columns_before(&columns, Instant::now() + PROBE_BUDGET, |(face, i, j)| {
                 planet.column_height(face, i, j, 0);
+            }) {
+                return false;
             }
-        });
+        }
         let places: Vec<[f32; 2]> = tiles
             .iter()
             .zip(&corners)

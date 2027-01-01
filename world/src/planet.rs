@@ -1468,6 +1468,11 @@ impl Planet {
         self.heights.insert(key, h, 1 << 20);
         h
     }
+    /// Whether [`Self::column_height`] of this column is at hand: a lookup, no
+    /// walk of the terrain.
+    pub fn has_column_height(&self, face: u8, i: i32, j: i32, level: u32) -> bool {
+        self.heights.get(&(face, i, j, level)).is_some()
+    }
     /// Has the heights of the `n` by `n` base columns from `(i, j)` on at hand:
     /// together they cost a fraction of one by one.
     fn have_heights(&self, face: u8, i: i32, j: i32, n: i32) {
