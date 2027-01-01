@@ -288,3 +288,24 @@ fn the_starter_graph_has_room_for_every_node() {
         }
     }
 }
+
+#[test]
+fn a_chain_of_any_length_is_refused_not_followed() {
+    let names: Vec<String> = (0..100_000).map(|n| format!("n{n}")).collect();
+    let mut nodes: Vec<(&str, NodeKind)> = names
+        .windows(2)
+        .map(|pair| {
+            let of = vec![pair[1].as_str().into()];
+            (pair[0].as_str(), NodeKind::All { of })
+        })
+        .collect();
+    let slope = NodeKind::Slope {
+        min: 0.0,
+        max: 45.0,
+    };
+    nodes.push((names[99_999].as_str(), slope));
+    nodes.push(("rock", material("Stone")));
+    nodes.push(("paint", paint(Some("n0"), "rock", None)));
+    let refused = graph("paint", nodes).compile().map(|_| ());
+    assert_eq!(refused.unwrap_err().why, Why::TooManyRules);
+}
