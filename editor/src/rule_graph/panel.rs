@@ -548,6 +548,15 @@ impl Panel for RuleGraphPanel {
         self.document.read(cx).is_changed()
     }
 
+    fn can_save_tab(&self, cx: &App) -> bool {
+        self.document.read(cx).can_edit()
+    }
+
+    fn save_tab(&mut self, _: &mut Window, cx: &mut App) -> ui::dock::SaveTab {
+        self.document
+            .update(cx, |document, cx| document.save_then(cx))
+    }
+
     fn panel_file_path(&self, cx: &App) -> Option<PathBuf> {
         Some(self.document.read(cx).path().to_path_buf())
     }
