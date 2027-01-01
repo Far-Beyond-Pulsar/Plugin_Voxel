@@ -54,7 +54,7 @@ fn wait_loaded(queries: &WorldQueries) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn sculpt_strokes_against_queries() {
     let planet = earth();
     let eye = forest(&planet);
