@@ -5,13 +5,19 @@
 //! each local light's face whose static layer is being drawn, one ray a texel
 //! from the light through the drawn cut ([`super::rays`], chunk_draw.wgsl 9),
 //! its depths then put into the face's tile. A face is drawn when the atlas
-//! redraws it, and the faces of the local lights are asked for again when the
-//! drawn ground changes ([`super::rays::RayLink::ground`]). The sun is not
-//! drawn here: its rays and pages answer for the terrain.
+//! redraws it, and is asked for again when the drawn ground changes inside it:
+//! the boxes that changed ([`super::rays::RayLink::take_ground`]) are tested
+//! against the faces' matrices on the GPU, which alone has them
+//! (chunk_reach.wgsl), and the answer is read back a few frames later. The sun
+//! is not drawn here: its rays and pages answer for the terrain.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use helio_core::gpu_cache::GpuCache;
+use glam::DVec3;
+
+use helio_core::gpu_cache::{GpuCache, PooledBuffer, ReadbackPool};
 use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Value};
 use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_light_api::{
@@ -20,7 +26,7 @@ use helio_light_api::{
 };
 use helio_scene_join::origin_pair;
 
-use super::rays::{RayCut, RayKernel, RayKernels, RayLink};
+use super::rays::{push_boxes, RayCut, RayKernel, RayKernels, RayLink};
 
 /// Faces drawn a frame; the atlas hands out fewer. One past it is asked for again.
 const MAX_FACES: usize = 32;
@@ -31,10 +37,11 @@ const STATIC_BIT: u32 = 2;
 /// The kind a light's casters leave out (`ShadowResident::flags`): static ones.
 const SKIPS_STATIC: u32 = 16;
 /// Frames between two redraws the ground's changes ask for, so ground that
-/// keeps changing (streaming) does not redraw the faces every frame.
+/// keeps changing (streaming) does not redraw its faces every frame.
 const REDRAW_EVERY: u32 = 30;
-/// Frames the ground must hold still before its faces are drawn again, and the
-/// longest they wait while it keeps changing (streaming in while flying).
+/// Frames the ground must hold still in the faces before they are drawn again,
+/// and the longest they wait while it keeps changing (streaming in while
+/// flying).
 const SETTLED: u32 = 8;
 const REDRAW_AT_LATEST: u32 = 180;
 
@@ -92,9 +99,193 @@ struct ShadowFaceRow {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<ShadowFaceRow>()
-        == std::mem::size_of::<helio_light_api::GpuShadowMatrix>()
+    std::mem::size_of::<ShadowFaceRow>() == std::mem::size_of::<helio_light_api::GpuShadowMatrix>()
 );
+
+/// Which of the faces a list names have changed ground inside them
+/// (chunk_reach.wgsl).
+pub(super) struct LampReach {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    /// The face and box counts.
+    counts: wgpu::Buffer,
+    faces: wgpu::Buffer,
+    /// Eight corners a box, relative to the frame's origin.
+    corners: wgpu::Buffer,
+    /// A word a listed face.
+    touched: wgpu::Buffer,
+    readbacks: ReadbackPool,
+}
+
+/// A test the GPU is answering.
+pub(super) struct ReachTest {
+    faces: Vec<u32>,
+    pub(super) answer: PooledBuffer,
+    pub(super) ready: Arc<AtomicBool>,
+    mapping: bool,
+}
+
+/// Bytes of the most faces a test lists.
+const FACE_BYTES: u64 = helio_light_api::MAX_SHADOW_FACES as u64 * 4;
+
+impl LampReach {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let read = wgpu::BufferBindingType::Storage { read_only: true };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel lamp reach"),
+            entries: &[
+                entry(0, wgpu::BufferBindingType::Uniform),
+                entry(1, read),
+                entry(2, read),
+                entry(3, read),
+                entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel lamp reach"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/chunk_reach.wgsl").into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("voxel lamp reach"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = helio_core::shader::create_compute_pipeline(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("voxel lamp reach"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("lamp_reach"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        Self {
+            pipeline,
+            layout,
+            counts: buffer(
+                device,
+                "voxel lamp reach counts",
+                16,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            faces: buffer(device, "voxel lamp reach faces", FACE_BYTES, storage),
+            corners: buffer(device, "voxel lamp reach corners", 64 * 128, storage),
+            touched: buffer(
+                device,
+                "voxel lamp reach touched",
+                FACE_BYTES,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            readbacks: ReadbackPool::new("voxel lamp reach readback"),
+        }
+    }
+
+    /// The test's inputs; `write` is the graph's `write_buffer`.
+    pub(super) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        faces: &[u32],
+        boxes: &[[DVec3; 8]],
+        origin: DVec3,
+        mut write: impl FnMut(&wgpu::Buffer, &[u8]),
+    ) {
+        let corners: Vec<[f32; 4]> = boxes
+            .iter()
+            .flatten()
+            .map(|p| (*p - origin).as_vec3().extend(1.0).to_array())
+            .collect();
+        let bytes = std::mem::size_of_val(&corners[..]) as u64;
+        if bytes > self.corners.size() {
+            self.corners = buffer(
+                device,
+                "voxel lamp reach corners",
+                bytes.next_power_of_two(),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+        }
+        let counts = [faces.len() as u32, boxes.len() as u32, 0, 0];
+        write(&self.counts, bytemuck::cast_slice(&counts));
+        write(&self.faces, bytemuck::cast_slice(faces));
+        write(&self.corners, bytemuck::cast_slice(&corners));
+    }
+
+    /// Records the uploaded test of `faces` of `matrices`.
+    pub(super) fn record(
+        &self,
+        device: &wgpu::Device,
+        cmds: &mut helio_core::CommandRecorder<'_>,
+        groups: &GpuCache,
+        matrices: &wgpu::Buffer,
+        faces: Vec<u32>,
+    ) -> ReachTest {
+        let group = groups.bind_group(
+            device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("voxel lamp reach"),
+                layout: &self.layout,
+                entries: &[
+                    super::entry(0, &self.counts),
+                    super::entry(1, &self.faces),
+                    super::entry(2, &self.corners),
+                    super::entry(3, matrices),
+                    super::entry(4, &self.touched),
+                ],
+            },
+        );
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("voxel lamp reach"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups((faces.len() as u32).div_ceil(64), 1, 1);
+        }
+        let answer = self.readbacks.get(device, FACE_BYTES);
+        cmds.copy_buffer_to_buffer(&self.touched, 0, &answer, 0, faces.len() as u64 * 4);
+        ReachTest {
+            faces,
+            answer,
+            ready: Default::default(),
+            mapping: false,
+        }
+    }
+}
+
+impl ReachTest {
+    /// The faces the changed ground was inside, once the GPU has answered.
+    pub(super) fn answered(&self) -> Option<Vec<usize>> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let touched = {
+            let view = self.answer.slice(..).get_mapped_range();
+            // A map that failed reads as every face touched.
+            let words = view.ok().map(|bytes| bytes.to_vec());
+            self.faces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| words.as_ref().is_none_or(|w| w[i * 4..i * 4 + 4] != [0; 4]))
+                .map(|(_, &face)| face as usize)
+                .collect()
+        };
+        self.answer.unmap();
+        Some(touched)
+    }
+}
 
 pub struct VoxelShadowPass {
     decls: Vec<PortDecl>,
@@ -110,14 +301,27 @@ pub struct VoxelShadowPass {
     tiles: wgpu::Buffer,
     depths: wgpu::Buffer,
     groups: GpuCache,
-    /// The ground the faces were last asked for.
-    drawn: Option<u64>,
+    reach: LampReach,
+    /// The test in flight.
+    test: Option<ReachTest>,
+    /// Changed boxes not tested yet.
+    changed: Vec<[DVec3; 8]>,
+    /// Faces to ask for again, once due.
+    stale: BTreeSet<usize>,
+    /// Every local face is stale: the terrain has not been traceable.
+    all_stale: bool,
     since_redraw: u32,
-    /// The drawn ground seen last frame, and for how many frames.
-    seen: (u64, u32),
+    /// Frames since changed ground was last found in a face.
+    still: u32,
+    origin: DVec3,
 }
 
-fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -208,39 +412,73 @@ impl VoxelShadowPass {
             blit,
             blit_bgl,
             frame: buffer(device, "voxel shadow frame", 48, uniform),
-            jobs: buffer(device, "voxel shadow jobs", MAX_FACES as u64 * STRIDE, uniform),
-            tiles: buffer(device, "voxel shadow tiles", MAX_FACES as u64 * STRIDE, uniform),
+            jobs: buffer(
+                device,
+                "voxel shadow jobs",
+                MAX_FACES as u64 * STRIDE,
+                uniform,
+            ),
+            tiles: buffer(
+                device,
+                "voxel shadow tiles",
+                MAX_FACES as u64 * STRIDE,
+                uniform,
+            ),
             depths: depths_buffer(device, 512),
             groups: GpuCache::new(),
-            drawn: None,
+            reach: LampReach::new(device),
+            test: None,
+            changed: Vec::new(),
+            stale: BTreeSet::new(),
+            all_stale: true,
             since_redraw: REDRAW_EVERY,
-            seen: (0, 0),
+            still: 0,
+            origin: DVec3::ZERO,
         }
     }
 
-    /// Asks for the local lights' faces again when the drawn ground changed
-    /// since they were asked for last, and once the terrain can be traced.
-    fn follow_ground(&mut self, residency: &helio_light_api::ResidencyTable) {
-        self.since_redraw = self.since_redraw.saturating_add(1);
-        let ground = self.link.ground();
-        self.seen = if self.seen.0 == ground {
-            (ground, self.seen.1.saturating_add(1))
-        } else {
-            (ground, 0)
-        };
-        if self.drawn == Some(ground) || !redraw_now(self.since_redraw, self.seen.1) {
+    /// Asks for the local lights' faces the drawn ground changed inside, once
+    /// due; all of them once the terrain can be traced.
+    fn follow_ground(
+        &mut self,
+        ctx: &mut PassContext,
+        residency: &helio_light_api::ResidencyTable,
+        matrices: &wgpu::Buffer,
+    ) {
+        if let Some(touched) = self.test.as_ref().and_then(ReachTest::answered) {
+            self.test = None;
+            if !touched.is_empty() {
+                self.still = 0;
+                self.stale.extend(touched);
+            }
+        }
+        if self.all_stale {
+            self.all_stale = false;
+            self.changed.clear();
+            self.stale
+                .extend(local_faces(residency).map(|f| f as usize));
+        } else if self.test.is_none() && !self.changed.is_empty() {
+            let faces: Vec<u32> = local_faces(residency).collect();
+            let boxes = std::mem::take(&mut self.changed);
+            if !faces.is_empty() {
+                self.reach
+                    .upload(ctx.device, &faces, &boxes, self.origin, |buffer, bytes| {
+                        ctx.write_buffer(buffer, 0, bytes)
+                    });
+                let device = ctx.device;
+                let mut cmds = ctx.graphics_cmds();
+                let test = self
+                    .reach
+                    .record(device, &mut cmds, &self.groups, matrices, faces);
+                self.test = Some(test);
+            }
+        }
+        if self.stale.is_empty() || !redraw_now(self.since_redraw, self.still) {
             return;
         }
-        (self.drawn, self.since_redraw) = (Some(ground), 0);
-        for (slot, light) in residency.residents.iter().enumerate() {
-            if light.owner == 0 || light.light_type == 0 {
-                continue;
-            }
-            for (face, tile) in light.tiles.iter().enumerate() {
-                if tile.size != 0 {
-                    self.control.redraw_static(slot * 6 + face);
-                }
-            }
+        self.since_redraw = 0;
+        for face in std::mem::take(&mut self.stale) {
+            self.control.redraw_static(face);
         }
     }
 
@@ -269,6 +507,25 @@ impl VoxelShadowPass {
         }
         jobs
     }
+}
+
+/// The faces of the local lights that hold a tile of static casters.
+fn local_faces(residency: &helio_light_api::ResidencyTable) -> impl Iterator<Item = u32> + '_ {
+    residency
+        .residents
+        .iter()
+        .enumerate()
+        .filter(|(_, light)| {
+            light.owner != 0 && light.light_type != 0 && light.flags & SKIPS_STATIC == 0
+        })
+        .flat_map(|(slot, light)| {
+            light
+                .tiles
+                .iter()
+                .enumerate()
+                .filter(|(_, tile)| tile.size != 0)
+                .map(move |(face, _)| (slot * 6 + face) as u32)
+        })
 }
 
 /// Whether faces drawn `since` frames ago are due, the ground having held
@@ -309,6 +566,11 @@ impl RenderPass for VoxelShadowPass {
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.groups.end_frame();
+        self.origin = ctx.world_origin;
+        if let Some(test) = self.test.as_mut().filter(|test| !test.mapping) {
+            test.answer.map_read(Arc::clone(&test.ready));
+            test.mapping = true;
+        }
         let (origin_hi, origin_lo) = origin_pair(ctx.world_origin);
         let frame = GpuRayFrame {
             origin_hi,
@@ -322,6 +584,9 @@ impl RenderPass for VoxelShadowPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let atlas = ctx.value(self.io.target);
         let views = ctx.value(self.io.views);
+        self.since_redraw = self.since_redraw.saturating_add(1);
+        self.still = self.still.saturating_add(1);
+        push_boxes(&mut self.changed, self.link.take_ground());
         let Some(residency) = views.residency.as_deref() else {
             return Ok(());
         };
@@ -330,14 +595,21 @@ impl RenderPass for VoxelShadowPass {
             .iter()
             .any(|light| light.owner != 0 && light.light_type != 0);
         if !local {
+            self.changed.clear();
+            self.stale.clear();
             return Ok(());
         }
         let kernels = RayKernels::NONE.with(RayKernel::ShadowFace);
         self.link.want(kernels);
         let Some(cut) = self.link.cut().filter(|cut| cut.ready(kernels)) else {
+            self.all_stale = true;
             return Ok(());
         };
-        self.follow_ground(residency);
+        let desired = views
+            .desired_matrices
+            .as_ref()
+            .unwrap_or(&views.shadow_matrices);
+        self.follow_ground(ctx, residency, desired);
 
         let spread = atlas
             .spread
@@ -349,10 +621,6 @@ impl RenderPass for VoxelShadowPass {
                 tile: [spread.tile.x, spread.tile.y, spread.tile.size],
             })
             .filter(|job| residency.residents[job.face / 6].light_type != 0);
-        let desired = views
-            .desired_matrices
-            .as_ref()
-            .unwrap_or(&views.shadow_matrices);
         // Each job with its face's matrices and target; the spread layer has
         // its own.
         let mut jobs: Vec<(Job, &wgpu::Buffer, &wgpu::TextureView)> = Vec::new();
@@ -429,8 +697,8 @@ impl RenderPass for VoxelShadowPass {
                 });
                 pass.set_bind_group(1, &group, &offset);
                 for volume in &cut.volumes {
-                    let Some(kernel) = cut.pipelines[volume.form.index()]
-                        .ready(RayKernel::ShadowFace)
+                    let Some(kernel) =
+                        cut.pipelines[volume.form.index()].ready(RayKernel::ShadowFace)
                     else {
                         continue;
                     };
