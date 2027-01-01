@@ -5862,14 +5862,18 @@ fn probe(
 ) -> Vec<helio_foliage_api::GpuGroundHit> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let mut recorder = helio_core::CommandRecorder::from_encoder(&mut encoder);
-    let answered = world.chunks.probe_ground(
-        &mut recorder,
-        &probes.queries,
-        &probes.hits,
-        &probes.tiles,
-        planet,
-        Vec3::ZERO,
-    );
+    // A frame works out only so many of the columns: asked again, as the pass
+    // does, until it has them all.
+    let answered = (0..10_000).any(|_| {
+        world.chunks.probe_ground(
+            &mut recorder,
+            &probes.queries,
+            &probes.hits,
+            &probes.tiles,
+            planet,
+            Vec3::ZERO,
+        )
+    });
     assert!(answered, "a drawn world answers ground queries");
     drop(recorder);
     gpu.queue.submit([encoder.finish()]);
