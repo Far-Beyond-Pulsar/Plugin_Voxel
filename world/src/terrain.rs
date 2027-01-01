@@ -99,8 +99,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 pub const HEIGHT_ONE: i32 = 1000;
 /// Climate of a field without one: 15 °C (1/128 °C), half wet (Q16).
 pub const DEFAULT_CLIMATE: [i32; 2] = [15 * 128, 32_768];
-/// Largest `TerrainConstants` uniform a program may declare.
-pub const MAX_CONSTANT_BYTES: usize = 16384;
+/// Largest `TerrainConstants` uniform a program may declare: the uniform
+/// binding every WebGPU-class device takes.
+pub const MAX_CONSTANT_BYTES: usize = 65_536;
 
 /// Engine material ids (`M_*` in WGSL). A ground material may carry
 /// [`material::SPECK`].
@@ -368,6 +369,12 @@ pub trait TerrainField: Send + Sync + 'static {
     fn surface(&self, _column: Column, _height: i32) -> u32 {
         0
     }
+    /// The name of the biome that leads at `p` (none: the terrain has no
+    /// biomes).
+    fn biome(&self, _p: IVec3) -> Option<&str> {
+        None
+    }
+
     /// Climate at domain point `p` and height `height` (mm): temperature in
     /// 1/128 °C and moisture in Q16 (`terrain_climate` in WGSL; 15 °C and
     /// half wet without one).

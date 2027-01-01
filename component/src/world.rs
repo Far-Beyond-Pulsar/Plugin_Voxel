@@ -252,7 +252,8 @@ pub fn entity_source(
         generator: component.generator.id.clone(),
         version: component.generator.version,
         seed: component.seed,
-        settings: generator_settings(world, entity, component),
+        // A rule graph the settings name becomes the rules it describes.
+        settings: crate::rule_graph::apply(generator_settings(world, entity, component))?,
     };
     let mut recipe = ground_recipe(component, scale, source);
     if let Some(stamps) = world.get::<crate::stamps::TerrainStamps>(entity) {
@@ -840,6 +841,16 @@ impl VoxelTerrainComponent {
         Ok(planet.ground_height_of(p, Matter::Ground))
     }
 
+    /// The name of the biome the point stands over, of the terrain's biome
+    /// table (the leading one where biomes blend); empty without a table.
+    #[world_method(pure, category = "Voxel|Ground")]
+    fn biome_at(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<String, String> {
+        let planet = terrain_world(world, entity)?;
+        let transform = terrain_transform(world, entity)?;
+        let p = transform.to_local(position(x, y, z)?);
+        Ok(planet.biome(p).unwrap_or_default().to_string())
+    }
+
     /// [`Self::ground_altitude`] for a camera, which must not wait: off by a
     /// sixteenth of itself at most, or by more for the moment that ground
     /// nobody was near is being made.
@@ -1266,7 +1277,7 @@ fn layer_mut(stack: &mut VoxelTerrainStack, index: u32) -> Result<&mut VoxelTerr
 #[pulsar_scenedb::component_methods]
 impl VoxelTerrainLayersComponent {
     /// Replace the stack with a preset: "earth", "moon", "desert",
-    /// "volcanic", "ice", "red_desert", "islands" or "flat"
+    /// "volcanic", "ice", "red_desert", "islands", "biomes" or "flat"
     /// (`VoxelTerrainStack::PRESETS`).
     #[world_method(category = "Voxel")]
     fn use_preset(world: &mut World, entity: Entity, name: String) -> Result<(), String> {
