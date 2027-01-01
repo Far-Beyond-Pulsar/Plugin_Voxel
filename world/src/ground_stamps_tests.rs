@@ -239,3 +239,19 @@ fn stamp_cost() {
         println!("{count} stamps {spacing} m apart: {us:.1} us a chunk of 32 x 32 columns");
     }
 }
+
+#[test]
+fn stamped_ground_still_says_its_biome() {
+    let terrain = crate::layers::TerrainLayers::many_biomes().source(7);
+    let recipe = |stamps| PlanetRecipe {
+        radius_m: 1_000.0,
+        terrain: terrain.clone(),
+        stamps,
+        ..Default::default()
+    };
+    let plain = Planet::new(recipe(Default::default())).unwrap();
+    let stamped = Planet::new(recipe(Stamps::new(vec![stamp(pad(), 1_000.0)]))).unwrap();
+    let p = glam::DVec3::new(0.0, 1_000.0, 0.0);
+    assert!(plain.biome(p).is_some());
+    assert_eq!(stamped.biome(p), plain.biome(p));
+}

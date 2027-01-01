@@ -729,6 +729,9 @@ impl TerrainField for Stamped {
     fn surface(&self, column: Column, height: i32) -> u32 {
         self.inner.surface(column, height)
     }
+    fn biome(&self, p: IVec3) -> Option<&str> {
+        self.inner.biome(p)
+    }
     fn climate(&self, p: IVec3, height: i32) -> (i32, i32) {
         self.inner.climate(p, height)
     }
