@@ -529,6 +529,37 @@ fn deep_caves_and_cliffs_are_bit_identical_to_cpu() {
     ]);
 }
 
+/// Biomes: their shape and ground on the GPU are the CPU's, on a planet
+/// with baked climate maps, on a plane of one uniform climate between biomes
+/// and on a full table of 32.
+#[test]
+fn biomes_are_bit_identical_to_cpu() {
+    let many = TerrainLayers::many_biomes();
+    // Between two biomes everywhere, so every cell blends.
+    let mut between = many.clone();
+    between.climate = helio_voxel_world::layers::Climate::uniform(33.0, 0.6);
+    between.biomes.material_blend = 0.3;
+    between.biomes.shape_blend = 0.4;
+    between.biomes.border_noise = 0.2;
+    between.biomes.border_noise_km = 0.2;
+    let mut full = many.clone();
+    for n in 0..12 {
+        let mut biome = full.biomes.list[n].clone();
+        biome.name = format!("{} again", biome.name);
+        biome.moisture = (biome.moisture + 0.04).min(1.0);
+        biome.temperature_c += 2.0;
+        full.biomes.list.push(biome);
+    }
+    assert_eq!(full.biomes.list.len(), 32);
+    programs_match([
+        (Shape::Sphere, 0.1, many.source(7)),
+        (Shape::Sphere, 1.0, many.source(7)),
+        (Shape::Plane, 0.1, between.source(7)),
+        (Shape::InfinitePlane, 0.3, between.source(11)),
+        (Shape::Sphere, 0.3, full.source(7)),
+    ]);
+}
+
 /// Ground stamps (circle, rectangle, road, flat, with a top material) on the
 /// GPU are the CPU's, over and around each of them, at every level.
 #[test]
@@ -639,7 +670,7 @@ fn every_presets_program_is_bit_identical_to_cpu() {
             l.ratio2 = 0.37;
         }
     }
-    let presets = ["volcanic", "ice", "red_desert", "islands"].map(|name| {
+    let presets = ["volcanic", "ice", "red_desert", "islands", "biomes"].map(|name| {
         let terrain = TerrainLayers::preset(name).unwrap().source(7);
         (Shape::Sphere, 0.1, terrain)
     });
@@ -939,7 +970,7 @@ fn smooth_dunes_move_under_a_running_world() {
 /// Pictures of block and smooth ground from the same eyes (a report:
 /// `SURFACES=<dir>`, `--ignored`).
 #[test]
-#[ignore]
+#[ignore = "writes pictures to compare by eye; needs a GPU and SURFACES=<dir>"]
 fn surfaces_side_by_side() {
     let Some(gpu) = gpu() else { return };
     let dir = std::env::var("SURFACES").expect("SURFACES");
@@ -2643,7 +2674,7 @@ fn dug_walls_draw_canonical_materials() {
 /// (the leaf's subsurface byte). A report, not a gate:
 /// `cargo test --release --test chunks natural_cells -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn natural_cells_against_the_leaf_rule() {
     let Some(gpu) = gpu() else { return };
     let natural = Planet::new(PlanetRecipe::default()).unwrap();
@@ -2737,7 +2768,7 @@ fn natural_cells_against_the_leaf_rule() {
 /// (kept analytic). A report, not a gate:
 /// `cargo test --release --test chunks edit_cost -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn edit_cost_against_history() {
     let Some(gpu) = gpu() else { return };
     let base = Planet::new(PlanetRecipe::default()).unwrap();
@@ -3151,7 +3182,7 @@ fn large_sculpt_strokes_settle() {
 /// after the last stroke until the view is right again (`BURST_FRAMES=<dir>`
 /// saves some frames).
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a GPU"]
 fn sculpt_bursts_while_they_happen() {
     let Some(gpu) = gpu() else { return };
     let voxel = 0.1;
@@ -5073,7 +5104,7 @@ fn placements_match(gpu: &Gpu, planet: &Planet, dir: DVec3, at_edge: usize) {
 /// the GPU's time a tile and a chunk by stage, and the footprints'
 /// placements' memory.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn feature_generation_cost() {
     let Some(gpu) = gpu() else { return };
     let (forest, dir) = forest_planet();
@@ -5120,6 +5151,84 @@ fn feature_generation_cost() {
                 stage(1) / chunks,
                 stage(2) / chunks,
                 world.chunks.resident_bytes() as f64 / 1048576.0
+            );
+        }
+    }
+}
+
+/// What a biome table costs to generate (`cargo test --release --test
+/// chunks biome_generation_cost -- --ignored --nocapture`): Earth with no
+/// table and with 1, 8 and 32 biomes, three views each generated again in
+/// full three times: the GPU's time a tile and a chunk, and the CPU's a
+/// column.
+#[test]
+#[ignore]
+fn biome_generation_cost() {
+    let Some(gpu) = gpu() else { return };
+    let many = TerrainLayers::many_biomes();
+    let table = |count: usize| {
+        let mut stack = many.clone();
+        stack.biomes.list = (0..count)
+            .map(|n| {
+                let mut biome = many.biomes.list[n % 20].clone();
+                biome.name = format!("{n} {}", biome.name);
+                biome.temperature_c += 2.0 * (n / 20) as f64;
+                biome
+            })
+            .collect();
+        stack
+    };
+    let dir = land(
+        &Planet::new(PlanetRecipe::default()).unwrap(),
+        2,
+        0.31,
+        0.62,
+    );
+    for count in [0, 1, 8, 32] {
+        let planet = Planet::new(PlanetRecipe {
+            terrain: table(count).source(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let grid = *planet.grid();
+        let columns = 100_000;
+        let started = std::time::Instant::now();
+        let mut sum = 0i64;
+        for n in 0..columns {
+            let p = grid.cells() / 3 + n;
+            sum += i64::from(planet.column_height(2, p, p, 0));
+        }
+        std::hint::black_box(sum);
+        let cpu = started.elapsed().as_secs_f64() * 1e6 / f64::from(columns);
+        eprintln!("COST {count} biomes: CPU {cpu:.2} us/column");
+        for (height, down) in [(2.0, 0.3), (60.0, 0.8), (400.0, 0.35)] {
+            let eye = planet.surface_point(dir, height);
+            let up = eye.normalize();
+            let view = View::new(
+                eye,
+                (up.any_orthonormal_vector() - up * down)
+                    .normalize()
+                    .as_vec3(),
+                [480, 270],
+            );
+            let mut world = World::new(gpu, &planet);
+            world.settle(gpu, &planet, &view);
+            world.chunks.take_timings();
+            for _ in 0..3 {
+                world.chunks.regenerate_all();
+                world.settle(gpu, &planet, &view);
+            }
+            let t = world.chunks.take_timings();
+            let (tiles, chunks) = (
+                t.iter().map(|f| f.tiles).sum::<usize>().max(1) as f64,
+                t.iter().map(|f| f.chunks).sum::<usize>().max(1) as f64,
+            );
+            let stage = |k: usize| t.iter().map(|f| f.stages[k]).sum::<f64>() * 1e3;
+            eprintln!(
+                "COST {count} biomes {height} m: {tiles} tiles {chunks} chunks: tiles {:.1} us/tile, chunk columns {:.2} us/chunk, builds {:.2} us/chunk",
+                stage(0) / tiles,
+                stage(1) / chunks,
+                stage(2) / chunks,
             );
         }
     }
@@ -7850,7 +7959,7 @@ fn record_streams(
 /// streams recorded before the draw on odd frames and after it on even
 /// ones; GPU timestamps, medians in milliseconds. A report: ignored.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn stream_rays_cost() {
     use helio_frame_api::rays::stream::{
         unpack_unit, Stream, StreamBuffers, SurfaceDetail, TracerId, MASK_ALL,
@@ -9588,7 +9697,7 @@ fn near_sun_rays_take_the_pages_past_their_first_metres() {
 /// drawn, the settled view, and the longest frame's CPU on the way. A
 /// measurement: `--ignored --nocapture load_in`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn load_in_from_a_new_world() {
     let Some(gpu) = gpu() else { return };
     let started = std::time::Instant::now();
@@ -9689,7 +9798,7 @@ fn load_in_from_a_new_world() {
 /// second, off the clock). A measurement: `--ignored --nocapture
 /// coarse_ground`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn coarse_ground_after_a_fast_flight() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe {
@@ -10021,8 +10130,6 @@ fn scene_demand_notes_the_terrain_textures_at_the_level_the_nearest_pixel_reads_
         sampler: &sampler,
         entries: &entries,
         graph_textures: &graph_textures,
-        water_shore_fields: None,
-        water_shore_params: None,
         version: (1, 1),
     };
 
@@ -10234,8 +10341,6 @@ fn scene_demand_cost() {
             sampler: &sampler,
             entries: &entries,
             graph_textures: &graph_textures,
-            water_shore_fields: None,
-            water_shore_params: None,
             version: (1, 1),
         };
         let empty = time(&|encoder| {
@@ -10269,7 +10374,7 @@ fn scene_demand_cost() {
 /// the mean and worst share of the light that jumps in a frame, and the
 /// share of the pixels that jump visibly.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a GPU"]
 fn level_changes_seen_in_flight() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
@@ -10364,7 +10469,7 @@ fn a_second_world_on_a_device_compiles_nothing_again() {
 /// the rays in 8x8 blocks of pixels rather than along the lines. GPU
 /// timestamps, medians of twelve. A report: ignored.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn pixel_sun_rays_cost() {
     use helio_frame_api::rays::stream::{unpack_unit, Stream, StreamBuffers, TracerId};
     use helio_pass_voxel_planet::chunks::rays::{StreamBindings, StreamTracer};

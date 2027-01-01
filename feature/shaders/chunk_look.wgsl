@@ -184,7 +184,6 @@ struct VoxelSceneSurface {
     // In the face's texture frame (x along u, y against v, z out).
     normal: vec3<f32>,
     occlusion: f32,
-    swash: vec3<f32>,
     // How high the ground stands there, 0 to 1 (`height_share`): the base
     // colour texture's alpha, 1 in a texture without heights.
     height: f32,
@@ -237,7 +236,6 @@ struct Look {
     emissive: vec3<f32>,
     transmitted: vec3<f32>,
     normal: vec3<f32>,
-    swash: vec3<f32>,
     // `VoxelSceneSurface::height`.
     height: f32,
     // Whether the scene's material gave it (it differs by the face).
@@ -254,7 +252,6 @@ struct LookPoint {
     in_cell: vec3<f32>,
     local: vec3<f32>,
     position: vec3<f32>,
-    world_xz: vec2<f32>,
     pixel_m: f32,
     slant: f32,
     projected: f32,
@@ -265,7 +262,7 @@ struct LookPoint {
 // cell of axes `c` lit with `shading`.
 fn material_look(m: u32, axis: u32, sign: u32, at: LookPoint, np: NoiseParams, shading: vec3<f32>, c: CellAxes) -> Look {
     let face = face_of(axis, sign);
-    let scene = voxel_scene_surface(m, face, axis, at.level, at.base_cell, at.in_cell, at.pixel_m, at.slant, at.world_xz);
+    let scene = voxel_scene_surface(m, face, axis, at.level, at.base_cell, at.in_cell, at.pixel_m, at.slant);
     let row = slot_material(m);
     if scene.valid {
         // The texture's relief over the face's colour as everything else has
@@ -273,13 +270,13 @@ fn material_look(m: u32, axis: u32, sign: u32, at: LookPoint, np: NoiseParams, s
         // texture's job): past the last mip they are the same colour.
         let textured = min(material_albedo(m, face, np.p, 0.0, at.pixel_m, 0.0) * scene.relief, vec3<f32>(1.0));
         return Look(textured, scene.roughness, scene.metallic, scene.occlusion, scene.emissive,
-            material_transmitted(row, textured), textured_normal(shading, scene.normal, c, axis), scene.swash, scene.height, true);
+            material_transmitted(row, textured), textured_normal(shading, scene.normal, c, axis), scene.height, true);
     }
     let albedo = material_albedo(m, face, np.p, np.hue, at.pixel_m, np.mosaic) * np.pigment;
     let base = row.base_color.rgb;
     let emissive = albedo * select(vec3<f32>(0.0), row.emissive.rgb / base, base > vec3<f32>(0.0)) * row.emissive.w;
     return Look(albedo, row.roughness_metallic.x, clamp(row.roughness_metallic.y, 0.0, 1.0), 1.0, emissive,
-        material_transmitted(row, albedo), shading, scene.swash, 1.0, false);
+        material_transmitted(row, albedo), shading, 1.0, false);
 }
 
 // The frame's surface (`//!use frame_surface`) of a voxel material's look,
@@ -299,7 +296,7 @@ fn voxel_surface_data(albedo: vec3<f32>, normal: vec3<f32>, roughness: f32, meta
 fn look_mix(a: Look, b: Look, w: f32) -> Look {
     return Look(mix(a.albedo, b.albedo, w), mix(a.roughness, b.roughness, w), mix(a.metallic, b.metallic, w),
         mix(a.occlusion, b.occlusion, w), mix(a.emissive, b.emissive, w), mix(a.transmitted, b.transmitted, w),
-        normalize(mix(a.normal, b.normal, w)), mix(a.swash, b.swash, w), mix(a.height, b.height, w), a.textured || b.textured);
+        normalize(mix(a.normal, b.normal, w)), mix(a.height, b.height, w), a.textured || b.textured);
 }
 
 // How deep two materials' textures reach into each other where they meet,

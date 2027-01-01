@@ -436,10 +436,11 @@ impl RegionPool {
         resident
     }
 
-    /// Whether `planet`'s ground over base cell `cell` answers at once.
-    /// Otherwise its regions are being made off the frame. (Regions on the
-    /// GPU that the planet no longer keeps are not made for this pool again:
-    /// those few it makes when asked.)
+    /// Whether the CPU has `planet`'s ground over base cell `cell` at hand.
+    /// Otherwise its regions are being made off the frame. A region this
+    /// pool has on the GPU may be one the planet no longer keeps: asking the
+    /// planet for its ground then makes it on the spot (26 ms and more), so
+    /// it is made off the frame again.
     pub(crate) fn is_made(&mut self, planet: &crate::Planet, cell: crate::grid::Cell) -> bool {
         let column = crate::terrain::Column {
             face: cell.face,
@@ -450,8 +451,10 @@ impl RegionPool {
         if planet.field().is_made(column) {
             return true;
         }
-        let keys = self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
-        self.request(&keys)
+        for key in self.keys(planet.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]) {
+            self.make(key);
+        }
+        false
     }
 
     /// Have region `key` made off the frame ([`crate::region_makers`]), after
@@ -1634,5 +1637,50 @@ mod wide_tests {
         let snow = &table.faces[SNOW as usize];
         assert_eq!(snow.face.map(|f| f.row), [NO_MATERIAL_ROW; 3]);
         assert_eq!(table.variation[SNOW as usize].tints[0][3], 0.0);
+    }
+}
+
+#[cfg(test)]
+mod region_pool_tests {
+    use super::*;
+    use helio_voxel_world::grid::Cell;
+    use helio_voxel_world::layers::TerrainLayers;
+
+    /// A region on the GPU whose ground the planet no longer keeps is not
+    /// ground at hand: asking for its height would make it on the spot.
+    #[test]
+    fn a_region_the_planet_does_not_keep_is_not_made() {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: voxel regions");
+            return;
+        };
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let planet = |seed| {
+            crate::Planet::new(crate::PlanetRecipe {
+                terrain: TerrainLayers::earth().source(seed),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // The same places in two planets: the pool has them for the first.
+        let (kept, other) = (planet(7), planet(8));
+        let cell = Cell {
+            face: 2,
+            i: 1000,
+            j: 1000,
+            k: 0,
+        };
+        let program = kept.field().program();
+        let mut regions = RegionPool::new(&device, &program, 64);
+        let keys = regions.keys(kept.grid(), cell.face, 0, [cell.i; 2], [cell.j; 2]);
+        assert!(!keys.is_empty(), "layered ground is made in regions");
+        assert!(regions.reserve_now(&keys, 0));
+        assert!(regions.is_made(&kept, cell));
+        assert!(!regions.is_made(&other, cell));
     }
 }

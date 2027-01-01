@@ -337,9 +337,8 @@ impl RenderPass for BodyRayPass {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(1, &group, &[]);
-        if let Some((textures, shore)) = &materials {
+        if let Some(textures) = &materials {
             pass.set_bind_group(2, textures, &[]);
-            pass.set_bind_group(3, shore, &[]);
         }
         // A trace meets every body whatever it looks like; a surface is
         // shaded by the look of the body hit.

@@ -1468,7 +1468,7 @@ pub(super) mod tests {
     /// What a large switch of levels costs: 2048 footprints refined at once,
     /// on a wide plane. A report.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn switch_cost() {
         let grid = Grid::plane(crate::grid::Shape::Plane, 6553.6, 0.1).unwrap();
         let face = grid.faces()[0];

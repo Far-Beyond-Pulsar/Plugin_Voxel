@@ -14,10 +14,14 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use rust_i18n::t;
 use ui::{
-    ActiveTheme, Disableable as _, Icon, IconName, Sizable,
+    ActiveTheme, ContextModal as _, Disableable as _, Icon, IconName, Sizable,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    modal::ModalButtonProps,
+    notification::Notification,
+    v_flex,
 };
+use voxel_component::edit_files::compaction;
 use voxel_component::presets::VoxelWorldPreset;
 use voxel_component::{VoxelTerrainComponent, VoxelWorldShape};
 
@@ -168,6 +172,8 @@ pub struct TerrainPanel {
     /// Whether the terrains show ground textures the project lacks.
     lacks_textures: bool,
     /// The running look for them; a newer one replaces it.
+    /// Set while the edit files are looked through.
+    compaction: Option<Task<()>>,
     textures_check: Option<Task<()>>,
     pump_started: bool,
     collapsed: HashSet<&'static str>,
@@ -180,6 +186,7 @@ impl TerrainPanel {
             state,
             focus_handle: cx.focus_handle(),
             lacks_textures: false,
+            compaction: None,
             textures_check: None,
             last_signature,
             pump_started: false,
@@ -275,6 +282,32 @@ impl TerrainPanel {
             )
     }
 
+    /// Ask what compacting the project's edit files would free, then whether
+    /// to do it. Nothing is written until the answer is yes.
+    fn offer_compaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compaction = Some(cx.spawn_in(window, async move |this, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async { compaction::plan() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.compaction = None;
+                cx.notify();
+                match plan {
+                    Ok(plan) if plan.is_empty() => {
+                        let text = t!("LevelEditor.TerrainPanel.Compact.Nothing");
+                        window.push_notification(Notification::info(text.to_string()), cx);
+                    }
+                    Ok(plan) => confirm_compaction(&plan, window, cx),
+                    Err(error) => {
+                        window.push_notification(Notification::error(error), cx);
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     fn toggle_section(&mut self, id: &'static str) {
         if !self.collapsed.remove(id) {
             self.collapsed.insert(id);
@@ -302,6 +335,63 @@ impl TerrainPanel {
         )
         .into_any_element()
     }
+}
+
+/// `bytes` as the dialog says them.
+fn size(bytes: u64) -> String {
+    const MB: u64 = 1 << 20;
+    if bytes < MB {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    }
+}
+
+fn confirm_compaction(plan: &[compaction::Compaction], window: &mut Window, cx: &mut App) {
+    let message = t!(
+        "LevelEditor.TerrainPanel.Compact.Message",
+        freed => size(plan.iter().map(compaction::Compaction::freed).sum()),
+        files => plan.len()
+    )
+    .to_string();
+    window.open_modal(cx, move |modal, _, _| {
+        modal
+            .confirm()
+            .title(t!("LevelEditor.TerrainPanel.Compact.Title").to_string())
+            .child(div().text_sm().child(message.clone()))
+            .button_props(
+                ModalButtonProps::default()
+                    .ok_text(t!("LevelEditor.TerrainPanel.Compact.Confirm").to_string()),
+            )
+            .on_ok(|_, window, cx| {
+                run_compaction(window, cx);
+                true
+            })
+    });
+}
+
+fn run_compaction(window: &mut Window, cx: &mut App) {
+    let job = cx
+        .background_executor()
+        .spawn(async { compaction::compact() });
+    window
+        .spawn(cx, async move |cx| {
+            let done = job.await;
+            let _ = cx.update(|window, cx| {
+                let note = match done {
+                    Ok(done) => Notification::success(
+                        t!(
+                            "LevelEditor.TerrainPanel.Compact.Done",
+                            freed => size(done.iter().map(compaction::Compaction::freed).sum())
+                        )
+                        .to_string(),
+                    ),
+                    Err(error) => Notification::error(error),
+                };
+                window.push_notification(note, cx);
+            });
+        })
+        .detach();
 }
 
 impl EventEmitter<ui::dock::PanelEvent> for TerrainPanel {}
@@ -596,12 +686,25 @@ impl TerrainPanel {
                         el.child(self.render_textures(signature, theme, cx))
                     })
                     .when(!signature.terrains.is_empty(), |el| {
-                        el.child(div().pt_1().child(sculpt)).child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t!("LevelEditor.TerrainPanel.TerrainsHint").to_string()),
-                        )
+                        el.child(div().pt_1().child(sculpt))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t!("LevelEditor.TerrainPanel.TerrainsHint").to_string()),
+                            )
+                            .child(
+                                div().pt_1().child(
+                                    Button::new("terrain_compact")
+                                        .label(t!("LevelEditor.TerrainPanel.Compact.Button"))
+                                        .small()
+                                        .w_full()
+                                        .disabled(self.compaction.is_some())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.offer_compaction(window, cx);
+                                        })),
+                                ),
+                            )
                     })
             })
     }

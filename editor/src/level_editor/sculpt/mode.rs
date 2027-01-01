@@ -67,6 +67,12 @@ impl ToolMode for VoxelSculptMode {
                 tooltip: Some("Sculpting starts once the voxel world is built".into()),
             });
         }
+        if let Some(error) = failed(ctx.state) {
+            return Some(StatusReadout {
+                text: format!("Voxel sculpt · {error}"),
+                tooltip: Some("Nothing was changed".into()),
+            });
+        }
         let sculpt = &super::super::state::brush(ctx.state);
         let mode = match sculpt.mode {
             Mode::Dig => "Dig",
@@ -208,6 +214,14 @@ fn not_built(state: &ui_level_editor::LevelEditorState) -> Option<String> {
         })
 }
 
+/// Why the latest stroke changed nothing, if it failed.
+fn failed(state: &ui_level_editor::LevelEditorState) -> Option<String> {
+    let world = state.scene.world();
+    sculpted(&world)
+        .into_iter()
+        .find_map(|terrain| voxel_component::sculpt::last_error(&world, terrain))
+}
+
 /// A stroke sample of `request` along the pointer ray, on every enabled,
 /// editable voxel terrain: through `VoxelTerrainComponent`'s `sculpt`.
 fn sculpt_ray(
@@ -216,11 +230,13 @@ fn sculpt_ray(
     engine_backend::subsystems::render::ToolRay(std::sync::Arc::new(
         move |world, origin, direction, start| {
             for terrain in sculpted(world) {
-                if let Err(error) = voxel_component::sculpt::sculpt(
+                let result = voxel_component::sculpt::sculpt(
                     world, terrain, origin, direction, request, start,
-                ) {
+                );
+                if let Err(error) = &result {
                     tracing::warn!("Voxel sculpt: {error}");
                 }
+                voxel_component::sculpt::note_result(world, terrain, result);
                 // The outline follows the stroke.
                 let _ = voxel_component::sculpt::hover(world, terrain, origin, direction);
             }

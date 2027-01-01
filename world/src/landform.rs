@@ -11,6 +11,7 @@
 //! and GPU agree to the bit. Additive octaves finer than a column footprint
 //! are omitted: coarse levels are band-limited point samples of the same
 //! field rather than an independent smooth replacement.
+use crate::biomes::{BiomeConstants, FULL};
 use crate::dunes;
 use crate::grid::Grid;
 use crate::noise::{
@@ -219,6 +220,8 @@ pub struct LandformConstants {
     pub layers: [StackLayer; LAYERS],
     pub octaves: [Octave; OCTAVES],
     pub rules: [PackedRule; RULES],
+    /// The terrain's biomes (`crate::biomes`; a count of 0: none).
+    pub biomes: BiomeConstants,
 }
 
 /// Crater radius of the largest crater of a cell (Q19 of the lattice cell,
@@ -265,6 +268,7 @@ impl LandformConstants {
                 _ if layer.base_kind() == StackLayer::CLIFFS => f64::from(layer.a).abs(),
                 _ => 0.0,
             };
+            m[l] *= f64::from(self.biomes.range(l).1) / f64::from(FULL);
         }
         m
     }
@@ -282,6 +286,20 @@ impl LandformConstants {
             before += e[l];
         }
         e
+    }
+
+    /// How far (height units) a place's height may move between the weakest
+    /// and the strongest biome.
+    fn strength_swing(&self) -> f64 {
+        let mut plain = *self;
+        plain.biomes.head[0] = 0;
+        let each = plain.effects();
+        (0..LAYERS)
+            .map(|l| {
+                let (lo, hi) = self.biomes.range(l);
+                each[l] * f64::from(hi - lo) / f64::from(FULL)
+            })
+            .sum()
     }
 
     /// Conservative per-level surface excess, in level cells (see
@@ -316,7 +334,6 @@ impl LandformConstants {
             .iter()
             .map(|o| f64::from(o.amplitude.abs()) * G / 2f64.powi(o.shift as i32))
             .sum::<f64>();
-        let ratio = f64::from(grid.reference_cells()) / f64::from(grid.cells());
         let mut out = [0i32; 24];
         for level in 0..24u32 {
             let effective = level + grid.level_offset();
@@ -324,7 +341,9 @@ impl LandformConstants {
             let mut lipschitz = 0.0;
             let mut unwarped = 0.0;
             for o in self.table() {
-                let a = f64::from(o.amplitude.abs());
+                // As strong as the strongest biome makes its layer.
+                let strongest = f64::from(self.biomes.range(o.layer()).1) / f64::from(FULL);
+                let a = f64::from(o.amplitude.abs()) * strongest;
                 let per = 1.0 / 2f64.powi(o.shift as i32);
                 let relief = match o.class() {
                     CRATER => 2.0 * a * (1.0 + f64::from(self.layers[o.layer()].a) / 65_536.0),
@@ -354,11 +373,7 @@ impl LandformConstants {
                     _ => unwarped += a * G * per,
                 }
             }
-            // Half diagonal of a level cell in domain units (sphere cells
-            // are at most 1.05 times a face-centre cell).
-            let cell = crate::grid::REFERENCE_VOXEL / crate::grid::DOMAIN_UNIT;
-            let half_diagonal =
-                2f64.powi(level as i32) * cell * ratio * std::f64::consts::SQRT_2 * 0.5 * 1.05;
+            let half_diagonal = half_diagonal(grid, level);
             // Terraces are not Lipschitz: a riser can rise a whole step
             // inside a cell, and heights a step apart terrace up to two
             // steps apart.
@@ -388,16 +403,21 @@ impl LandformConstants {
     pub fn height_range(&self) -> (i32, i32) {
         let layers = self.stack_layers();
         let effect = self.effects();
+        // A plateau is an offset while every biome keeps it as it is.
+        let offset = |l: usize, layer: &StackLayer| {
+            layer.kind == StackLayer::PLATEAU && self.biomes.range(l) == (FULL, FULL)
+        };
         let plateau: f64 = layers
             .iter()
-            .filter(|l| l.kind == StackLayer::PLATEAU)
-            .map(|l| f64::from(l.a))
+            .enumerate()
+            .filter(|(l, layer)| offset(*l, layer))
+            .map(|(_, l)| f64::from(l.a))
             .sum();
         let basins = layers.iter().any(|l| l.kind == StackLayer::BASINS);
         let mut spread = 0.0;
         for (l, layer) in layers.iter().enumerate() {
             // Basins may flatten a plateau: then it is spread, not an offset.
-            if layer.kind != StackLayer::PLATEAU || basins {
+            if !offset(l, layer) || basins {
                 spread += effect[l];
             }
         }
@@ -413,6 +433,14 @@ impl LandformConstants {
             clamp((centre + spread + pad).ceil()),
         )
     }
+}
+
+/// Half diagonal of a `level` cell in domain units (sphere cells are at most
+/// 1.05 times a face-centre cell).
+fn half_diagonal(grid: &Grid, level: u32) -> f64 {
+    let ratio = f64::from(grid.reference_cells()) / f64::from(grid.cells());
+    let cell = crate::grid::REFERENCE_VOXEL / crate::grid::DOMAIN_UNIT;
+    2f64.powi(level as i32) * cell * ratio * std::f64::consts::SQRT_2 * 0.5 * 1.05
 }
 
 /// Smallest lattice shift resolved at `level`, above the level: a lattice
@@ -665,7 +693,7 @@ struct Accumulators {
 /// Steering gradient (height units per span, w.r.t. the warped point) of
 /// the continents and mountains resolved so far, masked as composed, with
 /// every kink softened ([`soft_inside`]).
-fn steering(k: &LandformConstants, s: &Accumulators) -> IVec3 {
+fn steering(k: &LandformConstants, s: &Accumulators, strength: &[i32; LAYERS]) -> IVec3 {
     let (c, dc) = k
         .continents()
         .map_or((FINE_ONE, IVec3::ZERO), |l| (s.value[l], s.dvalue[l]));
@@ -693,9 +721,15 @@ fn steering(k: &LandformConstants, s: &Accumulators) -> IVec3 {
                 let m = (s.region[l] - (layer.a << 8)) * 3;
                 let region = m.clamp(0, FINE_ONE);
                 let dregion = mul_fine3(s.dregion[l] * 3, soft_inside(m, 0, FINE_ONE));
+                let x = mul_fine(s.value[l], region);
+                let dx = mul_fine3(s.dvalue[l], region) + mul_fine3(dregion, s.value[l]);
                 (
-                    mul_fine(s.value[l], region),
-                    mul_fine3(s.dvalue[l], region) + mul_fine3(dregion, s.value[l]),
+                    mul_shr_signed(x, strength[l], 8),
+                    IVec3::new(
+                        mul_shr_signed(dx.x, strength[l], 8),
+                        mul_shr_signed(dx.y, strength[l], 8),
+                        mul_shr_signed(dx.z, strength[l], 8),
+                    ),
                 )
             }
             _ => continue,
@@ -1330,8 +1364,10 @@ impl SingleRate {
         }
         Self { ops, level }
     }
-    pub(crate) fn height(&self, k: &LandformConstants, p: IVec3) -> i32 {
-        parts(k, None, p, self.level, None, self.ops.iter().copied()).0
+    /// The height at `p`; `maps` give the climate the biomes shape it by
+    /// (none: the uniform climate).
+    pub(crate) fn height(&self, k: &LandformConstants, maps: Option<MapView>, p: IVec3) -> i32 {
+        parts(k, maps, p, self.level, None, self.ops.iter().copied()).0
     }
 }
 
@@ -1391,6 +1427,9 @@ fn parts(
         IVec3::new(column(0), column(1), column(2))
     };
     let (up, plane) = vertical(k, p);
+    // How strong the biomes here make each layer (Q8).
+    let strength = k.biomes.strengths(&k.maps, maps, p, k.header[3] as u32);
+    let strong = |x: i32, l: usize| mul_shr_signed(x, strength[l], 8);
     // The macro octaves' sums come first; their ridges join the chains in
     // table order below.
     let mut s = Accumulators {
@@ -1474,8 +1513,9 @@ fn parts(
                     s.value[l].wrapping_add(mul_fine(o.amplitude, noise_fine(q, o.shift, o.seed)))
             }
             EROSION => {
-                let g =
-                    *steer.get_or_insert_with(|| unwarp(steering(k, &s)) + worn_slope) + deroded;
+                let g = *steer
+                    .get_or_insert_with(|| unwarp(steering(k, &s, &strength)) + worn_slope)
+                    + deroded;
                 let (e, de) = erosion_octave(k.layers[l].a, o, p, g, up);
                 let bare = dunes::bare(sand);
                 let (e, de) = (
@@ -1487,26 +1527,30 @@ fn parts(
                     ),
                 );
                 s.value[l] = s.value[l].wrapping_add(e);
-                eroded = eroded.wrapping_add(e);
+                eroded = eroded.wrapping_add(strong(e, l));
                 deroded += de;
             }
             CRATER => {
                 let (h, e) = crater_octave(k, &k.layers[l], o, p, up);
                 s.value[l] = s.value[l].wrapping_add(h);
-                ejecta = ejecta.max(e);
+                if strength[l] > 0 {
+                    ejecta = ejecta.max(e);
+                }
             }
             DUNE => {
                 let layer = &k.layers[l];
                 let (supply, wind) = *dune.get_or_insert_with(|| {
                     let mut supply = region_weight(s.region[l], layer.a) >> 8;
                     if supply > 0 && erosion {
-                        let g = *steer.get_or_insert_with(|| unwarp(steering(k, &s)) + worn_slope);
+                        let g = *steer
+                            .get_or_insert_with(|| unwarp(steering(k, &s, &strength)) + worn_slope);
                         supply = mul16(supply, dunes::on_slope(level_slope(g, up).1));
                     }
                     if supply > 0 && layer.b < ONE {
                         let wet = maps.map_or(k.maps[2][2], |m| planet_maps::climate(m, p, 0).1);
                         supply = mul16(supply, dunes::on_moisture(wet, layer.b));
                     }
+                    supply = strong(supply, l).min(ONE);
                     // Most columns have no sand, and need no wind.
                     if supply == 0 {
                         return (0, (IVec3::ZERO, IVec3::ZERO));
@@ -1581,6 +1625,7 @@ fn parts(
                     land,
                     wet,
                 );
+                let m = strong(m, l).min(FINE_ONE);
                 basin = basin.max(m);
                 h = mul_fine(h, FINE_ONE - m / 2).wrapping_sub(mul_fine(layer.a, m));
                 continue;
@@ -1605,13 +1650,13 @@ fn parts(
                 );
                 h = h.wrapping_add(mul_fine(
                     terrace(h, layer.a, (layer.kind >> 16) as i32).wrapping_sub(h),
-                    m,
+                    strong(m, l).min(FINE_ONE),
                 ));
                 continue;
             }
             _ => 0,
         };
-        h = h.wrapping_add(masked(layer.mask, x, land, wet));
+        h = h.wrapping_add(masked(layer.mask, strong(x, l), land, wet));
     }
     let surface = match k.style[0] {
         STYLE_EARTHLIKE | STYLE_RULES if river_bed => RIVER_BED,
@@ -1652,8 +1697,8 @@ const SILT: i32 = -40_000;
 
 /// Strata altitude (mm): layers undulate +-8 m over ~100 m, so cuts
 /// through them never show flat rings.
-fn strata(c: &LandformConstants, p: IVec3, altitude: i32) -> i32 {
-    altitude + scale(noise(p, 13, (c.header[3] as u32) ^ 0x9B05_688C), 8_000)
+fn strata(seed: u32, p: IVec3, altitude: i32) -> i32 {
+    altitude + scale(noise(p, 13, seed ^ 0x9B05_688C), 8_000)
 }
 
 /// Ground moisture (of [`FINE_ONE`]) up to which land is desert, and up to
@@ -1771,7 +1816,7 @@ fn earthlike_material(
     if steep || depth >= dirt * 3 || (exposed > 0 && depth < dirt) {
         // Dry lowlands stand on banded sandstone in some provinces.
         if alpine == 0 && wet + 14 * broad < DRY && noise(p, 23, seed ^ 0x7F4A_7C15) > 0 {
-            let bed = strata(c, p, altitude).div_euclid(3_500);
+            let bed = strata(seed, p, altitude).div_euclid(3_500);
             return if hash3(bed, 0, 0, seed) & 7 < 2 {
                 CLAY
             } else {
@@ -1779,7 +1824,7 @@ fn earthlike_material(
             };
         }
         return if depth >= dirt * 3 {
-            if strata(c, p, altitude).div_euclid(12_000) & 1 == 0 {
+            if strata(seed, p, altitude).div_euclid(12_000) & 1 == 0 {
                 STONE
             } else {
                 DARK_STONE
@@ -1847,9 +1892,13 @@ pub fn ground_material(
     slope: i32,
     layer: i32,
 ) -> u32 {
+    let cell = CellGround::new(c, surface, top_height, depth, slope, layer);
+    if let Some(material) = c.biomes.material(maps, p, &cell) {
+        return material;
+    }
     match c.style[0] {
         STYLE_LUNAR => lunar_material(c, p, surface, depth, slope, layer),
-        STYLE_RULES => rules_material(c, maps, p, surface, top_height, depth, slope, layer),
+        STYLE_RULES => rules_material(c, maps, p, &cell),
         STYLE_LAYERED => {
             (if depth == 0 {
                 c.style[1]
@@ -1863,80 +1912,126 @@ pub fn ground_material(
     }
 }
 
-/// The first rule whose conditions hold, else the fallback material.
-/// Moisture and temperature are the climate's at the cell (its altitude);
-/// a river bed counts as the deepest gully. Patches are noise above a
-/// threshold (their coverage); strata bands follow the undulating altitude
-/// (`strata`); specks are single cells flagged
-/// [`crate::terrain::material::SPECK`] on the surface.
-#[expect(clippy::too_many_arguments)]
-fn rules_material(
-    c: &LandformConstants,
-    maps: MapView,
-    p: IVec3,
-    surface: u32,
+/// What a [`PackedRule`] reads of a ground cell besides its climate and its
+/// noise.
+pub(crate) struct CellGround {
+    pub seed: u32,
     top_height: i32,
     depth: i32,
     slope: i32,
     layer: i32,
-) -> u32 {
-    let river = surface == RIVER_BED;
-    let dune = surface == DUNE_SAND;
-    // Sediment is no gully, and neither is a dune.
-    let erosion = if surface == ALLUVIUM || dune {
-        0
-    } else {
-        i32::from(surface as u8 as i8).max(-126)
-    };
-    let altitude = layer.wrapping_mul(c.header[1]);
-    let (temperature, wet) = planet_maps::climate(maps, p, altitude);
-    let seed = c.header[3] as u32;
-    let count = (c.materials[0].max(0) as usize).min(RULES);
-    for (index, r) in c.rules[..count].iter().enumerate() {
-        let within = |v: i32, lo: i32, hi: i32| v >= lo && v <= hi;
-        if !within(top_height, r.height_slope[0], r.height_slope[1])
-            || !within(slope, r.height_slope[2], r.height_slope[3])
-            || !within(depth, r.depth_moisture[0], r.depth_moisture[1])
-            || !within(wet, r.depth_moisture[2], r.depth_moisture[3])
-            || !within(erosion, r.surface_bands[0], r.surface_bands[1])
-            || !within(temperature, r.climate[0], r.climate[1])
-            || (r.climate[2] == 1 && !river)
-            || (r.climate[2] == 2 && river)
-            || (r.climate[3] == 1 && !dune)
-            || (r.climate[3] == 2 && dune)
-        {
-            continue;
+    /// Layer thickness (mm).
+    layer_mm: i32,
+    river: bool,
+    dune: bool,
+    erosion: i32,
+}
+
+impl CellGround {
+    fn new(
+        c: &LandformConstants,
+        surface: u32,
+        top_height: i32,
+        depth: i32,
+        slope: i32,
+        layer: i32,
+    ) -> Self {
+        // Other styles' surface words mean other things.
+        let surface = match c.style[0] {
+            STYLE_EARTHLIKE | STYLE_RULES => surface,
+            _ => 0,
+        };
+        let river = surface == RIVER_BED;
+        let dune = surface == DUNE_SAND;
+        Self {
+            seed: c.header[3] as u32,
+            top_height,
+            depth,
+            slope,
+            layer,
+            layer_mm: c.header[1],
+            river,
+            dune,
+            // Sediment is no gully, and neither is a dune.
+            erosion: if surface == ALLUVIUM || dune {
+                0
+            } else {
+                i32::from(surface as u8 as i8).max(-126)
+            },
         }
-        let salt = (index as u32).wrapping_mul(0x9E37_79B9);
-        if r.surface_bands[2] > 0
-            && strata(c, p, altitude).div_euclid(r.surface_bands[2]) & 1 != r.surface_bands[3]
-        {
-            continue;
-        }
-        if r.head[2] > 0 && noise(p, r.head[2] as u32, seed ^ 0x68E3_1DA4 ^ salt) <= r.head[3] {
-            continue;
-        }
-        if r.head[1] > 0 {
-            if (hash3(
-                p.x,
-                p.y,
-                p.z ^ layer.wrapping_mul(0x9e37),
-                0x5f35_6495 ^ salt,
-            ) & 255) as i32
-                >= r.head[1]
-            {
-                continue;
-            }
-            return r.head[0] as u32
-                | if depth == 0 {
-                    crate::terrain::material::SPECK
-                } else {
-                    0
-                };
-        }
-        return r.head[0] as u32;
     }
-    c.materials[1] as u32
+}
+
+/// The material `r` gives the cell at `p`, if its conditions hold. Moisture
+/// and temperature are the climate's at the cell (its altitude); a river bed
+/// counts as the deepest gully. Patches are noise above a threshold (their
+/// coverage); strata bands follow the undulating altitude (`strata`); specks
+/// are single cells flagged [`crate::terrain::material::SPECK`] on the
+/// surface. `index` salts the rule's noise.
+pub(crate) fn rule_material(
+    r: &PackedRule,
+    index: u32,
+    p: IVec3,
+    cell: &CellGround,
+    maps: MapView,
+) -> Option<u32> {
+    let within = |v: i32, lo: i32, hi: i32| v >= lo && v <= hi;
+    if !within(cell.top_height, r.height_slope[0], r.height_slope[1])
+        || !within(cell.slope, r.height_slope[2], r.height_slope[3])
+        || !within(cell.depth, r.depth_moisture[0], r.depth_moisture[1])
+        || !within(cell.erosion, r.surface_bands[0], r.surface_bands[1])
+        || (r.climate[2] == 1 && !cell.river)
+        || (r.climate[2] == 2 && cell.river)
+        || (r.climate[3] == 1 && !cell.dune)
+        || (r.climate[3] == 2 && cell.dune)
+    {
+        return None;
+    }
+    let altitude = cell.layer.wrapping_mul(cell.layer_mm);
+    let (temperature, wet) = planet_maps::climate(maps, p, altitude);
+    if !within(wet, r.depth_moisture[2], r.depth_moisture[3])
+        || !within(temperature, r.climate[0], r.climate[1])
+    {
+        return None;
+    }
+    let seed = cell.seed;
+    let salt = index.wrapping_mul(0x9E37_79B9);
+    if r.surface_bands[2] > 0
+        && strata(seed, p, altitude).div_euclid(r.surface_bands[2]) & 1 != r.surface_bands[3]
+    {
+        return None;
+    }
+    if r.head[2] > 0 && noise(p, r.head[2] as u32, seed ^ 0x68E3_1DA4 ^ salt) <= r.head[3] {
+        return None;
+    }
+    if r.head[1] > 0 {
+        let h = hash3(
+            p.x,
+            p.y,
+            p.z ^ cell.layer.wrapping_mul(0x9e37),
+            0x5f35_6495 ^ salt,
+        );
+        if (h & 255) as i32 >= r.head[1] {
+            return None;
+        }
+        let speck = if cell.depth == 0 {
+            crate::terrain::material::SPECK
+        } else {
+            0
+        };
+        return Some(r.head[0] as u32 | speck);
+    }
+    Some(r.head[0] as u32)
+}
+
+/// The first of the terrain's rules that holds, else the fallback material.
+fn rules_material(c: &LandformConstants, maps: MapView, p: IVec3, cell: &CellGround) -> u32 {
+    let count = (c.materials[0].max(0) as usize).min(RULES);
+    c.rules[..count]
+        .iter()
+        .enumerate()
+        .find_map(|(index, r)| rule_material(r, index as u32, p, cell, maps))
+        .unwrap_or(c.materials[1] as u32)
 }
 
 /// Lunar materials: ids into [`lunar_appearance`].
@@ -2002,6 +2097,8 @@ pub struct LandformField {
     plan: Box<LandformPlan>,
     maps: Option<Arc<PlanetMaps>>,
     relief: Option<Arc<crate::relief::Relief>>,
+    /// The biomes' names, by their place in the table.
+    biome_names: Arc<[String]>,
 }
 
 impl LandformField {
@@ -2050,8 +2147,21 @@ impl LandformField {
                     bounds[level as usize].saturating_add((above / cell).ceil() as i32);
             }
         }
+        // Where biomes pass into one another the ground moves between
+        // their strengths, and a finer level may pass elsewhere in a cell.
+        let steepness = constants.biomes.steepness(maps.as_deref());
+        if steepness > 0.0 {
+            let swing = constants.strength_swing();
+            for level in 0..24u32 {
+                let across = half_diagonal(grid, level) * steepness;
+                let cell = f64::from(constants.header[1]) * 2f64.powi(level as i32);
+                let cells = (swing * across.min(1.0) / cell).ceil() as i32;
+                bounds[level as usize] = bounds[level as usize].saturating_add(cells);
+            }
+        }
         let plan = Box::new(LandformPlan::new(&constants));
         Self {
+            biome_names: Arc::from(Vec::new()),
             grid: *grid,
             bounds,
             ridge_suffix,
@@ -2061,6 +2171,10 @@ impl LandformField {
             maps,
             relief,
         }
+    }
+    pub(crate) fn with_biome_names(mut self, names: Vec<String>) -> Self {
+        self.biome_names = names.into();
+        self
     }
     /// The dunes' layer and their octaves, largest first.
     fn dunes(&self) -> Option<(usize, &Octave)> {
@@ -2221,13 +2335,21 @@ impl TerrainField for LandformField {
         let region = regions.fold(0i32, |sum, o| {
             sum.wrapping_add(mul_fine(noise_fine(q, o.shift, o.seed), o.amplitude << 8))
         });
+        let maps = Some(self.map_view());
         region_weight(region, k.layers[l].a) > 0
+            && k.biomes.strengths(&k.maps, maps, p, k.header[3] as u32)[l] > 0
     }
     fn carried(&self, drift: u32) -> Option<Arc<dyn TerrainField>> {
         let (_, largest) = self.dunes()?;
         let mut field = self.clone();
         field.constants.materials[3] = dunes::carry(drift, largest.shift);
         Some(Arc::new(field))
+    }
+    fn biome(&self, p: IVec3) -> Option<&str> {
+        let k = &self.constants;
+        let maps = Some(self.map_view());
+        let at = k.biomes.leading(&k.maps, maps, p, k.header[3] as u32)?;
+        self.biome_names.get(at).map(String::as_str)
     }
     fn climate(&self, p: IVec3, height: i32) -> (i32, i32) {
         planet_maps::climate(self.map_view(), p, height)
@@ -2268,7 +2390,8 @@ impl TerrainField for LandformField {
                 include_str!("../shaders/landform.wgsl"),
                 include_str!("../shaders/dunes.wgsl"),
                 include_str!("../shaders/planet_maps.wgsl"),
-                include_str!("../shaders/relief.wgsl")
+                include_str!("../shaders/relief.wgsl"),
+                include_str!("../shaders/biomes.wgsl")
             )),
             constants,
             tables: self

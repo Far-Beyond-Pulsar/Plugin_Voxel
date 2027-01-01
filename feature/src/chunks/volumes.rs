@@ -734,7 +734,7 @@ impl DrawPipelines {
         layouts: &DrawLayouts,
         source: &str,
         key: u64,
-        scene: Option<&(wgpu::BindGroupLayout, u32, wgpu::BindGroupLayout)>,
+        scene: Option<&(wgpu::BindGroupLayout, u32)>,
     ) -> Self {
         let module = helio_core::shader::module(device, "chunk draw", source);
         let layout = |second: &wgpu::BindGroupLayout| {
@@ -930,7 +930,7 @@ impl DrawPipelines {
         // The publish again, textured by the host's scene materials, where
         // the device has texture binding arrays.
         let publish_scene = kernels.add(|| {
-            scene.map(|(textures, capacity, shore_params)| {
+            scene.map(|(textures, capacity)| {
                 let capacity = *capacity;
                 let module = helio_core::shader::module(
                     device,
@@ -944,7 +944,6 @@ impl DrawPipelines {
                             Some(&layouts.draw),
                             Some(&layouts.resolve),
                             Some(textures),
-                            Some(shore_params),
                         ],
                         immediate_size: 0,
                     });
@@ -979,7 +978,6 @@ impl DrawPipelines {
                             Some(&layouts.draw),
                             Some(&layouts.resolve_portal),
                             Some(textures),
-                            Some(shore_params),
                         ],
                         immediate_size: 0,
                     });
@@ -1212,11 +1210,8 @@ impl ChunkWorld {
         if self.pipelines[form].is_none() {
             let source = draw_source(world_form, self.counting);
             let layouts = self.layouts.clone();
-            let scene = self
-                .scene
-                .as_ref()
-                .map(|s| (s.layout.clone(), s.capacity, s.shore_params_layout.clone()));
-            let tables = scene.as_ref().map(|(_, capacity, _)| *capacity);
+            let scene = self.scene.as_ref().map(|s| (s.layout.clone(), s.capacity));
+            let tables = scene.as_ref().map(|(_, capacity)| *capacity);
             let key = crate::fingerprint::fnv64(format!("{tables:?} {source}").as_bytes());
             self.pipelines[form] = Some(helio_core::compile::Compiling::shared(
                 &device,
