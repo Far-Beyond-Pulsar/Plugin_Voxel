@@ -179,7 +179,7 @@ impl VoxelTerrainStackEditor {
     /// `set` returns true when it changed more than the edited field (a
     /// layer's new kind brings that kind's defaults): every row then shows
     /// the new values.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn rows<T: EngineClass + Clone>(
         id: &str,
         part: &str,
@@ -269,7 +269,7 @@ impl VoxelTerrainStackEditor {
                 &current,
                 &write_back,
                 |s| Some(s.clone()),
-                |s, v| replace(s, v),
+                replace,
                 &stack,
                 window,
                 cx,

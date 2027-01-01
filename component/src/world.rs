@@ -610,7 +610,7 @@ impl VoxelTerrainComponent {
     /// looks, say; the zero direction: any way). Upside down, a slab is the
     /// upper half. Blocks worlds only.
     #[world_method(category = "Voxel")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn set_block_shape(
         world: &mut World,
         entity: Entity,
@@ -710,7 +710,7 @@ impl VoxelTerrainComponent {
     /// Distance along the ray to the first solid block, or -1 when none is
     /// hit within `max_distance`.
     #[world_method(pure, category = "Voxel")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn raycast_distance(
         world: &World,
         entity: Entity,
@@ -746,7 +746,7 @@ impl VoxelTerrainComponent {
     /// forest takes tens of milliseconds the first time): returns a ticket for
     /// `ray_distance`, which has the answer a frame or so later.
     #[world_method(category = "Voxel")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn cast_ray(
         world: &mut World,
         entity: Entity,
@@ -931,13 +931,12 @@ fn eye_at(
 fn eye_answer(world: &World, entity: Entity, p: DVec3, seen: EyeAnswer) -> f64 {
     /// Its watch among the world's queries: the latest eye that waits.
     const EYE: u64 = u64::MAX;
-    if seen.waiting {
-        if let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
+    if seen.waiting
+        && let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
             .as_ref()
             .and_then(|runtime| runtime.queries())
-        {
-            queries.watch(EYE, Query::Eye { at: p });
-        }
+    {
+        queries.watch(EYE, Query::Eye { at: p });
     }
     seen.metres
 }

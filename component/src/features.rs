@@ -182,7 +182,6 @@ fn deserialize_growth_json(
     serialize_json_with = serialize_growth_json,
     deserialize_json_with = deserialize_growth_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelFeatureGrowth = VoxelFeatureGrowth;
 
 /// One spawn: what grows and where (`feature_recipe::SpawnRecipe`).
@@ -343,7 +342,6 @@ fn deserialize_spawn_json(
     serialize_json_with = serialize_spawn_json,
     deserialize_json_with = deserialize_spawn_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelFeatureSpawn = VoxelFeatureSpawn;
 
 /// The recipe `spawns` describe (the same JSON).

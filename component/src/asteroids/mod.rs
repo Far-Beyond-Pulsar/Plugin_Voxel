@@ -63,7 +63,16 @@ pub struct RockEdit {
 }
 
 /// A field of floating rocks that can be dug.
-#[engine_class(category = "Voxel/Asteroids", clone, debug, serialize, deserialize)]
+///
+/// Saved data is version 2: in version 1 the edits had no order or author.
+#[engine_class(
+    version = 2,
+    category = "Voxel/Asteroids",
+    clone,
+    debug,
+    serialize,
+    deserialize
+)]
 #[category("Field", category_color = "#6FA86F")]
 #[category("Rocks", category_color = "#D1A73F")]
 #[category("Motion", category_color = "#6F9FD1")]
@@ -352,7 +361,6 @@ impl AsteroidFieldComponent {
     /// Put a ball of `material` on the rocks it meets; returns how many it
     /// met.
     #[world_method(category = "Voxel|Asteroids")]
-    #[allow(clippy::too_many_arguments)]
     fn fill_rocks(
         world: &mut World,
         entity: Entity,
@@ -391,7 +399,7 @@ impl AsteroidFieldComponent {
     /// How far a ray from (x, y, z) towards (dx, dy, dz) goes until it meets
     /// a rock; -1 when it meets none within `reach` metres.
     #[world_method(pure, category = "Voxel|Asteroids")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn rock_ray(
         world: &World,
         entity: Entity,

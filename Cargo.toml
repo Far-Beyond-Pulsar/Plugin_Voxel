@@ -106,7 +106,6 @@ helio-pass-foliage-place = { workspace = true }
 helio = { workspace = true }
 helio-core = { workspace = true }
 helio-graph-asset = { workspace = true }
-helio-feature-api = { workspace = true }
 helio-presets = { workspace = true }
 helio-voxel-data = { workspace = true }
 pulsar_scenedb = { workspace = true }
@@ -117,7 +116,7 @@ serde_json = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
 wgpu = { workspace = true }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 parking_lot = { workspace = true }
 pulsar_events = { workspace = true }
 engine_state = { workspace = true }

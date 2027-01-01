@@ -220,6 +220,11 @@ pub(crate) fn tables_buffer(device: &wgpu::Device, program: &TerrainProgram) -> 
 /// most half full.
 const REGION_PROBES: usize = 64;
 
+/// Region bytes a frame admits at most: what [`RegionPool::flush`] uploads.
+/// A flight can finish tens of megabytes of regions at once, and writing them
+/// in one frame held it for tens of milliseconds.
+const REGION_UPLOAD_BYTES: usize = 4 << 20;
+
 /// A region key's hash (`terrain_region_hash` in WGSL).
 fn region_hash(key: [u32; 2]) -> u32 {
     let h = key[0].wrapping_mul(0x9e37_79b1) ^ key[1].wrapping_mul(0x85eb_ca77);
@@ -479,7 +484,8 @@ impl RegionPool {
     }
 
     /// Regions made off the frame into the pool, as many as fit besides
-    /// those `frame` keeps (the rest wait). Each frame admits before it
+    /// those `frame` keeps and in one frame's upload (the rest wait). Each
+    /// frame admits before it
     /// asks which footprints' regions are resident: a footprint waiting on
     /// its regions is not reserved, so `reserve` alone would never admit
     /// the first ones.
@@ -490,10 +496,16 @@ impl RegionPool {
         self.roomless.extend(wanted.made());
         // One made on the frame meanwhile ([`Self::reserve_now`]).
         self.roomless.retain(|k, _| !self.resident.contains_key(k));
-        if self.roomless.is_empty() {
+        // What this frame's upload still takes (`pending` empties at each
+        // flush); the rest wait for a later frame.
+        let left = (REGION_UPLOAD_BYTES / (4 * self.words))
+            .max(1)
+            .saturating_sub(self.pending.len());
+        let due = self.roomless.len().min(left);
+        if due == 0 {
             return;
         }
-        let fit = self.room(self.roomless.len(), frame);
+        let fit = self.room(due, frame);
         let mut done: Vec<_> = self.roomless.drain().collect();
         self.roomless.extend(done.split_off(fit));
         for (k, w) in done {
@@ -515,6 +527,7 @@ impl RegionPool {
     /// dispatches that read them).
     pub(crate) fn flush(&mut self, queue: &wgpu::Queue) {
         let base = 16 * (1 + self.entries as u64);
+        let regions_scope = helio_core::CpuScope::new("VoxelChunks: regions upload: regions");
         for (slot, w) in self.pending.drain(..) {
             queue.write_buffer(
                 &self.buffer,
@@ -522,6 +535,8 @@ impl RegionPool {
                 bytemuck::cast_slice(&w),
             );
         }
+        drop(regions_scope);
+        helio_core::cpu_scope!("VoxelChunks: regions upload: table");
         // Written one by one, or whole when that is less to do.
         if self.evicted || self.written.len() > self.entries / 64 {
             queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(&self.table));
@@ -1059,7 +1074,7 @@ pub fn verify_field(
             (next() % 6) as i32
         };
         let along = (next() % whole) as i32;
-        let across = if n % 4 == 0 {
+        let across = if n.is_multiple_of(4) {
             (next() % 2) as i32 * (whole as i32 - 1)
         } else {
             (next() % whole) as i32
@@ -1069,7 +1084,7 @@ pub fn verify_field(
     let sample = |s: u32| {
         let mut next = draws(u64::from(s));
         let level = (next() % u64::from(grid.levels())) as u32;
-        let last = (grid.cells() >> level).max(1) as i32 - 1;
+        let last = (grid.cells() >> level).max(1) - 1;
         let (face, at) = place(s / PER_PLACE);
         // As far as a level's chunks go around an eye.
         let reach = (64 << level).min((1_500.0 / grid.voxel_size()) as i64) >> level;
@@ -1092,7 +1107,7 @@ pub fn verify_field(
         // Every third sample, a cell of a cave primitive about the place as
         // well, at a level that resolves it.
         let cave = volumes.filter(|v| v.caves() && s % 3 == 1).and_then(|v| {
-            let last = (grid.cells() >> v.region_shift()).max(1) as i32 - 1;
+            let last = (grid.cells() >> v.region_shift()).max(1) - 1;
             (0..16).find_map(|_| {
                 let [ri, rj] = at
                     .map(|at| ((at >> v.region_shift()) + (next() % 3) as i32 - 1).clamp(0, last));
@@ -1201,7 +1216,7 @@ fn verify_cells(
         ),
     );
     let pipeline = helio_core::shader::create_compute_pipeline(
-        &device,
+        device,
         wgpu::ComputePipelineDescriptor {
             label: Some("terrain verification"),
             layout: None,
@@ -1455,7 +1470,7 @@ fn verify_cell(face: u32, i: i32, j: i32, level: u32, slope: i32, k: i32, height
 }
 
 /// [`verify_field`]'s cell: solid, the primitives over it, the cliff's rise.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn verify_cell(
     planet: &Planet,
     face: u8,

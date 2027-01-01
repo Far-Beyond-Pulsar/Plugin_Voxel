@@ -200,7 +200,7 @@ impl VoxelSculptPanel {
         let value = format!("{:.2}", brush.radius_m);
         if !self.radius_error
             && !self.radius.read(cx).focus_handle(cx).is_focused(window)
-            && self.radius.read(cx).text().to_string() != value
+            && *self.radius.read(cx).text() != value
         {
             self.radius
                 .update(cx, |input, cx| input.set_value(value, window, cx));

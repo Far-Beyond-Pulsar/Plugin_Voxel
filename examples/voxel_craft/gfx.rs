@@ -420,7 +420,7 @@ impl Gfx {
         let sky = if std::env::var_os("VOXEL_CRAFT_NO_CLOUDS").is_some() {
             sky
         } else {
-            sky.with_clouds(clouds).into()
+            sky.with_clouds(clouds)
         };
         scene.world.insert(air, sky);
         // A light ground haze, thinning with altitude over the planet, the
@@ -761,7 +761,7 @@ impl Gfx {
             .scene
             .world
             .get::<FoliageInteractorComponent>(self.feet)
-            .map(|f| *f)
+            .copied()
         {
             let before = feet;
             feet.set_motion(view.player.position, view.player.velocity.as_vec3());
