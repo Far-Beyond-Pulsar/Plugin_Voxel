@@ -6041,7 +6041,7 @@ impl ChunkWorld {
                     .scene_module
                     .as_ref()
                     .zip(self.scene.as_ref())
-                    .map(|(module, state)| (module, &state.layout, &state.shore_params_layout));
+                    .map(|(module, state)| (module, &state.layout));
                 self.ray_pipelines[form].start(
                     &self.device,
                     &self.layouts,
@@ -8314,7 +8314,7 @@ impl ChunkWorld {
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) -> Option<std::sync::Arc<rays::RayCut>> {
         let cut = self.ray_cut.as_ref()?;
-        let scene = self.scene_bind_groups(inputs);
+        let scene = self.scene_bind_group(inputs);
         Some(match scene {
             Some(groups) => std::sync::Arc::new(rays::RayCut {
                 scene: Some(groups),
@@ -8324,12 +8324,12 @@ impl ChunkWorld {
         })
     }
 
-    /// Resolves and caches the scene-material and water-shore bind groups for
+    /// Resolves and caches the scene materials' bind group for
     /// `inputs` when the texture table fits.
-    fn scene_bind_groups(
+    fn scene_bind_group(
         &self,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
-    ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
+    ) -> Option<wgpu::BindGroup> {
         self.scene
             .as_ref()?
             .bind(&self.device, &self.gpu_cache, inputs?)
@@ -8388,7 +8388,7 @@ impl ChunkWorld {
         let (Some(targets), Some(groups)) = (&self.targets, &self.last_groups) else {
             return false;
         };
-        let Some((textures, _)) = self.scene_bind_groups(inputs) else {
+        let Some(textures) = self.scene_bind_group(inputs) else {
             return false;
         };
         let cache = &self.gpu_cache;
@@ -8514,19 +8514,16 @@ impl ChunkWorld {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let shore = inputs.is_some_and(|i| i.water_shore_fields.is_some());
-        let scene_group = self.scene_bind_groups(inputs);
-        if let Some((textures, shore_params)) = &scene_group {
+        let scene_group = self.scene_bind_group(inputs);
+        if let Some(textures) = &scene_group {
             pass.set_bind_group(2, textures, &[]);
-            pass.set_bind_group(3, shore_params, &[]);
         }
         pass.set_bind_group(1, &resolve_group, &[]);
         // Each volume's hits by its own draw (its frame, its materials).
         for (index, group, rect) in volumes {
             let pipelines = self.pipelines_of(*index);
-            // Only a volume that shows a scene material, or a shore's swash,
-            // pays for reading them.
-            let reads_scene = shore || self.shows_textures(*index);
+            // Only a volume that shows a scene material pays for reading them.
+            let reads_scene = self.shows_textures(*index);
             let (textured, plain) = match portal {
                 Some(_) => (&pipelines.publish_portal_scene, &pipelines.publish_portal),
                 None => (&pipelines.publish_scene, &pipelines.publish),

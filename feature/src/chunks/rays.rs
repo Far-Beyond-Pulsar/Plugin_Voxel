@@ -225,7 +225,7 @@ impl FormRayKernels {
     /// Starts compiling the kernels of `wanted` not started yet over the
     /// form's `draw` module, in their order (`RayKernel::order`): a later
     /// order once every kernel of the earlier ones it started has finished.
-    /// When `scene` is provided (`scene_module`, textures layout, shore layout),
+    /// When `scene` is provided (`scene_module`, textures layout),
     /// also compiles the scene-textured `ray_surface_full` pipeline.
     pub(super) fn start(
         &mut self,
@@ -233,11 +233,7 @@ impl FormRayKernels {
         layouts: &DrawLayouts,
         draw: &DrawPipelines,
         wanted: RayKernels,
-        scene: Option<(
-            &wgpu::ShaderModule,
-            &wgpu::BindGroupLayout,
-            &wgpu::BindGroupLayout,
-        )>,
+        scene: Option<(&wgpu::ShaderModule, &wgpu::BindGroupLayout)>,
     ) {
         for order in 0..2 {
             let mut started = false;
@@ -255,13 +251,9 @@ impl FormRayKernels {
                 started = true;
             }
             if order == 1 && wanted.contains(RayKernel::SurfaceFull) && self.scene_full.is_none() {
-                if let Some((scene_module, textures, shore_params)) = scene {
-                    let (layouts, scene_module, textures, shore_params) = (
-                        layouts.clone(),
-                        scene_module.clone(),
-                        textures.clone(),
-                        shore_params.clone(),
-                    );
+                if let Some((scene_module, textures)) = scene {
+                    let (layouts, scene_module, textures) =
+                        (layouts.clone(), scene_module.clone(), textures.clone());
                     self.scene_full = Some(Compiling::shared(
                         device,
                         (draw.key, "scene full"),
@@ -274,7 +266,6 @@ impl FormRayKernels {
                                         Some(&layouts.draw),
                                         Some(&layouts.ray_surfaces),
                                         Some(&textures),
-                                        Some(&shore_params),
                                     ],
                                     immediate_size: 0,
                                 });
@@ -366,9 +357,9 @@ pub struct RayCut {
     /// The sun's occlusion pages, which answer occlusion rays along the sun
     /// past their first texels (chunk_draw.wgsl `paged_occlusion`).
     pub(super) sun: SunPages,
-    /// Optional scene material textures and water shore parameters for
+    /// Optional scene material textures for
     /// scene-textured `SurfaceDetail::Full` rays.
-    pub(super) scene: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
+    pub(super) scene: Option<wgpu::BindGroup>,
 }
 
 /// What occlusion rays read of the sun's occlusion pages
@@ -804,12 +795,9 @@ impl StreamTracer {
             };
             pass.set_bind_group(0, &v.group, &[]);
             if self.detail == SurfaceDetail::Full {
-                if let (Some((textures, shore_params)), Some(pipe)) =
-                    (&cut.scene, kernels.ready_scene_full())
-                {
+                if let (Some(textures), Some(pipe)) = (&cut.scene, kernels.ready_scene_full()) {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(2, textures, &[]);
-                    pass.set_bind_group(3, shore_params, &[]);
                     pass.dispatch_workgroups_indirect(stream.header, 0);
                     continue;
                 }
