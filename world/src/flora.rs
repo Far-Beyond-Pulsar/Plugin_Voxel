@@ -436,6 +436,73 @@ pub fn young_tree(
     )
 }
 
+/// A dead tree still standing, of `wood`, grown from `seed`: a trunk broken
+/// off above its fork and the stubs of its limbs, no leaves.
+pub fn snag(wood: u32, seed: u64, voxel: f64) -> Stamp {
+    let mut rng = Rng::new(seed ^ 0x7d1a_c0a9);
+    let mut b = Builder::new(voxel);
+    let height = rng.uniform(3.0, 7.0);
+    let radius = rng.uniform(0.25, 0.4);
+    let fork = trunk(&mut b, &mut rng, height, radius, wood);
+    // The broken top: a jagged spike on one side.
+    let side = direction(rng.uniform(0.0, std::f64::consts::TAU), 0.0);
+    let break_at = fork + side * radius * 0.4 + DVec3::Y * rng.uniform(0.5, 1.4);
+    b.limb(fork, break_at, radius * 0.6, 0.05, wood);
+    let turn = rng.uniform(0.0, std::f64::consts::TAU);
+    for n in 0..rng.int(2, 4) {
+        let from = fork * rng.uniform(0.55, 0.95);
+        let out = direction(turn + f64::from(n) * 2.4, rng.uniform(0.1, 0.7));
+        b.limb(
+            from,
+            from + out * rng.uniform(0.6, 1.8),
+            radius * 0.35,
+            radius * 0.15,
+            wood,
+        );
+    }
+    b.stamp
+}
+
+/// A fallen tree of `wood` grown from `seed`: a trunk lying on the ground,
+/// half a metre or more thick, with its torn-up root plate at one end and
+/// stubs of limbs.
+pub fn fallen_log(wood: u32, seed: u64, voxel: f64) -> Stamp {
+    let mut rng = Rng::new(seed ^ 0x106_fa11);
+    let mut b = Builder::new(voxel);
+    let length = rng.uniform(2.6, 4.2);
+    let radius = rng.uniform(0.25, 0.42);
+    let along = direction(rng.uniform(0.0, std::f64::consts::TAU), 0.0);
+    let across = DVec3::new(-along.z, 0.0, along.x);
+    // A quarter of its radius in the ground, the thin end lower.
+    let butt = along * (-0.5 * length) + DVec3::Y * radius * 0.75;
+    let tip = along * (0.5 * length) + DVec3::Y * radius * 0.35;
+    b.limb(butt, tip, radius, radius * 0.65, wood);
+    for n in 0..rng.int(4, 6) {
+        let a = f64::from(n) * 1.25 + rng.uniform(0.0, 0.5);
+        let out = across * exact::cos(a) + DVec3::Y * exact::sin(a);
+        b.limb(
+            butt,
+            butt + out * radius * rng.uniform(1.8, 2.6) - along * 0.2,
+            radius * 0.4,
+            radius * 0.15,
+            wood,
+        );
+    }
+    for n in 0..rng.int(1, 3) {
+        let from = butt.lerp(tip, rng.uniform(0.35, 0.85));
+        let out = across * if n % 2 == 0 { 1.0 } else { -1.0 };
+        let up = DVec3::Y * rng.uniform(0.2, 0.9);
+        b.limb(
+            from,
+            from + (out + up + along * 0.5) * rng.uniform(0.4, 0.9),
+            radius * 0.3,
+            radius * 0.12,
+            wood,
+        );
+    }
+    b.stamp
+}
+
 /// A cactus of `material` grown from `seed`: a column and up to two arms.
 pub fn cactus(material: u32, seed: u64, voxel: f64) -> Stamp {
     let mut rng = Rng::new(seed);

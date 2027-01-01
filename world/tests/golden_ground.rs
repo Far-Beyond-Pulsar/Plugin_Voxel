@@ -152,7 +152,7 @@ fn earth() {
         recipe,
         [
             0xcbc0_766b_b510_9c7a,
-            0x771f_047e_8ad6_17d1,
+            0xef05_0362_54c2_574a,
             0xc3c4_ca18_320d_4dd4,
         ],
     );
@@ -178,8 +178,8 @@ fn islands() {
         recipe,
         [
             0x7d8d_baff_5977_f2ed,
-            0x1a7d_046c_02e0_cce0,
-            0xc250_1e42_3feb_76e7,
+            0x4c70_7c3d_f2a5_813c,
+            0x13fa_c5a3_89ab_ed24,
         ],
     );
 }

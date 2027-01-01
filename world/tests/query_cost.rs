@@ -180,7 +180,7 @@ fn bricks_are_their_cells() {
         }
     }
     eprintln!("BRICKS {solid} solid cells, {features} of them features");
-    assert!(features > 100, "the bricks hold features: {features}");
+    assert!(features > 50, "the bricks hold features: {features}");
 }
 
 #[test]

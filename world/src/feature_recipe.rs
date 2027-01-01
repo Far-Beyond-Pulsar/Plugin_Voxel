@@ -49,6 +49,12 @@ pub enum Form {
     Spire,
     /// A tree of its species grown to `min_size_m` to `max_size_m` tall.
     YoungTree,
+    /// A large old tree of its species, 1.35 times its size.
+    OldTree,
+    /// A dead tree still standing, of `material`.
+    Snag,
+    /// A fallen tree of `material`, lying on the ground.
+    FallenLog,
 }
 
 /// Stamps grown by one of the engine's flora generators: `variants` of
@@ -90,6 +96,23 @@ impl Default for Growth {
     }
 }
 
+/// A growth's trees, its first variant to its last, as shares of the size
+/// their species grows to: a wood is not all one height.
+const TREE_SIZES: [f64; 2] = [0.75, 1.15];
+
+/// An old tree's size over its species': the few that outgrew the wood.
+const OLD_TREE_SIZE: f64 = 1.35;
+
+/// The share of its species' size that tree variant `v` of `variants` has,
+/// spread evenly over [`TREE_SIZES`] (a lone variant: its species' own).
+fn tree_size(v: u64, variants: u32) -> f64 {
+    let [small, large] = TREE_SIZES;
+    match variants {
+        0 | 1 => 1.0,
+        n => small + (large - small) * v as f64 / f64::from(n - 1),
+    }
+}
+
 impl Growth {
     /// `variants` trees of `species`.
     pub fn tree(species: Species, wood: u32, leaves: u32, seed: u64) -> Self {
@@ -100,6 +123,33 @@ impl Growth {
             second_material: leaves,
             seed,
             ..Self::default()
+        }
+    }
+    /// One large old tree of `species`: among a wood's growths, its few
+    /// giants.
+    pub fn old_tree(species: Species, wood: u32, leaves: u32, seed: u64) -> Self {
+        Self {
+            form: Form::OldTree,
+            variants: 1,
+            ..Self::tree(species, wood, leaves, seed)
+        }
+    }
+    /// One dead standing tree of `wood`.
+    pub fn snag(wood: u32, seed: u64) -> Self {
+        Self {
+            form: Form::Snag,
+            material: wood,
+            second_material: 0,
+            seed,
+            variants: 1,
+            ..Self::default()
+        }
+    }
+    /// One fallen trunk of `wood`.
+    pub fn fallen_log(wood: u32, seed: u64) -> Self {
+        Self {
+            form: Form::FallenLog,
+            ..Self::snag(wood, seed)
         }
     }
     /// Trees of `species` grown to `size_m` tall: a wood's young ones.
@@ -193,13 +243,23 @@ impl Growth {
             .map(|v| {
                 let seed = world_seed ^ (self.seed << 40) ^ v.wrapping_mul(0x9e37_79b9);
                 match self.form {
+                    // Grown in larger or smaller cells: the whole tree scales.
                     Form::Tree => flora::tree(
                         self.species,
                         self.material,
                         self.second_material,
                         seed,
-                        voxel,
+                        voxel / tree_size(v, self.variants),
                     ),
+                    Form::OldTree => flora::tree(
+                        self.species,
+                        self.material,
+                        self.second_material,
+                        seed,
+                        voxel / OLD_TREE_SIZE,
+                    ),
+                    Form::Snag => flora::snag(self.material, seed, voxel),
+                    Form::FallenLog => flora::fallen_log(self.material, seed, voxel),
                     Form::YoungTree => flora::young_tree(
                         self.species,
                         self.material,
@@ -427,10 +487,16 @@ impl FeatureRecipe {
             Growth::tree(Species::Oak, WOOD, LEAVES, 1),
             Growth::tree(Species::Oak, WOOD, LEAVES, 2),
             Growth::tree(Species::DarkOak, WOOD, LEAVES, 3),
+            Growth::old_tree(Species::Oak, WOOD, LEAVES, 15),
+            Growth::snag(WOOD, 16),
+            Growth::fallen_log(WOOD, 17),
         ];
         let conifers = vec![
             Growth::tree(Species::Spruce, WOOD, NEEDLES, 5),
             Growth::tree(Species::Pine, WOOD, NEEDLES, 6),
+            Growth::old_tree(Species::Spruce, WOOD, NEEDLES, 18),
+            Growth::snag(WOOD, 19),
+            Growth::fallen_log(WOOD, 20),
         ];
         // A wood's young trees, under its tall ones and between them.
         let young = |wood: &SpawnRecipe, growths: Vec<Growth>| SpawnRecipe {
@@ -440,6 +506,8 @@ impl FeatureRecipe {
             density: 0.45,
             grows_in: wood.name.clone(),
             far_material: 0,
+            // Past the wood's edge: it thins into young growth.
+            field_threshold: wood.field_threshold - 0.12,
             ..wood.clone()
         };
         let broadleaf_woods = forest("broadleaf woods", broadleaf, 2_400.0, 0.05, LEAVES);
@@ -473,7 +541,10 @@ impl FeatureRecipe {
                 broadleaf_woods,
                 forest(
                     "birch woods",
-                    vec![Growth::tree(Species::Birch, BIRCH_BARK, LEAVES, 4)],
+                    vec![
+                        Growth::tree(Species::Birch, BIRCH_BARK, LEAVES, 4),
+                        Growth::fallen_log(BIRCH_BARK, 21),
+                    ],
                     900.0,
                     0.45,
                     LEAVES,
@@ -747,6 +818,41 @@ mod tests {
     use super::*;
     use crate::layers::TerrainLayers;
     use crate::planet::{Planet, PlanetRecipe, EARTH_RADIUS};
+
+    /// Earth's woods hold a few giants, dead trees and fallen trunks among
+    /// their trees, and their young trees reach past their edges.
+    #[test]
+    fn earths_woods_have_old_dead_and_fallen_trees_and_young_edges() {
+        let earth = FeatureRecipe::earth();
+        let spawn = |name: &str| earth.spawns.iter().find(|s| s.name == name).unwrap();
+        for wood in ["broadleaf woods", "conifers"] {
+            let forms: Vec<Form> = spawn(wood).growths.iter().map(|g| g.form).collect();
+            for form in [Form::OldTree, Form::Snag, Form::FallenLog] {
+                assert!(forms.contains(&form), "{wood} has no {form:?}");
+            }
+            let young = spawn(&format!("young {wood}"));
+            assert!(young.field_threshold < spawn(wood).field_threshold);
+        }
+        let log = &Growth::fallen_log(1, 2).stamps(0.1, 7)[0];
+        let (lo, hi) = log.bounds().expect("a log holds cells");
+        let (long, high) = ((hi[0] - lo[0]).max(hi[2] - lo[2]), hi[1]);
+        assert!(long > 2 * high, "a fallen trunk lies down: {lo:?} {hi:?}");
+    }
+
+    /// A growth's tree variants differ in size, not only in shape: the
+    /// tallest stands well over the smallest.
+    #[test]
+    fn a_growths_trees_differ_in_size() {
+        let growth = Growth::tree(Species::Oak, 1, 2, 3);
+        let heights: Vec<i32> = growth
+            .stamps(0.1, 7)
+            .iter()
+            .map(|s| s.bounds().expect("a tree holds cells").1[1])
+            .collect();
+        let (low, high) = (heights.iter().min(), heights.iter().max());
+        let (low, high) = (*low.unwrap(), *high.unwrap());
+        assert!(f64::from(high) > 1.3 * f64::from(low), "{heights:?}");
+    }
 
     /// Every preset grows a valid set of its planet, the same set from the
     /// same voxel size and seed, and another from another seed.
