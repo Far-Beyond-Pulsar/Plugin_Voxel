@@ -839,6 +839,37 @@ mod tests {
         assert!(long > 2 * high, "a fallen trunk lies down: {lo:?} {hi:?}");
     }
 
+    /// A wood's few old trees do not change the levels its stamps are drawn
+    /// at: the far view costs what it did.
+    #[test]
+    fn old_trees_leave_the_drawn_levels_as_they_were() {
+        let grid = *Planet::new(PlanetRecipe {
+            voxel_size_m: 0.1,
+            ..Default::default()
+        })
+        .unwrap()
+        .grid();
+        let with = FeatureRecipe::earth();
+        let mut without = with.clone();
+        for spawn in &mut without.spawns {
+            spawn.growths.retain(|g| g.form != Form::OldTree);
+        }
+        let compiled = |r: &FeatureRecipe| {
+            crate::features::CompiledFeatures::new(&r.grow(0.1, 7), &grid, 7).unwrap()
+        };
+        let (a, b) = (compiled(&with), compiled(&without));
+        for s in 0..a.spawns.len() {
+            for level in 0..crate::features::NEAR_LEVELS {
+                assert_eq!(
+                    a.drawn(s, level),
+                    b.drawn(s, level),
+                    "{} at level {level}",
+                    with.spawns[s].name
+                );
+            }
+        }
+    }
+
     /// A growth's tree variants differ in size, not only in shape: the
     /// tallest stands well over the smallest.
     #[test]

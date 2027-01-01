@@ -324,6 +324,16 @@ fn cover_of(stamps: &[&CompiledStamp], spacing: i32, inset: i32, density: f64) -
     1.0 - bare / points
 }
 
+/// The widest of `reaches` that is no outlier: at most half again their
+/// median. A few giants among a wood's trees do not carry the whole wood's
+/// stamps a level further out (they are drawn where its other trees are).
+fn legible_reach(mut reaches: Vec<i32>) -> i32 {
+    reaches.sort_unstable();
+    let median = reaches.get(reaches.len() / 2).copied().unwrap_or(0);
+    let usual = |r: &i32| 2 * i64::from(*r) <= 3 * i64::from(median);
+    reaches.into_iter().rev().find(usual).unwrap_or(median)
+}
+
 /// A spawn as evaluation reads it.
 #[derive(Clone, Debug)]
 pub struct CompiledSpawn {
@@ -331,6 +341,10 @@ pub struct CompiledSpawn {
     pub spacing: i32,
     /// Its stamps' most reach (base columns from the anchor, any turn).
     pub reach: i32,
+    /// The reach that says how far out its stamps stay legible
+    /// ([`CompiledFeatures::drawn`]): its widest stamp's, a rare giant's
+    /// aside ([`legible_reach`]).
+    pub legible: i32,
     /// Columns its anchors keep from their squares' sides (a quarter of the
     /// spacing): neighbours' anchors lie at least twice that apart.
     pub inset: i32,
@@ -616,6 +630,9 @@ impl CompiledFeatures {
                 stamps: s.stamps.clone(),
                 spacing: s.spacing as i32,
                 reach,
+                legible: legible_reach(
+                    s.stamps.iter().map(|&i| stamps[i as usize].reach).collect(),
+                ),
                 inset: s.spacing as i32 / 4,
                 density: (f64::from(s.density.clamp(0.0, 1.0)) * 65_536.0).round() as u32,
                 field_shift,
@@ -692,7 +709,7 @@ impl CompiledFeatures {
     pub fn drawn(&self, s: usize, level: u32) -> bool {
         let sp = &self.spawns[s];
         level == 0
-            || (8i64 << level) <= (4 * i64::from(sp.spacing)).min(i64::from(2 * sp.reach + 1))
+            || (8i64 << level) <= (4 * i64::from(sp.spacing)).min(i64::from(2 * sp.legible + 1))
     }
 
     /// Spawns whose placements a footprint of `level` keeps: up to the last

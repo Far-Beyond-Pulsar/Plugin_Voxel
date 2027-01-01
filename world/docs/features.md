@@ -90,7 +90,8 @@ spawn's squares by row then column).
 
 - **Near levels** (level 0, and cells at most half the spacing and an
   eighth of the stamps' footprint: legible shapes): the
-  stamps. A base cell takes the last shape holding its centre; a coarse
+  stamps. The footprint is the widest stamp's, leaving aside a rare giant
+  (over half again the median reach). A base cell takes the last shape holding its centre; a coarse
   cell the last holding its box's centre, smooth (no broken edge) and solid
   where a sparse shape keeps half its cells, else the terrain's. The
   spawns drawn at a level are a prefix of the set (spawns go widest
