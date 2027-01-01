@@ -8,6 +8,8 @@
 //!   modes, their panels, strokes and their undo, the save hooks, the
 //!   generator follow-up and the terrain's camera framing, acting through
 //!   the component's methods.
+//! - The editor of terrain rule graphs ([`rule_graph`]): the tab a
+//!   `.terrainrules` file opens in.
 //!
 //! The level editor entries register nothing themselves: the plugin's root
 //! crate (`voxel_plugin`, with its `editor` feature) submits them through
@@ -34,4 +36,5 @@ pulsar_world_registry::submit_world_component!(voxel_component::VoxelTerrainComp
 pub mod generator_editor;
 pub mod ground_textures;
 pub mod material_editor;
+pub mod rule_graph;
 pub mod stack_editor;

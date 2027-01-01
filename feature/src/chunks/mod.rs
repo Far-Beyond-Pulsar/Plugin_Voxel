@@ -58,6 +58,8 @@ pub use classify::{Footprint, Kind, NodeKey};
 use glam::{DMat3, DVec3, Mat4, Vec2, Vec3};
 use helio_scene_join::origin_pair;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 pub use volumes::{VolumeId, MAX_VOLUMES};
 use wgpu::util::DeviceExt;
 
@@ -1126,6 +1128,66 @@ struct GenBatch {
 /// placement budget, with room.
 const PROBE_TILES: usize = 1024;
 
+/// Time one frame's probe may spend working out column heights it does not
+/// know yet.
+const PROBE_BUDGET: Duration = Duration::from_millis(2);
+/// Columns from which working them out on the compute pool gains more than
+/// waiting for its threads costs (the render thread is none of them, and
+/// handing them work and waiting took about 2 ms a frame).
+const PROBE_PARALLEL_COLUMNS: usize = 1024;
+
+/// Run `work` over `columns` until `deadline`: at least one a lane, so that
+/// asking again always gets further. Whether all were done.
+fn columns_before<T: Copy + Sync>(
+    columns: &[T],
+    deadline: Instant,
+    work: impl Fn(T) + Sync,
+) -> bool {
+    let done = AtomicUsize::new(0);
+    let lanes = if columns.len() < PROBE_PARALLEL_COLUMNS {
+        1
+    } else {
+        helio_tasks::parallelism().max(1)
+    };
+    let lane = |lane: usize| {
+        for &column in columns.iter().skip(lane).step_by(lanes) {
+            work(column);
+            done.fetch_add(1, Ordering::Relaxed);
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    };
+    if lanes == 1 {
+        lane(0);
+    } else {
+        helio_tasks::parallel(lanes, &lane);
+    }
+    done.load(Ordering::Relaxed) == columns.len()
+}
+
+#[cfg(test)]
+mod probe_budget_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn columns_past_the_deadline_wait_for_the_next_frame() {
+        for count in [3, 2 * PROBE_PARALLEL_COLUMNS] {
+            let columns: Vec<usize> = (0..count).collect();
+            let seen = Mutex::new(Vec::new());
+            let late = Instant::now() - Duration::from_millis(1);
+            let work = |c| seen.lock().unwrap().push(c);
+            assert!(!columns_before(&columns, late, work));
+            let some = seen.lock().unwrap().len();
+            assert!(some >= 1 && some < count, "{some} of {count}");
+            let far = Instant::now() + Duration::from_secs(60);
+            assert!(columns_before(&columns, far, work));
+            assert_eq!(seen.lock().unwrap().len(), some + count);
+        }
+    }
+}
+
 /// Metres over a tile's highest terrain top its ground probes start their walks.
 const PROBE_MARGIN_M: f64 = 4.0;
 
@@ -1840,8 +1902,10 @@ pub struct ChunkWorld {
     /// CPU time of the last update's occluder boxes (ms; `SunPageStats`).
     occluder_ms: f64,
     ground_later: Vec<(u64, NodeKey)>,
-    /// Counts the updates that changed the drawn ground (`rays::RayLink::ground`).
-    ground_revision: u64,
+    /// The corners (world) of what changed in the drawn ground, for the
+    /// lamps' shadows ([`Self::take_lamp_changes`]): the sun pages'
+    /// occluders, gathered while a lamp's faces are traced.
+    lamp_changes: Vec<[DVec3; 8]>,
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
     scene: Option<scene::SceneState>,
@@ -2721,7 +2785,7 @@ impl ChunkWorld {
             ground_changes: Vec::new(),
             occluder_changes: Vec::new(),
             occluder_refined: Vec::new(),
-            ground_revision: 0,
+            lamp_changes: Vec::new(),
             occluder_ms: 0.0,
             ground_later: Vec::new(),
             sky_reach: None,
@@ -3010,6 +3074,7 @@ impl ChunkWorld {
         let binding = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
+        helio_core::cpu_scope!("VoxelChunks: grow chunk table");
         if self.drawn_set.grow(slots, table_entries(slots, binding)) {
             self.drawn_set.take_table_rebuilt();
             self.upload_chunk_table();
@@ -4058,21 +4123,34 @@ impl ChunkWorld {
         drop(plans_scope);
         let grow_scope = helio_core::CpuScope::new("VoxelChunks: grow pools");
         let grow_clock = std::time::Instant::now();
+        // At most one pool grows a frame: each allocates and submits, and
+        // two in one frame make it a long one. What is kept free covers
+        // the frame the other waits.
+        let mut grew = false;
         if self.free_slots.len() + evictions.len() < reserve(self.slot_capacity)
             && self.slot_capacity < self.max_chunks
         {
+            helio_core::cpu_scope!("VoxelChunks: grow slots");
             self.grow_slots();
+            grew = true;
         }
-        if self.free_pages_seen < page_reserve(self.leaf_capacity)
+        if !grew
+            && self.free_pages_seen < page_reserve(self.leaf_capacity)
             && self.leaf_capacity < self.leaf_max
         {
+            helio_core::cpu_scope!("VoxelChunks: grow leaves");
             self.grow_leaves();
+            grew = true;
         }
         let mut changed_footprint_pool = false;
         for vol in self.volumes.iter_mut().flatten() {
             if vol.pool.pressed && vol.pool.len() < vol.pool_max {
-                vol.grow_footprints(&self.device, &self.queue);
-                changed_footprint_pool = true;
+                if !grew {
+                    helio_core::cpu_scope!("VoxelChunks: grow footprints");
+                    vol.grow_footprints(&self.device, &self.queue);
+                    changed_footprint_pool = true;
+                    grew = true;
+                }
             } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
                 && !vol.wants_generation()
                 && vol.urgent.is_empty()
@@ -4788,17 +4866,14 @@ impl ChunkWorld {
         }
         // The occluders: chunks generated or dug in place where drawn, and
         // chunks drawn finer than before (the cut refining: what the sun's
-        // pages were traced through changed), of every volume. A node drawn
-        // coarser in place of finer ones changes nothing worth tracing
-        // again (a still view's cut breathes; the finer pages stand).
+        // pages and the lamps' faces were traced through changed), of every
+        // volume. A node drawn coarser in place of finer ones changes nothing
+        // worth tracing again (a still view's cut breathes; the finer pages
+        // stand).
         let occluders = std::time::Instant::now();
-        let drawn = &self.drawn_set;
-        if self.changed_nodes.iter().any(|k| drawn.holds(*k))
-            || added.iter().any(|a| !over_removed.contains(&a.0))
-        {
-            self.ground_revision += 1;
-        }
-        if self.sun_occlusion.is_some() {
+        let lamps = self.rays_wanted.contains(rays::RayKernel::ShadowFace);
+        if self.sun_occlusion.is_some() || lamps {
+            let (mut in_place, mut refined) = (Vec::new(), Vec::new());
             let added_keys: FxHashSet<NodeKey> = added.iter().map(|a| a.0).collect();
             let changed = self
                 .changed_nodes
@@ -4808,7 +4883,7 @@ impl ChunkWorld {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
                     let side = f64::from(CHUNK) * f64::from(key.level).exp2();
                     let lo = f64::from(key.cz) * side;
-                    self.occluder_changes.push(sun_pages::ChangedBox {
+                    in_place.push(sun_pages::ChangedBox {
                         volume: Some(key.volume),
                         corners: footprint_corners(&vol.grid, key.footprint(), [lo, lo + side]),
                         off: f64::INFINITY,
@@ -4842,16 +4917,29 @@ impl ChunkWorld {
                     let cells = f64::from(fp.level).exp2();
                     let off = cells.max(f64::from(canopy));
                     let (lo, hi) = (lo - off, hi + off);
-                    self.occluder_refined.push(sun_pages::ChangedBox {
+                    refined.push(sun_pages::ChangedBox {
                         volume: Some(fp.volume),
                         corners: footprint_corners(&vol.grid, fp, [lo, hi]),
                         off: off * vol.grid.voxel_size(),
                     });
                 }
             }
-            for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
-                if list.len() > OCCLUDER_CHANGES {
-                    list.drain(..list.len() - OCCLUDER_CHANGES);
+            if lamps {
+                for b in in_place.iter().chain(&refined) {
+                    let volume = b.volume.and_then(|v| self.volumes[usize::from(v)].as_ref());
+                    if let Some(vol) = volume {
+                        self.lamp_changes
+                            .push(b.corners.map(|p| vol.transform.to_world(p)));
+                    }
+                }
+            }
+            if self.sun_occlusion.is_some() {
+                self.occluder_changes.append(&mut in_place);
+                self.occluder_refined.append(&mut refined);
+                for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
+                    if list.len() > OCCLUDER_CHANGES {
+                        list.drain(..list.len() - OCCLUDER_CHANGES);
+                    }
                 }
             }
         }
@@ -7893,7 +7981,9 @@ impl ChunkWorld {
                 };
                 [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)].map(|(u, v)| {
                     let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
-                    if !vol.regions.is_made(planet, cell) {
+                    if !planet.has_column_height(cell.face, cell.i, cell.j, 0)
+                        && !vol.regions.is_made(planet, cell)
+                    {
                         waiting = true;
                     }
                     (cell.face, cell.i, cell.j)
@@ -7909,18 +7999,20 @@ impl ChunkWorld {
             return true;
         }
         // A column's height is a walk of the terrain's noise, and a camera
-        // crossing new ground asks for thousands in one frame: fill the
-        // planet's height cache on the host's compute pool, each column once
-        // (neighbouring tiles share corners).
+        // crossing new ground asks for thousands in one frame: a frame works
+        // out what its time allows, and the batch is asked again for the rest.
         let mut columns: Vec<(u8, i32, i32)> = corners.iter().flatten().copied().collect();
         columns.sort_unstable();
         columns.dedup();
-        let lanes = helio_tasks::parallelism().min(columns.len());
-        helio_tasks::parallel(lanes, &|lane| {
-            for &(face, i, j) in columns.iter().skip(lane).step_by(lanes) {
+        columns.retain(|&(face, i, j)| !planet.has_column_height(face, i, j, 0));
+        if !columns.is_empty() {
+            helio_core::cpu_scope!("VoxelChunks: ground columns");
+            if !columns_before(&columns, Instant::now() + PROBE_BUDGET, |(face, i, j)| {
                 planet.column_height(face, i, j, 0);
+            }) {
+                return false;
             }
-        });
+        }
         let places: Vec<[f32; 2]> = tiles
             .iter()
             .zip(&corners)
@@ -8209,9 +8301,10 @@ impl ChunkWorld {
         self.lighting = lighting;
     }
 
-    /// How often the drawn ground changed ([`rays::RayLink::ground`]).
-    pub(super) fn ground_revision(&self) -> u64 {
-        self.ground_revision
+    /// Where the drawn ground changed since the last take, for the lamps'
+    /// shadows ([`rays::RayLink::push_ground`]).
+    pub(super) fn take_lamp_changes(&mut self) -> Vec<[DVec3; 8]> {
+        std::mem::take(&mut self.lamp_changes)
     }
 
     /// The cut drawn last, enriched with the host's cached scene material

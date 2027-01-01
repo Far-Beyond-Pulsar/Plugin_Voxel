@@ -15,6 +15,9 @@ ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureSpawn);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelFeatureGrowth);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelMaterial);
 ui_common::register_reflected_list_editor!(voxel_component::VoxelBlockShape);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelBiome);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelLayerStrength);
+ui_common::register_reflected_list_editor!(voxel_component::VoxelMaterialRule);
 
 /// Everything the voxel plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -34,6 +37,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "voxel.terrain_mode",
         order: 25,
         make: level_editor::terrain_mode,
+    });
+
+    // ── Asset editors ───────────────────────────────────────────────────────
+
+    // `.terrainrules` files open in the rule graph editor.
+    p.add(plugin_manager::PluginEditorProvider {
+        origin: p.origin(),
+        id: voxel_editor::rule_graph::PROVIDER,
+        create: || std::sync::Arc::new(voxel_editor::rule_graph::RuleGraphProvider),
     });
 
     // ── Editing ─────────────────────────────────────────────────────────────
