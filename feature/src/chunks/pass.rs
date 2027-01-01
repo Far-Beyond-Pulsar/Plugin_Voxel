@@ -375,6 +375,16 @@ impl ChunkPass {
 /// GPU times kept for a host that does not take them.
 const KEEP_TIMINGS: usize = 256;
 
+/// Whether the scene publishes at least one voxel volume this frame
+/// ([`VOXEL_FRAME`]): what the terrain's passes that only work on volumes ask
+/// to be members ([`RenderPass::is_member`]).
+pub(super) fn scene_has_volumes(scene: &helio_core::SceneContent<'_>) -> bool {
+    scene
+        .scene_buffers()
+        .and_then(|buffers| buffers.payload(&VOXEL_FRAME))
+        .is_some_and(|frame| !frame.volumes.is_empty())
+}
+
 impl RenderPass for ChunkPass {
     fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
         self.xr_mode = inputs.xr_mode;
@@ -382,6 +392,23 @@ impl RenderPass for ChunkPass {
 
     fn name(&self) -> &'static str {
         "VoxelChunks"
+    }
+
+    /// A member while the scene publishes voxel volumes ([`VOXEL_FRAME`], the
+    /// payload `prepare` reads, so the pass joins on the frame it appears).
+    /// Without it the pass holds no world and records nothing; what a frame
+    /// without volumes tells the foliage ground and the ray streams is told
+    /// here, since a pass that is not a member is not prepared.
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        // The graph's lock asks with no scene: nothing is known yet.
+        let Some(buffers) = scene.scene_buffers() else {
+            return false;
+        };
+        if buffers.payload(&VOXEL_FRAME).is_some() {
+            return true;
+        }
+        self.release_volumes();
+        false
     }
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
@@ -573,6 +600,17 @@ impl ChunkPass {
         }
     }
 
+    /// No volumes published: the chunks and storage go, foliage grows on its
+    /// own ground and the ray streams have no terrain to answer for.
+    fn release_volumes(&mut self) {
+        self.planet_ground.set_absent(true);
+        self.shown = None;
+        self.world = None;
+        self.held.clear();
+        self.rays.publish(None);
+        self.rays.set_volumes(false);
+    }
+
     fn prepare_frame(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         // The last frame was submitted: its results can be mapped.
         if let Some(world) = &mut self.world {
@@ -590,11 +628,7 @@ impl ChunkPass {
         self.planet_ground
             .set_absent(frame.as_ref().is_none_or(|frame| frame.volumes.is_empty()));
         let Some(frame) = frame else {
-            self.shown = None;
-            self.world = None;
-            self.held.clear();
-            self.rays.publish(None);
-            self.rays.set_volumes(false);
+            self.release_volumes();
             return Ok(());
         };
         self.rays.set_volumes(!frame.volumes.is_empty());
@@ -864,6 +898,9 @@ impl RenderPass for ChunkNode {
     fn publish(&self, io: &mut PassIo<'_>) {
         self.pass.lock().publish(io);
     }
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.pass.lock().is_member(scene)
+    }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.pass.lock().prepare(ctx)
     }
@@ -956,6 +993,12 @@ impl VoxelCapturePass {
 impl RenderPass for VoxelCapturePass {
     fn name(&self) -> &'static str {
         "VoxelCapture"
+    }
+
+    /// A member while the scene publishes at least one voxel volume: the
+    /// capture draws nothing otherwise (`execute`).
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        scene_has_volumes(scene)
     }
 
     fn ports(&self) -> &[PortDecl] {
@@ -1075,6 +1118,14 @@ impl VoxelFeedbackPass {
 impl RenderPass for VoxelFeedbackPass {
     fn name(&self) -> &'static str {
         "VoxelFeedback"
+    }
+
+    /// A member while the scene publishes voxel volumes: there is no voxel
+    /// world to take feedback from otherwise (`execute`).
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        scene
+            .scene_buffers()
+            .is_some_and(|buffers| buffers.payload(&VOXEL_FRAME).is_some())
     }
 
     fn ports(&self) -> &[PortDecl] {
