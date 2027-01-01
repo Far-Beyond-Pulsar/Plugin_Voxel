@@ -25,9 +25,14 @@ dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_ed
 # interaction, the save hook, the generator follow-up, the terrain's camera
 # framing) and the crates they need. A game links the root without it, so it
 # takes no editor dependency.
-editor = ["gpu", "dep:voxel_editor", "dep:ui_level_editor", "dep:ui_common"]
+editor = ["gpu", "dep:voxel_editor", "dep:ui_level_editor", "dep:ui_common", "dep:plugin_manager", "dep:engine_fs", "dep:ui_types_common"]
 
 [dependencies]
+# The rule graph editor's registration.
+plugin_manager = { workspace = true, optional = true }
+# Telling the editor that a changed graph file is an asset update.
+engine_fs = { workspace = true, optional = true }
+ui_types_common = { workspace = true, optional = true }
 # The plugin library's editor plugin entry point (feature `dll`).
 plugin_editor_api = { workspace = true, optional = true }
 # The plugin gate and the builder its registrations go through.
@@ -101,7 +106,6 @@ helio-pass-foliage-place = { workspace = true }
 helio = { workspace = true }
 helio-core = { workspace = true }
 helio-graph-asset = { workspace = true }
-helio-feature-api = { workspace = true }
 helio-presets = { workspace = true }
 helio-voxel-data = { workspace = true }
 pulsar_scenedb = { workspace = true }
@@ -112,7 +116,7 @@ serde_json = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
 wgpu = { workspace = true }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 parking_lot = { workspace = true }
 pulsar_events = { workspace = true }
 engine_state = { workspace = true }

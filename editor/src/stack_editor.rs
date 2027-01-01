@@ -31,7 +31,9 @@ use ui::{ActiveTheme as _, IconName, Sizable as _, v_flex};
 use ui_common::reflected_list::{
     FieldRows, ListEdit, ListWake, apply_list_edit, collapsible_item_card, remap_expanded,
 };
-use voxel_component::{VoxelLayerKind, VoxelMaterialRule, VoxelTerrainLayer, VoxelTerrainStack};
+use voxel_component::{
+    VoxelBiomes, VoxelLayerKind, VoxelMaterialRule, VoxelTerrainLayer, VoxelTerrainStack,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum List {
@@ -45,6 +47,7 @@ enum Section {
     Layers,
     Materials,
     Rules,
+    Biomes,
     Caves,
     Cliffs,
 }
@@ -55,6 +58,7 @@ impl Section {
             Section::Layers => "Layers (in order)",
             Section::Materials => "Materials",
             Section::Rules => "Material rules (Rules style, in order)",
+            Section::Biomes => "Biomes",
             Section::Caves => "Caves",
             Section::Cliffs => "Cliffs",
         }
@@ -65,6 +69,7 @@ impl Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     Materials,
+    Biomes,
     Caves,
     Cliffs,
     Layer(usize),
@@ -93,6 +98,7 @@ pub struct VoxelTerrainStackEditor {
     presets: Entity<DropdownState<Vec<SharedString>>>,
     /// Field rows, built when their section or card is first opened.
     materials: Option<FieldRows>,
+    biomes: Option<FieldRows>,
     caves: Option<FieldRows>,
     cliffs: Option<FieldRows>,
     layers: Vec<Option<FieldRows>>,
@@ -159,6 +165,7 @@ impl VoxelTerrainStackEditor {
             write_back: args.write_back.clone(),
             presets,
             materials: None,
+            biomes: None,
             caves: None,
             cliffs: None,
             open_sections: [Section::Layers, Section::Rules].into_iter().collect(),
@@ -179,7 +186,7 @@ impl VoxelTerrainStackEditor {
     /// `set` returns true when it changed more than the edited field (a
     /// layer's new kind brings that kind's defaults): every row then shows
     /// the new values.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn rows<T: EngineClass + Clone>(
         id: &str,
         part: &str,
@@ -199,7 +206,8 @@ impl VoxelTerrainStackEditor {
             value,
             &format!("{id}-{part}"),
             "VoxelTerrainStack",
-            |_, _| true,
+            // Biomes have their own section.
+            |_, prop| prop.name != "biomes",
             move || read.lock().ok().and_then(|stack| get(&stack)),
             move |v, window, cx| {
                 let (stack, reshaped) = {
@@ -242,6 +250,7 @@ impl VoxelTerrainStackEditor {
     fn slot_rows(&self, slot: Slot) -> Option<&FieldRows> {
         match slot {
             Slot::Materials => self.materials.as_ref(),
+            Slot::Biomes => self.biomes.as_ref(),
             Slot::Caves => self.caves.as_ref(),
             Slot::Cliffs => self.cliffs.as_ref(),
             Slot::Layer(i) => self.layers.get(i)?.as_ref(),
@@ -269,8 +278,20 @@ impl VoxelTerrainStackEditor {
                 &current,
                 &write_back,
                 |s| Some(s.clone()),
-                |s, v| replace(s, v),
+                replace,
                 &stack,
+                window,
+                cx,
+            ),
+            Slot::Biomes => Self::rows(
+                &id,
+                "biomes",
+                &this,
+                &current,
+                &write_back,
+                |s| Some(s.biomes.clone()),
+                |s, v| replace(&mut s.biomes, v),
+                &stack.biomes,
                 window,
                 cx,
             ),
@@ -335,6 +356,7 @@ impl VoxelTerrainStackEditor {
         };
         match slot {
             Slot::Materials => self.materials = Some(rows),
+            Slot::Biomes => self.biomes = Some(rows),
             Slot::Caves => self.caves = Some(rows),
             Slot::Cliffs => self.cliffs = Some(rows),
             Slot::Layer(i) => self.layers[i] = Some(rows),
@@ -347,6 +369,7 @@ impl VoxelTerrainStackEditor {
         let mut slots = Vec::new();
         for (section, slot) in [
             (Section::Materials, Slot::Materials),
+            (Section::Biomes, Slot::Biomes),
             (Section::Caves, Slot::Caves),
             (Section::Cliffs, Slot::Cliffs),
         ] {
@@ -391,6 +414,7 @@ impl VoxelTerrainStackEditor {
             Section::Layers,
             Section::Materials,
             Section::Rules,
+            Section::Biomes,
             Section::Caves,
             Section::Cliffs,
         ] {
@@ -416,6 +440,7 @@ impl VoxelTerrainStackEditor {
                     }
                 }
                 Section::Materials => fields(&mut layout, Slot::Materials),
+                Section::Biomes => fields(&mut layout, Slot::Biomes),
                 Section::Caves => fields(&mut layout, Slot::Caves),
                 Section::Cliffs => fields(&mut layout, Slot::Cliffs),
             }
@@ -449,7 +474,7 @@ impl VoxelTerrainStackEditor {
             self.rules = (0..n_rules).map(|_| None).collect();
         }
         self.ensure_open_rows(window, cx);
-        for rows in [&self.materials, &self.caves, &self.cliffs]
+        for rows in [&self.materials, &self.biomes, &self.caves, &self.cliffs]
             .into_iter()
             .chain(&self.layers)
             .chain(&self.rules)
@@ -488,6 +513,9 @@ impl VoxelTerrainStackEditor {
             List::Rules => (stack.rules.len(), &mut self.open_rules),
         };
         *open = remap_expanded(open, edit, before);
+        if list == List::Layers {
+            follow_layers(&mut stack.biomes, edit, before);
+        }
         match list {
             List::Layers => apply_list_edit(&mut stack.layers, edit, || {
                 VoxelTerrainLayer::new(VoxelLayerKind::Hills)
@@ -715,6 +743,19 @@ fn replace<T>(slot: &mut T, value: T) -> bool {
     false
 }
 
+/// Keep the biomes' strengths with their layers when the list is moved.
+fn follow_layers(biomes: &mut VoxelBiomes, edit: ListEdit, layers: usize) {
+    let mut order: Vec<usize> = (0..layers).collect();
+    apply_list_edit(&mut order, edit, || layers);
+    for biome in &mut biomes.list {
+        biome.strengths.retain_mut(|s| {
+            // A removed layer takes its strengths with it.
+            let now = order.iter().position(|&was| was == s.layer as usize);
+            now.inspect(|&at| s.layer = at as u32).is_some()
+        });
+    }
+}
+
 /// Store an edited layer. A new kind starts from that kind's defaults (the
 /// old numbers mean something else, or nothing, for it), keeping whether
 /// the layer is on and where it applies; returns true then.
@@ -837,5 +878,34 @@ mod tests {
             "{:?}",
             validation_error(&stack)
         );
+    }
+
+    /// The stack's picker for a rule graph is one of the Materials rows.
+    #[gpui::test]
+    fn the_materials_section_offers_a_rule_graph(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            ui::init(cx);
+            ui::themes::init(cx);
+        });
+        let stack = VoxelTerrainStack::earth();
+        let names: Vec<&str> = stack.get_properties().iter().map(|p| p.name).collect();
+        let cx = cx.add_empty_window();
+        let shown: Vec<&str> = cx.update(|window, cx| {
+            let rows = VoxelTerrainStackEditor::rows(
+                "test",
+                "materials",
+                &WeakEntity::new_invalid(),
+                &Arc::new(Mutex::new(stack.clone())),
+                &(Arc::new(|_: Box<dyn std::any::Any + Send>, _: &mut Window, _: &mut App| {})
+                    as PropertyWriteBack),
+                |s| Some(s.clone()),
+                |s, v| replace(s, v),
+                &stack,
+                window,
+                cx,
+            );
+            rows.editors.iter().map(|(ix, _)| names[*ix]).collect()
+        });
+        assert!(shown.contains(&"rule_graph"), "{shown:?}");
     }
 }

@@ -83,6 +83,7 @@ pub fn terrain_layers() -> TerrainLayers {
             ..Volumes::none()
         },
         materials: MaterialStyle::Rules,
+        biomes: Default::default(),
         // Half wet everywhere (a 16 km world under one sky).
         climate: Climate::uniform(20.0, 1.0),
         soil_depth_m: 4.0,
@@ -138,7 +139,6 @@ pub fn terrain_layers() -> TerrainLayers {
                 r.patch_share = 0.06;
             }),
         ],
-        ..TerrainLayers::earth()
     }
 }
 

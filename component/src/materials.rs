@@ -82,7 +82,6 @@ pub(crate) fn from_json<T: serde::de::DeserializeOwned>(
     serialize_json_with = to_json::<VoxelMaterialRef>,
     deserialize_json_with = from_json::<VoxelMaterialRef>
 )]
-#[allow(dead_code)]
 type RegisteredVoxelMaterialRef = VoxelMaterialRef;
 
 pulsar_world_registry::asset_path_type! {
@@ -347,7 +346,6 @@ impl ReflectedListItem for VoxelMaterial {
     serialize_json_with = to_json::<VoxelMaterial>,
     deserialize_json_with = from_json::<VoxelMaterial>
 )]
-#[allow(dead_code)]
 type RegisteredVoxelMaterial = VoxelMaterial;
 
 // The list as a property value, compared by the properties card (see

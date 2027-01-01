@@ -45,7 +45,6 @@ helio-pass-flare = { workspace = true }
 helio-pass-portal-instances = { workspace = true }
 helio-pass-foliage-place = { workspace = true, features = ["host-rows"] }
 helio-pass-foliage-gbuffer = { workspace = true }
-helio-pass-forward-lit = { workspace = true }
 helio-pass-postprocess = { workspace = true }
 helio-pass-post-volumes = { workspace = true, features = ["host-rows"] }
 helio-pass-gi = { workspace = true }
@@ -59,11 +58,13 @@ pulsar_gravity = { workspace = true }
 scenedb-inspector-agent = { workspace = true }
 profiling = { workspace = true }
 glam = { workspace = true }
-bytemuck = { workspace = true, features = ["derive"] }
 wgpu = { workspace = true }
 winit = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg"] }
-pollster = "0.4"
+pollster = { workspace = true }
 serde_json = { workspace = true }
-env_logger = "0.11"
+env_logger = { workspace = true }
 log = { workspace = true }
+
+[lints]
+workspace = true

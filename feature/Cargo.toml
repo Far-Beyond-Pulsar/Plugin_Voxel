@@ -9,18 +9,17 @@ license = "MPL-2.0"
 helio-light-api = { workspace = true }
 helio-pass-tsr = { workspace = true }
 helio-voxel-world = { workspace = true }
-glam = { version = "0.33", features = ["bytemuck"] }
+glam = { workspace = true }
 # Diagnostics: the host's logger, so no thread here waits on the output.
 log = { workspace = true }
-bytemuck = { version = "1", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rustc-hash = "2.1"
+bytemuck = { workspace = true }
+serde_json = { workspace = true }
+rustc-hash = { workspace = true }
 # Brush baking and coarse rebuilds across cores (`edit_store`).
-rayon = "1.12"
+rayon = { workspace = true }
 # Host settings (`ResidencyConfig::from_settings`).
 helio-settings = { workspace = true }
-wgpu = { version = "31" }
+wgpu = { workspace = true }
 helio-core = { workspace = true }
 # Its planners' threads and pipeline compiles run on the host's task system.
 helio-tasks = { workspace = true }
@@ -31,12 +30,9 @@ helio-scene-join = { workspace = true }
 helio-mats = { workspace = true }
 # Foliage grows on the terrain (`chunks::ground`).
 helio-foliage-api = { workspace = true }
-helio-water-api = { workspace = true }
 # The terrain drawn through portal chains (`chunks::portals`).
 helio-portal-api = { workspace = true }
 image = { workspace = true }
-# Kept chunks in edit snapshots (`ChunkWorld::kept_snapshot`).
-miniz_oxide = { version = "0.8" }
 
 [dev-dependencies]
 helio-mats = { workspace = true, features = ["host-rows"] }
@@ -45,10 +41,10 @@ helio-mesh-host = { workspace = true }
 helio-mesh-api = { workspace = true }
 # GI over terrain with meshes on it (`voxel_pass_graph`): the meshes' tracer.
 helio-pass-mesh-rays = { workspace = true }
-pollster = "0.4"
+pollster = { workspace = true }
 # examples/shader_stats.rs: driver statistics of the compute pipelines.
-ash = "0.38"
-naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+ash = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in", "spv-out"] }
 # The terrain in Helio's presets, as an engine adds it (tests/presets.rs,
 # voxel_pass_graph.rs, foliage_on_voxels.rs, clouds.rs); dev-only: a feature
 # crate depends on Helio core and other plugins' api crates only.
@@ -56,15 +52,16 @@ helio = { workspace = true }
 helio-presets = { workspace = true }
 # A preset graph with a node bypassed (voxel_pass_graph.rs).
 helio-graph-asset = { workspace = true }
-helio-components = { workspace = true }
 helio-pass-foliage-place = { workspace = true, features = ["host-rows"] }
 helio-pass-foliage-gbuffer = { workspace = true }
 helio-pass-water-sim = { workspace = true }
 helio-pass-volumetric-fog = { workspace = true }
 helio-pass-post-volumes = { workspace = true }
-helio-pass-forward-lit = { workspace = true }
 helio-pass-gi = { workspace = true }
 # Terrain through portals (`voxel_pass_graph`).
 helio-pass-portal-instances = { workspace = true }
 helio-pass-sky = { workspace = true, features = ["host-rows"] }
 pulsar_scenedb = { workspace = true }
+
+[lints]
+workspace = true

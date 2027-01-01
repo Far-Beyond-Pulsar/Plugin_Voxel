@@ -514,7 +514,13 @@ impl Relief {
         // A level resolves wavelengths of four of its cells.
         let cell = (finest * self.lattice.du / 32.0).max(1.0);
         let field = SingleRate::new(k, exact::log2(cell).ceil() as u32);
-        move |p| field.height(k, self.lattice.domain(p)) as f32 / 1000.0
+        // The maps' climate, for the biomes' strengths.
+        let maps = crate::planet_maps::MapView {
+            header: &self.maps.header,
+            tables: &self.maps.tables,
+            relief: None,
+        };
+        move |p| field.height(k, Some(maps), self.lattice.domain(p)) as f32 / 1000.0
     }
 
     /// The rock at a point where the layers' height is `ground`.
@@ -563,7 +569,7 @@ impl Relief {
                 x: x.div_euclid(TILE),
                 y: y.div_euclid(TILE),
             };
-            if last.as_ref().map_or(true, |l| l.0 != key) {
+            if last.as_ref().is_none_or(|l| l.0 != key) {
                 *last = Some((key, self.tile(key)));
             }
             let t = &last.as_ref().expect("a tile").1;
@@ -744,7 +750,7 @@ impl Relief {
         let g = self.sample(header, p, level);
         [
             g.flow,
-            i32::from(g.height < 0) * DRAINS_OCEAN | i32::from(g.channel) * DRAINS_RIVER,
+            (i32::from(g.height < 0) * DRAINS_OCEAN) | (i32::from(g.channel) * DRAINS_RIVER),
             g.stream,
             g.bed,
         ]
@@ -1281,7 +1287,7 @@ fn on_face(half: i32, p: IVec3, face: u32) -> On {
 fn inside_q16(o: On, level: u32) -> i32 {
     let e = Q30 as i32 - o.u.abs().max(o.v.abs());
     // Half a face is 2^(6 + level) texels: Q30 to Q16 texels.
-    let most = 2 * BLEND << 16;
+    let most = (2 * BLEND) << 16;
     let shift = 8 - level as i32;
     if shift >= 0 {
         (e >> shift).clamp(-most, most)
@@ -1292,7 +1298,7 @@ fn inside_q16(o: On, level: u32) -> i32 {
 
 /// A face's weight (Q8, 0..=4096) at `inside_q16`.
 fn weight_q8(inside: i32) -> i32 {
-    ((BLEND << 16) + inside).clamp(0, 2 * BLEND << 16) >> 8
+    ((BLEND << 16) + inside).clamp(0, (2 * BLEND) << 16) >> 8
 }
 
 /// A coordinate on the lattice: the texel whose centre is at or before it

@@ -82,7 +82,7 @@ impl ShownCounts {
 
     /// Count the hits of `visibility` (`size` pixels) for `frame`, to be read
     /// back once submitted.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         device: &wgpu::Device,

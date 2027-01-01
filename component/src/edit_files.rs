@@ -6,11 +6,22 @@
 //! costs is what was edited, not what the level holds. A loaded journal is
 //! read ([`read`]) by the builder of its terrain's world.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use engine_fs::virtual_fs;
 use helio_voxel_data::{Filed, VoxelEditJournal, edit_file};
 use pulsar_scene_model::attachments::ComponentInstanceId;
+
+pub mod compaction;
+
+/// Held while an edit file is written, so that a compaction never replaces a
+/// file a save is appending to.
+fn writing() -> MutexGuard<'static, ()> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A project-relative file's path.
 fn path_of(file: &str) -> Result<PathBuf, String> {
@@ -42,6 +53,7 @@ pub fn write(
     let Ok(level) = level.strip_prefix(&project) else {
         return Ok(Vec::new());
     };
+    let _writing = writing();
     let mut written = Vec::new();
     for part in edits.parts().filter(|part| !part.is_empty()) {
         let name = format!("{instance}-{:016x}.{}", part.grid(), edit_file::EXTENSION);

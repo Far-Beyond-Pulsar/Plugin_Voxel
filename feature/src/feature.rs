@@ -20,6 +20,7 @@ use helio_frame_api::{FrameNode, Phase, Slot};
 
 use crate::chunks::portals::{PortalPorts, VoxelPortalPass};
 use crate::chunks::rays::{SharedRayLink, VoxelRayPass};
+use crate::chunks::shadow::{VoxelShadowPass, VoxelShadowPorts};
 use crate::chunks::{
     pass::{
         CapturePorts, ChunkNode, ChunkNodePorts, ChunkPass, FeedbackPorts, VoxelCapturePass,
@@ -153,6 +154,39 @@ impl Feature for VoxelFeature {
             // occlusion by the terrain) from the frame's graph.
             .once_per_frame()
             .drawer(Phase::GBuffer, 40),
+        );
+        registrar.node(
+            NodeDescriptor::new(
+                "helio.pass.voxel_shadows",
+                "Voxel: Terrain in Lamp Shadows",
+                "Passes: Scene Prep",
+                "Draws the voxel terrain into the shadow maps of the local lights, which analytic \
+                 light shadows from. Builds nothing without VoxelSettings or a shadow atlas.",
+                |build| {
+                    if !draws_terrain(build.env) {
+                        return Ok(());
+                    }
+                    let Some(dirty) = build
+                        .env
+                        .shared_existing::<helio_light_api::ShadowDirtyBuffers>()
+                        .cloned()
+                    else {
+                        return Ok(());
+                    };
+                    let control = build
+                        .env
+                        .shared(helio_light_api::ShadowAtlasControl::default)
+                        .clone();
+                    let link = build.env.shared(SharedRayLink::default).0.clone();
+                    let pass = VoxelShadowPass::new(build.env.device, link, dirty, control);
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .with_param(ParamDesc::boolean("enabled", "Enabled", true))
+            .with_ports::<VoxelShadowPorts>()
+            .once_per_frame()
+            .drawer(Phase::ShadowCasters, 20),
         );
         registrar.node(
             NodeDescriptor::new(

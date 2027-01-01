@@ -832,7 +832,7 @@ impl Planner {
     /// roots, refining and coarsening it. `scale`: the budget's, for this
     /// plan, and what it wants for the next's. `switches`: what the job's
     /// plans may still change in the cut.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn plan(
         &mut self,
         grid: &Grid,

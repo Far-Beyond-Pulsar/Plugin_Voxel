@@ -43,6 +43,7 @@ pub mod ground;
 pub mod pass;
 pub mod portals;
 pub mod rays;
+pub(crate) mod shadow;
 pub mod residency;
 pub mod scene;
 
@@ -57,6 +58,8 @@ pub use classify::{Footprint, Kind, NodeKey};
 use glam::{DMat3, DVec3, Mat4, Vec2, Vec3};
 use helio_scene_join::origin_pair;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 pub use volumes::{VolumeId, MAX_VOLUMES};
 use wgpu::util::DeviceExt;
 
@@ -91,6 +94,11 @@ const SLOT_BYTES: u64 = 7 << 10;
 /// `ChunkWorld::grow_leaves`), up to the capacity, so a world holds what its
 /// views have needed (a settled Earth view some 30k chunks), not the most.
 const CHUNKS_START: usize = 8192;
+/// Chunk slots the chunk table is sized for at once (fewer if the world
+/// holds fewer): growing it hashes every node again and uploads it whole,
+/// 7 ms of a frame on the RTX 4090, and the slot pool passes 64k slots in
+/// ordinary flight. 32 MB; past this it grows with the slots.
+const TABLE_SLOTS_START: usize = 1 << 17;
 /// Detail jobs a batch (`cell_materials` slots, `Form::job_words` each): the
 /// chunk jobs of `DETAIL_LEVELS`, and all of a smooth world's.
 const DETAIL_JOBS: usize = 128;
@@ -682,7 +690,7 @@ fn eye_relative_clip_plane(clip_frame: [f32; 4], eye_frame: Vec3) -> [f32; 4] {
 }
 
 /// Transform a frame-space clip plane into a volume's local eye-relative frame.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 fn local_clip_plane(clip_frame: [f32; 4], eye_frame: Vec3, rotation: glam::DQuat) -> [f32; 4] {
     let eye_rel = eye_relative_clip_plane(clip_frame, eye_frame);
     let n = Vec3::from_slice(&eye_rel[..3]);
@@ -1124,6 +1132,66 @@ struct GenBatch {
 /// Foliage tiles one ground probe answers at most (`ChunkWorld::probe_ground`): a frame's
 /// placement budget, with room.
 const PROBE_TILES: usize = 1024;
+
+/// Time one frame's probe may spend working out column heights it does not
+/// know yet.
+const PROBE_BUDGET: Duration = Duration::from_millis(2);
+/// Columns from which working them out on the compute pool gains more than
+/// waiting for its threads costs (the render thread is none of them, and
+/// handing them work and waiting took about 2 ms a frame).
+const PROBE_PARALLEL_COLUMNS: usize = 1024;
+
+/// Run `work` over `columns` until `deadline`: at least one a lane, so that
+/// asking again always gets further. Whether all were done.
+fn columns_before<T: Copy + Sync>(
+    columns: &[T],
+    deadline: Instant,
+    work: impl Fn(T) + Sync,
+) -> bool {
+    let done = AtomicUsize::new(0);
+    let lanes = if columns.len() < PROBE_PARALLEL_COLUMNS {
+        1
+    } else {
+        helio_tasks::parallelism().max(1)
+    };
+    let lane = |lane: usize| {
+        for &column in columns.iter().skip(lane).step_by(lanes) {
+            work(column);
+            done.fetch_add(1, Ordering::Relaxed);
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    };
+    if lanes == 1 {
+        lane(0);
+    } else {
+        helio_tasks::parallel(lanes, &lane);
+    }
+    done.load(Ordering::Relaxed) == columns.len()
+}
+
+#[cfg(test)]
+mod probe_budget_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn columns_past_the_deadline_wait_for_the_next_frame() {
+        for count in [3, 2 * PROBE_PARALLEL_COLUMNS] {
+            let columns: Vec<usize> = (0..count).collect();
+            let seen = Mutex::new(Vec::new());
+            let late = Instant::now() - Duration::from_millis(1);
+            let work = |c| seen.lock().unwrap().push(c);
+            assert!(!columns_before(&columns, late, work));
+            let some = seen.lock().unwrap().len();
+            assert!(some >= 1 && some < count, "{some} of {count}");
+            let far = Instant::now() + Duration::from_secs(60);
+            assert!(columns_before(&columns, far, work));
+            assert_eq!(seen.lock().unwrap().len(), some + count);
+        }
+    }
+}
 
 /// Metres over a tile's highest terrain top its ground probes start their walks.
 const PROBE_MARGIN_M: f64 = 4.0;
@@ -1839,6 +1907,10 @@ pub struct ChunkWorld {
     /// CPU time of the last update's occluder boxes (ms; `SunPageStats`).
     occluder_ms: f64,
     ground_later: Vec<(u64, NodeKey)>,
+    /// The corners (world) of what changed in the drawn ground, for the
+    /// lamps' shadows ([`Self::take_lamp_changes`]): the sun pages'
+    /// occluders, gathered while a lamp's faces are traced.
+    lamp_changes: Vec<[DVec3; 8]>,
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
     scene: Option<scene::SceneState>,
@@ -2619,7 +2691,9 @@ impl ChunkWorld {
         // The capacity within what the device binds: the largest per-slot
         // buffer is its mids (1 KiB), and the leaves are 8 bytes each.
         let limits = device.limits();
-        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let max_chunks = capacity
             .chunks
             .min((binding / 1024) as usize)
@@ -2632,7 +2706,7 @@ impl ChunkWorld {
             .min((binding / (DETAIL_WORDS * 4)) as usize)
             .max(64) as u64;
         let detail_capacity = detail_max.min(DETAIL_PAGES_START);
-        let table_slots = table_entries(slots, binding);
+        let table_slots = table_entries(max_chunks.min(TABLE_SLOTS_START), binding);
         let queries = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -2645,7 +2719,7 @@ impl ChunkWorld {
                     }),
                     buffer(
                         "chunk timestamps",
-                        u64::from(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT) * TIMING_RING,
+                        wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * TIMING_RING,
                         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     ),
                 )
@@ -2716,6 +2790,7 @@ impl ChunkWorld {
             ground_changes: Vec::new(),
             occluder_changes: Vec::new(),
             occluder_refined: Vec::new(),
+            lamp_changes: Vec::new(),
             occluder_ms: 0.0,
             ground_later: Vec::new(),
             sky_reach: None,
@@ -3001,7 +3076,10 @@ impl ChunkWorld {
         self.slot_details = regrown(&device, e, &self.slot_details, "chunk slot details", per(4));
         self.queue.submit([encoder.finish()]);
         let limits = device.limits();
-        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        helio_core::cpu_scope!("VoxelChunks: grow chunk table");
         if self.drawn_set.grow(slots, table_entries(slots, binding)) {
             self.drawn_set.take_table_rebuilt();
             self.upload_chunk_table();
@@ -3159,8 +3237,9 @@ impl ChunkWorld {
             self.upload_chunk_table();
         } else if self.drawn_set.needs_table_growth() {
             let limits = self.device.limits();
-            let binding =
-                u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+            let binding = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
             let max_entries = ((binding / 32).next_power_of_two() as usize / 2).max(1);
             if self.drawn_set.grow_table(max_entries) {
                 self.drawn_set.take_table_rebuilt();
@@ -3198,7 +3277,7 @@ impl ChunkWorld {
 
     /// Jobs generating nodes `czs` of `fp` into `batch` (one footprint job,
     /// a chunk job each); their old chunks to `evictions`. How many fit.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn queue_footprint(
         &mut self,
         vol: &mut volumes::Volume,
@@ -4049,21 +4128,34 @@ impl ChunkWorld {
         drop(plans_scope);
         let grow_scope = helio_core::CpuScope::new("VoxelChunks: grow pools");
         let grow_clock = std::time::Instant::now();
+        // At most one pool grows a frame: each allocates and submits, and
+        // two in one frame make it a long one. What is kept free covers
+        // the frame the other waits.
+        let mut grew = false;
         if self.free_slots.len() + evictions.len() < reserve(self.slot_capacity)
             && self.slot_capacity < self.max_chunks
         {
+            helio_core::cpu_scope!("VoxelChunks: grow slots");
             self.grow_slots();
+            grew = true;
         }
-        if self.free_pages_seen < page_reserve(self.leaf_capacity)
+        if !grew
+            && self.free_pages_seen < page_reserve(self.leaf_capacity)
             && self.leaf_capacity < self.leaf_max
         {
+            helio_core::cpu_scope!("VoxelChunks: grow leaves");
             self.grow_leaves();
+            grew = true;
         }
         let mut changed_footprint_pool = false;
         for vol in self.volumes.iter_mut().flatten() {
             if vol.pool.pressed && vol.pool.len() < vol.pool_max {
-                vol.grow_footprints(&self.device, &self.queue);
-                changed_footprint_pool = true;
+                if !grew {
+                    helio_core::cpu_scope!("VoxelChunks: grow footprints");
+                    vol.grow_footprints(&self.device, &self.queue);
+                    changed_footprint_pool = true;
+                    grew = true;
+                }
             } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
                 && !vol.wants_generation()
                 && vol.urgent.is_empty()
@@ -4779,11 +4871,14 @@ impl ChunkWorld {
         }
         // The occluders: chunks generated or dug in place where drawn, and
         // chunks drawn finer than before (the cut refining: what the sun's
-        // pages were traced through changed), of every volume. A node drawn
-        // coarser in place of finer ones changes nothing worth tracing
-        // again (a still view's cut breathes; the finer pages stand).
+        // pages and the lamps' faces were traced through changed), of every
+        // volume. A node drawn coarser in place of finer ones changes nothing
+        // worth tracing again (a still view's cut breathes; the finer pages
+        // stand).
         let occluders = std::time::Instant::now();
-        if self.sun_occlusion.is_some() {
+        let lamps = self.rays_wanted.contains(rays::RayKernel::ShadowFace);
+        if self.sun_occlusion.is_some() || lamps {
+            let (mut in_place, mut refined) = (Vec::new(), Vec::new());
             let added_keys: FxHashSet<NodeKey> = added.iter().map(|a| a.0).collect();
             let changed = self
                 .changed_nodes
@@ -4793,7 +4888,7 @@ impl ChunkWorld {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
                     let side = f64::from(CHUNK) * f64::from(key.level).exp2();
                     let lo = f64::from(key.cz) * side;
-                    self.occluder_changes.push(sun_pages::ChangedBox {
+                    in_place.push(sun_pages::ChangedBox {
                         volume: Some(key.volume),
                         corners: footprint_corners(&vol.grid, key.footprint(), [lo, lo + side]),
                         off: f64::INFINITY,
@@ -4823,20 +4918,33 @@ impl ChunkWorld {
                     // A face moves by its cell at most, but where a forest's
                     // canopy becomes its trees: what was drawn before lies
                     // as far past those heights.
-                    let canopy = vol.features.canopy_refined(fp.level.into());
+                    let canopy = vol.features.canopy_refined(fp.level);
                     let cells = f64::from(fp.level).exp2();
                     let off = cells.max(f64::from(canopy));
                     let (lo, hi) = (lo - off, hi + off);
-                    self.occluder_refined.push(sun_pages::ChangedBox {
+                    refined.push(sun_pages::ChangedBox {
                         volume: Some(fp.volume),
                         corners: footprint_corners(&vol.grid, fp, [lo, hi]),
                         off: off * vol.grid.voxel_size(),
                     });
                 }
             }
-            for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
-                if list.len() > OCCLUDER_CHANGES {
-                    list.drain(..list.len() - OCCLUDER_CHANGES);
+            if lamps {
+                for b in in_place.iter().chain(&refined) {
+                    let volume = b.volume.and_then(|v| self.volumes[usize::from(v)].as_ref());
+                    if let Some(vol) = volume {
+                        self.lamp_changes
+                            .push(b.corners.map(|p| vol.transform.to_world(p)));
+                    }
+                }
+            }
+            if self.sun_occlusion.is_some() {
+                self.occluder_changes.append(&mut in_place);
+                self.occluder_refined.append(&mut refined);
+                for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
+                    if list.len() > OCCLUDER_CHANGES {
+                        list.drain(..list.len() - OCCLUDER_CHANGES);
+                    }
                 }
             }
         }
@@ -5938,7 +6046,7 @@ impl ChunkWorld {
                     .scene_module
                     .as_ref()
                     .zip(self.scene.as_ref())
-                    .map(|(module, state)| (module, &state.layout, &state.shore_params_layout));
+                    .map(|(module, state)| (module, &state.layout));
                 self.ray_pipelines[form].start(
                     &self.device,
                     &self.layouts,
@@ -6146,6 +6254,7 @@ impl ChunkWorld {
                 self.layouts.ray_occlusion.clone(),
                 self.layouts.ray_surfaces.clone(),
             ],
+            shadow_layout: self.layouts.shadow_face.clone(),
             eye: self.ray_eye.clone(),
             picture: self.gpu_cache.view(&targets.visibility),
             sun: rays::SunPages {
@@ -6162,7 +6271,7 @@ impl ChunkWorld {
     /// `v` (those with drawn chunks, `drawn_in`, when more than one is held):
     /// with their parameters for it (the camera's, placed by `prev` a frame
     /// ago) and bind group.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn cross_volumes<'a>(
         &'a self,
         cache: &helio_core::gpu_cache::GpuCache,
@@ -6421,7 +6530,7 @@ impl ChunkWorld {
             if log::log_enabled!(log::Level::Info) {
                 log::info!("{line}");
             } else {
-                #[allow(clippy::print_stderr)]
+                #[expect(clippy::print_stderr)]
                 {
                     eprintln!("{line}");
                 }
@@ -6476,7 +6585,7 @@ impl ChunkWorld {
             .sqrt();
             let outer = vol
                 .bounds
-                .map_or(f64::INFINITY, |b| b)
+                .unwrap_or(f64::INFINITY)
                 .min(vol.grid.radius() + vol.ceiling);
             let inner = vol.grid.radius() + vol.floor;
             if rho_min >= outer {
@@ -6518,7 +6627,7 @@ impl ChunkWorld {
     /// those pages a pass (their parameters from the ring's pass `at` on), and
     /// copies them into their physical pages of the terrain's atlas. The
     /// other pages of the view are another filler's: left as they are.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn trace_occlusion_view(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -6787,7 +6896,7 @@ impl ChunkWorld {
             o.pages.requests_buffer(),
             (SUN_OCCLUSION_REQUEST_BYTES / 4) as usize,
         );
-        let hdr_words = SUN_OCCLUSION_REQUEST_HEADER_WORDS as usize;
+        let hdr_words = SUN_OCCLUSION_REQUEST_HEADER_WORDS;
         let header: SunOcclusionRequestHeader =
             *bytemuck::from_bytes(bytemuck::cast_slice(&words[..hdr_words]));
         Some((header, words[hdr_words..].to_vec()))
@@ -6856,7 +6965,7 @@ impl ChunkWorld {
     /// volumes traced before it that are nearer than its own; the rays end
     /// at the meshes' `scene_depth`. Its draw bind group, for the stages
     /// that shade its hits.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn trace_view(
         &self,
         cache: &helio_core::gpu_cache::GpuCache,
@@ -6898,7 +7007,7 @@ impl ChunkWorld {
             );
         }
         encoder.clear_buffer(vb.cull_state, 0, Some(CULL_BYTES));
-        if pass_index == 0 {}
+
         let group = self.draw_group(cache, vb.params, vol, vb);
         let (depth, seed, exits, distance) = (
             cache.view(targets.depth),
@@ -7111,7 +7220,7 @@ impl ChunkWorld {
     /// `prev_view_proj`; `jitter` this frame's projection jitter and the
     /// last frame's, in NDC) at `size` pixels into [`Self::targets`],
     /// timing it as draw number `frame` ([`Self::draw_ms`]).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -7377,7 +7486,7 @@ impl ChunkWorld {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn shade_and_denoise(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -7482,7 +7591,7 @@ impl ChunkWorld {
 
     /// [`Self::draw`] for eye `eye_index` (0 the camera's, 1 a stereo
     /// pair's right), its writes uploaded.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_for_eye(
         &mut self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -7521,7 +7630,7 @@ impl ChunkWorld {
         self.uploads.flush();
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn record_eye(
         &mut self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -7721,7 +7830,7 @@ impl ChunkWorld {
         );
         if let Some((set, resolve, ring)) = timing {
             // Resolve offsets are 256-byte aligned.
-            let at = u64::from(ring) * u64::from(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT);
+            let at = u64::from(ring) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
             encoder.resolve_query_set(set, QUERIES * ring..QUERIES * ring + QUERIES, resolve, at);
             let slot = &mut self.timing_slots[ring as usize];
             encoder.copy_buffer_to_buffer(resolve, at, &slot.buffer, 0, u64::from(QUERIES) * 8);
@@ -7829,7 +7938,6 @@ impl ChunkWorld {
     /// the primary volume's cut is drawn, or while the terrain under a tile is being
     /// made (a frame does not make it), when `hits` is left as it was and the asker
     /// asks again (`helio_foliage_api::GroundLink::answer` is for answered batches).
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn probe_ground(
         &mut self,
@@ -7864,7 +7972,8 @@ impl ChunkWorld {
             .unwrap_or(0);
         let margin = planet.overhang_height() + PROBE_MARGIN_M;
         let mut waiting = false;
-        let places: Vec<[f32; 2]> = tiles
+        // Each tile's corners and centre, as base columns `(face, i, j)`.
+        let corners: Vec<[(u8, i32, i32); 5]> = tiles
             .iter()
             .take(PROBE_TILES)
             .map(|t| {
@@ -7875,23 +7984,55 @@ impl ChunkWorld {
                     axis_v: transform.dir_to_local(t.frame.axis_v),
                     up: transform.dir_to_local(t.frame.up),
                 };
-                let top = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
-                    .into_iter()
-                    .map(|(u, v)| {
-                        let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
-                        if !vol.regions.is_made(planet, cell) {
-                            waiting = true;
-                            return f64::NEG_INFINITY;
-                        }
-                        // The natural column's top, not `column_top_bound`: the probe
-                        // walks from the first drawn chunk under its start, and a
-                        // bound tens of metres over the ground (the field's cheap
-                        // estimate) starts it in air no chunk covers, where the
-                        // few steps down never reach one: no ground near the eye.
-                        // The margin over it holds the overhangs.
-                        grid.layer_radius(f64::from(
-                            planet.column_top(cell.face, cell.i, cell.j, 0),
-                        )) - grid.radius()
+                [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)].map(|(u, v)| {
+                    let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
+                    if !planet.has_column_height(cell.face, cell.i, cell.j, 0)
+                        && !vol.regions.is_made(planet, cell)
+                    {
+                        waiting = true;
+                    }
+                    (cell.face, cell.i, cell.j)
+                })
+            })
+            .collect();
+        if waiting {
+            // No plan may be asking: nothing else sends these.
+            vol.regions.send_asks();
+            return false;
+        }
+        if corners.is_empty() || queries_in_all == 0 {
+            return true;
+        }
+        // A column's height is a walk of the terrain's noise, and a camera
+        // crossing new ground asks for thousands in one frame: a frame works
+        // out what its time allows, and the batch is asked again for the rest.
+        let mut columns: Vec<(u8, i32, i32)> = corners.iter().flatten().copied().collect();
+        columns.sort_unstable();
+        columns.dedup();
+        columns.retain(|&(face, i, j)| !planet.has_column_height(face, i, j, 0));
+        if !columns.is_empty() {
+            helio_core::cpu_scope!("VoxelChunks: ground columns");
+            if !columns_before(&columns, Instant::now() + PROBE_BUDGET, |(face, i, j)| {
+                planet.column_height(face, i, j, 0);
+            }) {
+                return false;
+            }
+        }
+        let places: Vec<[f32; 2]> = tiles
+            .iter()
+            .zip(&corners)
+            .map(|(t, corners)| {
+                // The natural column's top, not `column_top_bound`: the probe
+                // walks from the first drawn chunk under its start, and a
+                // bound tens of metres over the ground (the field's cheap
+                // estimate) starts it in air no chunk covers, where the
+                // few steps down never reach one: no ground near the eye.
+                // The margin over it holds the overhangs.
+                let top = corners
+                    .iter()
+                    .map(|&(face, i, j)| {
+                        grid.layer_radius(f64::from(planet.column_top(face, i, j, 0)))
+                            - grid.radius()
                     })
                     .fold(f64::NEG_INFINITY, f64::max);
                 [
@@ -7900,14 +8041,6 @@ impl ChunkWorld {
                 ]
             })
             .collect();
-        if waiting {
-            // No plan may be asking: nothing else sends these.
-            vol.regions.send_asks();
-            return false;
-        }
-        if places.is_empty() || queries_in_all == 0 {
-            return true;
-        }
         self.queue
             .write_buffer(&self.probe_tiles, 0, bytemuck::cast_slice(&places));
         let frame = ground::ProbeFrame {
@@ -8013,7 +8146,7 @@ impl ChunkWorld {
 
     /// 4c. The sky denoiser (`chunk_draw.wgsl`): the sky's history and two
     /// filter passes into the gbuffer's sky visibility target.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn denoise(
         &self,
         cache: &helio_core::gpu_cache::GpuCache,
@@ -8173,6 +8306,12 @@ impl ChunkWorld {
         self.lighting = lighting;
     }
 
+    /// Where the drawn ground changed since the last take, for the lamps'
+    /// shadows ([`rays::RayLink::push_ground`]).
+    pub(super) fn take_lamp_changes(&mut self) -> Vec<[DVec3; 8]> {
+        std::mem::take(&mut self.lamp_changes)
+    }
+
     /// The cut drawn last, enriched with the host's cached scene material
     /// bind groups.
     pub fn ray_cut_with_scene(
@@ -8180,7 +8319,7 @@ impl ChunkWorld {
         inputs: Option<scene::SceneMaterialInputs<'_>>,
     ) -> Option<std::sync::Arc<rays::RayCut>> {
         let cut = self.ray_cut.as_ref()?;
-        let scene = self.scene_bind_groups(inputs);
+        let scene = self.scene_bind_group(inputs);
         Some(match scene {
             Some(groups) => std::sync::Arc::new(rays::RayCut {
                 scene: Some(groups),
@@ -8190,12 +8329,12 @@ impl ChunkWorld {
         })
     }
 
-    /// Resolves and caches the scene-material and water-shore bind groups for
+    /// Resolves and caches the scene materials' bind group for
     /// `inputs` when the texture table fits.
-    fn scene_bind_groups(
+    fn scene_bind_group(
         &self,
         inputs: Option<scene::SceneMaterialInputs<'_>>,
-    ) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
+    ) -> Option<wgpu::BindGroup> {
         self.scene
             .as_ref()?
             .bind(&self.device, &self.gpu_cache, inputs?)
@@ -8254,7 +8393,7 @@ impl ChunkWorld {
         let (Some(targets), Some(groups)) = (&self.targets, &self.last_groups) else {
             return false;
         };
-        let Some((textures, _)) = self.scene_bind_groups(inputs) else {
+        let Some(textures) = self.scene_bind_group(inputs) else {
             return false;
         };
         let cache = &self.gpu_cache;
@@ -8303,7 +8442,7 @@ impl ChunkWorld {
         recorded
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn publish_with_targets(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
@@ -8380,19 +8519,16 @@ impl ChunkWorld {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let shore = inputs.is_some_and(|i| i.water_shore_fields.is_some());
-        let scene_group = self.scene_bind_groups(inputs);
-        if let Some((textures, shore_params)) = &scene_group {
+        let scene_group = self.scene_bind_group(inputs);
+        if let Some(textures) = &scene_group {
             pass.set_bind_group(2, textures, &[]);
-            pass.set_bind_group(3, shore_params, &[]);
         }
         pass.set_bind_group(1, &resolve_group, &[]);
         // Each volume's hits by its own draw (its frame, its materials).
         for (index, group, rect) in volumes {
             let pipelines = self.pipelines_of(*index);
-            // Only a volume that shows a scene material, or a shore's swash,
-            // pays for reading them.
-            let reads_scene = shore || self.shows_textures(*index);
+            // Only a volume that shows a scene material pays for reading them.
+            let reads_scene = self.shows_textures(*index);
             let (textured, plain) = match portal {
                 Some(_) => (&pipelines.publish_portal_scene, &pipelines.publish_portal),
                 None => (&pipelines.publish_scene, &pipelines.publish),

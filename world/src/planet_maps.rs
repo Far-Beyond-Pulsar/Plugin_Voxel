@@ -56,7 +56,7 @@ pub const DEGREE: i32 = 128;
 /// Moisture of wet ground.
 pub const WET: i32 = 65_535;
 /// Ghost texels around each face of the climate map (bilinear).
-const GHOST: i32 = 1;
+pub(crate) const GHOST: i32 = 1;
 /// Fewest map texels along a face side: a relief tile's.
 const MIN_TEXELS: i32 = crate::relief::TILE;
 /// Most map texels of a world (all faces): larger worlds get larger
@@ -818,8 +818,8 @@ pub fn maps(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> Arc<PlanetMap
     })
 }
 
-fn source_hashes() -> [u64; 5] {
-    static HASHES: OnceLock<[u64; 5]> = OnceLock::new();
+fn source_hashes() -> [u64; 6] {
+    static HASHES: OnceLock<[u64; 6]> = OnceLock::new();
     *HASHES.get_or_init(|| {
         [
             crate::fingerprint::fnv64(include_str!("planet_maps.rs").as_bytes()),
@@ -827,6 +827,7 @@ fn source_hashes() -> [u64; 5] {
             crate::fingerprint::fnv64(include_str!("noise.rs").as_bytes()),
             crate::fingerprint::fnv64(include_str!("grid.rs").as_bytes()),
             crate::fingerprint::fnv64(include_str!("relief.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("biomes.rs").as_bytes()),
         ]
     })
 }
@@ -990,14 +991,14 @@ fn decode(bytes: &[u8], key: u64) -> Option<PlanetMaps> {
 
 // Helio-layer crate (below Pulsar, so no `engine_fs`): the bake cache lives in
 // the machine's cache directory (see `disk_dir`), outside any project.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn load(path: &std::path::Path, key: u64) -> Option<PlanetMaps> {
     decode(&std::fs::read(path).ok()?, key)
 }
 
 // Helio-layer crate (below Pulsar, so no `engine_fs`): the bake cache lives in
 // the machine's cache directory (see `disk_dir`), outside any project.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn store(path: &std::path::Path, key: u64, maps: &PlanetMaps) -> std::io::Result<()> {
     let dir = path.parent().expect("a cache file's directory");
     std::fs::create_dir_all(dir)?;
@@ -1013,7 +1014,7 @@ fn store(path: &std::path::Path, key: u64, maps: &PlanetMaps) -> std::io::Result
         .filter(|e| e.path().extension().is_some_and(|x| x == "maps"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
     for (_, old) in files.into_iter().skip(DISK_KEEP) {
         let _ = std::fs::remove_file(old);
     }
@@ -1035,123 +1036,179 @@ pub fn bake(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> PlanetMaps {
     // resolving wavelengths of a quarter of a texel.
     let level = (64 - ((g.texel_du() / 4.0) as u64).max(1).leading_zeros()).saturating_sub(6);
     let field = landform::SingleRate::new(k, level);
-    let ground: Vec<f32> = (0..g.texels())
-        .into_par_iter()
-        .map(|id| {
-            let (slot, x, y) = g.at(id);
-            let mut sum = 0i64;
-            for s in 0..16 {
-                let at = |v: i32, s: i32| f64::from(v) + (f64::from(s) + 0.5) * 0.25;
-                sum += i64::from(field.height(k, g.point(slot, at(x, s % 4), at(y, s / 4))));
-            }
-            (sum / 16) as f32 / 1000.0
-        })
-        .collect();
-    let ocean: Vec<bool> = ground.iter().map(|&h| c.ocean && h < 0.0).collect();
-    let heights_ms = ms();
-
-    // Climate.
-    let pole = c.pole.normalize_or(DVec3::Y);
-    let (lat0, north) = (
-        c.latitude_deg.clamp(-90.0, 90.0) * std::f64::consts::PI / 180.0,
-        -DVec3::Z,
-    );
-    // Sine of the latitude and the eastward direction at a point.
-    let frame = |p: DVec3| -> (f64, DVec3) {
-        if g.half > 0.0 {
-            let s = (sin_poly(lat0) + p.dot(north) / 6_371_000.0 * cos_poly(lat0)).clamp(-1.0, 1.0);
-            (s, DVec3::X)
-        } else {
-            let east = pole.cross(p);
-            let east = if east.length_squared() < 1e-12 {
-                p.any_orthonormal_vector()
-            } else {
-                east.normalize()
-            };
-            (p.dot(pole).clamp(-1.0, 1.0), east)
-        }
-    };
-    let step_m = g.side_m(g.id(0, g.n / 2, g.n / 2)).max(1.0);
-    let reach_m = (c.continentality_km * 3_000.0).max(step_m);
-    // The wind has crossed the whole world by then.
-    let across_m = if g.half > 0.0 {
-        2.0 * std::f64::consts::SQRT_2 * g.half * DOMAIN_UNIT
-    } else {
-        std::f64::consts::TAU * g.radius_m
-    };
-    // Distance to the sea any way (m).
-    let coast = distances(&g, &ocean);
-    let moisture_shift = 64
-        - ((c.continentality_km * 500.0 * DU) as u64)
-            .max(2)
-            .leading_zeros()
-        - 1;
-    let c_climate: Vec<(f64, f64)> = (0..g.texels())
-        .into_par_iter()
-        .map(|id| {
-            let (slot, x, y) = g.at(id);
-            let (fx, fy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-            let here = if g.half > 0.0 {
-                g.metres(slot, fx, fy)
-            } else {
-                g.local(slot, fx, fy)
-            };
-            let (s, _) = frame(here);
-            let point = g.point(slot, fx, fy);
-            let wander = |salt: u32| {
-                f64::from(noise_fine(point, moisture_shift, seed ^ salt)) / f64::from(FINE_ONE)
-            };
-            let t = temperature(c, s.abs()) + 1.5 * wander(0x2c1b_3c6d);
-            let base = precipitation(s.abs());
-            if ocean[id] {
-                return (t, base);
-            }
-            // Upwind: march against the prevailing wind to the sea.
-            let zonal = zonal_wind(s.abs());
-            let (mut d_up, mut barrier) = (reach_m, 0.0f64);
-            let mut p = here;
-            let mut walked = 0.0;
-            while walked < reach_m.min(across_m) {
-                let (_, e) = frame(p);
-                let back = -e * zonal.signum();
-                p = if g.half > 0.0 {
-                    p + back * step_m
-                } else {
-                    (p + back * (step_m / g.radius_m)).normalize()
-                };
-                walked += step_m;
-                let (ts, tx, ty) = g.locate(p);
-                let t_id = g.id(ts, tx as i32, ty as i32);
-                if ocean[t_id] {
-                    d_up = walked;
-                    break;
-                }
-                barrier = barrier.max(f64::from(ground[t_id]));
-            }
-            let local = f64::from(ground[id]).max(0.0);
-            let l = c.continentality_km.max(1.0) * 1000.0;
-            let decay = |d: f64| 1.0 / (1.0 + (d / l) * (d / l));
-            let lift = (barrier - local).max(0.0) / c.rain_shadow_m.max(1.0);
-            let shadow = 1.0 / (1.0 + lift * lift);
-            let up = 0.25 + 0.75 * decay(d_up) * shadow;
-            let any = 0.25 + 0.75 * decay(coast[id]);
-            let wind = zonal.abs();
-            let wet = base * (wind * up + (1.0 - wind) * any.max(up));
-            (t, (wet * (1.0 + 0.3 * wander(0x51ed_270b))).clamp(0.0, 1.0))
-        })
-        .collect();
-    // Smoothed: neighbouring texels' upwind marches find their sea apart.
-    let mut moist: Vec<f64> = c_climate.iter().map(|c| c.1).collect();
-    for _ in 0..3 {
-        moist = (0..g.texels())
+    let heights = |k: &LandformConstants, maps: Option<MapView>| -> Vec<f32> {
+        (0..g.texels())
             .into_par_iter()
             .map(|id| {
-                let mut out = [0usize; 8];
-                let count = g.neighbours(id, &mut out);
-                (moist[id] + out[..count].iter().map(|&n| moist[n]).sum::<f64>())
-                    / (1 + count) as f64
+                let (slot, x, y) = g.at(id);
+                let mut sum = 0i64;
+                for s in 0..16 {
+                    let at = |v: i32, s: i32| f64::from(v) + (f64::from(s) + 0.5) * 0.25;
+                    let p = g.point(slot, at(x, s % 4), at(y, s / 4));
+                    sum += i64::from(field.height(k, maps, p));
+                }
+                (sum / 16) as f32 / 1000.0
+            })
+            .collect()
+    };
+    // Biomes shape the ground by its climate, and the climate comes from the
+    // ground: that of the ground as authored, then the biomes' ground.
+    let shaped = k.biomes.count() > 0;
+    let mut plain = *k;
+    plain.biomes.head[0] = 0;
+    let mut ground = heights(&plain, None);
+    let heights_ms = ms();
+
+    let weather = |ground: &[f32]| -> (Vec<bool>, Vec<(f64, f64)>, Vec<f64>) {
+        let ocean: Vec<bool> = ground.iter().map(|&h| c.ocean && h < 0.0).collect();
+        // Climate.
+        let pole = c.pole.normalize_or(DVec3::Y);
+        let (lat0, north) = (
+            c.latitude_deg.clamp(-90.0, 90.0) * std::f64::consts::PI / 180.0,
+            -DVec3::Z,
+        );
+        // Sine of the latitude and the eastward direction at a point.
+        let frame = |p: DVec3| -> (f64, DVec3) {
+            if g.half > 0.0 {
+                let s =
+                    (sin_poly(lat0) + p.dot(north) / 6_371_000.0 * cos_poly(lat0)).clamp(-1.0, 1.0);
+                (s, DVec3::X)
+            } else {
+                let east = pole.cross(p);
+                let east = if east.length_squared() < 1e-12 {
+                    p.any_orthonormal_vector()
+                } else {
+                    east.normalize()
+                };
+                (p.dot(pole).clamp(-1.0, 1.0), east)
+            }
+        };
+        let step_m = g.side_m(g.id(0, g.n / 2, g.n / 2)).max(1.0);
+        let reach_m = (c.continentality_km * 3_000.0).max(step_m);
+        // The wind has crossed the whole world by then.
+        let across_m = if g.half > 0.0 {
+            2.0 * std::f64::consts::SQRT_2 * g.half * DOMAIN_UNIT
+        } else {
+            std::f64::consts::TAU * g.radius_m
+        };
+        // Distance to the sea any way (m).
+        let coast = distances(&g, &ocean);
+        let moisture_shift = 64
+            - ((c.continentality_km * 500.0 * DU) as u64)
+                .max(2)
+                .leading_zeros()
+            - 1;
+        let c_climate: Vec<(f64, f64)> = (0..g.texels())
+            .into_par_iter()
+            .map(|id| {
+                let (slot, x, y) = g.at(id);
+                let (fx, fy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let here = if g.half > 0.0 {
+                    g.metres(slot, fx, fy)
+                } else {
+                    g.local(slot, fx, fy)
+                };
+                let (s, _) = frame(here);
+                let point = g.point(slot, fx, fy);
+                let wander = |salt: u32| {
+                    f64::from(noise_fine(point, moisture_shift, seed ^ salt)) / f64::from(FINE_ONE)
+                };
+                let t = temperature(c, s.abs()) + 1.5 * wander(0x2c1b_3c6d);
+                let base = precipitation(s.abs());
+                if ocean[id] {
+                    return (t, base);
+                }
+                // Upwind: march against the prevailing wind to the sea.
+                let zonal = zonal_wind(s.abs());
+                let (mut d_up, mut barrier) = (reach_m, 0.0f64);
+                let mut p = here;
+                let mut walked = 0.0;
+                while walked < reach_m.min(across_m) {
+                    let (_, e) = frame(p);
+                    let back = -e * zonal.signum();
+                    p = if g.half > 0.0 {
+                        p + back * step_m
+                    } else {
+                        (p + back * (step_m / g.radius_m)).normalize()
+                    };
+                    walked += step_m;
+                    let (ts, tx, ty) = g.locate(p);
+                    let t_id = g.id(ts, tx as i32, ty as i32);
+                    if ocean[t_id] {
+                        d_up = walked;
+                        break;
+                    }
+                    barrier = barrier.max(f64::from(ground[t_id]));
+                }
+                let local = f64::from(ground[id]).max(0.0);
+                let l = c.continentality_km.max(1.0) * 1000.0;
+                let decay = |d: f64| 1.0 / (1.0 + (d / l) * (d / l));
+                let lift = (barrier - local).max(0.0) / c.rain_shadow_m.max(1.0);
+                let shadow = 1.0 / (1.0 + lift * lift);
+                let up = 0.25 + 0.75 * decay(d_up) * shadow;
+                let any = 0.25 + 0.75 * decay(coast[id]);
+                let wind = zonal.abs();
+                let wet = base * (wind * up + (1.0 - wind) * any.max(up));
+                (t, (wet * (1.0 + 0.3 * wander(0x51ed_270b))).clamp(0.0, 1.0))
             })
             .collect();
+        // Smoothed: neighbouring texels' upwind marches find their sea apart.
+        let mut moist: Vec<f64> = c_climate.iter().map(|c| c.1).collect();
+        for _ in 0..3 {
+            moist = (0..g.texels())
+                .into_par_iter()
+                .map(|id| {
+                    let mut out = [0usize; 8];
+                    let count = g.neighbours(id, &mut out);
+                    (moist[id] + out[..count].iter().map(|&n| moist[n]).sum::<f64>())
+                        / (1 + count) as f64
+                })
+                .collect();
+        }
+
+        (ocean, c_climate, moist)
+    };
+    let (mut ocean, c_climate, mut moist) = weather(&ground);
+    // The climate's words, `moist` (of [`WET`]) over `c_climate`'s heat.
+    let words = |c_climate: &[(f64, f64)], moist: &[f64]| -> Vec<u32> {
+        let s = g.n + 2 * GHOST;
+        let mut tables = vec![0u32; (g.slots() * (s * s) as usize).next_multiple_of(4)];
+        for slot in 0..g.slots() {
+            for y in -GHOST..g.n + GHOST {
+                for x in -GHOST..g.n + GHOST {
+                    if let Some(id) = g.real(slot, x, y, true) {
+                        let t = (c_climate[id].0 * f64::from(DEGREE))
+                            .round()
+                            .clamp(-32_768.0, 32_767.0) as i16;
+                        let w = ((moist[id] * c.wetness).clamp(0.0, 1.0) * f64::from(WET)).round()
+                            as u32;
+                        tables[slot * (s * s) as usize + ((y + GHOST) * s + x + GHOST) as usize] =
+                            u32::from(t as u16) | w << 16;
+                    }
+                }
+            }
+        }
+        tables
+    };
+    let mut header = climate_header(c);
+    header[0] = [if c.maps { FLAG_CLIMATE } else { 0 }, g.n, 0, 0];
+    header[2][0] = g.half.round() as i32;
+    header[3][3] = seed as i32;
+    if shaped && c.maps {
+        let tables = words(&c_climate, &moist);
+        ground = heights(
+            k,
+            Some(MapView {
+                header: &header,
+                tables: &tables,
+                relief: None,
+            }),
+        );
+        for (o, &h) in ocean.iter_mut().zip(&ground) {
+            *o = c.ocean && h < 0.0;
+        }
+    } else if shaped {
+        ground = heights(k, None);
     }
     let climate_ms = ms();
 
@@ -1187,27 +1244,7 @@ pub fn bake(spec: &MapSpec, k: &LandformConstants, grid: &Grid) -> PlanetMaps {
     }
 
     // The table: temperature and moisture, with a ring.
-    let s = g.n + 2 * GHOST;
-    let mut tables = vec![0u32; (g.slots() * (s * s) as usize).next_multiple_of(4)];
-    for slot in 0..g.slots() {
-        for y in -GHOST..g.n + GHOST {
-            for x in -GHOST..g.n + GHOST {
-                if let Some(id) = g.real(slot, x, y, true) {
-                    let t = (c_climate[id].0 * f64::from(DEGREE))
-                        .round()
-                        .clamp(-32_768.0, 32_767.0) as i16;
-                    let w =
-                        ((moist[id] * c.wetness).clamp(0.0, 1.0) * f64::from(WET)).round() as u32;
-                    tables[slot * (s * s) as usize + ((y + GHOST) * s + x + GHOST) as usize] =
-                        u32::from(t as u16) | w << 16;
-                }
-            }
-        }
-    }
-    let mut header = climate_header(c);
-    header[0] = [if c.maps { FLAG_CLIMATE } else { 0 }, g.n, 0, 0];
-    header[2][0] = g.half.round() as i32;
-    header[3][3] = seed as i32;
+    let tables = words(&c_climate, &moist);
     stats.table_bytes = tables.len() * 4;
     stats.bake_ms = ms();
     stats.phase_ms = [
@@ -1315,7 +1352,7 @@ fn route(
                 if filled[n] < filled[id] {
                     let slope = f64::from(filled[id] - filled[n])
                         / (centres[id] - centres[n]).length().max(1.0);
-                    if best.map_or(true, |(s, b)| slope > s || (slope == s && n < b)) {
+                    if best.is_none_or(|(s, b)| slope > s || (slope == s && n < b)) {
                         best = Some((slope, n));
                     }
                 }
@@ -1762,6 +1799,7 @@ mod tests {
             crate::fingerprint::fnv64(include_str!("noise.rs").as_bytes()),
             crate::fingerprint::fnv64(include_str!("grid.rs").as_bytes()),
             crate::fingerprint::fnv64(include_str!("relief.rs").as_bytes()),
+            crate::fingerprint::fnv64(include_str!("biomes.rs").as_bytes()),
         ];
         assert_eq!(source_hashes(), expected);
         assert_eq!(fingerprint(&spec, &k, &grid), fingerprint(&spec, &k, &grid));

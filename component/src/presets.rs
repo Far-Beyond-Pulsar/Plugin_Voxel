@@ -319,10 +319,9 @@ pub fn add_voxel_world(
                 // The sun shines along its object's rotation.
                 let rotation = source.get::<Transform>(object).map(|t| t.load().rotation);
                 if let (Some(owner), Some(rotation)) = (attachments::owner_of(world, sun), rotation)
+                    && let Some(mut transform) = world.get_mut::<Transform>(owner)
                 {
-                    if let Some(mut transform) = world.get_mut::<Transform>(owner) {
-                        transform.get_mut().rotation = rotation;
-                    }
+                    transform.get_mut().rotation = rotation;
                 }
                 continue;
             }
