@@ -46,7 +46,7 @@ spawns whose rules are in metres and whose stamps are growths of `flora`
 (a form: tree of a species, bush, shrub, cactus, boulder, crater, arch, spire; its
 materials and sizes; a seed salt; how many variants). A growth of grown
 trees spreads its variants from 0.75 to 1.15 of their species' size, so a wood
-is not all one height. Earth's woods also hold a few old trees 1.6 times
+is not all one height. Earth's woods also hold a few old trees 1.35 times
 their species' size, dead standing trees and fallen trunks, as variants
 among the wood's own (no extra spawn or placement squares), and their young
 trees reach past the wood's edge. `grow(voxel, seed)`

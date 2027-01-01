@@ -49,7 +49,7 @@ pub enum Form {
     Spire,
     /// A tree of its species grown to `min_size_m` to `max_size_m` tall.
     YoungTree,
-    /// A large old tree of its species, 1.6 times its size.
+    /// A large old tree of its species, 1.35 times its size.
     OldTree,
     /// A dead tree still standing, of `material`.
     Snag,
@@ -101,7 +101,7 @@ impl Default for Growth {
 const TREE_SIZES: [f64; 2] = [0.75, 1.15];
 
 /// An old tree's size over its species': the few that outgrew the wood.
-const OLD_TREE_SIZE: f64 = 1.6;
+const OLD_TREE_SIZE: f64 = 1.35;
 
 /// The share of its species' size that tree variant `v` of `variants` has,
 /// spread evenly over [`TREE_SIZES`] (a lone variant: its species' own).
