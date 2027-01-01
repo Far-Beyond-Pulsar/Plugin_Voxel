@@ -1197,6 +1197,15 @@ pub struct VoxelBiomes {
         label = "Noise size (km)"
     )]
     pub border_noise_km: f64,
+    /// The size of the patches where materials mingle.
+    #[property(
+        category = "Biomes",
+        min = 0.1,
+        max = 1000.0,
+        step = 0.5,
+        label = "Patch size (m)"
+    )]
+    pub patch_m: f64,
 }
 
 impl Default for VoxelBiomes {
@@ -1208,6 +1217,7 @@ impl Default for VoxelBiomes {
             shape_blend: generator.shape_blend,
             border_noise: generator.border_noise,
             border_noise_km: generator.border_noise_km,
+            patch_m: generator.patch_m,
         }
     }
 }

@@ -98,6 +98,8 @@ pub struct Biomes {
     pub border_noise: f64,
     /// The size of the border noise's bends (km).
     pub border_noise_km: f64,
+    /// The size of the patches that mingling materials come in (m).
+    pub patch_m: f64,
 }
 
 impl Default for Biomes {
@@ -108,6 +110,7 @@ impl Default for Biomes {
             shape_blend: 0.1,
             border_noise: 0.03,
             border_noise_km: 2.0,
+            patch_m: 12.0,
         }
     }
 }
@@ -133,6 +136,9 @@ impl Biomes {
         }
         if !(self.border_noise_km.is_finite() && self.border_noise_km > 0.0) {
             return Err("the biomes' border noise needs a positive size".into());
+        }
+        if !(self.patch_m.is_finite() && self.patch_m > 0.0) {
+            return Err("the biomes' patches need a positive size".into());
         }
         for (i, b) in self.list.iter().enumerate() {
             let name = &b.name;
@@ -191,7 +197,11 @@ impl Biomes {
             units(self.shape_blend).max(UNIT / 100),
             units(self.border_noise),
         ];
-        out.noise = [shift, 0, 0, 0];
+        // The patches' lattice; their ragged edges are two octaves finer.
+        let patch = exact::log2(self.patch_m / crate::grid::DOMAIN_UNIT)
+            .round()
+            .clamp(3.0, 30.0) as i32;
+        out.noise = [shift, patch, 0, 0];
         for (b, biome) in self.list.iter().take(BIOMES).enumerate() {
             let mut strengths = [FULL; LAYERS];
             for (slot, &(authored, kind)) in layers.iter().take(LAYERS).enumerate() {
@@ -356,11 +366,7 @@ impl BiomeConstants {
         }
         let climate = planet_maps::climate(maps, p, 0);
         let (shares, total) = self.shares(climate, p, cell.seed, self.head[1]);
-        let mut pick = (hash3(p.x, p.y, p.z, cell.seed ^ 0x8ED1_B54A) % total as u32) as i32;
-        let biome = shares[..self.count()].iter().position(|&s| {
-            pick -= s;
-            pick < 0
-        })?;
+        let biome = self.patch(&shares[..self.count()], total, p, cell.seed)?;
         let count = (self.biomes[biome].place[2].max(0) as usize).min(BIOME_RULES);
         (0..count).find_map(|r| {
             let index = biome * BIOME_RULES + r;
@@ -373,6 +379,35 @@ impl BiomeConstants {
                 maps,
             )
         })
+    }
+
+    /// The biome whose ground the cell at `p` takes where they mingle: each
+    /// one's share is weighed by noise of its own, so that the ground comes
+    /// in patches with ragged edges, and one that has no share never shows.
+    fn patch(&self, shares: &[i32], total: i32, p: IVec3, seed: u32) -> Option<usize> {
+        // One biome alone needs no noise.
+        if let Some(alone) = shares.iter().position(|&s| s == total) {
+            return Some(alone);
+        }
+        let shift = self.noise[1] as u32;
+        // A few cells of grain soften the patches' edges.
+        let grain = (hash3(p.x, p.y, p.z, seed ^ 0x8ED1_B54A) & 4095) as i32 - 2048;
+        let mut best = None;
+        for (b, &share) in shares.iter().enumerate() {
+            if share == 0 {
+                continue;
+            }
+            let own = seed ^ (b as u32 + 1).wrapping_mul(0x9E37_79B9);
+            let wide = noise(p, shift, own);
+            let fine = noise(p, shift - 2, own ^ 0x68E3_1DA4) / 2;
+            let grain = if b % 2 == 0 { grain } else { -grain };
+            let weight = (65_536 + 2 * (wide + fine) + grain).clamp(4_096, 131_072) >> 8;
+            let score = share * weight;
+            if best.is_none_or(|(most, _)| score > most) {
+                best = Some((score, b));
+            }
+        }
+        best.map(|(_, b)| b)
     }
 
     /// The least and most strength of compiled layer `l` over the biomes
@@ -541,9 +576,10 @@ mod tests {
         assert!(plain.field(&grid, 7).unwrap().biome(IVec3::ONE).is_none());
     }
 
-    /// The sample planet shows more than sixteen of its biomes.
+    /// The sample planet shows every one of its biomes, the sand desert with
+    /// its dunes among them.
     #[test]
-    fn a_planet_shows_more_than_sixteen_biomes() {
+    fn a_planet_shows_all_its_biomes() {
         let grid = grid();
         let field = TerrainLayers::many_biomes().field(&grid, 7).unwrap();
         let mut spots = Spots::new(&grid, 2_000, 20_000, 0x2545_F491_4F6C_DD1D);
@@ -554,7 +590,7 @@ mod tests {
             *seen.entry(name.to_owned()).or_insert(0) += 1;
         }
         eprintln!("biomes on the sample planet: {seen:?}");
-        assert!(seen.len() > 16, "only {}: {seen:?}", seen.len());
+        assert_eq!(seen.len(), 20, "{seen:?}");
     }
 
     /// A biome's rules give its ground, and its strengths its shape: sand
@@ -586,6 +622,43 @@ mod tests {
             salt.iter().map(|c| c.0).collect::<Vec<_>>(),
             alpine.iter().map(|c| c.0).collect::<Vec<_>>()
         );
+    }
+
+    /// Where two grounds mingle they come in patches, not cell by cell: two
+    /// cells side by side are nearly always the same, and both show.
+    #[test]
+    fn mingled_ground_comes_in_patches() {
+        let mut stack = TerrainLayers::many_biomes();
+        let only: Vec<Biome> = stack
+            .biomes
+            .list
+            .iter()
+            .filter(|b| b.name == "Sand desert" || b.name == "Salt flats")
+            .cloned()
+            .collect();
+        stack.biomes.list = only;
+        stack.biomes.material_blend = 1.0;
+        stack.biomes.border_noise = 0.0;
+        stack.climate = Climate::uniform(45.0, 1.0);
+        let grid = grid();
+        let field = stack.field(&grid, 7).unwrap();
+        let sand = material::from_name("Sand").unwrap();
+        let (mut cells, mut sandy, mut alike) = (0, 0, 0);
+        for run in 0..200 {
+            let (i, j) = (100_000 + run * 7_919, 200_000 + run * 104_729);
+            let mut before = None;
+            for step in 0..200 {
+                let p = grid.domain_point(0, i + step, j, 0);
+                let is_sand = field.ground_material(p, 0, 0, 0, 0, 0) & material::ID == sand;
+                cells += 1;
+                sandy += i32::from(is_sand);
+                alike += i32::from(before.replace(is_sand).is_none_or(|b| b == is_sand));
+            }
+        }
+        let share = f64::from(sandy) / f64::from(cells);
+        assert!((0.1..0.9).contains(&share), "sand {share}");
+        let alike = f64::from(alike) / f64::from(cells);
+        assert!(alike > 0.9, "neighbours alike {alike}");
     }
 
     /// Coarse levels bound the finer ground where biomes change its shape.
@@ -643,6 +716,7 @@ mod tests {
         refused(&|b| b.list[0].strengths[0].strength = 5.0);
         refused(&|b| b.list[0].moisture = 2.0);
         refused(&|b| b.shape_blend = f64::NAN);
+        refused(&|b| b.patch_m = 0.0);
     }
 
     #[test]

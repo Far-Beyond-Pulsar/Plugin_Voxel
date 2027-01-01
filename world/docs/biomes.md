@@ -29,8 +29,9 @@ for the wear.
 ## Materials
 
 A biome has at most 4 material rules, with the same conditions as the terrain's own rules. For each cell, one biome is
-taken: where several share the place within `material_blend`, each cell takes one by its share, so borders mingle
-cell by cell. The first rule of that biome that holds gives the material. If none holds, the terrain's own style and
+taken. Where several share the place within `material_blend`, each one's share is weighed by noise of its own and the
+greatest wins, so the grounds mingle in patches of about `patch_m` metres with ragged edges. A blend width in climate
+is often many kilometres of ground, which is why the patches are not single cells. The first rule of that biome that holds gives the material. If none holds, the terrain's own style and
 rules give it, so cliffs, shores and river beds need no rule in every biome.
 
 ## Asking

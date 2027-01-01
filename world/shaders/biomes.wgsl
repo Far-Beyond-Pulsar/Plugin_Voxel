@@ -7,7 +7,7 @@ const BIOME_RULE_SALT: u32 = 16u; // past `landform::RULES`
 struct PackedBiome { place: vec4<i32>, strengths: array<vec4<i32>, 2> }
 struct BiomeTable {
     head: vec4<i32>, // count, material blend, shape blend, border noise
-    noise: vec4<i32>, // the border noise's lattice shift
+    noise: vec4<i32>, // lattice shifts: the border noise's, the patches'
     biomes: array<PackedBiome, 32>,
     rules: array<MaterialRule, 128>,
 }
@@ -104,6 +104,34 @@ fn biome_rule(index: u32, p: vec3<i32>, surface: u32, top_height: i32, depth: i3
     return vec2<u32>(1u, u32(head.x));
 }
 
+// The biome whose ground the cell at `p` takes where they mingle, or the
+// count for none (`BiomeConstants::patch`).
+fn biome_patch(total: i32, p: vec3<i32>, seed: u32) -> u32 {
+    let count = biome_count();
+    for (var b = 0u; b < count; b++) {
+        if biome_share[b] == total { return b; }
+    }
+    let shift = u32(terrain.biomes.noise.y);
+    let grain = i32(hash3(p.x, p.y, p.z, seed ^ 0x8ED1B54Au) & 4095u) - 2048;
+    var best = count;
+    var most = -1;
+    for (var b = 0u; b < count; b++) {
+        let share = biome_share[b];
+        if share == 0 { continue; }
+        let own = seed ^ ((b + 1u) * 0x9E3779B9u);
+        let wide = noise(p, shift, own);
+        let fine = noise(p, shift - 2u, own ^ 0x68E31DA4u) / 2;
+        let speck = select(-grain, grain, (b & 1u) == 0u);
+        let weight = clamp(65536 + 2 * (wide + fine) + speck, 4096, 131072) >> 8u;
+        let score = share * weight;
+        if score > most {
+            most = score;
+            best = b;
+        }
+    }
+    return best;
+}
+
 // The material the biome of the cell at `p` gives it (`.x` 1), if one of its
 // rules holds; where biomes blend, each cell takes one by its share
 // (`BiomeConstants::material`).
@@ -111,14 +139,8 @@ fn biome_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, slope
     let count = biome_count();
     let seed = bitcast<u32>(terrain.header.w);
     let total = biome_shares(p, seed, terrain.biomes.head.y);
-    var pick = i32(hash3(p.x, p.y, p.z, seed ^ 0x8ED1B54Au) % u32(total));
-    var biome = 0u;
-    loop {
-        if biome >= count { return vec2<u32>(0u); }
-        pick -= biome_share[biome];
-        if pick < 0 { break; }
-        biome++;
-    }
+    let biome = biome_patch(total, p, seed);
+    if biome >= count { return vec2<u32>(0u); }
     let style = terrain.style.x;
     let word = select(0u, surface, style == 0 || style == 3);
     let rules = min(u32(max(terrain.biomes.biomes[biome].place.z, 0)), BIOME_RULES);

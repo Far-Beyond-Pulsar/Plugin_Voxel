@@ -1193,7 +1193,7 @@ impl TerrainLayers {
             ),
             (
                 "Steppe",
-                0.22,
+                0.26,
                 8.0,
                 "DryGrass",
                 "Dirt",
@@ -1225,15 +1225,15 @@ impl TerrainLayers {
             ),
             (
                 "Salt flats",
-                0.02,
-                14.0,
+                0.11,
+                10.0,
                 "Anorthosite",
                 "Clay",
                 [0.0, 0.0, 0.0, 0.0, 0.0],
             ),
             (
                 "Badlands",
-                0.14,
+                0.2,
                 16.0,
                 "Sandstone",
                 "Clay",
@@ -1249,7 +1249,7 @@ impl TerrainLayers {
             ),
             (
                 "Red rock",
-                0.1,
+                0.14,
                 21.0,
                 "Sandstone",
                 "Sandstone",
@@ -1281,7 +1281,7 @@ impl TerrainLayers {
             ),
             (
                 "Thorn scrub",
-                0.24,
+                0.29,
                 25.0,
                 "DryWood",
                 "Gravel",
@@ -1297,7 +1297,7 @@ impl TerrainLayers {
             ),
             (
                 "Sand desert",
-                0.05,
+                0.13,
                 27.0,
                 "Sand",
                 "Sand",
