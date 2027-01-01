@@ -65,6 +65,7 @@ helio-voxel-world = { workspace = true }
 helio-pass-voxel-planet = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 pulsar_fuzz = { workspace = true }
 
 [lints]
