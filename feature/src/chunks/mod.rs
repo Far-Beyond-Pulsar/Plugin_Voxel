@@ -94,6 +94,11 @@ const SLOT_BYTES: u64 = 7 << 10;
 /// `ChunkWorld::grow_leaves`), up to the capacity, so a world holds what its
 /// views have needed (a settled Earth view some 30k chunks), not the most.
 const CHUNKS_START: usize = 8192;
+/// Chunk slots the chunk table is sized for at once (fewer if the world
+/// holds fewer): growing it hashes every node again and uploads it whole,
+/// 7 ms of a frame on the RTX 4090, and the slot pool passes 64k slots in
+/// ordinary flight. 32 MB; past this it grows with the slots.
+const TABLE_SLOTS_START: usize = 1 << 17;
 /// Detail jobs a batch (`cell_materials` slots, `Form::job_words` each): the
 /// chunk jobs of `DETAIL_LEVELS`, and all of a smooth world's.
 const DETAIL_JOBS: usize = 128;
@@ -2719,7 +2724,7 @@ impl ChunkWorld {
             .min((binding / (DETAIL_WORDS * 4)) as usize)
             .max(64) as u64;
         let detail_capacity = detail_max.min(DETAIL_PAGES_START);
-        let table_slots = table_entries(slots, binding);
+        let table_slots = table_entries(max_chunks.min(TABLE_SLOTS_START), binding);
         let queries = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
