@@ -42,6 +42,9 @@ pub const RULES: usize = helio_voxel_world::landform::RULES;
 /// Terms a node may expand to before compiling gives up: past this a graph
 /// is far beyond [`RULES`] anyway, and crossing lists grows fast.
 const TERMS: usize = 4 * RULES;
+/// The longest chain of nodes followed. Each is a call of its own, and a file
+/// can chain any number.
+const MOST_DEEP: usize = 64;
 
 pulsar_world_registry::asset_path_type! {
     /// A terrain rule graph, project-relative. Its picker is the plugin's
@@ -492,6 +495,9 @@ impl<'a> Compiler<'a> {
         }
         if !self.open.insert(id) {
             return Err(problem(Some(id), Why::Circle));
+        }
+        if self.open.len() > MOST_DEEP {
+            return Err(problem(Some(id), Why::TooManyRules));
         }
         let terms = self.expand_new(id, &node.kind)?;
         self.open.remove(id);

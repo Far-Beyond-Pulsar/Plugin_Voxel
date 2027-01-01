@@ -522,7 +522,13 @@ pub fn sculpt_at(
     let commit = match brush.form {
         // With no eye to face away from, the high side faces the terrain's +Z.
         Some(form) if brush.tool == VoxelBrushTool::Stamp && brush.op != VoxelBrushOp::Remove => {
-            shaped((world, entity, planet.grid()), commit, form, DVec3::Z, false)?
+            shaped(
+                (world, entity, planet.grid()),
+                commit,
+                form,
+                DVec3::Z,
+                false,
+            )?
         }
         _ => commit,
     };
