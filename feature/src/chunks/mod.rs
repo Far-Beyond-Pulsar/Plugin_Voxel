@@ -7650,6 +7650,7 @@ impl ChunkWorld {
         // the part of the draw that costs.
         let setup_scope = helio_core::CpuScope::new("VoxelChunks: draw: setup");
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
+            helio_core::cpu_scope!("VoxelChunks: set up: targets");
             self.targets = Some(Targets::new(&self.device, size, self.plain_colour));
             // What was bound over the old targets goes with them.
             self.gpu_cache.clear();
@@ -7660,6 +7661,7 @@ impl ChunkWorld {
             let voxel = self.volumes[usize::from(primary)]
                 .as_ref()
                 .map_or(1.0, |v| v.grid.voxel_size());
+            helio_core::cpu_scope!("VoxelChunks: set up: sun occlusion");
             self.sun_occlusion = Some(SunOcclusion::new(&self.device, voxel, &self.sun_pages));
         }
         let eye_index = eye_index.min(1);

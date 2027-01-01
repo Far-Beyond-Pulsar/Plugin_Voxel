@@ -522,10 +522,16 @@ impl ChunkPass {
         let debug_mode = self.debug_mode;
         let capacity = self.capacity;
         let world = self.world.get_or_insert_with(|| {
+            helio_core::cpu_scope!("VoxelChunks: set up: world");
+            let started = std::time::Instant::now();
             let mut world = ChunkWorld::with_capacity(device, queue, capacity);
             world.set_plain_colour(false);
             world.set_debug_mode(debug_mode);
             world.share_sun_pages(&self.sun_pages);
+            log::info!(
+                "voxel terrain set up: world in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
             world
         });
         let mut held = Vec::with_capacity(frame.volumes.len());
@@ -552,7 +558,17 @@ impl ChunkPass {
             if let Some(n) = at {
                 world.remove_volume(self.held.swap_remove(n).volume);
             }
-            let volume = world.add_volume(v.volume.id, planet, v.volume.transform);
+            let volume = {
+                helio_core::cpu_scope!("VoxelChunks: set up: volume");
+                let started = std::time::Instant::now();
+                let volume = world.add_volume(v.volume.id, planet, v.volume.transform);
+                log::info!(
+                    "voxel terrain set up: volume {} in {:.1} ms",
+                    v.volume.id,
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+                volume
+            };
             world.set_space(volume, v.volume.space);
             if v.appearance.is_some() || !v.textures.is_empty() {
                 show_look(world, volume, v);
