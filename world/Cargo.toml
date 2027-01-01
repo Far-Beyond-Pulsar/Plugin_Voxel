@@ -6,17 +6,17 @@ description = "Destructible voxel worlds, the data: grid, terrain generators, ed
 license = "MPL-2.0"
 
 [dependencies]
-glam = { version = "0.33", features = ["bytemuck"] }
+glam = { workspace = true }
 # `min_const_generics`: Pod arrays of any length (the landform plan), named
 # here so the crate builds on its own, not only where another crate turns it on.
-bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rustc-hash = "2.1"
+bytemuck = { workspace = true, features = ["min_const_generics"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rustc-hash = { workspace = true }
 # Sines and powers that are the same on every machine (`exact`).
-libm = "0.2.16"
+libm = { workspace = true }
 # Brush baking and coarse rebuilds across cores (`edit_store`).
-rayon = "1.12"
+rayon = { workspace = true }
 # Query workers run on the host's task system.
 helio-tasks = { workspace = true }
 

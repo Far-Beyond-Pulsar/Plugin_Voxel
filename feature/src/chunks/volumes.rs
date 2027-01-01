@@ -661,7 +661,7 @@ impl Volume {
     /// Shrinks the footprint pool back down to the initial lazy slab size once
     /// the volume has gone idle with no queued generation work.
     pub fn shrink_footprints(&mut self, device: &wgpu::Device) {
-        let size = self.pool_max.min(super::FOOTPRINT_POOL_START).max(1);
+        let size = self.pool_max.clamp(1, super::FOOTPRINT_POOL_START);
         if self.pool.len() <= size {
             return;
         }
@@ -1264,7 +1264,9 @@ impl ChunkWorld {
         };
         let s = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let limits = device.limits();
-        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let features = planet.features();
         let placement_stride = features.stride as u64 * 8;
         // A lazy pool starting small and doubling up to the capacity's limit,

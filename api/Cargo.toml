@@ -6,6 +6,9 @@ description = "Renderer-independent voxel data and SceneDB publication contract"
 license = "MPL-2.0"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }
 # Saved edits must load bit-exact (brush centres sit on cell centres).
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

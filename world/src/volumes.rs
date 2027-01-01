@@ -469,7 +469,7 @@ impl VolumeLayer {
         if c.enabled && c.share > 0.0 {
             flags |= 1;
         }
-        let amplitude = mm(k.depth_m).min(64 * layer << 3);
+        let amplitude = mm(k.depth_m).min((64 * layer) << 3);
         if k.enabled && amplitude > 0 && k.share > 0.0 {
             flags |= 2;
         }
@@ -965,7 +965,7 @@ impl VolumeLayer {
         let span = |a: [i32; 2]| {
             [
                 (((a[0] >> r) - 1) << r >> reference).max(0),
-                ((((a[1] >> r) + 2) << r) - 1 >> reference).min(last),
+                (((((a[1] >> r) + 2) << r) - 1) >> reference).min(last),
             ]
         };
         Some((span(x), span(y)))

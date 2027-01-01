@@ -52,43 +52,29 @@ pub fn new_scene_db_with_gpu_mirror_and(
     };
     let mut gpu_store = pulsar_scenedb::gpu::SceneGpuStore::new(&ctx, gpu_cfg);
     helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4,
-        device,
+        &gpu_store, 4, device,
     );
-    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut gpu_store, 4096, device);
+    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&gpu_store, 4096, device);
     helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
+        &gpu_store, 4096, device,
     );
-    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
-    );
+    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&gpu_store, 4096, device);
     helio_light_host::LightComponent::register_gpu_columns_growable(
-        &mut gpu_store,
+        &gpu_store,
         helio_light_api::MAX_LIGHTS,
         device,
     );
     helio_pass_post_volumes::host_rows::CameraPostProcessComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
+        &gpu_store, 4096, device,
     );
     helio_pass_volumetric_fog::host_rows::GlobalFogComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
+        &gpu_store, 4096, device,
     );
     helio_pass_volumetric_fog::host_rows::LocalFogVolumeComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
+        &gpu_store, 4096, device,
     );
     helio_pass_volumetric_fog::host_rows::VolumetricFogSettingsComponent::register_gpu_columns_growable(
-        &mut gpu_store,
+        &gpu_store,
         4096,
         device,
     );
@@ -341,7 +327,7 @@ pub fn update_object_transform(
     entity: Entity,
     transform: Mat4,
 ) -> SceneResult<()> {
-    let Some(object) = world.get::<StaticObjectComponent>(entity).map(|o| *o) else {
+    let Some(object) = world.get::<StaticObjectComponent>(entity).copied() else {
         return Err("object entity has no StaticObjectComponent");
     };
     let bounds = [
@@ -350,7 +336,7 @@ pub fn update_object_transform(
         transform.w_axis.z,
         object.bounds[3],
     ];
-    let moved: StaticObjectComponent = object.with_transform(transform, bounds).into();
+    let moved: StaticObjectComponent = object.with_transform(transform, bounds);
     // An object already there is left alone (a write marks the row changed
     // even when equal: see `update_light`).
     if moved != object {
