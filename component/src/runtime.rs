@@ -50,8 +50,8 @@ use pulsar_scenedb::{Entity, World};
 #[cfg(feature = "gpu")]
 use crate::ground_look::GroundLooks;
 use crate::shapes::{Blocks, Listed, block_shapes};
-use crate::sync::VoxelWorldSync;
 use crate::stamps::StampSync;
+use crate::sync::VoxelWorldSync;
 use crate::world::{WorldSource, block_brush, entity_source, is_generated, journal_planet};
 use crate::{BlockData, BlockMaterialChange, VoxelTerrainComponent};
 
@@ -256,6 +256,10 @@ pub struct TerrainWorld {
     areas: crate::area_ready::Areas,
     /// What fell off it.
     fallen: Arc<crate::falling::Fallen>,
+    /// [`crate::rule_graph::revision`] as of the world last asked for. A
+    /// saved graph changes nothing in the scene, so this is how the host
+    /// learns that the terrain needs a step.
+    graphs: std::sync::atomic::AtomicU64,
     /// Brick walks wait for their bricks instead of answering later (tests).
     wait_for_bricks: std::sync::atomic::AtomicBool,
 }
@@ -338,6 +342,7 @@ impl TerrainWorld {
             solids: Arc::default(),
             areas: Default::default(),
             fallen: Arc::default(),
+            graphs: crate::rule_graph::revision().into(),
             wait_for_bricks: Default::default(),
         }
     }
@@ -1010,6 +1015,9 @@ impl VoxelWorlds {
                     runtime
                 }
             };
+            runtime
+                .graphs
+                .store(self.graphs, std::sync::atomic::Ordering::Release);
             match target {
                 Ok(target) => runtime.want(target),
                 Err(error) => runtime.reject(error),
@@ -1139,12 +1147,16 @@ pub fn publish_payload(
     publish_frame(world, problems).map(|frame| frame as Arc<dyn std::any::Any + Send + Sync>)
 }
 
-/// Whether any terrain is still settling: a world building, or sculpt
-/// samples and requests waiting on the renderer ([`TerrainWorld::settling`]).
+/// Whether any terrain is still settling: a world building, sculpt samples
+/// and requests waiting on the renderer ([`TerrainWorld::settling`]), or a
+/// rule graph saved since the terrain's world was asked for. A host that
+/// idles (the editor's viewport) steps the scene again while this is true.
 pub fn settling(world: &World) -> bool {
-    world
-        .query::<&VoxelTerrainRuntime>()
-        .any(|(_, runtime)| runtime.0.settling())
+    let graphs = crate::rule_graph::revision();
+    world.query::<&VoxelTerrainRuntime>().any(|(_, runtime)| {
+        runtime.0.settling()
+            || runtime.0.graphs.load(std::sync::atomic::Ordering::Acquire) != graphs
+    })
 }
 
 /// Step `world`'s voxel terrains until every world they describe is built

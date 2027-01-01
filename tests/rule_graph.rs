@@ -4,7 +4,7 @@
 // The plugin as a game links it: its root, with every registration.
 use voxel_plugin as _;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pulsar_scenedb::{Entity, World};
 use voxel_component::rule_graph::{self, Node, NodeKind, Output, TerrainRuleGraph, VERSION};
@@ -72,10 +72,23 @@ fn a_named_graph_decides_the_materials_and_a_save_shows() {
     settle(&mut world, &mut worlds);
     assert_eq!(top(&world, entity), "Sand");
 
-    // Saved anew: nothing in the scene changed, yet the same stepper sees it.
+    // An idle editor viewport steps the scene only when the scene changed or
+    // its content says it is settling. Saving a graph changes nothing in the
+    // scene, so the terrain has to say so.
+    let idle = |world: &mut World, worlds: &mut VoxelWorlds| {
+        let give_up = Instant::now() + Duration::from_secs(300);
+        while pulsar_world_registry::scene_settling(world) {
+            assert!(Instant::now() < give_up, "the terrain never settled");
+            worlds.step(world);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    idle(&mut world, &mut worlds);
+    let revision = world.revision();
     engine_fs::virtual_fs::write_file(&file, graph_of("Snow").as_bytes()).unwrap();
     assert!(rule_graph::file_changed(&file));
-    worlds.step(&mut world);
-    assert!(wait_for_voxel_worlds(&mut world, Duration::from_secs(300)));
+    assert_eq!(world.revision(), revision);
+    assert!(pulsar_world_registry::scene_settling(&world));
+    idle(&mut world, &mut worlds);
     assert_eq!(top(&world, entity), "Snow");
 }
