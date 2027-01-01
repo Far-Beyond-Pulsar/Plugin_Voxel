@@ -190,6 +190,101 @@ pub(crate) fn append<'a>(
     Ok(out)
 }
 
+/// A file holding the lists `states` name and nothing else, made from the
+/// `bytes` of one that holds them among others: the same format, ending with
+/// the last state's list. Errors when `bytes` do not hold one of them.
+pub fn compacted(bytes: &[u8], states: &[Filed]) -> Result<Vec<u8>, String> {
+    let grid = bytes
+        .get(8..HEADER_BYTES)
+        .ok_or("not an edit file")?
+        .try_into()
+        .map(u64::from_le_bytes)
+        .expect("eight bytes");
+    let mut out = Vec::new();
+    for state in states {
+        let list = read(bytes, grid, state)?;
+        let edits = list.iter().map(|(edit, hash)| (edit, *hash));
+        let held = (!out.is_empty()).then_some(out.as_slice());
+        let more = append(held, grid, edits)?;
+        out.extend(more);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    fn edit(x: f64) -> VoxelBrushEdit {
+        VoxelBrushEdit {
+            center: [x, 0.0, 0.0],
+            radius: 1.0,
+            shape: VoxelBrushShape::Sphere,
+            op: VoxelBrushOp::Remove,
+            material: 0,
+            height: 0.0,
+        }
+    }
+
+    /// The edits at `x`, as a file holds them and as a level names them.
+    fn list(x: &[f64]) -> (Vec<(VoxelBrushEdit, u64)>, Filed) {
+        let mut hash = 0;
+        let list: Vec<_> = x
+            .iter()
+            .map(|&x| {
+                hash = edit_hash(hash, &edit(x));
+                (edit(x), hash)
+            })
+            .collect();
+        let filed = Filed {
+            file: "a.voxeledits".into(),
+            edits: list.len(),
+            hash,
+        };
+        (list, filed)
+    }
+
+    fn write(bytes: &mut Vec<u8>, x: &[f64]) -> Filed {
+        let (edits, filed) = list(x);
+        let held = (!bytes.is_empty()).then_some(bytes.as_slice());
+        let more = append(held, 7, edits.iter().map(|(e, h)| (e, *h))).unwrap();
+        bytes.extend(more);
+        filed
+    }
+
+    #[test]
+    fn a_compacted_file_holds_the_named_lists_and_drops_the_rest() {
+        let mut bytes = Vec::new();
+        let old = write(&mut bytes, &[1.0, 2.0, 3.0]);
+        let undone = write(&mut bytes, &[1.0, 4.0, 5.0, 6.0]);
+        let now = write(&mut bytes, &[1.0, 7.0]);
+        bytes.extend([1, 2, 3]);
+
+        let small = compacted(&bytes, std::slice::from_ref(&now)).unwrap();
+        assert_eq!(small.len(), HEADER_BYTES + 2 * RECORD_BYTES);
+        assert_eq!(read(&small, 7, &now).unwrap(), list(&[1.0, 7.0]).0);
+        assert!(read(&small, 7, &undone).is_err());
+
+        let both = compacted(&bytes, &[old.clone(), now.clone()]).unwrap();
+        assert!(both.len() < bytes.len());
+        assert_eq!(read(&both, 7, &old).unwrap().len(), 3);
+        assert_eq!(read(&both, 7, &now).unwrap().len(), 2);
+        // The next save goes on from the last state.
+        let mut after = small.clone();
+        let next = write(&mut after, &[1.0, 7.0, 8.0]);
+        assert_eq!(after.len(), small.len() + RECORD_BYTES);
+        assert_eq!(read(&after, 7, &next).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_list_the_file_does_not_hold_stops_the_compaction() {
+        let mut bytes = Vec::new();
+        write(&mut bytes, &[1.0]);
+        assert!(compacted(&bytes, &[list(&[9.0]).1]).is_err());
+        assert!(compacted(b"short", &[]).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tilted_tests {
     use super::*;
