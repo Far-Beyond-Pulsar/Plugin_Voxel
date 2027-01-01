@@ -56,7 +56,7 @@ fn sculpted() -> (Planet, DVec3, DVec3) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn edit_cost_through_the_game_paths() {
     let t = Instant::now();
     let (planet, ground, up) = sculpted();

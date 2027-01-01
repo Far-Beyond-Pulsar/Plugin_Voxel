@@ -20,6 +20,7 @@ struct TerrainConstants {
     layers: array<StackLayer, 8>,
     octaves: array<LandformOctave, 64>,
     rules: array<MaterialRule, 16>,
+    biomes: BiomeTable,
     ridge_suffix: array<vec4<i32>, 66>, // signed conditional suffix means
     // Per-level column programs (`landform::LandformPlan`): each level's
     // first op and count (`first | count << 16`), node words in use, ops.
@@ -155,6 +156,8 @@ var<private> lf_weight: array<i32, 8>;
 var<private> lf_dvalue: array<vec3<i32>, 8>;
 var<private> lf_dregion: array<vec3<i32>, 8>;
 var<private> lf_dweight: array<vec3<i32>, 8>;
+// How strong the biomes make each layer here (Q8, `biome_strengths`).
+var<private> lf_strength: array<i32, 8>;
 
 // Continents value and gradient, FINE_ONE (all land) without them.
 fn landform_continent() -> vec4<i32> {
@@ -189,8 +192,9 @@ fn landform_steering() -> vec3<i32> {
             let m = (lf_region[l] - (layer.a << 8u)) * 3;
             let region = clamp(m, 0, FINE_ONE);
             let dregion = mul_fine3(lf_dregion[l] * 3, soft_inside(m, 0, FINE_ONE));
-            x = mul_fine(lf_value[l], region);
-            dx = mul_fine3(lf_dvalue[l], region) + mul_fine3(dregion, lf_value[l]);
+            x = mul_shr_signed(mul_fine(lf_value[l], region), lf_strength[l], 8u);
+            let d = mul_fine3(lf_dvalue[l], region) + mul_fine3(dregion, lf_value[l]);
+            dx = vec3<i32>(mul_shr_signed(d.x, lf_strength[l], 8u), mul_shr_signed(d.y, lf_strength[l], 8u), mul_shr_signed(d.z, lf_strength[l], 8u));
         } else {
             continue;
         }
@@ -573,6 +577,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
     let q = p + warp;
     var up = vec3<i32>(0, 1073741824, 0);
     if terrain.shape.w == 0 { up = unit_q30(p); }
+    lf_strength = biome_strengths(p, bitcast<u32>(terrain.header.w));
     // The macro octaves' sums come first; their ridges join the chains in
     // table order below.
     for (var l = 0u; l < 8u; l++) {
@@ -679,7 +684,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
                 e = vec4<i32>(mul_shr_signed(e.x, bare, 16u), mul_shr_signed(e.y, bare, 16u), mul_shr_signed(e.z, bare, 16u), mul_shr_signed(e.w, bare, 16u));
             }
             lf_value[l] += e.x;
-            eroded += e.x;
+            eroded += mul_shr_signed(e.x, lf_strength[l], 8u);
             deroded += e.yzw;
         } else if kind == LF_DUNE {
             let layer = terrain.layers[l];
@@ -687,6 +692,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
                 supply = clamp((lf_region[l] - (layer.a << 8u)) * 3, 0, FINE_ONE) >> 8u;
                 if supply > 0 && erosion { supply = mul16(supply, dune_on_slope(landform_level_slope(steer, up).w)); }
                 if supply > 0 && layer.b < NOISE_ONE { supply = mul16(supply, dune_on_moisture(terrain_climate(p, 0).y, layer.b)); }
+                supply = min(mul_shr_signed(supply, lf_strength[l], 8u), NOISE_ONE);
                 if supply > 0 { wind = dune_wind(terrain.shape.w != 0, terrain.levels.x, i32(layer.kind >> 16u), up); }
             }
             if supply == 0 { continue; }
@@ -704,7 +710,7 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         } else if kind == LF_CRATER {
             let c = landform_crater(terrain.layers[l], o, p, up);
             lf_value[l] += c.x;
-            ejecta = max(ejecta, c.y);
+            if lf_strength[l] > 0 { ejecta = max(ejecta, c.y); }
         } else {
             lf_value[l] += scale_q16(mul16(noise(p, o.shift, o.seed), dune_bare(sand)), o.amplitude);
         }
@@ -740,7 +746,8 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
         } else if layer.kind == LAYER_BASINS {
             // Basins flatten what lies below them in the stack by half and
             // sink it by their depth.
-            let m = landform_masked(layer.mask, clamp((lf_value[l] - layer.b) * 4, 0, FINE_ONE), lw);
+            var m = landform_masked(layer.mask, clamp((lf_value[l] - layer.b) * 4, 0, FINE_ONE), lw);
+            m = min(mul_shr_signed(m, lf_strength[l], 8u), FINE_ONE);
             basin = max(basin, m);
             h = mul_fine(h, FINE_ONE - m / 2) - mul_fine(layer.a, m);
             continue;
@@ -754,13 +761,13 @@ fn landform_column(p: vec3<i32>, level: u32, display: bool) -> vec2<i32> {
             // Escarpments: inside their regions, terraces of what lies below
             // them in the stack.
             let m = landform_masked(layer.mask, clamp((lf_value[l] - layer.b) * 4, 0, FINE_ONE), lw);
-            h += mul_fine(landform_terrace(h, layer.a, i32(layer.kind >> 16u)) - h, m);
+            h += mul_fine(landform_terrace(h, layer.a, i32(layer.kind >> 16u)) - h, min(mul_shr_signed(m, lf_strength[l], 8u), FINE_ONE));
             continue;
         } else if layer.kind >= LAYER_HILLS && layer.kind <= LAYER_CRATERS {
             x = lf_value[l];
             if layer.kind != LAYER_HILLS && layer.kind != LAYER_CRATERS { x = mul_shr_signed(x, calm, 16u); }
         }
-        h += landform_masked(layer.mask, x, lw);
+        h += landform_masked(layer.mask, mul_shr_signed(x, lf_strength[l], 8u), lw);
     }
     var surface = 0;
     if (terrain.style.x == 0 || terrain.style.x == 3) && river_bed {
@@ -835,6 +842,10 @@ fn ground_rules(surface: u32, top_height: i32, slope: i32) -> u32 {
 
 // `ground_material` of a cell of a column whose `ground_rules` are `rules`.
 fn column_ground_material(rules: u32, p: vec3<i32>, surface: u32, top_height: i32, depth: i32, slope: i32, layer: i32) -> u32 {
+    if terrain.biomes.head.x > 0 {
+        let own = biome_material(p, surface, top_height, depth, slope, layer);
+        if own.x != 0u { return own.y; }
+    }
     if terrain.style.x == 1 { return lunar_material(p, surface, depth, slope, layer); }
     if terrain.style.x == 3 { return rules_material(rules, p, depth, layer); }
     if terrain.style.x == 2 {

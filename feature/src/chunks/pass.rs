@@ -763,6 +763,7 @@ impl ChunkPass {
             }
         }
         drop(ground_scope);
+        self.rays.push_ground(world.take_lamp_changes());
         self.rays.publish(world.ray_cut_with_scene(scene_inputs));
         {
             helio_core::cpu_scope!("VoxelChunks: publish scene");

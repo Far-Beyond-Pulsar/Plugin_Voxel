@@ -252,7 +252,8 @@ pub fn entity_source(
         generator: component.generator.id.clone(),
         version: component.generator.version,
         seed: component.seed,
-        settings: generator_settings(world, entity, component),
+        // A rule graph the settings name becomes the rules it describes.
+        settings: crate::rule_graph::apply(generator_settings(world, entity, component))?,
     };
     let mut recipe = ground_recipe(component, scale, source);
     if let Some(stamps) = world.get::<crate::stamps::TerrainStamps>(entity) {
@@ -609,7 +610,7 @@ impl VoxelTerrainComponent {
     /// looks, say; the zero direction: any way). Upside down, a slab is the
     /// upper half. Blocks worlds only.
     #[world_method(category = "Voxel")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn set_block_shape(
         world: &mut World,
         entity: Entity,
@@ -709,7 +710,7 @@ impl VoxelTerrainComponent {
     /// Distance along the ray to the first solid block, or -1 when none is
     /// hit within `max_distance`.
     #[world_method(pure, category = "Voxel")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn raycast_distance(
         world: &World,
         entity: Entity,
@@ -745,7 +746,7 @@ impl VoxelTerrainComponent {
     /// forest takes tens of milliseconds the first time): returns a ticket for
     /// `ray_distance`, which has the answer a frame or so later.
     #[world_method(category = "Voxel")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn cast_ray(
         world: &mut World,
         entity: Entity,
@@ -840,6 +841,16 @@ impl VoxelTerrainComponent {
         Ok(planet.ground_height_of(p, Matter::Ground))
     }
 
+    /// The name of the biome the point stands over, of the terrain's biome
+    /// table (the leading one where biomes blend); empty without a table.
+    #[world_method(pure, category = "Voxel|Ground")]
+    fn biome_at(world: &World, entity: Entity, x: f64, y: f64, z: f64) -> Result<String, String> {
+        let planet = terrain_world(world, entity)?;
+        let transform = terrain_transform(world, entity)?;
+        let p = transform.to_local(position(x, y, z)?);
+        Ok(planet.biome(p).unwrap_or_default().to_string())
+    }
+
     /// [`Self::ground_altitude`] for a camera, which must not wait: off by a
     /// sixteenth of itself at most, or by more for the moment that ground
     /// nobody was near is being made.
@@ -930,13 +941,12 @@ fn eye_at(
 fn eye_answer(world: &World, entity: Entity, p: DVec3, seen: EyeAnswer) -> f64 {
     /// Its watch among the world's queries: the latest eye that waits.
     const EYE: u64 = u64::MAX;
-    if seen.waiting {
-        if let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
+    if seen.waiting
+        && let Some(queries) = crate::runtime::VoxelTerrainRuntime::of(world, entity)
             .as_ref()
             .and_then(|runtime| runtime.queries())
-        {
-            queries.watch(EYE, Query::Eye { at: p });
-        }
+    {
+        queries.watch(EYE, Query::Eye { at: p });
     }
     seen.metres
 }
@@ -1267,7 +1277,7 @@ fn layer_mut(stack: &mut VoxelTerrainStack, index: u32) -> Result<&mut VoxelTerr
 #[pulsar_scenedb::component_methods]
 impl VoxelTerrainLayersComponent {
     /// Replace the stack with a preset: "earth", "moon", "desert",
-    /// "volcanic", "ice", "red_desert", "islands" or "flat"
+    /// "volcanic", "ice", "red_desert", "islands", "biomes" or "flat"
     /// (`VoxelTerrainStack::PRESETS`).
     #[world_method(category = "Voxel")]
     fn use_preset(world: &mut World, entity: Entity, name: String) -> Result<(), String> {

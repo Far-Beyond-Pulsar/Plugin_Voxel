@@ -41,6 +41,17 @@ target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
 test = "plugins/vendor/voxel/component/src/asteroids/tests.rs; plugins/installed/tests/voxel_asteroids.rs"
 status = "verified"
 
+[[class]]
+name = "VoxelStampComponent"
+category = "Voxel/Terrain"
+world_registered = true
+own_gpu_columns = false
+owner = "voxel_component::stamps (StampSync)"
+disposition = "voxel domain: level ground on the nearest voxel terrain where its object is; StampSync gathers the stamps when its cursors see a stamp, a terrain or a placement change and gives each terrain its list (TerrainStamps), which the world recipe carries to generation; a height query reads the same list"
+target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/voxel/tests/stamps.rs"
+status = "verified"
+
 # ── Render pass crates ──────────────────────────────────────────
 
 [[pass]]
@@ -54,6 +65,16 @@ test = "none: not in a production graph"
 status = "out-of-scope"
 
 # ── Lifecycle call sites ────────────────────────────────────────
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/voxel/component/src/stamps.rs"
+count = 7
+owner = "voxel_component::stamps (StampSync)"
+disposition = "keep: independent VoxelStampComponent, VoxelTerrainComponent, ComponentOwner, Transform and Parent cursors, the only triggers to gather the stamps again (a replaced world reopens them); an idle frame reads them and does nothing"
+target_contract = "Phase 5; 04-state-notifications.md"
+test = "plugins/vendor/voxel/tests/stamps.rs"
+status = "verified"
 
 [[site]]
 pattern = "change-cursor"

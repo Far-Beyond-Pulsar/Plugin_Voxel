@@ -19,7 +19,7 @@
 //! this runs as a live window and never writes a file automatically.
 
 #[path = "voxel_flight/worlds.rs"]
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod worlds;
 
 use glam::{DVec3, Vec3};
@@ -136,7 +136,7 @@ impl Showcase {
         let size = [size[0].max(1), size[1].max(1)];
         let planet = Arc::new(terrain(SEED));
         let context = EngineGpuContext::new(device.clone(), queue.clone());
-        let mut store = SceneGpuStore::new(
+        let store = SceneGpuStore::new(
             &context,
             SceneGpuConfig {
                 classes: vec![],
@@ -145,24 +145,22 @@ impl Showcase {
             },
         );
         helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-            &mut store, 4, &device,
+            &store, 4, &device,
         );
-        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&store, 16, &device);
         helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-            &mut store, 16, &device,
+            &store, 16, &device,
         );
-        helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-            &mut store, 16, &device,
-        );
-        helio_light_host::LightComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&store, 16, &device);
+        helio_light_host::LightComponent::register_gpu_columns_growable(&store, 16, &device);
         helio_pass_volumetric_fog::host_rows::GlobalFogComponent::register_gpu_columns_growable(
-            &mut store, 4, &device,
+            &store, 4, &device,
         );
         helio_pass_water_sim::host_rows::WaterVolumeComponent::register_gpu_columns_growable(
-            &mut store, 8, &device,
+            &store, 8, &device,
         );
-        FoliageTypeComponent::register_gpu_columns_growable(&mut store, 8, &device);
-        FoliageWindComponent::register_gpu_columns_growable(&mut store, 4, &device);
+        FoliageTypeComponent::register_gpu_columns_growable(&store, 8, &device);
+        FoliageWindComponent::register_gpu_columns_growable(&store, 4, &device);
         let mirror = GpuMirrorHandle::new(Arc::new(store), queue.clone());
         let mut scene = pulsar_scenedb::SceneDb::new();
         scene.world.attach_gpu_mirror(mirror.clone());

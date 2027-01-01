@@ -21,10 +21,10 @@ use std::sync::Arc;
 use glam::{DVec3, IVec3};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::grid::{DOMAIN_UNIT, Grid};
+use crate::grid::{Grid, DOMAIN_UNIT};
 use crate::noise::{mul_shr_signed, unit_q30};
 use crate::terrain::{
-    Column, HEIGHT_ONE, MAX_CONSTANT_BYTES, TerrainAppearance, TerrainField, TerrainProgram,
+    Column, TerrainAppearance, TerrainField, TerrainProgram, HEIGHT_ONE, MAX_CONSTANT_BYTES,
 };
 use crate::volumes::VolumeLayer;
 
@@ -348,7 +348,7 @@ impl Index {
             };
             let reach_m = half[0].hypot(half[1]) + piece_radius + border;
             // A little past the outline: the chord and rounding.
-            let reach = units(reach_m * 1.01) + 8;
+            let reach = units(reach_m * 1.01).saturating_add(8);
             let mut shift = 0;
             while (i64::from(reach) * 2) >> shift >= i64::from(LOCAL) * 2 {
                 shift += 1;
@@ -728,6 +728,9 @@ impl TerrainField for Stamped {
     }
     fn surface(&self, column: Column, height: i32) -> u32 {
         self.inner.surface(column, height)
+    }
+    fn biome(&self, p: IVec3) -> Option<&str> {
+        self.inner.biome(p)
     }
     fn climate(&self, p: IVec3, height: i32) -> (i32, i32) {
         self.inner.climate(p, height)

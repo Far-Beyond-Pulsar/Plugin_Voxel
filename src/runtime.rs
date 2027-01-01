@@ -1,6 +1,7 @@
 //! What the voxel plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::scene::game_hooks::AssetChangedRegistration;
 use engine_backend::scene::level_streaming::sources::AreaReadyRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
@@ -81,6 +82,21 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: VoxelWorlds::NAME,
         install: |scene| scene.register_subsystem(VoxelWorlds::default()),
+    });
+
+    // A terrain rule graph that was saved is what its terrains are made by.
+    p.add(AssetChangedRegistration {
+        origin: p.origin(),
+        name: "voxel.rule_graphs",
+        on_changed: |_, path| usize::from(voxel_component::rule_graph::file_changed(path)),
+    });
+
+    // The editor tells of a graph file as it changes on disk.
+    #[cfg(feature = "editor")]
+    p.add(engine_fs::watchers::AssetChangeKind {
+        origin: p.origin(),
+        id: "voxel.rule_graph_files",
+        kind_of: rule_graph_kind,
     });
 
     // How planets pull, for what falls, stands and looks for the way up.
@@ -184,6 +200,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     crate::rendering::build(p);
 }
 
+/// The asset update a changed file is, if it is a terrain rule graph.
+#[cfg(feature = "editor")]
+fn rule_graph_kind(path: &std::path::Path) -> Option<ui_types_common::AssetKind> {
+    path.extension()?
+        .eq_ignore_ascii_case(voxel_component::rule_graph::EXTENSION)
+        .then(|| ui_types_common::AssetKind::Custom("pulsar.voxel.terrain_rules".to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use helio_component::GroundMaterialList;
@@ -204,6 +228,19 @@ mod tests {
                 .iter()
                 .any(|group| std::ptr::eq(*group, &helio_pass_voxel_planet::settings::VOXELS))
         );
+    }
+
+    /// A saved graph is published as an asset update, which is what the
+    /// editor's worlds hear it by.
+    #[cfg(feature = "editor")]
+    #[test]
+    fn a_graph_file_is_an_asset_update() {
+        let kind = super::rule_graph_kind(std::path::Path::new("terrain/Hills.TerrainRules"));
+        assert!(
+            matches!(kind, Some(ui_types_common::AssetKind::Custom(_))),
+            "{kind:?}"
+        );
+        assert!(super::rule_graph_kind(std::path::Path::new("terrain/hills.json")).is_none());
     }
 
     /// The plugin names the terrain's materials for every ground-material

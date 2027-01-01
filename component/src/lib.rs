@@ -23,7 +23,8 @@
 //!   ground of a place is made ([`area_ready`]), and how a planet pulls
 //!   ([`gravity`]).
 //! - File formats: the edit journal (in the component) and its file beside
-//!   the level ([`edit_files`]), ready-made worlds ([`presets`]).
+//!   the level ([`edit_files`]), terrain rule graphs ([`rule_graph`]),
+//!   ready-made worlds ([`presets`]).
 //! - The plugin's Helio feature ([`render_features`]:
 //!   `helio_pass_voxel_planet::VoxelFeature`) and its settings
 //!   ([`configure_renderer`], `VOXELS`), and the terrain's
@@ -53,6 +54,7 @@ pub mod online;
 pub mod others;
 pub mod presets;
 pub mod records;
+pub mod rule_graph;
 pub mod runtime;
 pub mod sculpt;
 pub mod shapes;
@@ -70,6 +72,7 @@ pub use helio_mats::instance::register_columns;
 /// The terrain's data formats: brushes, the edit journal and its file.
 pub use helio_voxel_data as data;
 pub use materials::{VoxelMaterial, VoxelMaterialPath, VoxelMaterialRef};
+pub use rule_graph::VoxelRuleGraphPath;
 pub use shapes::{VoxelBlockForm, VoxelBlockShape};
 pub use stamps::{VoxelStampComponent, VoxelStampPoint, VoxelStampShape};
 

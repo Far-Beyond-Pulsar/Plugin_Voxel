@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// A thousand strokes of a hundred stamps, a quarter radius apart.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn a_hundred_thousand_edits_build() {
     let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
     let up = DVec3::new(0.3, 1.0, 0.2).normalize();

@@ -1468,6 +1468,11 @@ impl Planet {
         self.heights.insert(key, h, 1 << 20);
         h
     }
+    /// Whether [`Self::column_height`] of this column is at hand: a lookup, no
+    /// walk of the terrain.
+    pub fn has_column_height(&self, face: u8, i: i32, j: i32, level: u32) -> bool {
+        self.heights.get(&(face, i, j, level)).is_some()
+    }
     /// Has the heights of the `n` by `n` base columns from `(i, j)` on at hand:
     /// together they cost a fraction of one by one.
     fn have_heights(&self, face: u8, i: i32, j: i32, n: i32) {
@@ -2137,7 +2142,7 @@ impl Planet {
         let middle = if self.grid.shape() == Shape::InfinitePlane {
             0
         } else {
-            (self.grid.cells() / 2) as i32
+            self.grid.cells() / 2
         };
         let top = self.terrain_top(face, middle, middle);
         match self.terrain_material(Cell::new(face, middle, middle, top - 64)) {
@@ -2976,6 +2981,14 @@ impl Planet {
         }
         height - f64::from(air) * s
     }
+    /// The biome of the place `p` stands over (`biomes`), none for a terrain
+    /// without a table.
+    pub fn biome(&self, p: DVec3) -> Option<&str> {
+        let (cell, _) = self.grid.locate(p);
+        let column = self.grid.domain_point(cell.face, cell.i, cell.j, 0);
+        self.field.biome(column)
+    }
+
     /// Height of `eye` above the ground directly below it, along the local
     /// vertical: the surface as edited over open terrain, the floor of the
     /// hollow below the eye in the air of a pit, tunnel or cave, and
@@ -4251,7 +4264,7 @@ mod scaling {
     /// (editor strokes): copy the world, apply a stamp, cast the editor's
     /// aim ray, find the ground. Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn sculpt_query_costs() {
         let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
         let ground = planet.surface_point(DVec3::new(0.3, 1.0, 0.2), 0.0);
@@ -4316,7 +4329,7 @@ mod scaling {
     /// Cost of copying a world with many edits (what a shared world pays per
     /// appended edit). Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn clone_cost_with_many_edits() {
         let mut planet = Planet::new(PlanetRecipe {
             shape: Shape::Plane,

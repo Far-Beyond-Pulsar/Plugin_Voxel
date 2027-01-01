@@ -351,8 +351,7 @@ fn body_surface(body: Body, f: BodyFace, position: vec3<f32>, at: vec3<f32>, vie
     if SMOOTH { np = NoiseParams(p, 0.0, 1.0, 0.0); }
     let detail = surface_detail(f.slot, key, f.cell, f.axis, f.sign, local, pixel_m, projected, 1.0);
     let in_cell = clamp(local - vec3<f32>(f.cell), vec3<f32>(0.0), vec3<f32>(1.0));
-    // No shore reaches a body: a point past any water's map.
-    let point = LookPoint(f.cell, f.level, base, in_cell, local, position, vec2<f32>(1e9), pixel_m, slant, projected, 1.0);
+    let point = LookPoint(f.cell, f.level, base, in_cell, local, position, pixel_m, slant, projected, 1.0);
     var look: Look;
     if SMOOTH {
         look = smooth_ground_look(f.slot, f.material, point, np, shading, c);

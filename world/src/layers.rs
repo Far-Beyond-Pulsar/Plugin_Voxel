@@ -14,6 +14,7 @@
 //! A stack's [`Climate`] and its `Rivers` layers bake the world's planet
 //! maps ([`crate::planet_maps`]): drainage, rivers and lakes carved into
 //! the terrain, temperature and moisture the materials and features read.
+use crate::biomes::{Biome, Biomes, LayerStrength};
 use crate::dunes;
 use crate::exact;
 use crate::grid::{Grid, DOMAIN_UNIT};
@@ -344,7 +345,7 @@ impl MaterialRule {
         }
     }
 
-    fn validate(&self, index: usize) -> Result<(), String> {
+    pub(crate) fn validate(&self, index: usize) -> Result<(), String> {
         let values = [
             self.min_height_m,
             self.max_height_m,
@@ -597,6 +598,10 @@ pub struct TerrainLayers {
     pub rock: String,
     /// Rules style: tried in order (at most 16).
     pub rules: Vec<MaterialRule>,
+    /// Places in the climate with their own ground and shape
+    /// ([`crate::biomes`]); empty: none.
+    #[serde(skip_serializing_if = "Biomes::is_empty")]
+    pub biomes: Biomes,
 }
 
 impl Default for TerrainLayers {
@@ -653,6 +658,7 @@ impl TerrainLayers {
             soil: "Dirt".into(),
             rock: "Stone".into(),
             rules: Vec::new(),
+            biomes: Biomes::default(),
         }
     }
 
@@ -1118,9 +1124,229 @@ impl TerrainLayers {
         }
     }
 
+    /// A sample planet of twenty biomes: Earth's layers with a sand sea and
+    /// terraces, which only some biomes have, and each biome its own ground.
+    pub fn many_biomes() -> Self {
+        use LayerKind::*;
+        let mut earth = Self::earth();
+        let place = |layers: &[Layer], kind| {
+            let at = layers.iter().position(|l| l.kind == kind);
+            at.expect("a layer of Earth's") as u32
+        };
+        for l in &mut earth.layers {
+            if l.kind == Dunes {
+                // Dry or not: the biomes say where sand lies.
+                l.ratio3 = 1.0;
+            }
+        }
+        earth.layers.push(Layer {
+            mask: LayerMask::Land,
+            coverage: 0.8,
+            ..Layer::new(Cliffs)
+        });
+        let [mountains, hills, erosion, dunes, cliffs] =
+            [Mountains, Hills, Erosion, Dunes, Cliffs].map(|k| place(&earth.layers, k));
+        // Name, moisture, °C, surface, soil, then how strong the mountains,
+        // hills, gullies, dunes and terraces are.
+        type Row = (&'static str, f64, f64, &'static str, &'static str, [f64; 5]);
+        const TABLE: [Row; 20] = [
+            (
+                "Ice cap",
+                0.3,
+                -20.0,
+                "Snow",
+                "Ice",
+                [0.8, 0.4, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Tundra",
+                0.45,
+                -9.0,
+                "DryGrass",
+                "Gravel",
+                [0.7, 0.5, 0.3, 0.0, 0.0],
+            ),
+            (
+                "Cold desert",
+                0.08,
+                -3.0,
+                "Gravel",
+                "Stone",
+                [0.9, 0.7, 0.8, 0.0, 0.0],
+            ),
+            (
+                "Taiga",
+                0.65,
+                -1.0,
+                "Needles",
+                "Dirt",
+                [1.0, 1.0, 0.6, 0.0, 0.0],
+            ),
+            ("Bog", 0.92, 2.0, "Clay", "Clay", [0.1, 0.15, 0.0, 0.0, 0.0]),
+            (
+                "Alpine meadow",
+                0.38,
+                3.0,
+                "Grass",
+                "Gravel",
+                [1.4, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "Steppe",
+                0.26,
+                8.0,
+                "DryGrass",
+                "Dirt",
+                [0.3, 0.5, 0.4, 0.0, 0.0],
+            ),
+            (
+                "Temperate rainforest",
+                0.95,
+                10.0,
+                "Leaves",
+                "Dirt",
+                [1.3, 1.1, 1.2, 0.0, 0.0],
+            ),
+            (
+                "Grassland",
+                0.4,
+                12.0,
+                "Grass",
+                "Dirt",
+                [0.2, 0.6, 0.3, 0.0, 0.0],
+            ),
+            (
+                "Deciduous forest",
+                0.65,
+                12.0,
+                "Grass",
+                "Dirt",
+                [0.8, 1.0, 0.8, 0.0, 0.0],
+            ),
+            (
+                "Salt flats",
+                0.11,
+                10.0,
+                "Anorthosite",
+                "Clay",
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Badlands",
+                0.2,
+                16.0,
+                "Sandstone",
+                "Clay",
+                [0.6, 0.8, 1.8, 0.0, 1.0],
+            ),
+            (
+                "Mediterranean",
+                0.3,
+                18.0,
+                "Sage",
+                "Dirt",
+                [1.0, 0.9, 0.8, 0.0, 0.0],
+            ),
+            (
+                "Red rock",
+                0.14,
+                21.0,
+                "Sandstone",
+                "Sandstone",
+                [1.1, 0.5, 1.0, 0.0, 0.7],
+            ),
+            (
+                "Swamp",
+                0.85,
+                21.0,
+                "Dirt",
+                "Clay",
+                [0.0, 0.1, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Seasonal forest",
+                0.62,
+                23.0,
+                "Grass",
+                "Clay",
+                [0.9, 1.0, 0.9, 0.0, 0.0],
+            ),
+            (
+                "Savanna",
+                0.4,
+                24.0,
+                "DryGrass",
+                "Clay",
+                [0.3, 0.3, 0.2, 0.0, 0.0],
+            ),
+            (
+                "Thorn scrub",
+                0.29,
+                25.0,
+                "DryWood",
+                "Gravel",
+                [0.5, 0.7, 0.9, 0.0, 0.0],
+            ),
+            (
+                "Rainforest",
+                0.9,
+                26.0,
+                "Leaves",
+                "Clay",
+                [1.0, 1.2, 1.4, 0.0, 0.0],
+            ),
+            (
+                "Sand desert",
+                0.13,
+                27.0,
+                "Sand",
+                "Sand",
+                [0.4, 0.2, 0.0, 1.0, 0.0],
+            ),
+        ];
+        let list = TABLE.map(
+            |(name, moisture, temperature_c, surface, soil, strengths)| {
+                let ground = |material: &str, max_depth_m: f64| MaterialRule {
+                    max_depth_m,
+                    // Cliffs stay the stone they are.
+                    max_slope: 0.9,
+                    ..MaterialRule::new(material)
+                };
+                let mut rules = vec![ground(surface, 0.0), ground(soil, 1.5)];
+                if name == "Badlands" {
+                    // Banded walls.
+                    rules.push(MaterialRule {
+                        band_m: 6.0,
+                        max_depth_m: 30.0,
+                        ..MaterialRule::new("Clay")
+                    });
+                }
+                let strengths = [mountains, hills, erosion, dunes, cliffs]
+                    .into_iter()
+                    .zip(strengths)
+                    .map(|(layer, strength)| LayerStrength { layer, strength })
+                    .collect();
+                Biome {
+                    name: name.into(),
+                    moisture,
+                    temperature_c,
+                    rules,
+                    strengths,
+                }
+            },
+        );
+        Self {
+            biomes: Biomes {
+                list: list.to_vec(),
+                ..Biomes::default()
+            },
+            ..earth
+        }
+    }
+
     /// The presets by name: "earth", "moon", "desert", "volcanic", "ice",
-    /// "red_desert", "islands" and "flat".
-    pub const PRESETS: [&'static str; 8] = [
+    /// "red_desert", "islands", "biomes" and "flat".
+    pub const PRESETS: [&'static str; 9] = [
         "earth",
         "moon",
         "desert",
@@ -1128,6 +1354,7 @@ impl TerrainLayers {
         "ice",
         "red_desert",
         "islands",
+        "biomes",
         "flat",
     ];
 
@@ -1141,6 +1368,7 @@ impl TerrainLayers {
             "ice" => Some(Self::ice()),
             "red_desert" => Some(Self::red_desert()),
             "islands" => Some(Self::islands()),
+            "biomes" => Some(Self::many_biomes()),
             "flat" => Some(Self::flat()),
             _ => None,
         }
@@ -1257,6 +1485,7 @@ impl TerrainLayers {
         for (index, rule) in self.rules.iter().enumerate() {
             rule.validate(index)?;
         }
+        self.biomes.validate(self.layers.len())?;
         Ok(())
     }
 
@@ -1271,14 +1500,13 @@ impl TerrainLayers {
     /// The constants of the ground the planet maps are baked from: the
     /// layers a Rivers layer wears, or the whole stack.
     pub fn ground(&self, grid: &Grid, seed: u32) -> Result<LandformConstants, String> {
-        let layers = self.layers.iter().filter(|l| l.enabled).cloned();
-        let below = Self {
-            layers: match self.rivers_at() {
-                Some(n) => layers.take(n).collect(),
-                None => layers.collect(),
-            },
-            ..self.clone()
-        };
+        let mut below = self.clone();
+        if let Some(n) = self.rivers_at() {
+            // Switched off, not removed: the biomes' strengths find their
+            // layers by place.
+            let worn = below.layers.iter_mut().filter(|l| l.enabled).skip(n);
+            worn.for_each(|l| l.enabled = false);
+        }
         Ok(below.compile(grid, seed)?.0)
     }
 
@@ -1550,7 +1778,7 @@ impl TerrainLayers {
         // Coarsest first, stable: each octave follows only coarser terrain
         // (erosion is steered by what precedes it), and the ridge weight
         // chains keep their order.
-        octaves.sort_by(|a, b| b.shift.cmp(&a.shift));
+        octaves.sort_by_key(|octave| std::cmp::Reverse(octave.shift));
         if WARP_OCTAVES + octaves.len() > OCTAVES {
             return Err(format!(
                 "the layers have {} octaves; at most {}",
@@ -1573,6 +1801,14 @@ impl TerrainLayers {
         for (packed, rule) in rules.iter_mut().zip(&self.rules) {
             *packed = rule.pack(grid);
         }
+        let compiled: Vec<(usize, LayerKind)> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.enabled)
+            .skip(first)
+            .map(|(authored, l)| (authored, l.kind))
+            .collect();
         let constants = LandformConstants {
             header: [
                 (WARP_OCTAVES + octaves.len()) as i32,
@@ -1624,6 +1860,7 @@ impl TerrainLayers {
             layers,
             octaves: table,
             rules,
+            biomes: self.biomes.pack(&compiled, |rule| rule.pack(grid)),
         };
         let volumes = VolumeLayer::new(&self.volumes, grid, constants.header[3] as u32);
         Ok((
@@ -1668,7 +1905,8 @@ impl TerrainLayers {
                 ))
             })
             .transpose()?;
-        Ok(LandformField::new(grid, constants, volumes, maps))
+        let names = self.biomes.list.iter().map(|b| b.name.clone()).collect();
+        Ok(LandformField::new(grid, constants, volumes, maps).with_biome_names(names))
     }
 
     /// A world terrain source using this stack.

@@ -832,7 +832,7 @@ impl Planner {
     /// roots, refining and coarsening it. `scale`: the budget's, for this
     /// plan, and what it wants for the next's. `switches`: what the job's
     /// plans may still change in the cut.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn plan(
         &mut self,
         grid: &Grid,
@@ -2751,7 +2751,7 @@ mod tests {
     /// Every flight on a quick and a slow computer, at a slow, a middling
     /// and a fast card's pace (`--ignored --nocapture`).
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn coarse_view_of_every_flight() {
         std::thread::scope(|s| {
             for flight in [
@@ -2780,7 +2780,7 @@ mod tests {
     /// What a plan costs (`--ignored --nocapture`): a cruise and a descent
     /// at ten plans a second, everything generated at once.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn plan_cost() {
         for name in ["cruise", "descent"] {
             let mut sim = Sim::new();
@@ -2839,7 +2839,7 @@ mod tests {
     /// (`DrawnSet::tops`, `--ignored --nocapture`): a crossing low over the
     /// ground and a descent, at sixty frames a second.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn tops_cost() {
         use super::super::drawn::{DrawnSet, NodeChunk};
         for name in ["crossing", "descent"] {

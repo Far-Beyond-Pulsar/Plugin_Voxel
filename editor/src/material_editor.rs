@@ -11,7 +11,7 @@ use ui::{IndexPath, Sizable};
 use ui_common::asset_path_editor::{AssetPathValue, asset_query_path_editor};
 use ui_common::asset_picker::AssetQuery;
 use voxel_component::materials::{built_in, own_names};
-use voxel_component::{VoxelMaterialPath, VoxelMaterialRef};
+use voxel_component::{VoxelMaterialPath, VoxelMaterialRef, VoxelRuleGraphPath};
 
 /// One entry of the picker.
 #[derive(Clone, Debug)]
@@ -232,6 +232,64 @@ fn material_path_editor(
             }
         }),
         ..picker
+    }
+}
+
+fn rule_graph_path_editor(
+    args: &PropertyEditorArgs<'_>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> BoundPropertyEditor {
+    let path = args
+        .current_value
+        .downcast_ref::<VoxelRuleGraphPath>()
+        .cloned()
+        .unwrap_or_default();
+    let write_back = args.write_back.clone();
+    let picker = asset_query_path_editor::<GraphPath>(
+        &PropertyEditorArgs {
+            current_value: &GraphPath(path),
+            write_back: Arc::new(move |value, window, cx| {
+                if let Ok(path) = value.downcast::<GraphPath>() {
+                    write_back(Box::new(path.0), window, cx);
+                }
+            }),
+            ..*args
+        },
+        "No rule graph",
+        vec![AssetQuery::extension(VoxelRuleGraphPath::EXTENSIONS[0])],
+        window,
+        cx,
+    );
+    let set_value = picker.set_value.clone();
+    BoundPropertyEditor {
+        set_value: Arc::new(move |value, window, cx| {
+            if let Some(path) = value.downcast_ref::<VoxelRuleGraphPath>() {
+                set_value(&GraphPath(path.clone()), window, cx);
+            }
+        }),
+        ..picker
+    }
+}
+
+/// A [`VoxelRuleGraphPath`] as the shared asset picker's value.
+#[derive(Clone)]
+struct GraphPath(VoxelRuleGraphPath);
+
+impl AssetPathValue for GraphPath {
+    fn from_path(path: String) -> Self {
+        Self(VoxelRuleGraphPath(path))
+    }
+
+    fn path(&self) -> &str {
+        &self.0
+    }
+}
+
+pulsar_reflection::inventory::submit! {
+    pulsar_reflection::UiPropertyEditorHint {
+        type_id: std::any::TypeId::of::<VoxelRuleGraphPath>(),
+        fn_ptr: pulsar_reflection::erase_property_editor_fn_ptr(rule_graph_path_editor),
     }
 }
 

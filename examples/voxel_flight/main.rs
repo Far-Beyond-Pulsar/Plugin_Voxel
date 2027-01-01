@@ -156,7 +156,7 @@ impl Flight {
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let context = EngineGpuContext::new(device.clone(), queue.clone());
-        let mut store = SceneGpuStore::new(
+        let store = SceneGpuStore::new(
             &context,
             SceneGpuConfig {
                 classes: vec![],
@@ -165,18 +165,16 @@ impl Flight {
             },
         );
         helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-            &mut store, 4, &device,
+            &store, 4, &device,
         );
-        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&store, 16, &device);
         helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-            &mut store, 16, &device,
+            &store, 16, &device,
         );
-        helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-            &mut store, 16, &device,
-        );
-        helio_light_host::LightComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&store, 16, &device);
+        helio_light_host::LightComponent::register_gpu_columns_growable(&store, 16, &device);
         helio_pass_volumetric_fog::host_rows::GlobalFogComponent::register_gpu_columns_growable(
-            &mut store, 4, &device,
+            &store, 4, &device,
         );
         let mirror = GpuMirrorHandle::new(Arc::new(store), queue.clone());
         let mut scene = pulsar_scenedb::SceneDb::new();
@@ -327,7 +325,7 @@ impl Flight {
         let (ambient, intensity) = preset.ambient();
         renderer.set_feature_live(helio::AmbientLight {
             color: ambient,
-            intensity: intensity,
+            intensity,
         });
         // The camera's look: voxel_craft's outdoor one (AgX punchy, exposure
         // 2, a touch of contrast), so the stress test reads like the daily
@@ -970,7 +968,7 @@ fn chunk_settle(
             *frame,
             &config,
         );
-        if *frame % 50 == 0 || std::env::var_os("HELIO_VOXEL_CHUNKS_TRACE").is_some() {
+        if (*frame).is_multiple_of(50) || std::env::var_os("HELIO_VOXEL_CHUNKS_TRACE").is_some() {
             eprintln!(
                 "CHUNKSETTLE {} cpu {:.1} ms {stats:?}",
                 *frame,
@@ -983,7 +981,7 @@ fn chunk_settle(
         if world.settled() {
             return started.elapsed().as_secs_f64();
         }
-        if *frame % 8 == 0 {
+        if (*frame).is_multiple_of(8) {
             let _ = flight.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
@@ -1858,7 +1856,7 @@ fn memory_report(flight: &Flight, mode: &str) {
         entry.1 += 1;
     }
     let mut rows: Vec<_> = by_label.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.1 .0));
     let mut csv = String::from(
         "label,mb,count
 ",
@@ -2086,7 +2084,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
             world.take_counts();
         }
     }
-    let mut csv = String::from("t,altitude_m,interval_ms,captured,coarse,worst_px,scale,waiting,generated,fading,update_cpu_ms,results_ms,plan_ms,evict_ms,generate_ms,drawn_ms,table_ms,record_ms,wait_ms,pass_prepare_ms,pass_execute_ms,grow_ms,chunk_slots,leaf_page_capacity,worker_ms,plan_age,planned,resident
+    let mut csv = String::from("t,altitude_m,interval_ms,captured,coarse,worst_px,scale,waiting,generated,fading,update_cpu_ms,results_ms,plan_ms,evict_ms,generate_ms,drawn_ms,table_ms,record_ms,wait_ms,pass_prepare_ms,pass_execute_ms,grow_ms,chunk_slots,leaf_page_capacity,worker_ms,plan_age,planned,resident,path_ms,after_ms
 ");
     let (mut intervals, mut coarse, mut worst, mut scale) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2175,7 +2173,11 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
         if t > seconds {
             break;
         }
+        let planning = Instant::now();
         let (eye, forward) = path(t);
+        // The route's own cost (it asks the terrain where the ground is):
+        // no part of the engine's frame, so taken off the interval.
+        let path_ms = planning.elapsed().as_secs_f64() * 1e3;
         // `dig`: one ball, `HELIO_VOXEL_STRESS_DIG` m across (12), close to
         // the camera. `HELIO_VOXEL_STRESS_DIG_EVERY=s` (any mode): a ball at
         // the view's centre every `s` seconds (an editor's brush clicked
@@ -2235,6 +2237,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
             );
         }
         let (record_ms, wait_ms) = flight.draw(eye, forward);
+        let drawn = Instant::now();
         if scopes {
             let events = profiling::collect_events();
             profiling::clear_events();
@@ -2285,7 +2288,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
             }
         }
         let now = Instant::now();
-        let interval = (now - last).as_secs_f64() * 1e3;
+        let interval = (now - last).as_secs_f64() * 1e3 - path_ms;
         last = now;
         let altitude = eye.length() - radius;
         // A slow frame: the renderer's CPU by pass.
@@ -2349,6 +2352,11 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
         unseen_evicted += s.evicted_unseen;
         csv += &format!("{t:.4},{altitude:.2},{interval:.2},{},{:.4},{:.3},{:.3},{},{},{},{:.2},{},{record_ms:.2},{wait_ms:.2},{:.2},{:.2},{:.2},{},{},{:.3},{},{},{}
 ", u8::from(captured), s.coarse_share, s.worst_px, s.scale, s.requests, s.generated_chunks, s.fading_nodes, s.cpu_ms.iter().sum::<f64>(), s.cpu_ms.map(|v| format!("{v:.2}")).join(","), pass_cpu[0], pass_cpu[1], s.grow_ms, s.chunk_slots, s.leaf_pages.1, s.plan_ms, s.plan_age, u8::from(s.planned), s.resident_chunks);
+        // The row ends with the harness's own times: the route's, and what
+        // it did with this frame after drawing it (scopes, statistics).
+        let after_ms = drawn.elapsed().as_secs_f64() * 1e3;
+        csv.truncate(csv.len() - 1);
+        csv += &format!(",{path_ms:.2},{after_ms:.2}\n");
         if s.planned {
             worker_ms.push(s.plan_ms);
             plan_age.push(s.plan_age as f64);
