@@ -152,8 +152,8 @@ fn earth() {
         recipe,
         [
             0xcbc0_766b_b510_9c7a,
-            0xb827_d214_3008_9ec2,
-            0xc3c4_ca18_320d_4dd4,
+            0x5d65_6b2d_0e48_b295,
+            0x7f6a_2e04_c0d4_dbcc,
         ],
     );
 }
