@@ -3,7 +3,8 @@
 //! base) of short and tall grass, leafy undergrowth and flower clusters, in bare and
 //! dense patches, on the grass material. Placed on the terrain the chunk pass draws (its
 //! foliage ground), gone where it is dug, and coloured by the turf under each tuft, so
-//! the turf past the last blades already reads as the meadow.
+//! the turf past the last blades already reads as the meadow. Rich patches of ground grow
+//! it taller and darker, poor ones shorter and paler.
 //!
 //! Hosts spawn [`Meadow::types`] and [`Meadow::wind`] as SceneDB rows and size the
 //! renderer's foliage with [`Meadow::tufts_per_m2`], [`Meadow::blades_per_tuft`] and
@@ -13,7 +14,7 @@
 use helio_foliage_api::components::{FoliageTypeRow, FoliageWindRow};
 use helio_foliage_api::{
     pack_kind_and_flags, FoliageKind, FoliageMaterial, GpuFoliageType, FOLIAGE_FLAG_GROUND_COLOUR,
-    FOLIAGE_FLAG_RECEIVES_INTERACTION,
+    FOLIAGE_FLAG_PATCH_GROWTH, FOLIAGE_FLAG_RECEIVES_INTERACTION,
 };
 
 use crate::terrain::material;
@@ -74,7 +75,9 @@ fn row(ground: u32, k: Kind) -> FoliageTypeRow {
         interaction_stiffness: 1.0,
         kind_and_flags: pack_kind_and_flags(
             FoliageKind::Block,
-            FOLIAGE_FLAG_RECEIVES_INTERACTION | FOLIAGE_FLAG_GROUND_COLOUR,
+            FOLIAGE_FLAG_RECEIVES_INTERACTION
+                | FOLIAGE_FLAG_GROUND_COLOUR
+                | FOLIAGE_FLAG_PATCH_GROWTH,
         ),
         ground_mask: 1 << ground,
         lean_range: k.lean,
