@@ -7,6 +7,7 @@
 
 use crate::VoxelFeatureSpawn;
 use crate::materials::{GroundDetail, VoxelMaterial, VoxelMaterialRef};
+use crate::rule_graph::VoxelRuleGraphPath;
 use crate::shapes::VoxelBlockShape;
 use engine_class_derive::{component_events, engine_class};
 use helio_component::components::reflected_list::ReflectedListItem;
@@ -1751,6 +1752,10 @@ pub struct VoxelTerrainStack {
     #[property]
     #[serde(skip_serializing_if = "VoxelBiomes::is_empty")]
     pub biomes: VoxelBiomes,
+    /// A terrain rule graph (`.terrainrules`). When one is named, it decides
+    /// the materials: the style and rules above are not used.
+    #[property(label = "Rule graph")]
+    pub rule_graph: VoxelRuleGraphPath,
 }
 
 impl Default for VoxelTerrainStack {
@@ -1865,6 +1870,7 @@ impl VoxelTerrainStack {
             } else {
                 same(&layers.biomes)
             },
+            rule_graph: VoxelRuleGraphPath::default(),
         }
     }
 

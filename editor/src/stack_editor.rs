@@ -879,4 +879,33 @@ mod tests {
             validation_error(&stack)
         );
     }
+
+    /// The stack's picker for a rule graph is one of the Materials rows.
+    #[gpui::test]
+    fn the_materials_section_offers_a_rule_graph(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            ui::init(cx);
+            ui::themes::init(cx);
+        });
+        let stack = VoxelTerrainStack::earth();
+        let names: Vec<&str> = stack.get_properties().iter().map(|p| p.name).collect();
+        let cx = cx.add_empty_window();
+        let shown: Vec<&str> = cx.update(|window, cx| {
+            let rows = VoxelTerrainStackEditor::rows(
+                "test",
+                "materials",
+                &WeakEntity::new_invalid(),
+                &Arc::new(Mutex::new(stack.clone())),
+                &(Arc::new(|_: Box<dyn std::any::Any + Send>, _: &mut Window, _: &mut App| {})
+                    as PropertyWriteBack),
+                |s| Some(s.clone()),
+                |s, v| replace(s, v),
+                &stack,
+                window,
+                cx,
+            );
+            rows.editors.iter().map(|(ix, _)| names[*ix]).collect()
+        });
+        assert!(shown.contains(&"rule_graph"), "{shown:?}");
+    }
 }
