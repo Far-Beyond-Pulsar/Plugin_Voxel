@@ -1902,8 +1902,10 @@ pub struct ChunkWorld {
     /// CPU time of the last update's occluder boxes (ms; `SunPageStats`).
     occluder_ms: f64,
     ground_later: Vec<(u64, NodeKey)>,
-    /// Counts the updates that changed the drawn ground (`rays::RayLink::ground`).
-    ground_revision: u64,
+    /// The corners (world) of what changed in the drawn ground, for the
+    /// lamps' shadows ([`Self::take_lamp_changes`]): the sun pages'
+    /// occluders, gathered while a lamp's faces are traced.
+    lamp_changes: Vec<[DVec3; 8]>,
     /// The publish with the host's scene materials (devices with texture
     /// binding arrays).
     scene: Option<scene::SceneState>,
@@ -2783,7 +2785,7 @@ impl ChunkWorld {
             ground_changes: Vec::new(),
             occluder_changes: Vec::new(),
             occluder_refined: Vec::new(),
-            ground_revision: 0,
+            lamp_changes: Vec::new(),
             occluder_ms: 0.0,
             ground_later: Vec::new(),
             sky_reach: None,
@@ -4850,17 +4852,14 @@ impl ChunkWorld {
         }
         // The occluders: chunks generated or dug in place where drawn, and
         // chunks drawn finer than before (the cut refining: what the sun's
-        // pages were traced through changed), of every volume. A node drawn
-        // coarser in place of finer ones changes nothing worth tracing
-        // again (a still view's cut breathes; the finer pages stand).
+        // pages and the lamps' faces were traced through changed), of every
+        // volume. A node drawn coarser in place of finer ones changes nothing
+        // worth tracing again (a still view's cut breathes; the finer pages
+        // stand).
         let occluders = std::time::Instant::now();
-        let drawn = &self.drawn_set;
-        if self.changed_nodes.iter().any(|k| drawn.holds(*k))
-            || added.iter().any(|a| !over_removed.contains(&a.0))
-        {
-            self.ground_revision += 1;
-        }
-        if self.sun_occlusion.is_some() {
+        let lamps = self.rays_wanted.contains(rays::RayKernel::ShadowFace);
+        if self.sun_occlusion.is_some() || lamps {
+            let (mut in_place, mut refined) = (Vec::new(), Vec::new());
             let added_keys: FxHashSet<NodeKey> = added.iter().map(|a| a.0).collect();
             let changed = self
                 .changed_nodes
@@ -4870,7 +4869,7 @@ impl ChunkWorld {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
                     let side = f64::from(CHUNK) * f64::from(key.level).exp2();
                     let lo = f64::from(key.cz) * side;
-                    self.occluder_changes.push(sun_pages::ChangedBox {
+                    in_place.push(sun_pages::ChangedBox {
                         volume: Some(key.volume),
                         corners: footprint_corners(&vol.grid, key.footprint(), [lo, lo + side]),
                         off: f64::INFINITY,
@@ -4904,16 +4903,29 @@ impl ChunkWorld {
                     let cells = f64::from(fp.level).exp2();
                     let off = cells.max(f64::from(canopy));
                     let (lo, hi) = (lo - off, hi + off);
-                    self.occluder_refined.push(sun_pages::ChangedBox {
+                    refined.push(sun_pages::ChangedBox {
                         volume: Some(fp.volume),
                         corners: footprint_corners(&vol.grid, fp, [lo, hi]),
                         off: off * vol.grid.voxel_size(),
                     });
                 }
             }
-            for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
-                if list.len() > OCCLUDER_CHANGES {
-                    list.drain(..list.len() - OCCLUDER_CHANGES);
+            if lamps {
+                for b in in_place.iter().chain(&refined) {
+                    let volume = b.volume.and_then(|v| self.volumes[usize::from(v)].as_ref());
+                    if let Some(vol) = volume {
+                        self.lamp_changes
+                            .push(b.corners.map(|p| vol.transform.to_world(p)));
+                    }
+                }
+            }
+            if self.sun_occlusion.is_some() {
+                self.occluder_changes.append(&mut in_place);
+                self.occluder_refined.append(&mut refined);
+                for list in [&mut self.occluder_changes, &mut self.occluder_refined] {
+                    if list.len() > OCCLUDER_CHANGES {
+                        list.drain(..list.len() - OCCLUDER_CHANGES);
+                    }
                 }
             }
         }
@@ -8275,9 +8287,10 @@ impl ChunkWorld {
         self.lighting = lighting;
     }
 
-    /// How often the drawn ground changed ([`rays::RayLink::ground`]).
-    pub(super) fn ground_revision(&self) -> u64 {
-        self.ground_revision
+    /// Where the drawn ground changed since the last take, for the lamps'
+    /// shadows ([`rays::RayLink::push_ground`]).
+    pub(super) fn take_lamp_changes(&mut self) -> Vec<[DVec3; 8]> {
+        std::mem::take(&mut self.lamp_changes)
     }
 
     /// The cut drawn last, enriched with the host's cached scene material
