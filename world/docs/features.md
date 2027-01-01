@@ -44,7 +44,9 @@ definition (its fingerprint; saves keep the recipe):
 (`feature_recipe::FeatureRecipe`, a few kilobytes of JSON a level saves):
 spawns whose rules are in metres and whose stamps are growths of `flora`
 (a form: tree of a species, bush, shrub, cactus, boulder, crater, arch, spire; its
-materials and sizes; a seed salt; how many variants). `grow(voxel, seed)`
+materials and sizes; a seed salt; how many variants). A growth of grown
+trees spreads its variants from 0.75 to 1.15 of their species' size, so a wood
+is not all one height. `grow(voxel, seed)`
 makes the set for a world's voxel size and seed, the same set wherever it
 is grown. `FeatureRecipe::earth()`, `moon()` and `desert()` are the
 setups voxel_flight flies through (woods to a wandering tree line, a

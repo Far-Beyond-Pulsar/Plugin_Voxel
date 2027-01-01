@@ -90,6 +90,20 @@ impl Default for Growth {
     }
 }
 
+/// A growth's trees, its first variant to its last, as shares of the size
+/// their species grows to: a wood is not all one height.
+const TREE_SIZES: [f64; 2] = [0.75, 1.15];
+
+/// The share of its species' size that tree variant `v` of `variants` has,
+/// spread evenly over [`TREE_SIZES`] (a lone variant: its species' own).
+fn tree_size(v: u64, variants: u32) -> f64 {
+    let [small, large] = TREE_SIZES;
+    match variants {
+        0 | 1 => 1.0,
+        n => small + (large - small) * v as f64 / f64::from(n - 1),
+    }
+}
+
 impl Growth {
     /// `variants` trees of `species`.
     pub fn tree(species: Species, wood: u32, leaves: u32, seed: u64) -> Self {
@@ -193,12 +207,13 @@ impl Growth {
             .map(|v| {
                 let seed = world_seed ^ (self.seed << 40) ^ v.wrapping_mul(0x9e37_79b9);
                 match self.form {
+                    // Grown in larger or smaller cells: the whole tree scales.
                     Form::Tree => flora::tree(
                         self.species,
                         self.material,
                         self.second_material,
                         seed,
-                        voxel,
+                        voxel / tree_size(v, self.variants),
                     ),
                     Form::YoungTree => flora::young_tree(
                         self.species,
@@ -747,6 +762,21 @@ mod tests {
     use super::*;
     use crate::layers::TerrainLayers;
     use crate::planet::{Planet, PlanetRecipe, EARTH_RADIUS};
+
+    /// A growth's tree variants differ in size, not only in shape: the
+    /// tallest stands well over the smallest.
+    #[test]
+    fn a_growths_trees_differ_in_size() {
+        let growth = Growth::tree(Species::Oak, 1, 2, 3);
+        let heights: Vec<i32> = growth
+            .stamps(0.1, 7)
+            .iter()
+            .map(|s| s.bounds().expect("a tree holds cells").1[1])
+            .collect();
+        let (low, high) = (heights.iter().min(), heights.iter().max());
+        let (low, high) = (*low.unwrap(), *high.unwrap());
+        assert!(f64::from(high) > 1.3 * f64::from(low), "{heights:?}");
+    }
 
     /// Every preset grows a valid set of its planet, the same set from the
     /// same voxel size and seed, and another from another seed.
