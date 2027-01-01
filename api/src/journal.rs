@@ -603,11 +603,18 @@ impl Serialize for VoxelEditJournal {
     }
 }
 
+/// The most edits a journal's edit file can hold.
+const MAX_FILED_EDITS: usize = u32::MAX as usize;
+
 impl<'de> Deserialize<'de> for VoxelEditJournal {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let saved = Saved::deserialize(deserializer)?;
         let unread = saved.filed.as_ref().map_or(0, |f| f.edits);
+        // Edits are counted on from this one: a count no file has would overflow.
+        if unread > MAX_FILED_EDITS {
+            return Err(D::Error::custom(format!("{unread} filed voxel edits")));
+        }
         let mut journal = Self {
             filed: saved.filed.map(Arc::new),
             unread,
@@ -638,6 +645,15 @@ impl<'de> Deserialize<'de> for VoxelEditJournal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_count_of_filed_edits_no_file_has_is_refused() {
+        let saved = format!(
+            r#"{{"grid":1,"filed":{{"asset":"x","edits":{},"hash":0}},"edits":{{}}}}"#,
+            u64::MAX
+        );
+        assert!(serde_json::from_str::<super::VoxelEditJournal>(&saved).is_err());
+    }
+
     use super::*;
     use crate::VoxelBrushOp;
 
