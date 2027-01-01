@@ -320,26 +320,26 @@ impl TerrainRuleGraph {
             otherwise: Some(otherwise.into()),
         };
         let nodes = [
-            ("snow", [220.0, 40.0], material("Snow")),
+            ("snow", [640.0, -60.0], material("Snow")),
             (
                 "high",
-                [20.0, 0.0],
+                [0.0, 0.0],
                 Height {
                     min: 1_500.0,
                     max: 100_000.0,
                 },
             ),
-            ("top", [20.0, 120.0], Depth { min: 0.0, max: 0.5 }),
+            ("top", [0.0, 120.0], Depth { min: 0.0, max: 0.5 }),
             (
                 "snowy",
-                [220.0, 140.0],
+                [320.0, 40.0],
                 All {
                     of: vec!["high".into(), "top".into()],
                 },
             ),
             (
                 "flat",
-                [20.0, 240.0],
+                [0.0, 300.0],
                 Slope {
                     min: 0.0,
                     max: 35.0,
@@ -347,31 +347,31 @@ impl TerrainRuleGraph {
             ),
             (
                 "turf",
-                [220.0, 260.0],
+                [320.0, 240.0],
                 All {
                     of: vec!["flat".into(), "top".into()],
                 },
             ),
-            ("grass", [220.0, 340.0], material("Grass")),
-            ("shallow", [20.0, 420.0], Depth { min: 0.0, max: 1.5 }),
+            ("grass", [640.0, 200.0], material("Grass")),
+            ("shallow", [0.0, 480.0], Depth { min: 0.0, max: 1.5 }),
             (
                 "soil",
-                [220.0, 420.0],
+                [320.0, 430.0],
                 All {
                     of: vec!["flat".into(), "shallow".into()],
                 },
             ),
-            ("dirt", [220.0, 520.0], material("Dirt")),
-            ("stone", [420.0, 520.0], material("Stone")),
-            ("paint_soil", [420.0, 420.0], paint("soil", "dirt", "stone")),
+            ("dirt", [640.0, 340.0], material("Dirt")),
+            ("stone", [640.0, 480.0], material("Stone")),
+            ("paint_soil", [960.0, 400.0], paint("soil", "dirt", "stone")),
             (
                 "paint_grass",
-                [640.0, 300.0],
+                [1280.0, 240.0],
                 paint("turf", "grass", "paint_soil"),
             ),
             (
                 "paint_snow",
-                [860.0, 160.0],
+                [1600.0, 80.0],
                 paint("snowy", "snow", "paint_grass"),
             ),
         ];
@@ -379,7 +379,7 @@ impl TerrainRuleGraph {
             version: VERSION,
             output: Output {
                 from: Some("paint_snow".into()),
-                at: [1080.0, 180.0],
+                at: [1920.0, 100.0],
             },
             nodes: nodes
                 .into_iter()

@@ -269,3 +269,22 @@ fn settings_that_name_no_graph_are_as_they_were() {
     let parse = |text: &str| serde_json::from_str::<TerrainLayers>(text).unwrap();
     assert_eq!(parse(&applied), parse(&plain));
 }
+
+/// A new graph opens with every node in view: cards are up to 260 wide and
+/// 100 high, and none lies on another.
+#[test]
+fn the_starter_graph_has_room_for_every_node() {
+    let graph = TerrainRuleGraph::starter();
+    let places: Vec<[f32; 2]> = graph
+        .nodes
+        .values()
+        .map(|node| node.at)
+        .chain([graph.output.at])
+        .collect();
+    for (n, a) in places.iter().enumerate() {
+        for b in &places[n + 1..] {
+            let apart = (a[0] - b[0]).abs() >= 260.0 || (a[1] - b[1]).abs() >= 100.0;
+            assert!(apart, "{a:?} and {b:?}");
+        }
+    }
+}
