@@ -676,3 +676,79 @@ fn edits_that_never_stop_do_not_starve_the_view() {
     assert!(most > 0.04, "nothing to refine: {most}");
     assert!(last < 0.02, "still coarse: {last}");
 }
+
+/// A dig asks for the lamp whose face it is inside, not for one it cannot
+/// reach, and a still view asks for none (`shadow`).
+#[test]
+fn changed_ground_asks_for_only_the_lamps_it_is_inside() {
+    let mut planet = hills();
+    let up = DVec3::Y;
+    let at = planet.surface_point(up * 2_000.0, 0.0);
+    let Some(mut rig) = Rig::new(&planet, at + up * 30.0, DVec3::new(0.3, -1.0, 0.0)) else {
+        return;
+    };
+    rig.world
+        .want_rays(rays::RayKernels::NONE.with(rays::RayKernel::ShadowFace));
+    rig.sync(&planet);
+    rig.settle();
+    for _ in 0..30 {
+        rig.frame();
+    }
+    rig.world.take_lamp_changes();
+    rig.frame();
+    assert!(rig.world.take_lamp_changes().is_empty(), "a still view");
+
+    planet.apply(cube(at, 4.0, BrushOp::Remove)).unwrap();
+    rig.sync(&planet);
+    rig.settle();
+    let changes = rig.world.take_lamp_changes();
+    assert!(!changes.is_empty(), "the dig");
+
+    // Two lamps 3 m up looking down with 20 m of reach, one over the dig and
+    // one 500 m along the ground, as face rows 0 and 7.
+    let gpu = rig.gpu;
+    let row = |light: DVec3| {
+        let eye = (light - at).as_vec3();
+        let view = glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::X);
+        let proj = glam::camera::rh::proj::directx::perspective(
+            std::f32::consts::FRAC_PI_2,
+            1.0,
+            0.05,
+            20.0,
+        );
+        let mut row = [0.0f32; 24];
+        row[..16].copy_from_slice(&(proj * view).to_cols_array());
+        row
+    };
+    let mut rows = [[0.0f32; 24]; 8];
+    rows[0] = row(at + up * 3.0);
+    rows[7] = row(at + up * 3.0 + DVec3::X * 500.0);
+    let matrices = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: std::mem::size_of_val(&rows) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue
+        .write_buffer(&matrices, 0, bytemuck::cast_slice(&rows));
+
+    let mut reach = super::shadow::LampReach::new(&gpu.device);
+    let groups = helio_core::gpu_cache::GpuCache::new();
+    reach.upload(&gpu.device, &[0, 7], &changes, at, |buffer, bytes| {
+        gpu.queue.write_buffer(buffer, 0, bytes)
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let test = reach.record(
+        &gpu.device,
+        &mut helio_core::CommandRecorder::from_encoder(&mut encoder),
+        &groups,
+        &matrices,
+        vec![0, 7],
+    );
+    gpu.queue.submit([encoder.finish()]);
+    test.answer.map_read(test.ready.clone());
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert_eq!(test.answered(), Some(vec![0]));
+}

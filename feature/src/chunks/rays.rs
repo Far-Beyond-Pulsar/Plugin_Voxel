@@ -51,7 +51,7 @@
 //!   kernels are ready for every volume ([`RayLink::complete`]); until then
 //!   it is short and traces nothing.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glam::DVec3;
@@ -405,6 +405,27 @@ impl RayCut {
     }
 }
 
+/// Changed boxes kept at once: past it, one box holding everything.
+const GROUND_BOXES: usize = 4096;
+
+/// Adds the changed boxes `more` to `list`, which stays bounded.
+pub(super) fn push_boxes(list: &mut Vec<[DVec3; 8]>, more: Vec<[DVec3; 8]>) {
+    list.extend(more);
+    if list.len() > GROUND_BOXES {
+        // Far past any world's size, so every lamp's face meets it.
+        const ALL: f64 = 1e12;
+        *list = vec![std::array::from_fn(|corner| {
+            DVec3::from_array(std::array::from_fn(|axis| {
+                if corner >> axis & 1 == 0 {
+                    -ALL
+                } else {
+                    ALL
+                }
+            }))
+        })];
+    }
+}
+
 /// Where a graph's chunk pass publishes the cut and the terrain's tracer
 /// passes find it: shared by the graph's build ([`SharedRayLink`]), so
 /// passes built before the chunk pass's node (a consumer before the
@@ -418,8 +439,9 @@ pub struct RayLink {
     /// with drawn chunks of them was published since they came.
     volumes: AtomicBool,
     drawn: AtomicBool,
-    /// Counts the frames the drawn ground changed in.
-    ground: AtomicU64,
+    /// The corners (world) of what changed in the drawn ground and the
+    /// lamps' shadows have not taken yet ([`push_boxes`]).
+    ground: Mutex<Vec<[DVec3; 8]>>,
 }
 
 impl RayLink {
@@ -442,14 +464,25 @@ impl RayLink {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cut;
     }
 
-    /// The drawn ground changed (the chunk pass).
-    pub fn set_ground(&self, revision: u64) {
-        self.ground.store(revision, Ordering::Relaxed);
+    /// The drawn ground changed in these boxes (the chunk pass).
+    pub fn push_ground(&self, boxes: Vec<[DVec3; 8]>) {
+        if !boxes.is_empty() {
+            let mut ground = self
+                .ground
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            push_boxes(&mut ground, boxes);
+        }
     }
 
-    /// How often the drawn ground changed.
-    pub fn ground(&self) -> u64 {
-        self.ground.load(Ordering::Relaxed)
+    /// Where the drawn ground changed since the last take.
+    pub fn take_ground(&self) -> Vec<[DVec3; 8]> {
+        std::mem::take(
+            &mut *self
+                .ground
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// A stream of the graph needing `kernels` is traced by the terrain: the

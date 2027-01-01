@@ -1419,34 +1419,55 @@ impl WorldQueries {
     }
 }
 
+/// What [`evict`] needs of the state, taken so that it runs without its lock:
+/// going over every resident brick takes long enough that a read waiting for
+/// the lock on the game or render thread would hold its frame up.
+struct Kept {
+    planet: Arc<Planet>,
+    /// The foci's centres and radii.
+    foci: Vec<(DVec3, f64)>,
+}
+
+impl Kept {
+    fn of(state: &State) -> Self {
+        Self {
+            planet: state.planet.clone(),
+            foci: state.foci.values().map(|f| (f.center, f.radius)).collect(),
+        }
+    }
+}
+
 /// Drop resident bricks over budget no focus wants, least recently used
-/// first.
-fn evict(shared: &Shared, state: &State, tick: u64) {
-    {
-        let bricks_len = shared.bricks.read().expect("bricks").len();
-        if bricks_len <= shared.budget {
+/// first. Reads of the bricks go on while they are gone over.
+fn evict(shared: &Shared, kept: &Kept, tick: u64) {
+    let Kept { planet, foci } = kept;
+    let brick_m = f64::from(QUERY_BRICK) * planet.grid().voxel_size();
+    let (mut far, over) = {
+        let bricks = shared.bricks.read().expect("bricks");
+        if bricks.len() <= shared.budget {
             return;
         }
-        let planet = &state.planet;
-        let brick_m = f64::from(QUERY_BRICK) * planet.grid().voxel_size();
-        let mut bricks = shared.bricks.write().expect("bricks");
-        let mut far: Vec<(u64, BrickKey)> = bricks
+        let far: Vec<(u64, BrickKey)> = bricks
             .iter()
             .filter(|(key, _)| {
                 let c = key.center(planet);
-                !state
-                    .foci
-                    .values()
-                    .any(|f| c.distance(f.center) <= f.radius * KEEP_MARGIN + brick_m)
+                !foci
+                    .iter()
+                    .any(|&(center, radius)| c.distance(center) <= radius * KEEP_MARGIN + brick_m)
             })
             .map(|(key, brick)| (brick.used.load(Ordering::Relaxed), *key))
             .collect();
-        far.sort_unstable_by_key(|(used, _)| *used);
-        let over = bricks.len().saturating_sub(shared.budget);
-        for (used, key) in far.into_iter().take(over) {
-            if used < tick {
-                bricks.remove(&key);
-            }
+        (far, bricks.len() - shared.budget)
+    };
+    far.sort_unstable_by_key(|(used, _)| *used);
+    let mut bricks = shared.bricks.write().expect("bricks");
+    for (_, key) in far.into_iter().take(over) {
+        // One read since it was gone over stays.
+        if bricks
+            .get(&key)
+            .is_some_and(|brick| brick.used.load(Ordering::Relaxed) < tick)
+        {
+            bricks.remove(&key);
         }
     }
 }
@@ -1690,8 +1711,10 @@ fn listed(shared: &Shared, id: u64, keys: FxHashSet<BrickKey>) {
         // The foci moved: distances are other than the queue's.
         state.wanted.resort = true;
     }
-    evict(shared, &state, tick);
+    let keep = Kept::of(&state);
+    drop(state);
     shared.notify_all();
+    evict(shared, &keep, tick);
 }
 
 /// The most bricks [`boxed`] lists for a box deeper than halfway to a planet's
@@ -2261,8 +2284,13 @@ fn sample(shared: &Shared, key: BrickKey, planet: &Planet, pending: &[Brush], ep
             // It goes over all of them, so many go at once: again when a
             // quarter of the budget came since.
             if kept > state.kept.max(shared.budget) + shared.budget / 4 {
-                evict(shared, &state, shared.tick.load(Ordering::Relaxed));
-                state.kept = shared.bricks.read().expect("bricks").len();
+                // Others leave it to this one.
+                state.kept = kept;
+                let keep = Kept::of(&state);
+                drop(state);
+                evict(shared, &keep, shared.tick.load(Ordering::Relaxed));
+                let left = shared.bricks.read().expect("bricks").len();
+                shared.state.lock().expect("queries").kept = left;
             }
             return;
         }
@@ -3219,5 +3247,48 @@ mod tests {
         assert!(keys.len() > DEEP_BRICKS as usize, "{}", keys.len());
         let under = BrickKey::of(planet.grid().locate(ground - DVec3::Y * 0.05).0);
         assert!(keys.contains(&under));
+    }
+
+    #[test]
+    fn evicting_does_not_wait_for_the_state_reads_ask_through() {
+        let planet = Arc::new(earth());
+        let shared = WorldQueries::new_shared(planet.clone(), None);
+        let over = shared.budget + 100;
+        {
+            let mut bricks = shared.bricks.write().expect("bricks");
+            let brick = Arc::new(Brick::sample(
+                &planet,
+                BrickKey {
+                    face: 0,
+                    i: 0,
+                    j: 0,
+                    k: 0,
+                },
+                0,
+            ));
+            for i in 0..over as i32 {
+                let key = BrickKey {
+                    face: 0,
+                    i,
+                    j: 0,
+                    k: 0,
+                };
+                bricks.insert(key, brick.clone());
+            }
+        }
+        let keep = Kept::of(&shared.state.lock().expect("queries"));
+        // Held as a read on the game thread holds it: eviction goes on.
+        let state = shared.state.lock().expect("queries");
+        let (done, finished) = std::sync::mpsc::channel();
+        let other = shared.clone();
+        std::thread::spawn(move || {
+            evict(&other, &keep, 1);
+            done.send(()).expect("the test waits");
+        });
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("eviction waited for the state lock");
+        drop(state);
+        assert_eq!(shared.bricks.read().expect("bricks").len(), shared.budget);
     }
 }

@@ -608,6 +608,15 @@ impl Volume {
         Form::of(&self.grid).tile_columns() * 16
     }
 
+    /// Bytes its footprint pool holds.
+    pub fn pool_bytes(&self) -> u64 {
+        let footprint = self.tile_bytes()
+            + CAVE_SLOT_BYTES
+            + SLOPE_STRIDE * 4
+            + self.placement_stride;
+        self.pool.len() as u64 * footprint
+    }
+
     /// Its footprint pool doubled (up to its most): columns, caves, slopes
     /// and placements copied into buffers twice the size (submitted at
     /// once, before the update records anything), the new slots free.
