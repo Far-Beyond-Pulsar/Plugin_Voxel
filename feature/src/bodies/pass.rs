@@ -73,6 +73,18 @@ impl RenderPass for BodiesPass {
         self.shared.pending()
     }
 
+    /// Without bodies, nor any about to come, those it held go.
+    fn draws_nothing(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        let none = scene
+            .scene_buffers()
+            .and_then(|buffers| buffers.payload(&super::VOXEL_BODIES))
+            .is_none_or(|frame| frame.is_empty());
+        if none {
+            self.shared.lock().clear();
+        }
+        none
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
