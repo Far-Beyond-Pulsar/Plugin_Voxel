@@ -7955,7 +7955,9 @@ impl ChunkWorld {
                 };
                 [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)].map(|(u, v)| {
                     let (cell, _) = grid.locate(f.origin + f.axis_u * u + f.axis_v * v);
-                    if !vol.regions.is_made(planet, cell) {
+                    if !planet.has_column_height(cell.face, cell.i, cell.j, 0)
+                        && !vol.regions.is_made(planet, cell)
+                    {
                         waiting = true;
                     }
                     (cell.face, cell.i, cell.j)
