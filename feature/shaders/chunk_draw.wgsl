@@ -3708,8 +3708,9 @@ fn ray_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
 // that starts in it), the material shown there, where it lies
 // (eye-relative, the volume's frame), the ray's direction and footprint
 // there, the face's normal toward where the ray came from (from inside:
-// back along the ray) and the normal it is lit with (`face_rule` at the
-// footprint, `face_lit`; the face's own from inside).
+// back along the ray), the normal it is lit with (`face_rule` at the
+// footprint, `face_lit`; the face's own from inside) and whether that is the
+// slope's, whose steps a ray leaving the face passes (`Face::skip`).
 struct StreamFace {
     slot: u32,
     cell: vec3<i32>,
@@ -3721,6 +3722,16 @@ struct StreamFace {
     footprint: f32,
     normal: vec3<f32>,
     shading: vec3<f32>,
+    of_slope: bool,
+}
+
+// Face `f`'s surface as a hit's row: a normal that stands for the steps
+// about it is a filtered one (`scene_surface_filtered`), a trunk's, a wall's
+// or a boulder's its face's own.
+fn stream_face_row(f: StreamFace, surface: SurfaceData) -> SceneSurface {
+    let row = scene_surface_pack(surface, to_world(f.normal));
+    if f.of_slope { return scene_surface_filtered(row); }
+    return row;
 }
 
 fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
@@ -3728,7 +3739,7 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
     let pair = payload & 0x1ffffu;
     var f = StreamFace(hit.b, vec3<i32>(vec3<u32>(hit.c, hit.c >> 6u, hit.c >> 12u) & vec3<u32>(63u)),
         (payload >> 17u) & 3u, (payload >> 19u) & 1u, pair & 0xffu, vec3<f32>(0.0), to_local(ray.dir),
-        max(scene_ray_footprint(ray, hit.t), 0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+        max(scene_ray_footprint(ray, hit.t), 0.0), vec3<f32>(0.0), vec3<f32>(0.0), false);
     f.position = stream_origin(ray) + f.dir * hit.t;
     f.normal = -f.dir;
     if f.slot == NONE && !scene_hit_inside(hit) {
@@ -3744,6 +3755,7 @@ fn stream_face(ray: SceneRay, hit: SceneHit) -> StreamFace {
             if !rule.done { lit = face_lit(rule, f.slot, f.cell, rule.ground); }
             f.normal = lit.normal;
             f.shading = lit.shading;
+            f.of_slope = lit.skip > 0.0;
         }
     }
     f.material = material_slot(f.material);
@@ -3786,7 +3798,7 @@ fn ray_surface(@builtin(global_invocation_id) id: vec3<u32>) {
     let hit = stream_hits[row];
     if !stream_ours(hit) { return; }
     let f = stream_face(stream_rays[row], hit);
-    stream_surfaces[row] = scene_surface_pack(diffuse_surface(f), to_world(f.normal));
+    stream_surfaces[row] = stream_face_row(f, diffuse_surface(f));
 }
 
 // The surfaces of a `Full` stream's hits this volume found: each shaded as
@@ -3804,7 +3816,7 @@ fn ray_surface_full(@builtin(global_invocation_id) id: vec3<u32>) {
     if f.slot != NONE && !scene_hit_inside(hit) {
         surface = voxel_surface(f.slot, f.cell, f.axis, f.sign, f.material, f.position, f.dir, f.shading, f.footprint);
     }
-    stream_surfaces[row] = scene_surface_pack(surface, to_world(f.normal));
+    stream_surfaces[row] = stream_face_row(f, surface);
 }
 
 // ── 9. The lamps' shadow maps ────────────────────────────────────────────────

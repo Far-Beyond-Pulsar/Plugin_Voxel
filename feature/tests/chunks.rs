@@ -7811,6 +7811,8 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
     }
     let (traced, surfaces) = common::trace_stream_full(gpu, &world.chunks, eye, &rays);
     let unorm = |b: u8| f32::from(b) / 255.0;
+    // Lit by the slope their steps stand for, and by their own faces.
+    let (mut slopes, mut faces) = (0usize, 0usize);
     let (mut compared, mut balls, mut wrong) = (0usize, 0usize, Vec::<&str>::new());
     let mut worst_normal = 1.0f32;
     let mut leaves = 0usize;
@@ -7871,6 +7873,21 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
             bad.push("occlusion");
         }
         balls += usize::from(s.flags() != 0);
+        // Only the ground's steps say their normal is a slope's: a ball's and
+        // a crown's cells, and those beside no slope, are lit by their faces
+        // (a bevel's lean apart, 0.25 along each of two sides).
+        if s.filtered() {
+            slopes += 1;
+            if s.flags() != 0 {
+                bad.push("a feature's normal called filtered");
+            }
+        } else {
+            faces += 1;
+            let face = glam::Vec3::from_array(unpack_unit(s.face));
+            if n.dot(face) < 0.93 {
+                bad.push("a slope's normal not called filtered");
+            }
+        }
         if !bad.is_empty() && wrong.len() < 8 {
             eprintln!("pixel {at}: {bad:?}; hit {s:?}");
         }
@@ -7883,7 +7900,11 @@ fn full_stream_surfaces_are_the_gbuffer_texels() {
         wrong.len(),
         wrong.iter().take(16).collect::<Vec<_>>()
     );
-    eprintln!("{leaves} on the leaves");
+    eprintln!("{leaves} on the leaves; {slopes} lit by a slope, {faces} by their faces");
+    assert!(
+        slopes > 500 && faces > 100,
+        "{slopes} slopes, {faces} faces"
+    );
     assert!(
         compared > 2000 && balls > 100 && leaves > 50,
         "{compared} compared, {balls} two-sided, {leaves} leaves"
