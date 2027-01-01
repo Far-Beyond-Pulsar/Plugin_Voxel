@@ -3072,6 +3072,7 @@ impl ChunkWorld {
         let binding = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
+        helio_core::cpu_scope!("VoxelChunks: grow chunk table");
         if self.drawn_set.grow(slots, table_entries(slots, binding)) {
             self.drawn_set.take_table_rebuilt();
             self.upload_chunk_table();
@@ -4120,21 +4121,34 @@ impl ChunkWorld {
         drop(plans_scope);
         let grow_scope = helio_core::CpuScope::new("VoxelChunks: grow pools");
         let grow_clock = std::time::Instant::now();
+        // At most one pool grows a frame: each allocates and submits, and
+        // two in one frame make it a long one. What is kept free covers
+        // the frame the other waits.
+        let mut grew = false;
         if self.free_slots.len() + evictions.len() < reserve(self.slot_capacity)
             && self.slot_capacity < self.max_chunks
         {
+            helio_core::cpu_scope!("VoxelChunks: grow slots");
             self.grow_slots();
+            grew = true;
         }
-        if self.free_pages_seen < page_reserve(self.leaf_capacity)
+        if !grew
+            && self.free_pages_seen < page_reserve(self.leaf_capacity)
             && self.leaf_capacity < self.leaf_max
         {
+            helio_core::cpu_scope!("VoxelChunks: grow leaves");
             self.grow_leaves();
+            grew = true;
         }
         let mut changed_footprint_pool = false;
         for vol in self.volumes.iter_mut().flatten() {
             if vol.pool.pressed && vol.pool.len() < vol.pool_max {
-                vol.grow_footprints(&self.device, &self.queue);
-                changed_footprint_pool = true;
+                if !grew {
+                    helio_core::cpu_scope!("VoxelChunks: grow footprints");
+                    vol.grow_footprints(&self.device, &self.queue);
+                    changed_footprint_pool = true;
+                    grew = true;
+                }
             } else if vol.pool.len() > vol.pool_max.min(FOOTPRINT_POOL_START)
                 && !vol.wants_generation()
                 && vol.urgent.is_empty()
