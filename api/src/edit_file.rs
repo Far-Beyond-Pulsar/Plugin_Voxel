@@ -216,3 +216,15 @@ mod tilted_tests {
         assert_ne!(edit_hash(0, &edit), edit_hash(0, &level));
     }
 }
+
+#[cfg(test)]
+mod damaged_records {
+    use super::*;
+
+    #[test]
+    fn a_damaged_record_is_refused_not_crashed_on() {
+        pulsar_fuzz::survives(&pulsar_fuzz::bytes(&[7; RECORD_BYTES], 2000), |record| {
+            let _ = decode(record);
+        });
+    }
+}
