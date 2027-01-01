@@ -35,7 +35,7 @@ fn time<T>(what: &str, n: usize, mut f: impl FnMut(usize) -> T) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn query_costs_on_earth() {
     let started = Instant::now();
     let planet = earth();
@@ -184,7 +184,7 @@ fn bricks_are_their_cells() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn brick_cost_on_earth() {
     let planet = earth();
     let eye = forest(&planet);
@@ -210,7 +210,7 @@ fn brick_cost_on_earth() {
 /// cell's query (the game thread's) waits while 4 threads sample bricks. A
 /// measurement, run with `--ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn bricks_sampled_side_by_side() {
     const N: i32 = 16;
     const THREADS: usize = 8;
@@ -323,7 +323,7 @@ fn bricks_sampled_side_by_side() {
 /// and how long the thread that asked waits on a call meanwhile. A
 /// measurement, run with `--ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn a_focus_loads() {
     use helio_voxel_world::queries::WorldQueries;
     for (round, threads) in [(0, 2), (1, 2), (2, 8)] {
@@ -374,7 +374,7 @@ fn a_focus_loads() {
 
 /// Long rays (a shot, a line of sight), near the ground and over it.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn long_ray_cost() {
     let worlds = [
         ("earth", earth()),
@@ -435,7 +435,7 @@ fn long_ray_cost() {
 /// What a camera asks of the ground on arriving where nothing was asked
 /// before: its height, whether it is inside, how much air is round it.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn a_camera_lands_somewhere_new() {
     for (name, voxel, radius, terrain, features) in [
         (

@@ -107,7 +107,7 @@ fn fingerprint(store: &EditStore) -> u64 {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check"]
 fn bake_cost_against_history() {
     let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
     let grid = *planet.grid();
