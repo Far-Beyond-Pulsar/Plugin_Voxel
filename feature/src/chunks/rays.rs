@@ -875,6 +875,15 @@ impl RenderPass for VoxelRayPass {
         self.name
     }
 
+    /// A member while the scene publishes at least one voxel volume (the
+    /// payload the chunk pass takes its volumes from, so both join on the
+    /// same frame and the stream is told its answer is short from the first
+    /// one). With none held the cut answers for every volume and the trace
+    /// has no terrain to walk.
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        super::pass::scene_has_volumes(scene)
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
