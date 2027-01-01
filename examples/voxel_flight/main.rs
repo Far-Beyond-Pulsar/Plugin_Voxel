@@ -2176,7 +2176,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
         let planning = Instant::now();
         let (eye, forward) = path(t);
         // The route's own cost (it asks the terrain where the ground is):
-        // part of the interval and of no frame's recording.
+        // no part of the engine's frame, so taken off the interval.
         let path_ms = planning.elapsed().as_secs_f64() * 1e3;
         // `dig`: one ball, `HELIO_VOXEL_STRESS_DIG` m across (12), close to
         // the camera. `HELIO_VOXEL_STRESS_DIG_EVERY=s` (any mode): a ball at
@@ -2288,7 +2288,7 @@ fn chunk_stress(flight: &mut Flight, mode: &str, ground: DVec3, heading: f64) {
             }
         }
         let now = Instant::now();
-        let interval = (now - last).as_secs_f64() * 1e3;
+        let interval = (now - last).as_secs_f64() * 1e3 - path_ms;
         last = now;
         let altitude = eye.length() - radius;
         // A slow frame: the renderer's CPU by pass.
