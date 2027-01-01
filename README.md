@@ -32,8 +32,8 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Requires**: nothing. A project enables or disables the plugin in its
   `Pulsar.toml` (`[plugins]`); disabled, the kind is absent and the frame
   draws without it.
-- **Works with, when they are enabled**: foliage, lights, materials and water, through
-  `helio-foliage-api`, `helio-light-api`, `helio-mats` and `helio-water-api`. All optional.
+- **Works with, when they are enabled**: foliage, lights and materials, through
+  `helio-foliage-api`, `helio-light-api`, `helio-mats`. All optional.
   Its ready-made worlds also place a sky, a sun, fog, ground cover, post settings and water where those plugins are on.
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for most other kinds.
   The plugin itself does not need them.

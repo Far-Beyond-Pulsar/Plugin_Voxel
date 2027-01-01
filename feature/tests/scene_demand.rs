@@ -35,7 +35,7 @@ fn validated(label: &str) -> (naga::Module, ModuleInfo) {
 }
 
 #[test]
-fn only_the_demand_entry_records_and_its_buffer_is_in_group_three_beside_the_shore_uniform() {
+fn only_the_demand_entry_records_and_its_buffer_is_in_group_three() {
     let (module, info) = validated(TEXTURED);
     let (handle, demand) = module
         .global_variables
@@ -46,7 +46,7 @@ fn only_the_demand_entry_records_and_its_buffer_is_in_group_three_beside_the_sho
     assert_eq!(
         (binding.group, binding.binding),
         (3, 1),
-        "group 3, with the shore's uniform at binding 0 (a uniform cannot share group 2 with the table's binding array)"
+        "a group of its own, which the shading pipelines do not bind"
     );
     assert!(
         matches!(

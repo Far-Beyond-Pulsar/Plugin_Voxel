@@ -1458,8 +1458,8 @@ fn voxel_in_cell(cell: vec3<i32>, o: vec3<f32>) -> vec3<f32> {
 // pixel's footprint, the ray streams' `Full` surfaces at a ray's. The
 // materials' colour and patches, the cell's pigment, corner occlusion,
 // edges and bilinear leaf filtering (`surface_look`), the host's scene
-// materials (textures, normal maps, occlusion: `voxel_scene_surface`), the
-// shore's swash, full metallic workflow, emission and two-sided foliage
+// materials (textures, normal maps, occlusion: `voxel_scene_surface`),
+// full metallic workflow, emission and two-sided foliage
 // transmission. The occlusion of the sky (the publish's screen samples) is
 // the caller's.
 fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32, position: vec3<f32>, view: vec3<f32>, shading: vec3<f32>, pixel_m: f32) -> SurfaceData {
@@ -1474,7 +1474,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     // A footprint along the face over its width (the view's slant).
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
     let at = LookPoint(cell, u32(key_level(key.x)) & 31u, key.yzw * 64 + cell, voxel_in_cell(cell, local), local, position,
-        to_world(position).xz, pixel_m, slant, projected, smooth_ground);
+        pixel_m, slant, projected, smooth_ground);
     let np = voxel_noise_params(at, c);
     var look: Look;
     if SMOOTH {
@@ -1564,17 +1564,6 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
         roughness = sqrt(clamp(roughness * roughness + 0.35 * step_sin2 * coarse_blend, 0.0, 1.0));
     }
 
-    // The land-side half of Ultra-Water's shared shore phase: an advancing
-    // bore darkens and smooths the sand, with a narrow foam edge and a drying
-    // wet line. The optional scene-material shader evaluates the shared field.
-    if SMOOTH || (axis == 2u && sign == 1u) {
-        let wetness = clamp(look.swash.z, 0.0, 1.0);
-        let film = clamp(look.swash.x / 0.08, 0.0, 1.0);
-        let edge_foam = clamp(look.swash.y, 0.0, 1.0);
-        albedo *= mix(1.0, 0.62, max(film, wetness * 0.55));
-        albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.84), edge_foam * 0.72);
-        roughness = mix(roughness, 0.09, max(film, wetness * 0.8));
-    }
     return voxel_surface_data(albedo, to_world(normal), roughness, metallic, emissive, transmitted, detail.ao * look.occlusion);
 }
 
