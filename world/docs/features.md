@@ -14,7 +14,7 @@ definition (its fingerprint; saves keep the recipe):
 
 - **Stamps**: voxel models built from shapes (`stamp::Stamp`; `flora`
   grows natural ones in metres for any voxel size and materials: trees of
-  six species, bushes, dry-land shrubs, cacti, boulders, impact craters,
+  six species, dead standing trees, fallen trunks, bushes, dry-land shrubs, cacti, boulders, impact craters,
   stone arches, spires): boxes and
   tapered capsules (a ball is a capsule of no length) of material ids 1 to
   127 or of air, around an anchor, the later over the earlier. A shape may
@@ -46,7 +46,10 @@ spawns whose rules are in metres and whose stamps are growths of `flora`
 (a form: tree of a species, bush, shrub, cactus, boulder, crater, arch, spire; its
 materials and sizes; a seed salt; how many variants). A growth of grown
 trees spreads its variants from 0.75 to 1.15 of their species' size, so a wood
-is not all one height. `grow(voxel, seed)`
+is not all one height. Earth's woods also hold a few old trees 1.6 times
+their species' size, dead standing trees and fallen trunks, as variants
+among the wood's own (no extra spawn or placement squares), and their young
+trees reach past the wood's edge. `grow(voxel, seed)`
 makes the set for a world's voxel size and seed, the same set wherever it
 is grown. `FeatureRecipe::earth()`, `moon()` and `desert()` are the
 setups voxel_flight flies through (woods to a wandering tree line, a
