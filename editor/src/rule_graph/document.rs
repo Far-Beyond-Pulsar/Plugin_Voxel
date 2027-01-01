@@ -2,6 +2,7 @@
 //! someone else wrote to it meanwhile.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
@@ -175,18 +176,40 @@ impl Document {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        // How it went is in the banners.
+        drop(self.save_then(cx));
+    }
+
+    /// Writes the file, and says how it went. A file that no longer holds
+    /// what was read or written here is not written: [`Self::is_contested`]
+    /// asks which to keep.
+    pub fn save_then(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         if !self.can_edit() || self.is_contested() {
-            return;
+            let why = self.unreadable.clone();
+            return Task::ready(Err(why.unwrap_or_else(document_io::changed_on_disk)));
         }
         let text = self.graph.to_text();
         // Before the write, so that its own event finds nothing new.
-        self.on_disk = text.clone();
+        let before = std::mem::replace(&mut self.on_disk, text.clone());
         let written = self.graph.clone();
-        document_io::write(
+        let theirs = Arc::new(Mutex::new(None));
+        let found = theirs.clone();
+        let (expected, writing) = (before.clone(), text.clone());
+        document_io::write_then(
             cx,
             self.path.clone(),
             move |path| {
-                engine_fs::virtual_fs::write_file_atomically(path, text.as_bytes())
+                match engine_fs::virtual_fs::read_to_string(path) {
+                    Ok(current) if current != expected && current != writing => {
+                        *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
+                        return Err(document_io::changed_on_disk());
+                    }
+                    Ok(_) => {}
+                    // A file that is gone is written again.
+                    Err(_) if !engine_fs::virtual_fs::exists(path).unwrap_or(true) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+                engine_fs::virtual_fs::write_file_atomically(path, writing.as_bytes())
                     .map_err(|error| error.to_string())
             },
             move |document, done, cx| {
@@ -197,11 +220,20 @@ impl Document {
                         lock(&document.history).mark_saved();
                         document.not_saved = None;
                     }
-                    Err(error) => document.not_saved = Some(error),
+                    Err(error) => {
+                        // The file does not hold what was to be written.
+                        if document.on_disk == text {
+                            document.on_disk = before;
+                        }
+                        match theirs.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                            Some(theirs) => document.theirs = Some(theirs),
+                            None => document.not_saved = Some(error.clone()),
+                        }
+                    }
                 }
                 cx.notify();
             },
-        );
+        )
     }
 
     /// Reads the file again, without the unsaved changes.
