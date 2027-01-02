@@ -2,7 +2,7 @@
 //! harness-like sculpt strokes (digs 4 m and 6 m in radius, too large to
 //! bake into base cells, and builds 3 m in radius, baked) on Earth at 0.1 m
 //! voxels. A report, not a gate:
-//! `cargo test --release --test bake_cost -- --ignored --nocapture`.
+//! `cargo bench --bench bake_cost`.
 use glam::DVec3;
 use helio_voxel_world::edit_store::EditStore;
 use helio_voxel_world::planet::{bake_level, BAKE_RADIUS_HALF};
@@ -106,8 +106,6 @@ fn fingerprint(store: &EditStore) -> u64 {
     h.finish()
 }
 
-#[test]
-#[ignore = "a measurement to read, not a check"]
 fn bake_cost_against_history() {
     let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
     let grid = *planet.grid();
@@ -159,4 +157,8 @@ fn bake_cost_against_history() {
             planet.edits().baked.brick_counts()
         );
     }
+}
+
+fn main() {
+    bake_cost_against_history();
 }

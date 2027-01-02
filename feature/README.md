@@ -77,7 +77,7 @@ crate draws it and re-exports its modules, so a host names one crate.
 | `shaders/chunk_draw.wgsl` | The cut walk, chunk tracing, fades, shading normals, sky visibility and its denoiser, appearance, gbuffer publish, and ray streams' traces and surfaces. |
 | `shaders/chunk_table.wgsl` | Scatters a frame's chunk-table changes. |
 | `tests/chunks.rs` | GPU correctness against the CPU planet (see [Tests](#tests)). |
-| `tests/wide_products.rs`, `../world/tests/bake_cost.rs` | Hardware and limb wide products agree; what baking a brush costs as the history grows (a report). |
+| `tests/wide_products.rs`, `../world/benches/bake_cost.rs` | Hardware and limb wide products agree; what baking a brush costs as the history grows (a report). |
 | `../examples/voxel_flight/` | The flight harness: held views, flights, digs, picks, captures. |
 
 ## Data model
@@ -513,7 +513,7 @@ it now is the generation bundle's longest kernel
 `PULSAR_VOXEL_STATS=1` and read `engine.log` for the `Compile voxel ...` tasks
 (queued, started, finished), `VOXEL_WORLD`, the first `VOXEL_STATS` line with
 `drawn_chunks` and the first with `settled=true`, and the `Slow UI work` tasks
-for UI-thread holds. The pipelines alone: `tests/scene_pipelines.rs`.
+for UI-thread holds. The pipelines alone: `benches/scene_pipelines.rs`.
 
 The round before, which made a bundle's pipelines compile side by side:
 

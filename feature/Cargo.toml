@@ -65,3 +65,7 @@ pulsar_scenedb = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "scene_pipelines"
+harness = false

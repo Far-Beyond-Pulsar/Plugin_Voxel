@@ -5162,7 +5162,7 @@ fn feature_generation_cost() {
 /// full three times: the GPU's time a tile and a chunk, and the CPU's a
 /// column.
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn biome_generation_cost() {
     let Some(gpu) = gpu() else { return };
     let many = TerrainLayers::many_biomes();
