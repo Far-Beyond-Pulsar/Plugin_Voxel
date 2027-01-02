@@ -186,7 +186,8 @@ history. The render thread finds the brushes over a footprint through a
 
 Near the eye (levels 0 and 1) every cell draws its own canonical material,
 natural or set by edits: leaves whose two materials (surface and
-subsurface) would draw a cell wrong get per-voxel detail pages. Coarser
+subsurface) would draw a cell wrong get per-voxel detail pages, from a pool
+that doubles when three quarters full. Coarser
 leaves draw their two materials. See
 [Materials](docs/chunk-octree.md#materials).
 
