@@ -2,6 +2,9 @@
 //! their band of altitudes and nowhere else, their shadow darkens the
 //! ground under them along the sun, a still view holds still, and what they
 //! cost.
+
+#![expect(clippy::disallowed_methods)]
+
 use helio_light_host::LightComponent;
 use std::sync::Arc;
 
@@ -64,7 +67,7 @@ fn view(width: u32, height: u32, ground: bool) -> Option<View> {
     .unwrap();
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let gpu_context = EngineGpuContext::new(Arc::clone(&device), Arc::clone(&queue));
-    let mut gpu_store = SceneGpuStore::new(
+    let gpu_store = SceneGpuStore::new(
         &gpu_context,
         SceneGpuConfig {
             classes: Vec::new(),
@@ -72,19 +75,13 @@ fn view(width: u32, height: u32, ground: bool) -> Option<View> {
             max_cells_metadata: 0,
         },
     );
-    AtmosphereComponent::register_gpu_columns_growable(&mut gpu_store, 4, &device);
-    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut gpu_store, 16, &device);
+    AtmosphereComponent::register_gpu_columns_growable(&gpu_store, 4, &device);
+    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
     helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        16,
-        &device,
+        &gpu_store, 16, &device,
     );
-    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        16,
-        &device,
-    );
-    helio_light_host::LightComponent::register_gpu_columns_growable(&mut gpu_store, 16, &device);
+    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
+    helio_light_host::LightComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
     let mirror = GpuMirrorHandle::new(Arc::new(gpu_store), Arc::clone(&queue));
     let mut scene = pulsar_scenedb::SceneDb::new();
     scene.world.attach_gpu_mirror(mirror.clone());
@@ -638,7 +635,7 @@ fn clouds_seen_from_orbit_lie_over_the_ground() {
         helio_pass_sky::AtmosphereRow::earth().around_planet([0.0; 3], radius),
     );
     let mut images = Vec::new();
-    for air in [air, air.with_clouds(clouds).into()] {
+    for air in [air, air.with_clouds(clouds)] {
         view.set_sky(sun, air);
         let started = std::time::Instant::now();
         loop {
@@ -697,12 +694,11 @@ fn from_far_away_the_cover_is_weather_not_a_tile() {
     let mut images = Vec::new();
     for air in [
         air,
-        air.with_clouds(clouds).into(),
+        air.with_clouds(clouds),
         air.with_clouds(CloudLayer {
             weather: PlanetWeather::calm(),
             ..clouds
-        })
-        .into(),
+        }),
     ] {
         view.set_sky(sun, air);
         images.push(view.settle(&camera, 24));
@@ -837,11 +833,7 @@ fn clouds_cost() {
     ];
     for (name, camera, air) in views {
         let clear = measure(&mut view, &camera, air);
-        let cloudy = measure(
-            &mut view,
-            &camera,
-            air.with_clouds(CloudLayer::cumulus()).into(),
-        );
+        let cloudy = measure(&mut view, &camera, air.with_clouds(CloudLayer::cumulus()));
         let trace = get(&cloudy, "CloudTrace");
         let atmosphere = get(&cloudy, "Atmosphere") - get(&clear, "Atmosphere");
         let composite = get(&cloudy, "AtmosphereComposite") - get(&clear, "AtmosphereComposite");

@@ -1140,7 +1140,7 @@ mod tests {
             let r = reference.locate(grid.cell_center(c)).0;
             let d = grid.domain_point(c.face, c.i, c.j, 0)
                 - reference.domain_point(r.face, r.i, r.j, 0);
-            assert!(d.abs().max_element() <= 4 * step as i32 + 8, "{d}");
+            assert!(d.abs().max_element() <= 4 * step + 8, "{d}");
             assert_eq!(grid.cells() % (1 << (grid.levels() + 2)), 0);
         }
     }

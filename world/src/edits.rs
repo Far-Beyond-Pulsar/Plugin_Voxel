@@ -1409,13 +1409,13 @@ mod tree {
                 1.0,
                 ((k * 91) % 400) as f64 - 200.0,
             ],
-            radius: if k % 97 == 0 { 6.0 } else { 0.3 },
-            shape: if k % 3 == 0 {
+            radius: if k.is_multiple_of(97) { 6.0 } else { 0.3 },
+            shape: if k.is_multiple_of(3) {
                 BrushShape::Cube
             } else {
                 BrushShape::Sphere
             },
-            op: if k % 2 == 0 {
+            op: if k.is_multiple_of(2) {
                 BrushOp::Add
             } else {
                 BrushOp::Remove

@@ -224,7 +224,7 @@ fn filling_a_brick_goes_through_faces_only() {
 
 /// Every solid cell around, with its material, at a level.
 fn cells(planet: &Planet, level: u32) -> Vec<(u32, u32)> {
-    let half = planet.grid().cells() / 2 >> level;
+    let half = (planet.grid().cells() / 2) >> level;
     let mut out = Vec::new();
     for i in -4..40 >> level {
         for j in -40..4 >> level {

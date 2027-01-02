@@ -2,6 +2,8 @@
 //! are, and those this crate composes (the terrain program, the world
 //! helpers, row strides) exactly as the pass compiles them.
 
+#![expect(clippy::disallowed_methods)]
+
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 /// The snippets voxel shaders may include, from the crates that own them.

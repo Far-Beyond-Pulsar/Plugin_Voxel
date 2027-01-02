@@ -329,7 +329,7 @@ fn main() {
         field: Box::new(field),
     };
     let radius = grid.radius();
-    if setting("GLOBAL").map_or(true, |v| v != "0") {
+    if setting("GLOBAL").is_none_or(|v| v != "0") {
         let size = [1024usize, 512];
         let at = |x: f64, y: f64| {
             direction(

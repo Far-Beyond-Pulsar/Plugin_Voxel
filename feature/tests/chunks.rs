@@ -20,10 +20,10 @@ use helio_pass_voxel_planet::queries::{Resident, WorldQueries};
 use helio_pass_voxel_planet::shape::{BlockShape, BlockShapes};
 use helio_pass_voxel_planet::stamp::{Part, Shape as Form, Stamp};
 use helio_pass_voxel_planet::terrain::material;
-use helio_voxel_world::edits::encode_up;
 use helio_pass_voxel_planet::{
     Brush, BrushOp, BrushShape, Cell, Matter, Planet, PlanetRecipe, RayHit, TerrainSource,
 };
+use helio_voxel_world::edits::encode_up;
 use patience::Patience;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -321,7 +321,7 @@ impl World {
             if self.chunks.settled() {
                 break stats;
             }
-            if (self.frame - started) % 500 == 0 {
+            if (self.frame - started).is_multiple_of(500) {
                 eprintln!(
                     "settling: {} frames, {:.1} s",
                     self.frame - started,
@@ -712,7 +712,7 @@ fn relief_is_bit_identical_to_cpu() {
         })
         .unwrap();
         let grid = *planet.grid();
-        let mut next = xorshift(0x57_7ea_3);
+        let mut next = xorshift(0x0057_7ea3);
         let spots: Vec<DVec3> = if shape == Shape::Plane {
             vec![DVec3::ZERO, DVec3::new(-2_499.0, 0.0, -585.0)]
         } else if grid.is_plane() {
@@ -786,7 +786,7 @@ fn a_smooth_flat_world_is_lit_flat_across_a_face_edge() {
         for (k, hit) in hits.iter().enumerate() {
             let hit = hit.as_ref().expect("the ground fills the view");
             let (x, y) = (k as u32 % view.size[0], k as u32 / view.size[0]);
-            let up = (eye + view.pixel_dir(view_proj, x, y) * f64::from(hit.distance)).normalize();
+            let up = (eye + view.pixel_dir(view_proj, x, y) * hit.distance).normalize();
             let last = (cells >> hit.level) - 1;
             let edge = [hit.cell.i, hit.cell.j]
                 .iter()
@@ -837,7 +837,7 @@ fn smooth_ground_is_drawn_where_the_cpu_meets_it() {
             })
             .unwrap();
     }
-    matches(&gpu, &planet, view);
+    matches(gpu, &planet, view);
 }
 
 /// Dunes that the wind carries under a running world are drawn where the CPU
@@ -877,8 +877,8 @@ fn dunes_move_under_a_running_world(surface: Surface) {
     let size = [320, 180];
     let stand = planet.surface_point(DVec3::new(31.0, 0.0, 17.0), 0.0) + DVec3::Y * 3.0;
     let view = View::new(stand, Vec3::new(0.8, -0.6, 0.3).normalize(), size);
-    let mut world = World::new(&gpu, &planet);
-    world.settle(&gpu, &planet, &view);
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
     let queries = WorldQueries::new(Arc::new(planet.clone()), 4);
     queries.focus(1, stand, 14.0);
     let mut other_materials = 0;
@@ -892,12 +892,12 @@ fn dunes_move_under_a_running_world(surface: Surface) {
             })
             .count();
         assert!(moved > 40, "the wind moves {moved} of 200 places");
-        world.sync(&gpu, &planet);
+        world.sync(gpu, &planet);
         let held = world.chunks.read_hits();
         let (mut made, mut coarser, mut frames) = (0, 0, 0);
         let mut patience = Patience::new();
         while !world.chunks.settled() {
-            let stats = world.frame(&gpu, &planet, &view, None);
+            let stats = world.frame(gpu, &planet, &view, None);
             made += stats.blown_footprints;
             frames += 1;
             patience.wait(&world.chunks, &stats);
@@ -909,7 +909,7 @@ fn dunes_move_under_a_running_world(surface: Surface) {
                 })
                 .count();
         }
-        let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
         eprintln!("{surface:?} {drift}: {made} footprints in {frames} frames, {coarser} coarser");
         assert!(
             made > 0 && compared > 1000,
@@ -1009,9 +1009,9 @@ fn surfaces_side_by_side() {
                 }
             }
             let view = View::new(eye, forward.as_vec3(), [960, 540]);
-            let mut world = World::new(&gpu, &planet);
+            let mut world = World::new(gpu, &planet);
             world.sun = (up * 0.6 + east * 0.7 + north * 0.3).normalize().as_vec3();
-            world.settle(&gpu, &planet, &view);
+            world.settle(gpu, &planet, &view);
             let pixels = read_rgba8(gpu, &world.chunks.targets().unwrap().colour);
             let rgb = pixels
                 .into_iter()
@@ -1030,7 +1030,7 @@ fn ground_view_matches_canonical_cpu_ray_casts() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
     let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
-    matches(&gpu, &planet, view);
+    matches(gpu, &planet, view);
 }
 
 /// Level-0 columns near a face's far corner (indices past 2^26), looking
@@ -1076,7 +1076,7 @@ fn across_a_face_edge(voxel_size_m: f64, low: bool) {
     let past = if low { -30.0 } else { f64::from(n) + 30.0 };
     let toward = grid.direction(4, past, f64::from(j) + 0.5) - dir;
     let forward = ((toward - up * toward.dot(up)).normalize() - up * 0.35).normalize();
-    matches(&gpu, &planet, View::new(eye, forward.as_vec3(), [320, 180]));
+    matches(gpu, &planet, View::new(eye, forward.as_vec3(), [320, 180]));
 }
 
 /// An eye inside a cave network (`docs/volumes.md`): over the floor of a
@@ -1172,7 +1172,7 @@ fn cave_view_matches_canonical_cpu_ray_casts() {
     let Some(gpu) = gpu() else { return };
     let planet = Planet::new(PlanetRecipe::default()).unwrap();
     let (eye, forward) = find_cave(&planet).expect("a cave near the test sites");
-    cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
+    cave_matches(gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
 /// Caves 600 m deep: networks far under the ground.
@@ -1195,7 +1195,7 @@ fn deep_cave_view_matches_canonical_cpu_ray_casts() {
         chunks: 49152,
         ..TEST_CAPACITY
     };
-    cave_matches(&gpu, &planet, eye, forward, capacity);
+    cave_matches(gpu, &planet, eye, forward, capacity);
 }
 
 /// Lava tubes on the Moon: wide flat-floored passages under the regolith.
@@ -1209,7 +1209,7 @@ fn lava_tube_view_matches_canonical_cpu_ray_casts() {
     })
     .unwrap();
     let (eye, forward) = find_cave(&planet).expect("a lava tube near the test sites");
-    cave_matches(&gpu, &planet, eye, forward, TEST_CAPACITY);
+    cave_matches(gpu, &planet, eye, forward, TEST_CAPACITY);
 }
 
 /// The same in voxels of 1 m, whose cave regions are 2^8 cells (the least):
@@ -1287,7 +1287,7 @@ fn overhang_view_matches_canonical_cpu_ray_casts() {
     })
     .unwrap();
     let (eye, forward) = find_overhang(&planet).expect("an overhang near the test sites");
-    matches(&gpu, &planet, View::new(eye, forward, [320, 180]));
+    matches(gpu, &planet, View::new(eye, forward, [320, 180]));
 }
 
 /// Small worlds seen whole from orbit: every ray that meets the ground on the
@@ -1740,7 +1740,7 @@ fn plane_views_match_canonical_cpu_ray_casts() {
         for (x, z, height, pitch) in [(12.3, -45.6, 1.7, -0.35), (-300.0, 250.0, 8.0, -1.2)] {
             let eye = planet.surface_point(DVec3::new(x, 0.0, z), height);
             matches(
-                &gpu,
+                gpu,
                 &planet,
                 View::new(eye, Vec3::new(0.8, pitch, 0.6), [320, 180]),
             );
@@ -1823,7 +1823,7 @@ fn brushes_render_exactly() {
         })
         .unwrap();
     matches_exactly(
-        &gpu,
+        gpu,
         &planet,
         View::new(eye, (side - up * 0.6).normalize().as_vec3(), [320, 180]),
         1000,
@@ -1852,7 +1852,11 @@ fn tilted_brushes_are_drawn_where_the_cpu_meets_them() {
             (at - side * 1.6, (up + side).normalize(), BrushOp::Remove),
             // Lying along the world's axes, whatever the ground does.
             (at + side * 1.6, DVec3::Y, BrushOp::Add),
-            (at + side * 4.0 + up, (up * 2.0 - side).normalize(), BrushOp::Add),
+            (
+                at + side * 4.0 + up,
+                (up * 2.0 - side).normalize(),
+                BrushOp::Add,
+            ),
         ] {
             planet
                 .apply(Brush {
@@ -1868,8 +1872,8 @@ fn tilted_brushes_are_drawn_where_the_cpu_meets_them() {
                 .unwrap();
         }
         match surface {
-            Surface::Blocks => matches_exactly(&gpu, &planet, view, 1000),
-            _ => matches(&gpu, &planet, view),
+            Surface::Blocks => matches_exactly(gpu, &planet, view, 1000),
+            _ => matches(gpu, &planet, view),
         }
     }
 }
@@ -1903,7 +1907,7 @@ fn a_planet_scale_dig_renders_exactly() {
             (up.cross(side) + up * pitch).normalize().as_vec3(),
             [320, 180],
         );
-        let (compared, mismatched) = compare(&gpu, &mut World::new(&gpu, &planet), &planet, &view);
+        let (compared, mismatched) = compare(gpu, &mut World::new(gpu, &planet), &planet, &view);
         eprintln!("off {off}: {mismatched}/{compared}");
         assert!(compared > 1000, "{compared} pixels compared");
         assert_eq!(mismatched, 0, "off {off}");
@@ -1943,7 +1947,7 @@ fn a_dug_floor_seen_from_afar_shows_its_nearest_cells() {
             [480, 270],
         )
     };
-    let hits = World::new(&gpu, &planet).settle(&gpu, &planet, &view);
+    let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
     let view_proj = view.view_proj(&planet);
     let (mut compared, mut beyond) = (0, 0);
     for y in (0..view.size[1]).step_by(12) {
@@ -2019,7 +2023,7 @@ fn box_brushes_render_exactly() {
     }
     let eye = ground + up * 4.0 - side * 5.0 + up.cross(side) * 3.0;
     let forward = ((ground + side * 6.0) - eye).normalize().as_vec3();
-    matches_exactly(&gpu, &planet, View::new(eye, forward, [320, 180]), 1000);
+    matches_exactly(gpu, &planet, View::new(eye, forward, [320, 180]), 1000);
 }
 
 /// Heaps of slabs, stairs and posts, turned each way, seen from outside and
@@ -2066,7 +2070,7 @@ fn shaped_blocks_render_exactly() {
                 })
                 .unwrap();
         }
-        let mut world = World::new(&gpu, &planet);
+        let mut world = World::new(gpu, &planet);
         let middle = ground + (side * 12.0 + up.cross(side) * 7.0) * voxel;
         for eye in [
             ground - side * voxel * 14.0 + up * voxel * 12.0,
@@ -2074,7 +2078,7 @@ fn shaped_blocks_render_exactly() {
         ] {
             let look = (middle + up * voxel - eye + side * voxel * 6.0).normalize();
             let view = View::new(eye, look.as_vec3(), [320, 180]);
-            let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+            let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
             assert!(compared > 1000, "{compared} pixels compared");
             // A ray through the corner between two half cells may round to
             // either side of it.
@@ -2106,7 +2110,7 @@ fn a_deep_shaft_renders_exactly_at_any_depth() {
             .unwrap();
         depth += 3.0;
     }
-    let mut world = World::new(&gpu, &planet);
+    let mut world = World::new(gpu, &planet);
     let side = up.any_orthonormal_vector();
     for (depth, pitch) in [(590.0, -0.6), (290.0, 0.4)] {
         let view = View::new(
@@ -2114,7 +2118,7 @@ fn a_deep_shaft_renders_exactly_at_any_depth() {
             (side + up * pitch).normalize().as_vec3(),
             [256, 144],
         );
-        let (compared, mismatched) = compare(&gpu, &mut world, &planet, &view);
+        let (compared, mismatched) = compare(gpu, &mut world, &planet, &view);
         assert!(compared > 1000, "{depth} m: {compared} compared");
         assert_eq!(mismatched, 0, "{depth} m");
     }
@@ -2145,7 +2149,7 @@ fn a_planet_scale_crater_renders_exactly_on_its_floor() {
     let forward = (up.any_orthonormal_vector() - up * 0.4)
         .normalize()
         .as_vec3();
-    matches_exactly(&gpu, &planet, View::new(eye, forward, [256, 144]), 1000);
+    matches_exactly(gpu, &planet, View::new(eye, forward, [256, 144]), 1000);
 }
 
 /// The whole planet is destructible: a 3 km world with its core hollowed
@@ -2186,7 +2190,7 @@ fn a_hollowed_core_renders_exactly_from_inside() {
     let forward = (up.any_orthonormal_vector() + up * 0.5)
         .normalize()
         .as_vec3();
-    matches(&gpu, &planet, View::new(eye, forward, [256, 144]));
+    matches(gpu, &planet, View::new(eye, forward, [256, 144]));
 }
 
 /// A hall 40 m across dug 300 m under the ground: from its floor, its walls
@@ -2217,7 +2221,7 @@ fn an_underground_hall_renders_exactly() {
     let forward = (up.any_orthonormal_vector() + up * 0.3)
         .normalize()
         .as_vec3();
-    matches_exactly(&gpu, &planet, View::new(eye, forward, [256, 144]), 1000);
+    matches_exactly(gpu, &planet, View::new(eye, forward, [256, 144]), 1000);
 }
 
 /// A building of single 0.1 m blocks and a field of single-block holes
@@ -2282,7 +2286,7 @@ fn thousands_of_block_edits_render_exactly() {
     assert!(count > 12_000, "{count}");
     let eye = ground - fwd * 6.0 + up * 14.0 - side * 3.0;
     let forward = ((ground + fwd * 6.0) - eye).normalize().as_vec3();
-    matches_exactly(&gpu, &planet, View::new(eye, forward, [320, 180]), 400);
+    matches_exactly(gpu, &planet, View::new(eye, forward, [320, 180]), 400);
 }
 
 /// Blocks of many materials over ground with single cells painted: every
@@ -2362,7 +2366,7 @@ fn edited_cells_draw_their_own_materials() {
             .as_vec3(),
         [320, 180],
     );
-    let hits = World::new(&gpu, &planet).settle(&gpu, &planet, &view);
+    let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
     let view_proj = view.view_proj(&planet);
     let (mut compared, mut wrong) = (0, 0);
     for y in 0..view.size[1] {
@@ -2446,8 +2450,8 @@ fn varied_spots(
     let found: Vec<_> = places.par_iter().filter_map(look).collect();
     let mut by_relief: Vec<_> = found.iter().map(|s| (s.0, s.2, s.3, s.4)).collect();
     let mut by_kinds: Vec<_> = found.iter().map(|s| (s.1, s.2, s.3, s.4)).collect();
-    by_relief.sort_by(|a, b| b.0.cmp(&a.0));
-    by_kinds.sort_by(|a, b| b.0.cmp(&a.0));
+    by_relief.sort_by_key(|a| std::cmp::Reverse(a.0));
+    by_kinds.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut spots: Vec<(String, u8, i32, i32)> = by_relief
         .iter()
         .take(steep)
@@ -2582,7 +2586,7 @@ fn uniform_leaves_draw_canonical_materials() {
                 .as_vec3(),
             [320, 180],
         );
-        let [uniform, ..] = material_agreement(&gpu, &planet, &view, &mut confusions);
+        let [uniform, ..] = material_agreement(gpu, &planet, &view, &mut confusions);
         eprintln!(
             "{label}: {} of {} uniform-leaf top pixels wrong",
             uniform.1, uniform.0
@@ -2624,9 +2628,9 @@ fn dug_walls_draw_canonical_materials() {
             })
             .unwrap();
         let view = View::new(eye, (side - up * 0.35).normalize().as_vec3(), [320, 180]);
-        let mut world = World::new(&gpu, &planet);
-        let hits = world.settle(&gpu, &planet, &view);
-        pages += world.frame(&gpu, &planet, &view, None).detail_pages.0;
+        let mut world = World::new(gpu, &planet);
+        let hits = world.settle(gpu, &planet, &view);
+        pages += world.frame(gpu, &planet, &view, None).detail_pages.0;
         let view_proj = view.view_proj(&planet);
         let near = 0.7 * grid.voxel_size() / view.pixel_angle();
         let (mut n, mut w) = (0, 0);
@@ -2717,7 +2721,7 @@ fn natural_cells_against_the_leaf_rule() {
                     .as_vec3(),
                 [320, 180],
             );
-            let counts = material_agreement(&gpu, &planet, &view, &mut confusions);
+            let counts = material_agreement(gpu, &planet, &view, &mut confusions);
             let total = sum(&counts);
             eprintln!(
                 "{label} at {lift} m{}: {}/{} pixels wrong ({:.1}%); uniform tops {:.1}% of {}, other surface {:.1}% of {}, under ground {:.1}% of {}",
@@ -2751,7 +2755,7 @@ fn natural_cells_against_the_leaf_rule() {
         all[2].0
     );
     let mut top: Vec<_> = confusions.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1));
+    top.sort_by_key(|a| std::cmp::Reverse(a.1));
     for ((own, drawn), count) in top.iter().take(12) {
         eprintln!(
             "  own {} drawn {}: {count} pixels ({:.2}%)",
@@ -2804,8 +2808,8 @@ fn edit_cost_against_history() {
             for _ in 0..n {
                 dig(&mut planet);
             }
-            let mut world = World::new(&gpu, &planet);
-            world.settle(&gpu, &planet, &view);
+            let mut world = World::new(gpu, &planet);
+            world.settle(gpu, &planet, &view);
             // Ten more edits, each synced and its frame run: the update's
             // CPU, the generation's GPU (`FrameTimings`), the chunks it
             // generated.
@@ -2815,15 +2819,15 @@ fn edit_cost_against_history() {
             for _ in 0..10 {
                 dig(&mut planet);
                 let t = std::time::Instant::now();
-                world.sync(&gpu, &planet);
+                world.sync(gpu, &planet);
                 sync_ms.push(t.elapsed().as_secs_f64() * 1e3);
                 let t = std::time::Instant::now();
-                let stats = world.frame(&gpu, &planet, &view, None);
+                let stats = world.frame(gpu, &planet, &view, None);
                 frame_ms.push(t.elapsed().as_secs_f64() * 1e3);
                 update_ms.push(stats.cpu_ms.iter().sum::<f64>());
                 chunks.push(stats.generated_chunks as f64);
                 // The frame's GPU times come back with the next frame's.
-                world.frame(&gpu, &planet, &view, None);
+                world.frame(gpu, &planet, &view, None);
                 gen_ms.push(
                     world
                         .chunks
@@ -2897,7 +2901,7 @@ fn edited_chunks_released_by_age_come_back_the_same() {
     let far = ground_view(&planet, land(&planet, 4, 0.3, 0.7), [320, 180]);
     let release = residency::RELEASE_FRAMES;
     let config = here.config();
-    let mut world = World::new(&gpu, &planet);
+    let mut world = World::new(gpu, &planet);
     let settle = |world: &mut World,
                   view: &View,
                   config: &ResidencyConfig|
@@ -2905,7 +2909,7 @@ fn edited_chunks_released_by_age_come_back_the_same() {
         let mut patience = Patience::new();
         let mut generated = 0;
         loop {
-            let stats = world.frame_with(&gpu, &planet, view, config);
+            let stats = world.frame_with(gpu, &planet, view, config);
             generated += stats.generated_edited;
             if world.chunks.settled() {
                 return (world.chunks.read_hits(), generated);
@@ -2915,17 +2919,17 @@ fn edited_chunks_released_by_age_come_back_the_same() {
     };
     let (first, _) = settle(&mut world, &here, &config);
     let (_, _) = settle(&mut world, &far, &config);
-    let settled_far = world.frame(&gpu, &planet, &far, None).resident_chunks;
+    let settled_far = world.frame(gpu, &planet, &far, None).resident_chunks;
     let (mut evicted, mut stats) = (0, None);
     for _ in 0..release + 200 {
-        let s = world.frame_with(&gpu, &planet, &far, &config);
+        let s = world.frame_with(gpu, &planet, &far, &config);
         evicted += s.evicted_chunks;
         stats = Some(s);
     }
     let stats = stats.unwrap();
-    let mut fresh = World::new(&gpu, &planet);
+    let mut fresh = World::new(gpu, &planet);
     let (_, _) = settle(&mut fresh, &far, &config);
-    let wanted = fresh.frame(&gpu, &planet, &far, None).resident_chunks;
+    let wanted = fresh.frame(gpu, &planet, &far, None).resident_chunks;
     eprintln!("RELEASE far view: {settled_far} resident settled, {} after {} frames ({evicted} evicted); a fresh world {wanted}", stats.resident_chunks, release + 200);
     let (again, generated) = settle(&mut world, &here, &config);
     let same = first
@@ -2964,8 +2968,8 @@ fn the_memory_of_the_pools_and_the_edits_is_counted() {
         [160, 90],
     );
     let (memory, budget) = (1u64 << 30, Capacity::of_memory(1 << 30));
-    let mut world = World::with_capacity(&gpu, &planet, budget);
-    world.settle(&gpu, &planet, &view);
+    let mut world = World::with_capacity(gpu, &planet, budget);
+    world.settle(gpu, &planet, &view);
     let before = world.chunks.memory();
     let part = |used: chunks::MemoryUse| [used.chunks, used.details, used.footprints];
     assert!(part(before.now).iter().all(|&b| b > 0), "{before}");
@@ -2986,13 +2990,13 @@ fn the_memory_of_the_pools_and_the_edits_is_counted() {
     };
     let untouched = planet.clone();
     dig(&mut planet, ground - up);
-    world.sync(&gpu, &planet);
-    world.settle(&gpu, &planet, &view);
+    world.sync(gpu, &planet);
+    world.settle(gpu, &planet, &view);
     let dug = world.chunks.memory();
     assert!(dug.now.edits_cpu > 0 && dug.now.edits >= before.now.edits);
 
-    world.sync(&gpu, &untouched);
-    world.settle(&gpu, &untouched, &view);
+    world.sync(gpu, &untouched);
+    world.settle(gpu, &untouched, &view);
     let after = world.chunks.memory();
     assert_eq!(after.now.edits_cpu, 0, "{after}");
     assert_eq!(after.peak.edits_cpu, dug.now.edits_cpu, "{after}");
@@ -3045,10 +3049,10 @@ fn sealed_edits_render_exactly_under_a_running_world() {
         ((ground - up * 4.0) - eye).normalize().as_vec3(),
         [320, 180],
     );
-    let mut world = World::new(&gpu, &planet);
+    let mut world = World::new(gpu, &planet);
     let mut check = |planet: &Planet| {
-        world.sync(&gpu, planet);
-        let (compared, mismatched) = compare(&gpu, &mut world, planet, &view);
+        world.sync(gpu, planet);
+        let (compared, mismatched) = compare(gpu, &mut world, planet, &view);
         assert!(compared > 400, "{compared} compared");
         assert_eq!(mismatched, 0, "{} edits", planet.edits().len());
     };
@@ -3119,9 +3123,9 @@ fn large_sculpt_strokes_settle() {
         (fwd - up * 0.7).normalize().as_vec3(),
         [480, 270],
     );
-    let mut world = World::new(&gpu, &planet);
+    let mut world = World::new(gpu, &planet);
     world.jitter = Some(0);
-    world.settle(&gpu, &planet, &view);
+    world.settle(gpu, &planet, &view);
     for (op, material) in [(BrushOp::Add, material::COBBLE), (BrushOp::Remove, 0)] {
         for n in 0..40 {
             let along = (n as f64 - 20.0) * 4.0;
@@ -3137,8 +3141,8 @@ fn large_sculpt_strokes_settle() {
                 })
                 .unwrap();
             // A brush a frame, as a drag lays them.
-            world.sync(&gpu, &planet);
-            world.frame(&gpu, &planet, &view, None);
+            world.sync(gpu, &planet);
+            world.frame(gpu, &planet, &view, None);
         }
     }
     let started = world.frame;
@@ -3146,12 +3150,12 @@ fn large_sculpt_strokes_settle() {
     let mut cpu = Vec::new();
     loop {
         let t = std::time::Instant::now();
-        let stats = world.frame(&gpu, &planet, &view, None);
+        let stats = world.frame(gpu, &planet, &view, None);
         cpu.push(t.elapsed().as_secs_f64() * 1e3);
         if world.chunks.settled() {
             break;
         }
-        if (world.frame - started) % 250 == 0 {
+        if (world.frame - started).is_multiple_of(250) {
             eprintln!(
                 "frame {}: {} ms, {}",
                 world.frame - started,
@@ -3206,9 +3210,9 @@ fn sculpt_bursts_while_they_happen() {
     );
     let mut config = ResidencyConfig::default();
     config.plan.pixel_angle = view.pixel_angle();
-    let mut world = World::new(&gpu, &planet);
+    let mut world = World::new(gpu, &planet);
     world.jitter = Some(0);
-    world.settle(&gpu, &planet, &view);
+    world.settle(gpu, &planet, &view);
     let pixels: Vec<usize> = (0..view.size[1])
         .step_by(4)
         .flat_map(|y| {
@@ -3274,10 +3278,10 @@ fn sculpt_bursts_while_they_happen() {
                         height: 0.0,
                     })
                     .unwrap();
-                world.sync(&gpu, &planet);
+                world.sync(gpu, &planet);
             }
             let t = std::time::Instant::now();
-            world.frame_with(&gpu, &planet, &view, &config);
+            world.frame_with(gpu, &planet, &view, &config);
             cpu.push(t.elapsed().as_secs_f64() * 1e3);
             frames.push(sample(&world));
             if [4, 12, 24, 39, strokes + 8].contains(&frame) {
@@ -3369,7 +3373,7 @@ fn moon_pole_view_matches_cpu_ray_casts() {
     );
     // Nothing here is near enough for level 0 (`compare`): the drawn
     // levels must meet the exact ground within a few of their cells.
-    let hits = World::new(&gpu, &planet).settle(&gpu, &planet, &view);
+    let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
     let view_proj = view.view_proj(&planet);
     let (mut compared, mut mismatched) = (0, 0);
     for y in (0..view.size[1]).step_by(12) {
@@ -3415,7 +3419,7 @@ fn orbital_view_has_complete_coverage() {
             .as_vec3(),
         [256, 144],
     );
-    let hits = World::new(&gpu, &planet).settle(&gpu, &planet, &view);
+    let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
     let view_proj = view.view_proj(&planet);
     let meets = |d: DVec3, r: f64| {
         let b = eye.dot(d);
@@ -4534,8 +4538,8 @@ fn picks_report_the_drawn_hit() {
     let mut view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [320, 180]);
     // The upper rows see the sky.
     view.forward = (view.forward + planet.grid().up(view.eye).as_vec3() * 0.6).normalize();
-    let mut world = World::new(&gpu, &planet);
-    let hits = world.settle(&gpu, &planet, &view);
+    let mut world = World::new(gpu, &planet);
+    let hits = world.settle(gpu, &planet, &view);
     let pixels: Vec<[u32; 2]> = (0..8).map(|n| [20 + n * 37, 5 + n * 24]).collect();
     let mut picks = Picks::default();
     picks.waiting = pixels
@@ -4547,7 +4551,7 @@ fn picks_report_the_drawn_hit() {
         })
         .collect();
     for _ in 0..8 {
-        world.frame(&gpu, &planet, &view, Some(&mut picks));
+        world.frame(gpu, &planet, &view, Some(&mut picks));
     }
     let results = picks.results();
     assert_eq!(results.len(), pixels.len());
@@ -4731,11 +4735,11 @@ fn features_render_exactly() {
         })
     });
     assert!(feature_cells.count() > 20, "few features near the view");
-    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+    matches_exactly(gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
     let eye = planet.surface_point(dir, 3.0);
     let up = eye.normalize();
     matches_exactly(
-        &gpu,
+        gpu,
         &planet,
         View::new(
             eye,
@@ -4783,7 +4787,7 @@ fn stamped_ground_renders_exactly() {
         ..bare.recipe().clone()
     })
     .unwrap();
-    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+    matches_exactly(gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
 }
 
 /// How long a view's chunks take to generate with 0, 10 and 1,000 stamps
@@ -4831,14 +4835,14 @@ fn stamp_cost_on_the_gpu() {
             ground_view(&planet, dir, [1280, 720])
         };
         // The pipelines compile before the clock starts.
-        let mut world = World::new(&gpu, &planet);
-        world.settle(&gpu, &planet, &view(0.0));
+        let mut world = World::new(gpu, &planet);
+        world.settle(gpu, &planet, &view(0.0));
         let mut times: Vec<f64> = [400.0, -400.0, 800.0, -800.0, 1_200.0]
             .into_iter()
             .map(|along| {
                 let view = view(along);
                 let started = std::time::Instant::now();
-                world.settle(&gpu, &planet, &view);
+                world.settle(gpu, &planet, &view);
                 started.elapsed().as_secs_f64() * 1e3
             })
             .collect();
@@ -4865,7 +4869,7 @@ fn feature_cells_draw_their_own_materials() {
             .as_vec3(),
         [320, 180],
     );
-    let hits = World::new(&gpu, &planet).settle(&gpu, &planet, &view);
+    let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
     let view_proj = view.view_proj(&planet);
     let (mut compared, mut wrong) = (0, 0);
     let mut seen = std::collections::BTreeSet::new();
@@ -4914,7 +4918,7 @@ fn coarse_feature_cells_are_the_cpu_cells() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir) = forest_planet();
     for (height, down, levels) in [(60.0, 0.8, 1..3), (300.0, 0.35, 3..6)] {
-        coarse_features_match(&gpu, &planet, dir, height, down, levels);
+        coarse_features_match(gpu, &planet, dir, height, down, levels);
     }
 }
 
@@ -4975,7 +4979,7 @@ fn coarse_features_match(
 fn footprint_placements_are_the_cpus() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir) = forest_planet();
-    placements_match(&gpu, &planet, dir, 0);
+    placements_match(gpu, &planet, dir, 0);
 }
 
 /// The same beside a cube face's edge, where a candidate stands as near it
@@ -5004,8 +5008,8 @@ fn features_beside_a_face_edge_are_the_cpus() {
         ..PlanetRecipe::default()
     })
     .unwrap();
-    placements_match(&gpu, &planet, dir, 10);
-    matches_exactly(&gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
+    placements_match(gpu, &planet, dir, 10);
+    matches_exactly(gpu, &planet, ground_view(&planet, dir, [320, 180]), 5000);
 }
 
 /// Every candidate of the footprints drawn around `dir` against the CPU's,
@@ -5040,7 +5044,7 @@ fn placements_match(gpu: &Gpu, planet: &Planet, dir: DVec3, at_edge: usize) {
         let words = read_words(gpu, buffer);
         for (fp, slot) in footprints {
             let near = features.near(fp.level);
-            let first = [fp.cx * 64 << fp.level, fp.cy * 64 << fp.level];
+            let first = [(fp.cx * 64) << fp.level, (fp.cy * 64) << fp.level];
             let last = first.map(|f| f + (64 << fp.level) - 1);
             for s in 0..near {
                 let sp = &features.spawns[s];
@@ -5127,12 +5131,12 @@ fn feature_generation_cost() {
                     .as_vec3(),
                 [480, 270],
             );
-            let mut world = World::new(&gpu, planet);
-            world.settle(&gpu, planet, &view);
+            let mut world = World::new(gpu, planet);
+            world.settle(gpu, planet, &view);
             world.chunks.take_timings();
             for _ in 0..3 {
                 world.chunks.regenerate_all();
-                world.settle(&gpu, planet, &view);
+                world.settle(gpu, planet, &view);
             }
             let t = world.chunks.take_timings();
             let (tiles, chunks) = (
@@ -5301,7 +5305,7 @@ fn local_lights_reach_leaves_through_their_cells() {
             }
             let at = view.eye + ray * cpu.distance;
             let to = light - at;
-            if to.length() > f64::from(range) - cell || cpu.normal.dot(to.normalize()) > -0.3 {
+            if to.length() > range - cell || cpu.normal.dot(to.normalize()) > -0.3 {
                 continue;
             }
             let dir = to.normalize();
@@ -6048,10 +6052,10 @@ fn ground_probes_meet_the_drawn_surface() {
     let dir = land(&planet, 2, 0.47, 0.53);
     let view = ground_view(&planet, dir, [320, 180]);
     let near = 0.7 * planet.grid().voxel_size() / view.pixel_angle();
-    let mut world = World::new(&gpu, &planet);
-    world.settle(&gpu, &planet, &view);
-    let probes = ground_probes(&gpu, &planet, view.eye);
-    let hits = probe(&gpu, &mut world, &planet, &probes);
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    let probes = ground_probes(gpu, &planet, view.eye);
+    let hits = probe(gpu, &mut world, &planet, &probes);
     let (compared, wrong) = probes_match(&planet, &probes, &hits, view.eye, near);
     let grounded = hits
         .iter()
@@ -6069,7 +6073,7 @@ fn ground_probes_meet_the_drawn_surface() {
     // Still: no changes, the same answers.
     world.chunks.take_ground_changes();
     for _ in 0..(4 + 17) {
-        world.frame(&gpu, &planet, &view, None);
+        world.frame(gpu, &planet, &view, None);
     }
     let quiet = world.chunks.take_ground_changes();
     assert!(
@@ -6077,7 +6081,7 @@ fn ground_probes_meet_the_drawn_surface() {
         "{} ground changes under a still eye",
         quiet.len()
     );
-    assert_eq!(probe(&gpu, &mut world, &planet, &probes), hits);
+    assert_eq!(probe(gpu, &mut world, &planet, &probes), hits);
     // A dig 3 m from the eye's column: its box changes, and the probes see the pit.
     let up = view.eye.normalize();
     let ground = planet.surface_point(dir, 0.0) + up.any_orthonormal_vector() * 3.0;
@@ -6091,8 +6095,8 @@ fn ground_probes_meet_the_drawn_surface() {
             height: 0.0,
         })
         .unwrap();
-    world.sync(&gpu, &planet);
-    world.settle(&gpu, &planet, &view);
+    world.sync(gpu, &planet);
+    world.settle(gpu, &planet, &view);
     let changes = world.chunks.take_ground_changes();
     assert!(
         changes
@@ -6102,7 +6106,7 @@ fn ground_probes_meet_the_drawn_surface() {
         "no change over the dig in {}",
         changes.len()
     );
-    let dug = probe(&gpu, &mut world, &planet, &probes);
+    let dug = probe(gpu, &mut world, &planet, &probes);
     let (compared, wrong) = probes_match(&planet, &probes, &dug, view.eye, near);
     let moved = dug.iter().zip(&hits).filter(|(a, b)| a != b).count();
     eprintln!("after the dig: compared {compared}, wrong {wrong}, {moved} answers changed");
@@ -6155,7 +6159,7 @@ fn moon_pole_rays_end_on_chunks() {
     eprintln!("near plane {:.2} m", view.near);
     // The view settles with ~37k chunks resident (past TEST_CAPACITY's).
     let mut world = World::with_capacity(
-        &gpu,
+        gpu,
         &planet,
         Capacity {
             chunks: 49152,
@@ -6179,7 +6183,7 @@ fn moon_pole_rays_end_on_chunks() {
     let started = world.frame;
     let mut patience = Patience::new();
     while !world.chunks.settled() {
-        let stats = world.frame_with(&gpu, &planet, &view, &config);
+        let stats = world.frame_with(gpu, &planet, &view, &config);
         world.chunks.take_counts();
         patience.wait(&world.chunks, &stats);
     }
@@ -6188,7 +6192,7 @@ fn moon_pole_rays_end_on_chunks() {
         if frame == 30 {
             world.jitter = Some(123);
         }
-        world.frame_with(&gpu, &planet, &view, &config);
+        world.frame_with(gpu, &planet, &view, &config);
         let counts = world.chunks.take_counts();
         ends += counts.rock_ends;
         if counts.rock_ends != 0 {

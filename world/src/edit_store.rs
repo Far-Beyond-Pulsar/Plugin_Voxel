@@ -1406,8 +1406,8 @@ mod tests {
         let (i0, i1) = clamp(ci - r, ci + r);
         let (j0, j1) = clamp(cj - r, cj + r);
         let (k0, k1) = (
-            (i64::from(fb.k_lo) / 2 >> level) - 1 - margin,
-            (i64::from(fb.k_hi) / 2 >> level) + 1 + margin,
+            ((i64::from(fb.k_lo) / 2) >> level) - 1 - margin,
+            ((i64::from(fb.k_hi) / 2) >> level) + 1 + margin,
         );
         let mut touched: FxHashMap<BrickKey, Brick> = FxHashMap::default();
         for k in k0..=k1 {

@@ -2245,7 +2245,7 @@ mod tests {
                 planet.field().height(crate::terrain::Column {
                     face: 2,
                     i: i + d,
-                    j: j,
+                    j,
                     level: 0,
                 })
             };
