@@ -258,7 +258,7 @@ fn query_rays_are_the_worlds() {
         assert!(hits > 100, "{name}: {hits}");
     };
     check(&planet, "natural");
-    let mut edited = planet.clone();
+    let mut edited = planet;
     edited.apply(dig).unwrap();
     queries.edit(&[dig]);
     let start = std::time::Instant::now();

@@ -2514,7 +2514,7 @@ mod tests {
             place.rotation * glam::DQuat::from_rotation_arc(DVec3::Y, up),
         );
         let volumes = Volumes::new(vec![
-            VoxelVolume::new(1, earth.clone(), place),
+            VoxelVolume::new(1, earth, place),
             VoxelVolume::new(2, Arc::new(block), block_place),
         ]);
         let mut queries = VolumeQueries::new(4);

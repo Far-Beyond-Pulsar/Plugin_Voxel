@@ -154,10 +154,8 @@ pub fn frame_terrain(
     };
     let sun = voxel_component::runtime::scene_sun(world).map(|sun| sun.as_dvec3().normalize());
     Some(
-        voxel_component::world::terrain_world(world, terrain)
-            .map(|planet| {
-                voxel_component::world::frame_view_in(&planet, transform, eye, forward, 30.0, sun)
-            })
-            .map_err(|error| error.to_string()),
+        voxel_component::world::terrain_world(world, terrain).map(|planet| {
+            voxel_component::world::frame_view_in(&planet, transform, eye, forward, 30.0, sun)
+        }),
     )
 }
