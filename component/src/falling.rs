@@ -776,6 +776,10 @@ impl Fallen {
 impl State {
     /// The edit `of` takes nothing out of the ground any more.
     fn take_back(&mut self, of: EditKey) {
+        #[expect(
+            clippy::needless_collect,
+            reason = "removing a piece changes what the filter reads"
+        )]
         let gone: Vec<usize> = (self.there())
             .filter(|&n| self.pieces[n].of == of)
             .collect();
