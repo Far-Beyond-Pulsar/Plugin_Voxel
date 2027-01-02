@@ -1,12 +1,10 @@
 //! A world with a hundred thousand edits builds in the time a level takes
-//! to load: `cargo test --test many_edits -- --ignored --nocapture`.
+//! to load: `cargo bench --bench many_edits`.
 use glam::DVec3;
 use helio_voxel_world::{Brush, BrushOp, BrushShape, Planet, PlanetRecipe};
 use std::time::Instant;
 
 /// A thousand strokes of a hundred stamps, a quarter radius apart.
-#[test]
-#[ignore = "a measurement to read, not a check"]
 fn a_hundred_thousand_edits_build() {
     let mut planet = Planet::new(PlanetRecipe::default()).unwrap();
     let up = DVec3::new(0.3, 1.0, 0.2).normalize();
@@ -42,4 +40,12 @@ fn a_hundred_thousand_edits_build() {
         planet.edits().baked.brick_counts().iter().sum::<usize>()
     );
     assert_eq!(planet.edits().len(), brushes.len());
+}
+
+fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
+    a_hundred_thousand_edits_build();
 }

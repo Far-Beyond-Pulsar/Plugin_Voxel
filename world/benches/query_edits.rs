@@ -1,8 +1,9 @@
 //! What sculpt strokes cost the callers of CPU world queries on Earth with
-//! its features (a measurement, run with `--ignored --nocapture`): the
+//! its features (a measurement: `cargo bench --bench query_edits`): the
 //! `WorldQueries::edit` call a stamp makes, the longest read another thread
 //! waits for meanwhile, and how long an edit takes to show.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use common::forest;
@@ -53,8 +54,6 @@ fn wait_loaded(queries: &WorldQueries) {
     }
 }
 
-#[test]
-#[ignore = "a measurement to read, not a check"]
 fn sculpt_strokes_against_queries() {
     let planet = earth();
     let eye = forest(&planet);
@@ -146,4 +145,12 @@ fn sculpt_strokes_against_queries() {
             stat(&mut reads),
         );
     }
+}
+
+fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
+    sculpt_strokes_against_queries();
 }

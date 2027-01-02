@@ -1,7 +1,7 @@
 //! What one edit costs on the CPU through the game's paths, on Earth at
 //! 0.1 m voxels with a sculpted history: a 1 m dig, a 10 m and a 100 m
 //! blast (radii). A report, not a gate:
-//! `cargo test --release --test edit_cost -- --ignored --nocapture`.
+//! `cargo bench --bench edit_cost`.
 use glam::DVec3;
 use helio_voxel_world::{Brush, BrushOp, BrushShape, Planet, PlanetRecipe};
 use std::time::Instant;
@@ -55,8 +55,6 @@ fn sculpted() -> (Planet, DVec3, DVec3) {
     (planet, ground, up)
 }
 
-#[test]
-#[ignore = "a measurement to read, not a check"]
 fn edit_cost_through_the_game_paths() {
     let t = Instant::now();
     let (planet, ground, up) = sculpted();
@@ -125,4 +123,12 @@ fn edit_cost_through_the_game_paths() {
         let events = planet.edit_yield(&brush).unwrap();
         eprintln!("EDITCOST r {radius} m: events {:.1} ms ({events})", ms(t));
     }
+}
+
+fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
+    edit_cost_through_the_game_paths();
 }

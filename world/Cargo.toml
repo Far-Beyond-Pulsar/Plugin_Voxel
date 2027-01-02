@@ -26,3 +26,19 @@ image = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "query_edits"
+harness = false
+
+[[bench]]
+name = "bake_cost"
+harness = false
+
+[[bench]]
+name = "edit_cost"
+harness = false
+
+[[bench]]
+name = "many_edits"
+harness = false
