@@ -36,6 +36,8 @@ pub struct VoxelWorldRef(NonNull<ChunkWorld>);
 // per frame; the pass keeps the world in place, boxed with itself, and does
 // not mutate it while its readers record).
 unsafe impl Send for VoxelWorldRef {}
+// SAFETY: as for `Send`: threads get no more than `&ChunkWorld`, and
+// `ChunkWorld` is `Sync`.
 unsafe impl Sync for VoxelWorldRef {}
 
 impl VoxelWorldRef {
@@ -44,6 +46,12 @@ impl VoxelWorldRef {
         unsafe { self.0.as_ref() }
     }
 }
+
+// What the `Sync` impl above rests on.
+const _: fn() = || {
+    fn sync<T: Sync>() {}
+    sync::<ChunkWorld>();
+};
 
 /// The frame's voxel world ([`VoxelWorldRef`]).
 pub const VOXEL_WORLD: Contract<Value<VoxelWorldRef>> =

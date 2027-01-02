@@ -34,6 +34,8 @@ fn main() {
             .collect(),
         Err(_) => helio_pass_voxel_planet::engine::validation_sources(),
     };
+    // SAFETY: Vulkan calls of a one-shot tool: each handle passed was made in this block from this
+    // instance and device, and every create-info, with what it points at, lives across its call.
     unsafe {
         let entry = ash::Entry::load().expect("Vulkan loader");
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
