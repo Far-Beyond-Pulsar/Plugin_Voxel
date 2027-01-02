@@ -439,7 +439,7 @@ impl Harness {
                 entry.1 += 1;
             }
             let mut top: Vec<_> = by_name.into_iter().collect();
-            top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            top.sort_by_key(|a| std::cmp::Reverse(a.1.0));
             let top: Vec<String> = top
                 .iter()
                 .take(10)

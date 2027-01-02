@@ -235,7 +235,7 @@ impl Scene {
             if self.world.settled() {
                 break;
             }
-            if (self.frame - started) % 500 == 0 {
+            if (self.frame - started).is_multiple_of(500) {
                 eprintln!(
                     "frame {}: volumes (id, tag, resident, drawn, waiting) {:?}; {stats:?}",
                     self.frame - started,

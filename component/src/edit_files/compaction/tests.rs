@@ -1,3 +1,5 @@
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use super::*;
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
 

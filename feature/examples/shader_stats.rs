@@ -13,6 +13,8 @@
 //! with naga as wgpu does (index accesses restricted, buffer accesses left
 //! to the driver's robustness).
 
+#![expect(clippy::disallowed_methods)]
+
 use ash::vk;
 use std::ffi::CStr;
 

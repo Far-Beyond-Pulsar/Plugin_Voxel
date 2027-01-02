@@ -431,13 +431,12 @@ fn a_leaf_faces_out_of_the_solid() {
         let tree = body.tree(0, key).unwrap();
         for mid in 0..64 {
             let [occ, full] = tree.mids[mid];
-            let mut next = tree.first[mid] as usize;
-            for leaf in (0..64).filter(|leaf| (occ & !full) >> leaf & 1 != 0) {
+            let leaves_set = (0..64).filter(|leaf| (occ & !full) >> leaf & 1 != 0);
+            for (next, leaf) in (tree.first[mid] as usize..).zip(leaves_set) {
                 let bits = |b: i32| IVec3::new(b & 3, b >> 2 & 3, b >> 4);
                 let at = key * 64 + bits(mid as i32) * 16 + bits(leaf) * 4;
                 let out = (at.as_dvec3() + 2.0 - centre).normalize();
                 worst = worst.min(out.dot(tree.leaves[next].normal.as_dvec3()));
-                next += 1;
                 leaves += 1;
             }
         }

@@ -11,8 +11,8 @@ use helio::{
 };
 use helio_pass_foliage_place::host_rows::FoliageTypeComponent;
 use helio_pass_foliage_place::{
-    pack_kind_and_flags, unpack_blade, FoliageKind, FoliagePlacePass, GpuBladeInstance,
-    GpuFoliageTile, GpuFoliageType, GpuTileFrame, TileState, FOLIAGE_PLACE,
+    pack_kind_and_flags, unpack_blade, FoliageKind, GpuBladeInstance, GpuFoliageTile,
+    GpuFoliageType, GpuTileFrame, TileState, FOLIAGE_PLACE,
 };
 use helio_pass_voxel_planet::chunks::pass::VOXEL_CHUNKS;
 use helio_pass_voxel_planet::engine::{PlanetFrame, VOXEL_FRAME};
@@ -71,7 +71,7 @@ impl Harness {
                 .ok()?;
             let (device, queue) = (Arc::new(device), Arc::new(queue));
             let mut scene = pulsar_scenedb::SceneDb::new();
-            let mut store = SceneGpuStore::new(
+            let store = SceneGpuStore::new(
                 &EngineGpuContext::new(device.clone(), queue.clone()),
                 SceneGpuConfig {
                     classes: Vec::new(),
@@ -80,18 +80,16 @@ impl Harness {
                 },
             );
             helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-                &mut store, 4, &device,
+                &store, 4, &device,
             );
-            helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
+            helio_mesh_host::MeshComponent::register_gpu_columns_growable(&store, 16, &device);
             helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-                &mut store, 16, &device,
+                &store, 16, &device,
             );
             helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-                &mut store, 16, &device,
+                &store, 16, &device,
             );
-            helio_light_host::LightComponent::register_gpu_columns_growable(
-                &mut store, 16, &device,
-            );
+            helio_light_host::LightComponent::register_gpu_columns_growable(&store, 16, &device);
             scene
                 .world
                 .attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));

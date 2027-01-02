@@ -194,7 +194,7 @@ mod tests {
                         .map(|o| i64::from(o.amplitude).abs())
                         .sum();
                     for half_knot in (0..=64).step_by(2).chain([7, 23, 47]) {
-                        let incoming = (FINE_ONE / 4 + half_knot as i32 * 196608).min(FINE_ONE - 1);
+                        let incoming = (FINE_ONE / 4 + half_knot * 196608).min(FINE_ONE - 1);
                         let mut sum = 0i64;
                         for sample in &samples {
                             let mut weight = incoming;

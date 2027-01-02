@@ -125,7 +125,7 @@ pub fn trace_stream_full(
 
 /// [`trace_stream`] of a stream whose rays come in runs of `run` from one
 /// origin (`Stream::run`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn trace_stream_in_runs(
     gpu: &Gpu,
     world: &helio_pass_voxel_planet::chunks::ChunkWorld,
@@ -179,7 +179,7 @@ pub fn trace_occlusion_in_boxes(
 }
 
 /// [`trace_stream_in_runs`] with the surfaces at `detail`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn trace_stream_detailed(
     gpu: &Gpu,
     world: &helio_pass_voxel_planet::chunks::ChunkWorld,
@@ -199,7 +199,7 @@ pub fn trace_stream_detailed(
 
 /// [`trace_stream_detailed`] with walks of at most `boxes` boxes (0: the
 /// walks' own).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn trace_with(
     gpu: &Gpu,
     world: &helio_pass_voxel_planet::chunks::ChunkWorld,

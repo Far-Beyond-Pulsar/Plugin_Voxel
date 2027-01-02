@@ -208,11 +208,11 @@ fn mentioned(bytes: &[u8]) -> BTreeSet<String> {
 }
 
 fn collect(value: &Value, states: &mut Vec<Filed>) {
-    if let Ok(state) = serde_json::from_value::<Filed>(value.clone()) {
-        if state.file.ends_with(edit_file::EXTENSION) {
-            states.push(state);
-            return;
-        }
+    if let Ok(state) = serde_json::from_value::<Filed>(value.clone())
+        && state.file.ends_with(edit_file::EXTENSION)
+    {
+        states.push(state);
+        return;
     }
     match value {
         Value::Object(map) => map.values().for_each(|v| collect(v, states)),

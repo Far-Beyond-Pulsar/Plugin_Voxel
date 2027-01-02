@@ -30,7 +30,7 @@ fn mixed([ground, up, side, fwd]: [DVec3; 4], count: u32, large: u32) -> Vec<Bru
             } else {
                 0.1 + f64::from(k % 7) * 0.15
             },
-            shape: if k % 5 == 0 {
+            shape: if k.is_multiple_of(5) {
                 BrushShape::Cube
             } else {
                 BrushShape::Sphere
