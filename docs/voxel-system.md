@@ -245,7 +245,7 @@ it comes from.
 
 ## Diagnostics and tests
 
-- `PULSAR_VOXEL_STATS=1` writes `VOXEL_STATS` lines to `engine.log` twice a second: altitude, eye, viewport and the chunk
+- `PULSAR_SCENE_STATS=1` writes `SCENE_STATS` lines to `engine.log` twice a second: altitude, eye, viewport and the chunk
   pass's line (`ChunkPass::stats_line`). `waiting` that stays above 0 with a still camera, or `coarse` near 1 while
   moving, means generation does not keep up. The fields that end in `_mib` are the memory in MiB, now and at the most since
   the world was made: `gpu_mib` in all, then the chunk pools, the per-voxel materials, the footprints, the planet's maps and
