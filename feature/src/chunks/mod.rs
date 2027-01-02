@@ -121,8 +121,8 @@ const DETAIL_LEVELS: u32 = 2;
 const FEATURE_JOB_WORDS: u64 = 128;
 /// Detail pages a world starts with (fewer if its capacity is less):
 /// 4 KiB each, one for each leaf page (of `DETAIL_LEVELS`) holding a leaf
-/// whose cells its pair would draw wrong. The pool doubles when a build
-/// finds it full: what a view needs scales with the level 0-1 surface it
+/// whose cells its pair would draw wrong. The pool doubles when it is three
+/// quarters full: what a view needs scales with the level 0-1 surface it
 /// shows (at 1600x900: a voxel_craft-like meadow ~1.3k, the Moon's speckled
 /// regolith ~18k, inside an Earth wood ~29k, an Earth mountain's snow and
 /// rock ~81k, its pages ~80% full of leaves that need them).
@@ -4265,9 +4265,9 @@ impl ChunkWorld {
         // doubles (up to its most); once it has grown since, the chunks
         // built short of pages are built again; full at its most, they
         // keep their leaves' pairs.
-        // A smooth world's chunks all need theirs: it grows before it is full.
-        if smooth
-            && self.detail_overflow_seen.is_none()
+        // It grows before it is full: every chunk built short is built again,
+        // and that burst on top of the growth is a long frame.
+        if self.detail_overflow_seen.is_none()
             && self.detail_used_seen * 4 > self.detail_capacity * 3
             && self.detail_capacity < self.detail_max
         {
