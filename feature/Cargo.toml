@@ -7,13 +7,11 @@ license = "MPL-2.0"
 
 [dependencies]
 helio-light-api = { workspace = true }
-helio-pass-tsr = { workspace = true }
 helio-voxel-world = { workspace = true }
 glam = { workspace = true }
 # Diagnostics: the host's logger, so no thread here waits on the output.
 log = { workspace = true }
 bytemuck = { workspace = true }
-serde_json = { workspace = true }
 rustc-hash = { workspace = true }
 # Brush baking and coarse rebuilds across cores (`edit_store`).
 rayon = { workspace = true }
@@ -35,6 +33,8 @@ helio-portal-api = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
+helio-pass-tsr = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 helio-light-host = { workspace = true }
 helio-mesh-host = { workspace = true }
