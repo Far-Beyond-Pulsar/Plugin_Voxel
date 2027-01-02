@@ -29,7 +29,7 @@ fn stamps_of(world: &World, terrain: Entity) -> Vec<[i64; 3]> {
 #[test]
 fn a_stamp_follows_its_object_onto_the_nearest_terrain() {
     let mut world = World::new();
-    let mut planet = |world: &mut World, at: DVec3| {
+    let planet = |world: &mut World, at: DVec3| {
         let object = world.spawn();
         place(world, object, at);
         pulsar_world_registry::attach_value(world, object, VoxelTerrainComponent::planet(1_000.0))

@@ -1042,7 +1042,6 @@ fn deserialize_layer_strength_json(
     serialize_json_with = serialize_layer_strength_json,
     deserialize_json_with = deserialize_layer_strength_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelLayerStrength = VoxelLayerStrength;
 
 impl ReflectedListItem for VoxelLayerStrength {
@@ -1149,7 +1148,6 @@ fn deserialize_biome_json(
     serialize_json_with = serialize_biome_json,
     deserialize_json_with = deserialize_biome_json
 )]
-#[allow(dead_code)]
 type RegisteredVoxelBiome = VoxelBiome;
 
 /// A terrain's biome table (`helio_voxel_world::biomes`); empty: none.

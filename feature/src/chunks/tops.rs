@@ -368,8 +368,8 @@ mod tests {
             volume: 0,
             face: 0,
             level: 0,
-            cx: (grid.cells() / 128) as i32,
-            cy: (grid.cells() / 128) as i32,
+            cx: (grid.cells() / 128),
+            cy: (grid.cells() / 128),
             cz: 0,
         };
         let far = NodeKey {

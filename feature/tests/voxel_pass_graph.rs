@@ -1,5 +1,8 @@
 //! The voxel planet pass inside the default deferred graph: pipeline and
 //! attachment compatibility, residency settling, source removal and resize.
+
+#![expect(clippy::disallowed_methods)]
+
 use helio_light_host::LightComponent;
 use helio_pass_sky::host_rows::AtmosphereComponent;
 use std::sync::{Arc, Mutex};
@@ -157,7 +160,7 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let gpu_context = EngineGpuContext::new(Arc::clone(&device), Arc::clone(&queue));
-        let mut gpu_store = SceneGpuStore::new(
+        let gpu_store = SceneGpuStore::new(
             &gpu_context,
             SceneGpuConfig {
                 classes: Vec::new(),
@@ -166,26 +169,16 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
             },
         );
         helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-            &mut gpu_store,
-            4,
-            &device,
+            &gpu_store, 4, &device,
         );
-        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut gpu_store, 16, &device);
+        helio_mesh_host::MeshComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
         helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-            &mut gpu_store,
-            16,
-            &device,
+            &gpu_store, 16, &device,
         );
         helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-            &mut gpu_store,
-            16,
-            &device,
+            &gpu_store, 16, &device,
         );
-        helio_light_host::LightComponent::register_gpu_columns_growable(
-            &mut gpu_store,
-            16,
-            &device,
-        );
+        helio_light_host::LightComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
         let mirror = GpuMirrorHandle::new(Arc::new(gpu_store), Arc::clone(&queue));
 
         let mut config = RendererConfig::new(640, 360, wgpu::TextureFormat::Rgba8Unorm);
@@ -280,14 +273,15 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
             }
         }
         let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
-        let pass = chunks.lock();
-        assert!(
-            !pass.needs_frame(),
-            "the centre never settled: {}; sun pages {:?}",
-            pass.stats_line(),
-            pass.sun_page_stats()
-        );
-        drop(pass);
+        {
+            let pass = chunks.lock();
+            assert!(
+                !pass.needs_frame(),
+                "the centre never settled: {}; sun pages {:?}",
+                pass.stats_line(),
+                pass.sun_page_stats()
+            );
+        }
 
         // Moved to the surface, it streams the planet around the eye until
         // settled: the plan for the old eye does not settle the new one
@@ -313,15 +307,16 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         let error = validation.pop().await;
         assert!(error.is_none(), "active graph GPU validation: {error:?}");
         let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
-        let pass = chunks.lock();
-        let stats = pass.stats();
-        assert!(stats.resident_chunks > 1000, "{stats:?}");
-        assert!(pass.settled());
-        eprintln!(
-            "VOXEL_GRAPH_SETTLED frames={frames} resident={}",
-            stats.resident_chunks
-        );
-        drop(pass);
+        {
+            let pass = chunks.lock();
+            let stats = pass.stats();
+            assert!(stats.resident_chunks > 1000, "{stats:?}");
+            assert!(pass.settled());
+            eprintln!(
+                "VOXEL_GRAPH_SETTLED frames={frames} resident={}",
+                stats.resident_chunks
+            );
+        }
         // A still view stays settled: hosts render until it is (the editor
         // viewport goes idle only after its settling frames pass with no
         // request). Periodic counter readbacks used to request frames
@@ -383,14 +378,15 @@ fn chunk_pass_builds_settles_and_resizes_in_the_deferred_graph() {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert!(validation.pop().await.is_none());
         let chunks = renderer.offered(VOXEL_CHUNKS).unwrap();
-        let pass = chunks.lock();
-        assert!(!pass.has_world());
-        assert!(!pass.needs_frame());
-        assert!(observed
-            .lock()
-            .unwrap()
-            .contains(&[config.internal_width(), config.internal_height()]));
-        drop(pass);
+        {
+            let pass = chunks.lock();
+            assert!(!pass.has_world());
+            assert!(!pass.needs_frame());
+            assert!(observed
+                .lock()
+                .unwrap()
+                .contains(&[config.internal_width(), config.internal_height()]));
+        }
 
         // A resize resizes the graph in place; downstream passes see the new
         // size.
@@ -523,7 +519,7 @@ fn editor_on(
     .unwrap();
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let gpu_context = EngineGpuContext::new(Arc::clone(&device), Arc::clone(&queue));
-    let mut gpu_store = SceneGpuStore::new(
+    let gpu_store = SceneGpuStore::new(
         &gpu_context,
         SceneGpuConfig {
             classes: Vec::new(),
@@ -532,22 +528,14 @@ fn editor_on(
         },
     );
     helio_pass_sky::host_rows::AtmosphereComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4,
-        &device,
+        &gpu_store, 4, &device,
     );
-    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut gpu_store, 16, &device);
+    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
     helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        16,
-        &device,
+        &gpu_store, 16, &device,
     );
-    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        16,
-        &device,
-    );
-    helio_light_host::LightComponent::register_gpu_columns_growable(&mut gpu_store, 16, &device);
+    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
+    helio_light_host::LightComponent::register_gpu_columns_growable(&gpu_store, 16, &device);
     let mirror = GpuMirrorHandle::new(Arc::new(gpu_store), Arc::clone(&queue));
     let mut scene = pulsar_scenedb::SceneDb::new();
     scene.world.attach_gpu_mirror(mirror.clone());

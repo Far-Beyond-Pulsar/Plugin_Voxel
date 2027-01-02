@@ -989,12 +989,12 @@ pub(super) mod tests {
         let mut drawn = Vec::new();
         let mut open = vec![node(top, 0, 0, 0)];
         while let Some(k) = open.pop() {
-            if k.level > 0 && next() % 3 != 0 {
+            if k.level > 0 && !next().is_multiple_of(3) {
                 open.extend(children(k).map(|c| c.1));
-            } else if next() % 3 != 0 {
+            } else if !next().is_multiple_of(3) {
                 drawn.push((
                     k,
-                    if next() % 4 == 0 {
+                    if next().is_multiple_of(4) {
                         Kind::Solid
                     } else {
                         Kind::Mixed
@@ -1170,7 +1170,7 @@ pub(super) mod tests {
         let finer: Vec<(NodeKey, Kind)> = children(coarse).map(|c| (c.1, Kind::Mixed)).collect();
         let chunk = |k: NodeKey| {
             Some(NodeChunk {
-                slot: (k.level * 8) as u32 + (k.cx + 2 * k.cy + 4 * k.cz) as u32,
+                slot: (k.level * 8) + (k.cx + 2 * k.cy + 4 * k.cz) as u32,
                 z: (0.0, 64.0),
             })
         };
@@ -1351,12 +1351,12 @@ pub(super) mod tests {
         let mut last: Vec<(NodeKey, Kind)> = Vec::new();
         for round in 0..200 {
             let drawn: Vec<(NodeKey, Kind)> = (0..300)
-                .filter(|_| next() % 2 == 0)
+                .filter(|_| next().is_multiple_of(2))
                 .map(|n| (at(n), Kind::Mixed))
                 .collect();
             let changed: FxHashSet<NodeKey> = drawn
                 .iter()
-                .filter(|_| next() % 7 == 0)
+                .filter(|_| next().is_multiple_of(7))
                 .map(|d| d.0)
                 .collect();
             let (added, removed) = diff(&drawn, &last);

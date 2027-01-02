@@ -2283,7 +2283,9 @@ mod tests {
         assert_ne!(cut(140.0, 0), cut(160.0, 1), "no edge between");
         let mut sim = Sim::new();
         let near = ends(&sim, 1.0);
-        near.map(|eye| sim.settle(eye, None));
+        for eye in near {
+            sim.settle(eye, None);
+        }
         for n in 0..60 {
             let plan = sim.step(near[n % 2], DVec3::ZERO, None);
             let changes = plan.added.len() + plan.removed.len() + plan.requests.len();

@@ -109,7 +109,7 @@ fn hardware_wide_products_match_the_limb_versions() {
         pass.dispatch_workgroups((inputs.len() as u32).div_ceil(64), 1, 1);
     }
     gpu.queue.submit([encoder.finish()]);
-    let bytes = read_buffer(&gpu, &output, 16);
+    let bytes = read_buffer(gpu, &output, 16);
     let count = |k: usize| u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());
     assert_eq!(
         (count(0), count(1), count(2), count(3)),

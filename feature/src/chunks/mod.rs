@@ -10,6 +10,8 @@
 //! pixel with the nearest box its ray enters, then traces each pixel's ray
 //! through the cut in a compute pass (shaders/chunk_draw.wgsl).
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 mod blown;
 mod brick_cache;
 mod candidates;
@@ -43,9 +45,9 @@ pub mod ground;
 pub mod pass;
 pub mod portals;
 pub mod rays;
-pub(crate) mod shadow;
 pub mod residency;
 pub mod scene;
+pub(crate) mod shadow;
 
 use crate::edit_store::{ColumnKey, EditStore};
 use crate::edits::FaceBrush;

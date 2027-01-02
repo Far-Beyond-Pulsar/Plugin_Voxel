@@ -1,11 +1,11 @@
 //! Canonical editable voxel world (a planet or a plane): recipe, exact cell
 //! queries and ray casts.
-use crate::ground_stamps::Stamps;
 use crate::edit_store::{BrickKey, ColumnKey, EditStore, StoreUndo};
 use crate::edits::{apply, apply_depths, Brush, BrushOp, EditLog, FaceBrush, ALL_LAYERS};
 use crate::exact;
 use crate::features::{self, CompiledFeatures, FeatureEval, FeatureSet, Placement, PlacementStore};
 use crate::grid::{face_axes, Cell, Grid, Shape, Surface, BRICK};
+use crate::ground_stamps::Stamps;
 pub use crate::shape::{BlockShape, BlockShapes};
 use crate::skyline::Open;
 use crate::skyline::{Additions, FINEST};
@@ -3463,7 +3463,7 @@ mod tests {
         let g = planet.grid();
         let heights = |f: u8, i: i32, j: i32, level: u32| planet.column_height(f, i, j, level);
         let mut cache = crate::features::PlacementCache::default();
-        let mut eval = FeatureEval::new(&*planet.features, g, planet.field(), &heights, &mut cache);
+        let mut eval = FeatureEval::new(&planet.features, g, planet.field(), &heights, &mut cache);
         // A feature's solid cell over the terrain, in the column of its
         // anchor, wherever on the planet one grows.
         let mut spots = terrain::Spots::new(g, 40, 40, 3);

@@ -6,7 +6,6 @@
 //! costs is what was edited, not what the level holds. A loaded journal is
 //! read ([`read`]) by the builder of its terrain's world.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

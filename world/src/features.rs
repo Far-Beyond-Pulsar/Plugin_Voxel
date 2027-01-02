@@ -1564,7 +1564,7 @@ mod tests {
                                 j - pl.j,
                             ]))
                         })
-                        .last();
+                        .next_back();
                     let cell = Cell::new(face, i, j, k);
                     match expected {
                         Some(Some(m)) => {
@@ -1708,7 +1708,7 @@ mod tests {
                             );
                             p.features().stamps[pl.stamp as usize].coarse(lo, hi)
                         })
-                        .last();
+                        .next_back();
                     solid += usize::from(matches!(expected, Some(Some(_))));
                     air += usize::from(expected == Some(None));
                     assert_eq!(

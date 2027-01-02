@@ -899,7 +899,7 @@ mod tests {
                 &(Arc::new(|_: Box<dyn std::any::Any + Send>, _: &mut Window, _: &mut App| {})
                     as PropertyWriteBack),
                 |s| Some(s.clone()),
-                |s, v| replace(s, v),
+                replace,
                 &stack,
                 window,
                 cx,

@@ -91,7 +91,6 @@ struct ShadowFaceJob {
 /// ([`helio_light_api::GpuShadowMatrix`]) as the kernel reads it. Only its
 /// layout is used: the atlas's buffer is bound as it is.
 #[repr(C)]
-#[allow(dead_code)]
 struct ShadowFaceRow {
     mat: [f32; 16],
     atlas: [f32; 4],
@@ -534,19 +533,6 @@ fn redraw_now(since: u32, still: u32) -> bool {
     since >= REDRAW_AT_LATEST || (since >= REDRAW_EVERY && still >= SETTLED)
 }
 
-#[cfg(test)]
-mod redraw_tests {
-    use super::*;
-
-    #[test]
-    fn moving_ground_is_redrawn_late_and_settled_ground_soon() {
-        assert!(!redraw_now(REDRAW_EVERY, 0));
-        assert!(redraw_now(REDRAW_EVERY, SETTLED));
-        assert!(!redraw_now(REDRAW_EVERY - 1, SETTLED));
-        assert!(redraw_now(REDRAW_AT_LATEST, 0));
-    }
-}
-
 impl RenderPass for VoxelShadowPass {
     fn name(&self) -> &'static str {
         "VoxelShadows"
@@ -763,5 +749,18 @@ impl VoxelShadowPass {
                 ],
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn moving_ground_is_redrawn_late_and_settled_ground_soon() {
+        assert!(!redraw_now(REDRAW_EVERY, 0));
+        assert!(redraw_now(REDRAW_EVERY, SETTLED));
+        assert!(!redraw_now(REDRAW_EVERY - 1, SETTLED));
+        assert!(redraw_now(REDRAW_AT_LATEST, 0));
     }
 }

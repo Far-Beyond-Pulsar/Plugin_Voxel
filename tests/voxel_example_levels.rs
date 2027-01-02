@@ -29,7 +29,7 @@ use sky_component::AtmosphereComponent;
 use voxel_component::presets::{VoxelWorldPreset, add_planet, add_voxel_world};
 use voxel_component::{VoxelTerrainComponent, VoxelTerrainLayersComponent, VoxelWorldShape};
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 #[path = "../examples/voxel_flight/worlds.rs"]
 mod flight;
 
