@@ -125,8 +125,11 @@ struct CountingAlloc;
 
 static HEAP_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+// SAFETY: every method forwards the caller's layout and pointer unchanged to
+// `System`, which upholds the `GlobalAlloc` contract; the counter is atomic.
 unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, under `GlobalAlloc::alloc`'s contract.
         let p = unsafe { std::alloc::System.alloc(layout) };
         if !p.is_null() {
             HEAP_LIVE.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
@@ -134,10 +137,12 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
         p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: `ptr` and `layout` are what `System` gave out through this allocator.
         unsafe { std::alloc::System.dealloc(ptr, layout) };
         HEAP_LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // SAFETY: as in `dealloc`, with a `size` the caller made valid.
         let p = unsafe { std::alloc::System.realloc(ptr, layout, size) };
         if !p.is_null() {
             HEAP_LIVE.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
