@@ -148,5 +148,9 @@ fn sculpt_strokes_against_queries() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     sculpt_strokes_against_queries();
 }

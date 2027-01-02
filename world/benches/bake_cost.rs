@@ -160,5 +160,9 @@ fn bake_cost_against_history() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     bake_cost_against_history();
 }

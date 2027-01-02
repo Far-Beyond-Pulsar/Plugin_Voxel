@@ -44,5 +44,9 @@ fn the_world_compiles_its_pipelines_with_the_scene_materials() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     the_world_compiles_its_pipelines_with_the_scene_materials();
 }

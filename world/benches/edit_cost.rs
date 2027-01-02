@@ -126,5 +126,9 @@ fn edit_cost_through_the_game_paths() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     edit_cost_through_the_game_paths();
 }
