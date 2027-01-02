@@ -2069,6 +2069,10 @@ fn rebuild(
         .keys()
         .copied()
         .collect();
+    #[expect(
+        clippy::needless_collect,
+        reason = "filtered before the bricks are locked"
+    )]
     let touched: Vec<BrickKey> = resident
         .iter()
         .filter(|key| rebuilt.touches(base, key))

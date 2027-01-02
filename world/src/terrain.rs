@@ -904,8 +904,8 @@ mod tests {
 
     #[test]
     fn built_in_generators_are_listed_and_duplicates_rejected() {
-        let ids: Vec<_> = generators().into_iter().map(|g| g.id).collect();
-        assert!(ids.contains(&crate::layers::ID.to_string()));
+        let mut ids = generators().into_iter().map(|g| g.id);
+        assert!(ids.any(|id| id == crate::layers::ID));
         assert!(register(Arc::new(crate::layers::LayersGenerator)).is_err());
         let grid = Grid::plane(crate::grid::Shape::Plane, 1024.0, 0.1).unwrap();
         let unknown = TerrainSource {

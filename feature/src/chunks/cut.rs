@@ -158,6 +158,10 @@ impl Cut {
     /// Volume `volume`'s nodes reach up to level `top` now: its coarsest
     /// below that get the nodes over them. Their new parents.
     pub fn raise(&mut self, volume: u16, top: u32) -> Vec<u32> {
+        #[expect(
+            clippy::needless_collect,
+            reason = "the loop adds nodes to the index being read"
+        )]
         let low: Vec<u32> = self
             .index
             .values()
