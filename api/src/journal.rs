@@ -813,7 +813,7 @@ mod tests {
         }
         // As a shared session merges them: key by key.
         let [a, b] = by_two.map(|j| serde_json::to_value(&j).unwrap());
-        let mut merged = a.clone();
+        let mut merged = a;
         let edits = merged["edits"].as_object_mut().unwrap();
         edits.extend(b["edits"].as_object().unwrap().clone());
         let mut j: VoxelEditJournal = serde_json::from_value(merged).unwrap();

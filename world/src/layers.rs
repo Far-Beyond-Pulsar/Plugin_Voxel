@@ -2324,7 +2324,7 @@ mod tests {
             surface: "Sand".into(),
             soil: "Clay".into(),
             rock: "Sandstone".into(),
-            ..base.clone()
+            ..base
         };
         for (name, stack) in [("alien", alien), ("mesa", mesa)] {
             for shape in [Shape::Sphere, Shape::Plane] {
@@ -2666,13 +2666,13 @@ mod tests {
         .is_err());
         assert!(with(vec![Layer {
             mask: LayerMask::Land,
-            ..hills.clone()
+            ..hills
         }])
         .compile(&grid, 1)
         .is_err());
         assert!(with(vec![Layer {
             scale_km: f64::NAN,
-            ..hills.clone()
+            ..hills
         }])
         .compile(&grid, 1)
         .is_err());
@@ -2693,7 +2693,7 @@ mod tests {
         let mut many = vec![
             Layer {
                 enabled: false,
-                ..hills.clone()
+                ..hills
             };
             LAYERS + 4
         ];

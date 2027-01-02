@@ -390,7 +390,7 @@ mod tests {
     fn space_filtered_queries_isolate_spaces() {
         let p0 = small_planet(1_000.0);
         let p1 = small_planet(1_000.0);
-        let v0 = VoxelVolume::new(10, p0.clone(), VolumeTransform::IDENTITY);
+        let v0 = VoxelVolume::new(10, p0, VolumeTransform::IDENTITY);
         let v1 = VoxelVolume::new(20, p1.clone(), VolumeTransform::IDENTITY).in_space(3);
 
         let volumes = Volumes::new(vec![v0, v1]);

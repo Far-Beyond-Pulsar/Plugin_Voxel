@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(rocks, layout.rocks());
         let fewer = Layout {
             count: 100,
-            ..layout.clone()
+            ..layout
         };
         assert_eq!(fewer.rocks()[..], rocks[..fewer.rocks().len()]);
         let other = Layout { seed: 8, ..layout };
