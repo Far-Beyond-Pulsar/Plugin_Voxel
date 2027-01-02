@@ -702,7 +702,7 @@ fn main() {
     };
     let steps = &args[first_step.min(args.len())..];
 
-    // Engine logs (VOXEL_FRAME_PHASES, VOXEL_ACTIVITY, ...) to stderr;
+    // Engine logs (FRAME_PHASES, RENDER_ACTIVITY, ...) to stderr;
     // RUST_LOG filters them (warnings by default).
     tracing_subscriber::fmt()
         .with_env_filter(

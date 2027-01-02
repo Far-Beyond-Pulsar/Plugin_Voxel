@@ -510,8 +510,8 @@ it now is the generation bundle's longest kernel
 `tile_columns_main` 3.8, `tile_slope_heights_main` 3.2).
 
 **Measure it again** without a profiler: run the editor with
-`PULSAR_VOXEL_STATS=1` and read `engine.log` for the `Compile voxel ...` tasks
-(queued, started, finished), `VOXEL_WORLD`, the first `VOXEL_STATS` line with
+`PULSAR_SCENE_STATS=1` and read `engine.log` for the `Compile voxel ...` tasks
+(queued, started, finished), `VOXEL_WORLD`, the first `SCENE_STATS` line with
 `drawn_chunks` and the first with `settled=true`, and the `Slow UI work` tasks
 for UI-thread holds. The pipelines alone: `tests/scene_pipelines.rs`.
 
@@ -519,7 +519,7 @@ The round before, which made a bundle's pipelines compile side by side:
 
 The editor itself, release, with the voxel plugin as its own library, opening
 a project whose level is an Earth-sized voxel planet (the task queue's own
-log lines and `PULSAR_VOXEL_STATS`; seconds from "Opening project"; two runs
+log lines and `PULSAR_SCENE_STATS`; seconds from "Opening project"; two runs
 each, interleaved, the plugin's library at `90f4944` and at this change):
 
 | | Before | After |
